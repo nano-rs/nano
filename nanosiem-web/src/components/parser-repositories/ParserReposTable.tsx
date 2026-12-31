@@ -6,6 +6,14 @@ import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { BetaBadge } from '@/components/ui/beta-badge';
 import { PageHeader } from '@/components/ui/page-header';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { PermissionAction } from '@/components/repositories/PermissionAction';
 import type { ActionAccess } from '@/components/repositories/repository-action-policy';
@@ -145,51 +153,54 @@ export function ReposTable({
   const empty = parserEmptyStateCopy(activeCat);
 
   return (
-    <div className="w-full overflow-x-auto" style={{ containerType: 'inline-size' }}>
-      <table className="w-full text-[12px] tabular-nums" style={{ tableLayout: 'fixed' }}>
-        <thead className="border-b border-border">
-          <tr className="text-[11.5px] text-muted-foreground">
-            <th className="py-2 pl-1 w-[28px]">
-              <Chk
-                checked={allSel}
-                indeterminate={someSel}
-                onChange={() => onToggleSelectAll(!allSel)}
-                ariaLabel="Select all parsers"
-              />
-            </th>
-            <th className="py-2 pl-1 text-left font-medium w-[96px]">Status</th>
-            <th className="py-2 pl-1 text-left font-medium">Parser</th>
-            <th className="py-2 pl-1 text-left font-medium w-[78px] @max-[820px]:hidden">Category</th>
-            <th className="py-2 pl-1 text-left font-medium w-[74px] @max-[900px]:hidden"><Term id="transport">Transport</Term></th>
-            <th className="py-2 pl-1 text-left font-medium w-[74px] @max-[680px]:hidden">Version</th>
-            <th className="py-2 pl-1 text-left font-medium w-[100px] @max-[1060px]:hidden">Commit</th>
-            <th className="py-2 pl-1 pr-1 w-[80px]" />
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/60">
-          {parsers.map((p) => (
-            <ParserRow
-              key={p.id}
-              parser={p}
-              selected={selected.has(p.id)}
-              active={selectedParserId === p.id}
-              onToggleSelect={() => onToggleSelect(p.id)}
-              onSelect={() => onSelectParser(p.id)}
-              onAction={() => onAction(p)}
-              actionAccess={getActionAccess(p)}
+    <Table
+      density="comfortable"
+      bleed
+      containerQuery
+      tableClassName="table-fixed tabular-nums"
+    >
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-[38px] pr-1">
+            <Chk
+              checked={allSel}
+              indeterminate={someSel}
+              onChange={() => onToggleSelectAll(!allSel)}
+              ariaLabel="Select all parsers"
             />
-          ))}
-          {parsers.length === 0 && (
-            <tr>
-              <td colSpan={8} className="py-10 text-left">
-                <p className="text-[12.5px] font-medium text-foreground">{empty.title}</p>
-                <p className="mt-1 text-[12px] text-muted-foreground">{empty.hint}</p>
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
-    </div>
+          </TableHead>
+          <TableHead className="w-[104px]">Status</TableHead>
+          <TableHead>Parser</TableHead>
+          <TableHead className="w-[88px] @max-[820px]:hidden">Category</TableHead>
+          <TableHead className="w-[84px] @max-[900px]:hidden"><Term id="transport">Transport</Term></TableHead>
+          <TableHead className="w-[84px] @max-[680px]:hidden">Version</TableHead>
+          <TableHead className="w-[108px] @max-[1060px]:hidden">Commit</TableHead>
+          <TableHead className="w-[92px]" aria-label="Actions" />
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {parsers.map((p) => (
+          <ParserRow
+            key={p.id}
+            parser={p}
+            selected={selected.has(p.id)}
+            active={selectedParserId === p.id}
+            onToggleSelect={() => onToggleSelect(p.id)}
+            onSelect={() => onSelectParser(p.id)}
+            onAction={() => onAction(p)}
+            actionAccess={getActionAccess(p)}
+          />
+        ))}
+        {parsers.length === 0 && (
+          <TableRow className="hover:bg-transparent">
+            <TableCell colSpan={8} className="py-10 text-left">
+              <p className="text-[12.5px] font-medium text-foreground">{empty.title}</p>
+              <p className="mt-1 text-[12px] text-muted-foreground">{empty.hint}</p>
+            </TableCell>
+          </TableRow>
+        )}
+      </TableBody>
+    </Table>
   );
 }
 
@@ -216,26 +227,27 @@ function ParserRow({
   const imported = parser.status === 'IMPORTED';
 
   return (
-    <tr
+    <TableRow
+      interactive
+      selected={selected && !active}
       onClick={onSelect}
       className={cn(
-        'cursor-pointer transition-colors',
-        active ? 'bg-muted' : selected ? 'bg-primary/5' : 'hover:bg-card/50',
+        active && 'bg-muted hover:bg-muted',
         deleted && 'opacity-70',
       )}
     >
-      <td className="py-2 pl-1" onClick={(e) => e.stopPropagation()}>
+      <TableCell className="pr-1" onClick={(e) => e.stopPropagation()}>
         <Chk
           checked={selected}
           onChange={onToggleSelect}
           disabled={deleted || imported}
           ariaLabel={`Select ${parser.name}`}
         />
-      </td>
-      <td className="py-2 pl-1">
+      </TableCell>
+      <TableCell>
         <StatusChip status={parser.status} />
-      </td>
-      <td className="py-2 pl-1 pr-3 min-w-0">
+      </TableCell>
+      <TableCell className="min-w-0">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <div className="font-mono text-[12.5px] text-foreground truncate">{parser.name}</div>
           {parser.importMode === 'forked' && (
@@ -273,24 +285,24 @@ function ParserRow({
             <span>{parser.updated}</span>
           </span>
         </div>
-      </td>
-      <td className="py-2 pl-1 @max-[820px]:hidden">
+      </TableCell>
+      <TableCell className="@max-[820px]:hidden">
         <CategoryChip cat={parser.category} />
-      </td>
-      <td className="py-2 pl-1 @max-[900px]:hidden">
+      </TableCell>
+      <TableCell className="@max-[900px]:hidden">
         <TransportChip t={parser.transport} />
-      </td>
-      <td className="py-2 pl-1 @max-[680px]:hidden">
+      </TableCell>
+      <TableCell className="@max-[680px]:hidden">
         <VersionCell parser={parser} />
-      </td>
-      <td className="py-2 pl-1 @max-[1060px]:hidden">
+      </TableCell>
+      <TableCell className="@max-[1060px]:hidden">
         <div className="font-mono text-[11.5px] text-muted-foreground">{parser.commit}</div>
         <div className="text-[11px] text-muted-foreground truncate">{parser.updated}</div>
-      </td>
-      <td className="py-2 pl-1 pr-3" onClick={(e) => e.stopPropagation()}>
+      </TableCell>
+      <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
         <RowAction parser={parser} onAction={onAction} access={actionAccess} />
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }
 

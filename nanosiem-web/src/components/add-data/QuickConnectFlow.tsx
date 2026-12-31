@@ -925,7 +925,7 @@ export function QuickConnectFlow({
         void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         toast({
           title: `Parser live: ${res.parser_name}`,
-          description: `OCSF ${res.ocsf_version} parser is now live.`,
+          description: res.log_source_message ?? `OCSF ${res.ocsf_version} parser is now live.`,
         });
       } else if (effectiveAiMode && res.verification.passed) {
         setPromoting(true);
@@ -946,7 +946,7 @@ export function QuickConnectFlow({
             void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
             toast({
               title: `Parser live: ${promotedRes.parser_name}`,
-              description: `OCSF ${promotedRes.ocsf_version ?? res.ocsf_version} parser is now live.`,
+              description: promotedRes.log_source_message ?? `OCSF ${promotedRes.ocsf_version ?? res.ocsf_version} parser is now live.`,
             });
           }
         } catch (promoErr) {
@@ -1012,7 +1012,7 @@ export function QuickConnectFlow({
         void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         toast({
           title: `Parser live: ${res.parser_name}`,
-          description: `OCSF ${res.ocsf_version ?? synthResult.ocsf_version} parser is now live.`,
+          description: res.log_source_message ?? `OCSF ${res.ocsf_version ?? synthResult.ocsf_version} parser is now live.`,
         });
       } else {
         toast({
@@ -1076,7 +1076,7 @@ export function QuickConnectFlow({
             void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
             toast({
               title: `Parser refined with pivt: ${promotedRes.parser_name}`,
-              description: `OCSF ${promotedRes.ocsf_version ?? aiRes.ocsf_version} parser is now live.`,
+              description: promotedRes.log_source_message ?? `OCSF ${promotedRes.ocsf_version ?? aiRes.ocsf_version} parser is now live.`,
             });
           }
         } finally {

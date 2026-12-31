@@ -42,6 +42,12 @@ fn cookie_base_path() -> String {
     parse_cookie_base_path(std::env::var("NANO_PUBLIC_BASE_PATH").ok().as_deref())
 }
 
+/// Returns the validated canonical `NANO_PUBLIC_BASE_PATH` prefix (`""` or `"/t/<slug>"`).
+/// Shared by cookie path scoping and invite link generation so both agree.
+pub fn public_base_path() -> String {
+    cookie_base_path()
+}
+
 pub(crate) fn build_access_token_cookie_with_base(
     token: &str,
     max_age_seconds: i64,

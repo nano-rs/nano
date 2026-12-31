@@ -5,6 +5,7 @@
 # Services:
 #   - lb                : Hardened Nginx edge proxy (:8080 UI/API/Search/AgentLane,
 #                         :18080 public ingest with /internal/*, /stats, /metrics blocked).
+#   - spool-key-access : One-shot; lets nano-spool (uid 999) read the :6000 listener key.
 #   - nano-spool     : Single-VM `--role all` Auto-OCSF 1.10.0 ingest front door,
 #                         Zstd NVMe WAL, columnar `.seg` storage, L0->L1->L2 compactor,
 #                         Tier-0 real-time detection, OTLP receiver, and `ocsf-forge`.
@@ -201,6 +202,104 @@ services:
         limits:
           memory: ${NANO_MIGRATOR_MEM_LIMIT:-512M}
 
+  # ── One-shot: let nano-spool read the Vector-native (:6000) listener key (NAN-6340) ─
+  # install.sh writes config/vector-native/server.key as the installing user, mode 0600, but
+  # nano-spool runs as uid 999 and a bind mount keeps host ownership on Linux. This container gives
+  # the files the nano-spool GROUP and group read (the key becomes 0640, owner unchanged), so the
+  # installing user can still read, renew and back up the key and no sudo is needed. It has no
+  # network, sees only this one directory (never the CA keys in .nano-pki), and removes any
+  # access other users had to the key. Files that nano-spool can read already never stop a start.
+  # Keep it identical in both nanostore Compose files.
+  spool-key-access:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:-2.1.0}
+    restart: "no"
+    logging: *default-logging
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    # CHOWN + FOWNER: change the files. SETUID + SETGID: test the result as uid 999.
+    cap_add: [CHOWN, FOWNER, SETUID, SETGID]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -u
+        # Port 6000 off: nano-spool does not open these files.
+        [ -n "$$NANO_VECTOR_NATIVE_ADDRESS" ] || exit 0
+        uid=$$(id -u nanosiem) && gid=$$(id -g nanosiem) || exit 1
+        dir=/etc/nano/vector-native
+        # The folder's name on the host, seen from the nano folder.
+        case "$$NANO_VECTOR_NATIVE_TLS_DIR" in
+          "") host=config/vector-native ;;
+          /*) host=$$NANO_VECTOR_NATIVE_TLS_DIR ;;
+          *) host=deploy/compose/$$NANO_VECTOR_NATIVE_TLS_DIR ;;
+        esac
+        spool() { setpriv --reuid "$$uid" --regid "$$gid" --clear-groups "$$@"; }
+        # Root with the nano-spool group, so that it can enter a folder that is open to that group only.
+        change() { setpriv --regid "$$gid" --clear-groups "$$@"; }
+        failed=0
+        error() { failed=1; echo "ERROR: $$*" >&2; }
+        for file in "$$NANO_VECTOR_NATIVE_KEY_FILE" "$$NANO_VECTOR_NATIVE_CRT_FILE" "$$NANO_VECTOR_NATIVE_CA_FILE"; do
+          case "$$file" in "$$dir"/*) ;; *) continue ;; esac
+          name=$$host/$${file#"$$dir"/}
+          key=0; [ "$$file" != "$$NANO_VECTOR_NATIVE_KEY_FILE" ] || key=1
+          # Never change the folder: on the host it can be a link to somebody's private folder.
+          if ! spool test -x "$$dir"; then
+            case "$$(stat -c %A "$$dir" 2>/dev/null)" in
+              # No mode at all: SELinux (or the file system) hides the folder.
+              ""|*x) fix="chcon -R -t container_file_t $$host (the mode of the folder is not the cause: SELinux or the file system refuses)" ;;
+              *) fix="chmod a+x $$host" ;;
+            esac
+            error "nano-spool (uid $$uid) cannot open the folder $$host. Run this on the host, in the nano folder: $$fix"
+            break
+          fi
+          if spool test -L "$$file"; then
+            # Never change what a link points to. nano-spool may have mounts that this container does not have.
+            target=$$(spool readlink -m "$$file")
+            case "$$target" in
+              "$$dir"/*)
+                if ! spool test -r "$$file"; then
+                  error "$$name is a link to $$host/$${target#"$$dir"/}, which nano-spool (uid $$uid) cannot read. nano does not change the target of a link. Make the target readable for uid $$uid, but not for everyone."
+                elif [ "$$key" = 1 ]; then
+                  case "$$(spool stat -L -c %a "$$file")" in *0) ;; *) echo "WARNING: every user on the host can read the private key $$name. It is a link, so nano does not change it. Close it on the host." >&2 ;; esac
+                fi ;;
+              *) echo "WARNING: $$name is a link to $$target, outside $$host. nano-spool can only use it if that path is in its container too." >&2 ;;
+            esac
+            continue
+          fi
+          if spool test -r "$$file"; then
+            [ "$$key" = 1 ] || continue
+            case "$$(spool stat -c %a "$$file")" in *0) continue ;; esac
+            # Group first: nano-spool must not lose the key if only half of this works.
+            change chgrp "$$gid" "$$file" && change chmod g+r,o-rwx "$$file" \
+              || echo "WARNING: every user on the host can read the private key $$name, and nano could not change that (see above). Close it on the host." >&2
+            continue
+          fi
+          spool test -e "$$file" || continue
+          mode=g+r; [ "$$key" = 0 ] || mode=g+r,o-rwx
+          change chgrp "$$gid" "$$file" && change chmod "$$mode" "$$file"
+          spool test -r "$$file" \
+            || error "nano-spool (uid $$uid) cannot read $$name, and nano could not change that (see above). On the host, make it readable for uid $$uid, but not for everyone."
+        done
+        [ "$$failed" = 1 ] || exit 0
+        # `scripts/nano upgrade` shows the last line with the word "error": keep that word out of this one.
+        echo "nano-spool would stop at start, because port 6000 (Vector native) is on. Fix this, or set NANO_VECTOR_NATIVE_ADDRESS= (empty) in .env to turn port 6000 off, then start again." >&2
+        exit 1
+    environment:
+      NANO_VECTOR_NATIVE_ADDRESS: ${NANO_VECTOR_NATIVE_ADDRESS:-}
+      NANO_VECTOR_NATIVE_TLS_DIR: ${NANO_VECTOR_NATIVE_TLS_DIR:-}
+      NANO_VECTOR_NATIVE_CRT_FILE: ${NANO_VECTOR_NATIVE_CRT_FILE:-/etc/nano/vector-native/server.crt}
+      NANO_VECTOR_NATIVE_KEY_FILE: ${NANO_VECTOR_NATIVE_KEY_FILE:-/etc/nano/vector-native/server.key}
+      NANO_VECTOR_NATIVE_CA_FILE: ${NANO_VECTOR_NATIVE_CA_FILE:-/etc/nano/vector-native/client-ca.crt}
+    volumes:
+      - ${NANO_VECTOR_NATIVE_TLS_DIR:-../../config/vector-native}:/etc/nano/vector-native
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
   nano-spool:
     image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:-2.1.0}
     restart: unless-stopped
@@ -307,6 +406,9 @@ services:
       - nanosiem-enrichment-feeds:/var/lib/nanosiem/enrichment_feeds
       # Read-only mTLS cert & sender anchor directory (NAN-5515 / NAN-6103)
       - ${NANO_VECTOR_NATIVE_TLS_DIR:-../../config/vector-native}:/etc/nano/vector-native:ro
+    depends_on:
+      spool-key-access:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS -k $${NANO_INTERNAL_TLS_CLIENT_CERT_FILE:+--cert $$NANO_INTERNAL_TLS_CLIENT_CERT_FILE --key $$NANO_INTERNAL_TLS_CLIENT_KEY_FILE} ${NANO_INTERNAL_SCHEME:-http}://127.0.0.1:18080/readyz || exit 1"]
       interval: 10s
@@ -330,6 +432,13 @@ services:
       <<: [*cold-tier-env, *internal-auth-env]
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       RUST_LOG: ${RUST_LOG:-info}
+      # NAN-6322: take the client address from the bundled proxy (`lb`), and only from it. The
+      # proxy overwrites X-Forwarded-For, so a client cannot choose the address nano sees.
+      TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-lb}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      TRUSTED_CLIENT_IP_HEADERS: ${TRUSTED_CLIENT_IP_HEADERS:-x-forwarded-for}
+      # Way back in after an IP allowlist lockout (NAN-6347). Empty = the allowlist is on.
+      NANO_IP_ALLOWLIST_DISABLED: ${NANO_IP_ALLOWLIST_DISABLED:-}
       SEARCH_PORT: "3002"
       PORT: "3002"
       NANO_SEARCH_ROLE: all
@@ -423,6 +532,11 @@ services:
       <<: [*cold-tier-env, *internal-auth-env, *internal-admin-env]
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       RUST_LOG: ${RUST_LOG:-info}
+      TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-lb}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      TRUSTED_CLIENT_IP_HEADERS: ${TRUSTED_CLIENT_IP_HEADERS:-x-forwarded-for}
+      # Way back in after an IP allowlist lockout (NAN-6347). Empty = the allowlist is on.
+      NANO_IP_ALLOWLIST_DISABLED: ${NANO_IP_ALLOWLIST_DISABLED:-}
       API_PORT: "3000"
       PORT: "3000"
       NANO_SETUP_TOKEN: ${NANO_SETUP_TOKEN:-}
@@ -567,6 +681,9 @@ services:
       PG_HYGIENE_RETENTION_DAYS: ${PG_HYGIENE_RETENTION_DAYS:-90}
       NANO_GDPR_NANOSTORE_JOB_INTERVAL_SECS: ${NANO_GDPR_NANOSTORE_JOB_INTERVAL_SECS:-30}
       NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-spool:18080
+      NANO_TIER0_LATE_EVENTS: ${NANO_TIER0_LATE_EVENTS:-}
+      NANO_TIER0_LATE_ALERT_LIMIT: ${NANO_TIER0_LATE_ALERT_LIMIT:-}
+      NANO_OCSF_DETECTION_LATE_HOURS: ${NANO_OCSF_DETECTION_LATE_HOURS:-}
       NANO_OCSF_INGEST_URLS: ${NANO_INTERNAL_SCHEME:-http}://nano-spool:18080
       NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
       NANO_ETCH_AUTO_HEAL_ENABLED: ${NANO_ETCH_AUTO_HEAL_ENABLED:-}

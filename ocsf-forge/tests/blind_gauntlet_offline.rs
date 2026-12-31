@@ -133,7 +133,7 @@ async fn blind_gauntlet_offline_semantic_invariants() {
         let mut seen_classes: BTreeSet<u64> = BTreeSet::new();
         let mut parsed_pairs: Vec<(&str, Value)> = Vec::with_capacity(fixture.samples.len());
         for (idx, raw) in fixture.samples.iter().enumerate() {
-            match execute_vrl_on_sample(&compiled.program, raw) {
+            match execute_vrl_on_sample(&compiled, raw) {
                 Ok(out) => {
                     if let Some(cuid) = out.get("class_uid").and_then(Value::as_u64) {
                         seen_classes.insert(cuid);

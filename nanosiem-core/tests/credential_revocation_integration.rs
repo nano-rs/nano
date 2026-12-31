@@ -158,7 +158,7 @@ fn update(password: Option<&str>, email: Option<String>, name: Option<&str>) -> 
 async fn assert_revoked(pool: &PgPool, user: Uuid, what: &str) {
     let snap = UserStatusResolver::new(pool.clone()).resolve(user).await.unwrap();
     assert!(
-        snap.token_predates_revocation(Utc::now().timestamp() - 3600),
+        snap.token_predates_revocation(Utc::now() - Duration::hours(1)),
         "{what}: an access token issued before the change must be rejected"
     );
     assert_eq!(session_count(pool, user).await, 0, "{what}: refresh sessions must be gone");

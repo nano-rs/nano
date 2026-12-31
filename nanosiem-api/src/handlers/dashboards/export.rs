@@ -45,7 +45,7 @@ pub async fn export_dashboard(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<DashboardExport>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_VIEW)?;
-    super::crud::ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
+    super::crud::ensure_dashboard_in_reach(&state, &auth, *id).await?;
 
     let repo = DashboardRepository::new(state.pool.clone());
     // Use find_by_id_for_user to ensure user can only export dashboards they have access to

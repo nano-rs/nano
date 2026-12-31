@@ -26,11 +26,12 @@ use chrono::{DateTime, Duration, Utc};
 use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, INGEST_TOKEN_BOUND, LOG_SOURCE_CREATED,
 };
-use nanosiem_core::auth::permissions;
+use nanosiem_core::auth::{permissions, ScopeSet};
 use nanosiem_core::ingest_tokens::{IngestToken, InstallTokenMode};
 use nanosiem_parsers::log_sources::connect::{
     claimed_route_keys_for_log_sources, connect_statuses_enriched_with_post_publish,
-    convert_unassigned, removed_unassigned_keys, set_aside_removed, unassigned_sources,
+    convert_unassigned, removed_unassigned_keys, scope_denies_log_source, set_aside_removed,
+    unassigned_sources,
     ConnectState, ConvertError, ConvertUnassignedRequest, ConvertUnassignedResponse,
     LogSourceConnectStatus, RemovedUnassignedSource, SourceActivity, SourceActivityReader,
     UnassignedSource, ACTIVITY_WINDOW_HOURS,
@@ -41,6 +42,7 @@ use nanosiem_parsers::log_sources::health_series::{
     SourceHourlyBucket, DEFAULT_SERIES_HOURS,
 };
 use nanosiem_core::typeid::TypeIdParam;
+use nanosiem_parsers::log_sources::LogSource;
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -58,8 +60,21 @@ use crate::{error::ApiError, state::AppState};
 pub struct LogSourceConnectDetail {
     #[serde(flatten)]
     pub status: LogSourceConnectStatus,
-    /// Tokens bound to this source that are not revoked.
+    /// Tokens bound to this source that are not revoked. A caller who may not
+    /// read the source's events sees no usage (`request_count`, `last_used_at`).
     pub tokens: Vec<IngestToken>,
+}
+
+/// How often and when a token was used is live telemetry of its source, like
+/// the activity in [`LogSourceConnectStatus`] (NAN-6317).
+fn blank_denied_usage(scope: &ScopeSet, source: &LogSource, tokens: &mut [IngestToken]) {
+    if !scope_denies_log_source(scope, source) {
+        return;
+    }
+    for token in tokens {
+        token.request_count = 0;
+        token.last_used_at = None;
+    }
 }
 
 /// `GET /api/log-sources/unassigned`.
@@ -335,7 +350,7 @@ pub async fn list_connect_status(
 ) -> Result<Json<Vec<LogSourceConnectStatus>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let sources = state.log_source_service.list(None).await?;
-    let tokens = state.ingest_token_service.list().await.map_err(service_error)?;
+    let tokens = visible_tokens(&state, &auth).await?;
     let scope = auth.effective_viewer_scope();
     let now = Utc::now();
     let cache_key = SourceHealthCacheKey::from_auth_and_scope(
@@ -389,6 +404,18 @@ pub async fn list_connect_status(
     )))
 }
 
+/// Ingest tokens carry no tenant, so a caller limited to one sees none of them,
+/// nor what they were used for (NAN-6308).
+pub(crate) async fn visible_tokens(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<Vec<IngestToken>, ApiError> {
+    if auth.is_limited_to_one_tenant() {
+        return Ok(Vec::new());
+    }
+    state.ingest_token_service.list().await.map_err(service_error)
+}
+
 /// One log source's connect state and the tokens bound to it.
 #[utoipa::path(
     get,
@@ -410,11 +437,8 @@ pub async fn get_connect_status(
 ) -> Result<Json<LogSourceConnectDetail>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let source = state.log_source_service.get(*id).await?;
-    let tokens: Vec<IngestToken> = state
-        .ingest_token_service
-        .list()
-        .await
-        .map_err(service_error)?
+    let mut tokens: Vec<IngestToken> = visible_tokens(&state, &auth)
+        .await?
         .into_iter()
         .filter(|t| t.source_id == Some(source.id) && t.state != "revoked")
         .collect();
@@ -446,6 +470,7 @@ pub async fn get_connect_status(
     )
     .pop()
     .ok_or_else(|| ApiError::NotFound("Enrichment sources have no connect state".into()))?;
+    blank_denied_usage(&scope, &source, &mut tokens);
     Ok(Json(LogSourceConnectDetail { status, tokens }))
 }
 

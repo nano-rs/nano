@@ -19,7 +19,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -53,7 +53,6 @@ use nanosiem_core::search::DisplayType;
 use nanosiem_core::TimeRangeInput;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::adapter::{
     compile_core_query, compile_core_query_with_dataset, compile_parsed_query_for_scope,
@@ -239,6 +238,24 @@ pub struct NanoOcsfRuleSpec {
     /// segment seen before the in-flight run advances `last_run_at`.
     #[serde(default)]
     pub claimed_in_flight: bool,
+    /// The last run hit a limit or failed after `last_run_at_ms`, so `last_run_at_ms` does not say
+    /// that a whole lookback before it was read (NAN-6345).
+    #[serde(default)]
+    pub last_run_partial: bool,
+    /// When the rule is due next. What that run cannot read is left to the late check (NAN-6345).
+    #[serde(default)]
+    pub next_run_at_ms: Option<i64>,
+    /// The rule belongs to one tenant of a shared install: its runs do not load
+    /// nano's own findings (NAN-6308).
+    #[serde(default)]
+    pub findings_denied: bool,
+}
+
+impl NanoOcsfRuleSpec {
+    /// Whether a run on `class_uid` leaves out nano's own findings.
+    fn leaves_out_findings(&self, class_uid: Option<u32>) -> bool {
+        self.findings_denied || class_uid != Some(OCSF_CLASS_DETECTION_FINDING)
+    }
 }
 
 impl Default for NanoOcsfRuleSpec {
@@ -259,6 +276,9 @@ impl Default for NanoOcsfRuleSpec {
             dedup_bucket_secs: None,
             last_run_at_ms: None,
             claimed_in_flight: false,
+            last_run_partial: false,
+            next_run_at_ms: None,
+            findings_denied: false,
         }
     }
 }
@@ -328,6 +348,10 @@ pub struct LateArrivalBackcheckConfig {
     /// Row cap applied to pre-post-pipeline / DuckDB pushdown scans (`50_000` default, `A4.5`).
     #[serde(default = "default_post_pipeline_scan_cap")]
     pub post_pipeline_scan_cap: usize,
+    /// Write [`LATE_EVENT_TIME_STAMP`] and [`LATE_EVENT_ARRIVED_STAMP`] on matched rows, so an
+    /// alert can say how late its event was (NAN-6320 f126).
+    #[serde(default)]
+    pub stamp_arrival_time: bool,
 }
 
 impl Default for LateArrivalBackcheckConfig {
@@ -342,6 +366,7 @@ impl Default for LateArrivalBackcheckConfig {
                 post_pipeline_scan_cap,
             ),
             post_pipeline_scan_cap,
+            stamp_arrival_time: false,
         }
     }
 }
@@ -401,7 +426,13 @@ impl LateArrivalBackcheckConfig {
             max_seen_segments,
             max_alerts_per_rule_per_tick,
             post_pipeline_scan_cap,
+            stamp_arrival_time: false,
         }
+    }
+
+    pub fn with_arrival_time_stamp(mut self) -> Self {
+        self.stamp_arrival_time = true;
+        self
     }
 
     pub fn with_max_late_arrival_hours(mut self, hours: u64) -> Self {
@@ -435,7 +466,12 @@ impl LateArrivalBackcheckConfig {
     }
 }
 
-pub use nanosiem_rules::detection::nano_signals::{bucket_floor_ms, NanoDetectionAlert};
+pub use nanosiem_core::detection::late_event::{LATE_EVENT_ARRIVED_STAMP, LATE_EVENT_TIME_STAMP};
+pub use nanosiem_rules::detection::nano_signals::{
+    bucket_floor_ms, compute_alert_dedup_hash, compute_per_event_alert_dedup_hash, AlertKey,
+    AlreadyAlerted, NanoDetectionAlert,
+};
+use nanosiem_rules::detection::nano_signals::EVENT_ID_COLUMN;
 
 /// Per-rule evaluation error isolated so one broken rule never halts other rules in a tick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,53 +532,28 @@ pub struct DetectionTickReport {
     /// advancing the watermark past alerts it never emitted (R2 G2 / A4.1, A4.3).
     #[serde(default)]
     pub alert_cap_resume_ms: std::collections::BTreeMap<String, i64>,
+    /// Rules over the alert limit that go on with the next new matches when they run again. A
+    /// rule that stores no alerts is not listed: it would return the same matches each time.
+    #[serde(default)]
+    pub rules_with_more_alerts: Vec<String>,
+    /// Matches left out of the alert limit because they already have an alert (NAN-6342).
+    #[serde(default)]
+    pub already_alerted: usize,
+    /// Per-event rules with a match that carries no event id. Such a match is keyed by its text,
+    /// so it can alert twice or be taken for another event (NAN-6345).
+    #[serde(default)]
+    pub rules_without_event_id: Vec<String>,
     /// `true` whenever alerts were capped OR any rule hit `post_pipeline_scan_cap` (`A4.3` / `A4.5`).
     #[serde(default)]
     pub truncated: bool,
     /// Unrecoverable catch-up gaps detected when `last_run_at` exceeded `max_catchup_secs` (`A4.1`).
     #[serde(default)]
     pub coverage_gaps: Vec<RuleCoverageGap>,
-}
-
-/// Deterministic SHA-256 alert dedup key:
-/// `sha256(rule_id || tenant_id || entity_key || window_bucket_start_ms)` with length prefixes so
-/// field boundaries can never collide.
-pub fn compute_alert_dedup_hash(
-    rule_id: &str,
-    tenant_id: Option<&str>,
-    entity_key: &str,
-    window_bucket_start_ms: i64,
-) -> String {
-    let mut hasher = Sha256::new();
-    let tenant = tenant_id.unwrap_or("");
-    hasher.update((rule_id.len() as u64).to_le_bytes());
-    hasher.update(rule_id.as_bytes());
-    hasher.update(b"\x00");
-    hasher.update((tenant.len() as u64).to_le_bytes());
-    hasher.update(tenant.as_bytes());
-    hasher.update(b"\x00");
-    hasher.update((entity_key.len() as u64).to_le_bytes());
-    hasher.update(entity_key.as_bytes());
-    hasher.update(b"\x00");
-    hasher.update(window_bucket_start_ms.to_le_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Deterministic per-event SHA-256 dedup key for `AlertMode::PerEvent` Tier-1 alerts.
-///
-/// Prefers the canonical record UUID (`_id` or `id`) so re-evaluating the exact same event
-/// produces a byte-identical hash while distinct events in the same window never collide.
-pub fn compute_per_event_alert_dedup_hash(
-    rule_id: &str,
-    tenant_id: Option<&str>,
-    event_id: Option<&str>,
-    row: &BTreeMap<String, Value>,
-) -> String {
-    if let Some(eid) = event_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return compute_alert_dedup_hash(rule_id, tenant_id, &format!("_event_id={eid}"), 0);
-    }
-    let row_json = serde_json::to_string(row).unwrap_or_default();
-    compute_alert_dedup_hash(rule_id, tenant_id, &format!("_event_row={row_json}"), 0)
+    /// Segments opened for the rule windows of this tick, and the rows they hold (NAN-6320).
+    #[serde(default)]
+    pub segments_opened: usize,
+    #[serde(default)]
+    pub rows_opened: u64,
 }
 
 /// Bounded O(1) FIFO dedup cache preventing unbounded memory growth across long-lived runners.
@@ -755,6 +766,27 @@ impl NanoOcsfDetectionRunner {
         self
     }
 
+    /// Apply the alert limit to one late window: matches that already have an alert do not count
+    /// (NAN-6342). The flag says that new matches are left, so the window must be read again.
+    /// A rule that stores no alerts is returned as it is.
+    pub fn limit_new_alerts(
+        &self,
+        rule: &NanoOcsfRuleSpec,
+        mut alerts: Vec<NanoDetectionAlert>,
+    ) -> Result<(Vec<NanoDetectionAlert>, bool)> {
+        let limit = self.config.max_alerts_per_rule_per_tick.max(1);
+        let Some(lookup) = self.backend.already_alerted().filter(|_| alerts.len() > limit) else {
+            return Ok((alerts, false));
+        };
+        if drop_already_alerted(lookup.as_ref(), rule, &mut alerts)?.is_none() {
+            return Ok((alerts, false));
+        }
+        alerts.sort_by_key(|a| (a.window_bucket_start_ms, a.window_start_ms));
+        let more = alerts.len() > limit;
+        alerts.truncate(limit);
+        Ok((alerts, more))
+    }
+
     /// Return the configured execution [`SearchLane`] for this runner.
     pub fn lane(&self) -> SearchLane {
         self.lane
@@ -963,7 +995,7 @@ impl NanoOcsfDetectionRunner {
         rules: &[NanoOcsfRuleSpec],
         now_ms: i64,
     ) -> Result<DetectionTickReport> {
-        self.tick_inner(rules, now_ms, None, None, DEFAULT_MAX_CATCHUP_SECS)
+        self.tick_inner(rules, now_ms, None, None, DEFAULT_MAX_CATCHUP_SECS, None)
     }
 
     /// Run one detection evaluation tick at `now_ms`, honoring per-rule `last_run_at` watermarks
@@ -982,6 +1014,7 @@ impl NanoOcsfDetectionRunner {
             None,
             Some(last_run_ms_by_rule),
             max_catchup_secs.max(1),
+            None,
         )
     }
 
@@ -1002,6 +1035,26 @@ impl NanoOcsfDetectionRunner {
             Some(planned_windows_by_rule),
             last_run_ms_by_rule,
             max_catchup_secs.max(1),
+            None,
+        )
+    }
+
+    /// [`Self::tick_with_planned_windows`] over the named segments only: nothing else is opened,
+    /// also when it overlaps a window (NAN-6320 f126).
+    pub fn tick_over_segments(
+        &self,
+        rules: &[NanoOcsfRuleSpec],
+        now_ms: i64,
+        planned_windows_by_rule: &HashMap<String, (i64, i64)>,
+        segment_ids: &HashSet<String>,
+    ) -> Result<DetectionTickReport> {
+        self.tick_inner(
+            rules,
+            now_ms,
+            Some(planned_windows_by_rule),
+            None,
+            DEFAULT_MAX_CATCHUP_SECS,
+            Some(segment_ids),
         )
     }
 
@@ -1012,14 +1065,18 @@ impl NanoOcsfDetectionRunner {
         planned_windows_by_rule: Option<&HashMap<String, (i64, i64)>>,
         last_run_ms_by_rule: Option<&HashMap<String, i64>>,
         max_catchup_secs: u64,
+        only_segments: Option<&HashSet<String>>,
     ) -> Result<DetectionTickReport> {
         let started = Instant::now();
 
         // 1. Refresh ONLY lightweight catalog metadata using the checked, atomically pinned path
         //    (`W10-P1-7`, `P1-06`): fails closed on cold/empty catalog outages and surfaces
         //    stale-mirror warnings into `coverage_gaps` so degraded sweeps never clear gaps.
-        let (meta, pinned_hot, snapshot_warning) =
+        let (mut meta, mut pinned_hot, snapshot_warning) =
             self.backend.metadata_snapshot_checked_pinned()?;
+        if let Some(ids) = only_segments {
+            super::backend::restrict_to_segments(&mut meta, &mut pinned_hot, ids);
+        }
         let meta_snap = &meta.live_metadata_snapshot;
 
         let max_late_ms = (self.config.max_late_arrival_hours as i64).saturating_mul(MS_PER_HOUR);
@@ -1193,6 +1250,7 @@ impl NanoOcsfDetectionRunner {
         let mut rule_had_error: Vec<bool> = vec![false; enabled_rules.len()];
         let mut rule_had_storm: Vec<bool> = vec![false; enabled_rules.len()];
         let alert_storm_cap = self.config.max_alerts_per_rule_per_tick.max(1);
+        let already_alerted = self.backend.already_alerted();
 
         // 3. Shared-Scan Parallel Tier-1 evaluation over each rule's watermark-aware
         //    `[current_window_start .. now_ms]` window (`A4.1`, `FP-8`):
@@ -1206,11 +1264,13 @@ impl NanoOcsfDetectionRunner {
         //          subsearch, full-text, array-path, or `unmapped.*` rules each get their OWN
         //          independent `GroupEvalJob` so full `detection_max_concurrency()` parallelism is
         //          preserved!
-        let mut class_groups: BTreeMap<(Option<String>, Option<u32>), Vec<usize>> = BTreeMap::new();
+        let mut class_groups: BTreeMap<(Option<String>, Option<u32>, bool), Vec<usize>> =
+            BTreeMap::new();
         for (rule_idx, prepared) in enabled_rules.iter().enumerate() {
             let key = (
                 prepared.spec.tenant_id.clone(),
                 prepared.effective_class_uid,
+                prepared.spec.findings_denied,
             );
             class_groups.entry(key).or_default().push(rule_idx);
         }
@@ -1238,7 +1298,7 @@ impl NanoOcsfDetectionRunner {
 
         let mut pre_outcomes: Vec<(usize, Result<RuleWindowEvalOutput>)> = Vec::new();
         let mut group_jobs: Vec<GroupEvalJob> = Vec::new();
-        for ((tenant_id, effective_class_uid), rule_indices) in class_groups {
+        for ((tenant_id, effective_class_uid, _), rule_indices) in class_groups {
             let class_union_start_ms = rule_indices
                 .iter()
                 .map(|&idx| enabled_rules[idx].current_window_start)
@@ -1351,6 +1411,9 @@ impl NanoOcsfDetectionRunner {
             if class_hot.is_empty() && class_cold.is_empty() {
                 continue;
             }
+            report.segments_opened += class_hot.len() + class_cold.len();
+            report.rows_opened += class_hot.iter().map(|s| s.meta().row_count).sum::<u64>()
+                + class_cold.iter().map(|c| c.row_count).sum::<u64>();
 
             let mut shared_eligible: Vec<CompiledSharedRule> = Vec::new();
             for rule_idx in rule_indices {
@@ -1519,10 +1582,12 @@ impl NanoOcsfDetectionRunner {
                         denied_source_type_ids: Vec::new(),
                         segment_row_masks: None,
                     };
-                    if *effective_class_uid != Some(OCSF_CLASS_DETECTION_FINDING) {
+                    let spec = enabled_rules[*rule_idx].spec;
+                    if spec.leaves_out_findings(*effective_class_uid) {
                         deny_detection_finding_in_rbac_with_cold(&mut rbac, active_segs, active_cold);
                     }
-                    let system_scope = ScopeSet::unrestricted();
+                    let system_scope =
+                        ScopeSet::unrestricted().with_signals_denied(spec.findings_denied);
                     let res = self.evaluate_rule_window_with_rbac(
                         &enabled_rules[*rule_idx],
                         active_segs,
@@ -1643,10 +1708,40 @@ impl NanoOcsfDetectionRunner {
                         );
                     }
                     let mut candidates = eval_out.alerts;
-                    let total_candidates = eval_out
+                    let mut total_candidates = eval_out
                         .total_candidate_alerts
                         .unwrap_or(candidates.len())
                         .max(candidates.len());
+                    let mut stores_alerts = false;
+                    if let Some(lookup) = already_alerted
+                        .as_deref()
+                        .filter(|_| total_candidates > alert_storm_cap)
+                    {
+                        match drop_already_alerted(lookup, prepared.spec, &mut candidates) {
+                            Ok(known) => {
+                                stores_alerts = known.is_some();
+                                let known = known.unwrap_or(0);
+                                report.already_alerted += known;
+                                total_candidates = (total_candidates - known).max(candidates.len());
+                            }
+                            Err(err) => {
+                                report.errors.push(RuleEvalError {
+                                    rule_id: prepared.spec.id.clone(),
+                                    rule_name: prepared.spec.name.clone(),
+                                    error: err.to_string(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    if prepared.spec.alert_mode == AlertMode::PerEvent
+                        && candidates.iter().any(lacks_event_id)
+                    {
+                        note_missing_event_id(prepared.spec);
+                        if !report.rules_without_event_id.contains(&prepared.spec.id) {
+                            report.rules_without_event_id.push(prepared.spec.id.clone());
+                        }
+                    }
                     if eval_out.scan_cap_truncated {
                         for a in &mut candidates {
                             a.scan_truncated = true;
@@ -1658,6 +1753,9 @@ impl NanoOcsfDetectionRunner {
                     // NEVER on raw evidence row count inside 1 grouped/threshold alert!
                     let hit_alert_storm = total_candidates > alert_storm_cap;
                     if hit_alert_storm {
+                        if stores_alerts && !report.rules_with_more_alerts.contains(&prepared.spec.id) {
+                            report.rules_with_more_alerts.push(prepared.spec.id.clone());
+                        }
                         rule_had_storm[rule_idx] = true;
                         let dropped = total_candidates.saturating_sub(alert_storm_cap);
                         report.truncated_alerts = report.truncated_alerts.saturating_add(dropped);
@@ -2155,10 +2253,40 @@ impl NanoOcsfDetectionRunner {
                         );
                     }
                     let mut candidates = eval_out.alerts;
-                    let total_candidates = eval_out
+                    let mut total_candidates = eval_out
                         .total_candidate_alerts
                         .unwrap_or(candidates.len())
                         .max(candidates.len());
+                    let mut stores_alerts = false;
+                    if let Some(lookup) = already_alerted
+                        .as_deref()
+                        .filter(|_| total_candidates > alert_storm_cap)
+                    {
+                        match drop_already_alerted(lookup, prepared.spec, &mut candidates) {
+                            Ok(known) => {
+                                stores_alerts = known.is_some();
+                                let known = known.unwrap_or(0);
+                                report.already_alerted += known;
+                                total_candidates = (total_candidates - known).max(candidates.len());
+                            }
+                            Err(err) => {
+                                report.errors.push(RuleEvalError {
+                                    rule_id: prepared.spec.id.clone(),
+                                    rule_name: prepared.spec.name.clone(),
+                                    error: err.to_string(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    if prepared.spec.alert_mode == AlertMode::PerEvent
+                        && candidates.iter().any(lacks_event_id)
+                    {
+                        note_missing_event_id(prepared.spec);
+                        if !report.rules_without_event_id.contains(&prepared.spec.id) {
+                            report.rules_without_event_id.push(prepared.spec.id.clone());
+                        }
+                    }
                     if eval_out.scan_cap_truncated {
                         for a in &mut candidates {
                             a.scan_truncated = true;
@@ -2170,6 +2298,9 @@ impl NanoOcsfDetectionRunner {
                     // NEVER on raw evidence row count inside 1 grouped/threshold alert!
                     let hit_alert_storm = total_candidates > alert_storm_cap;
                     if hit_alert_storm {
+                        if stores_alerts && !report.rules_with_more_alerts.contains(&prepared.spec.id) {
+                            report.rules_with_more_alerts.push(prepared.spec.id.clone());
+                        }
                         rule_had_storm[rule_idx] = true;
                         let dropped = total_candidates.saturating_sub(alert_storm_cap);
                         report.truncated_alerts = report.truncated_alerts.saturating_add(dropped);
@@ -2393,22 +2524,30 @@ impl NanoOcsfDetectionRunner {
             denied_source_type_ids: Vec::new(),
             segment_row_masks: None,
         };
-        if effective_class_uid != Some(OCSF_CLASS_DETECTION_FINDING) {
+        // The rules of one bucket agree on `findings_denied`: it is part of the group key.
+        if compiled_rules
+            .iter()
+            .any(|c| enabled_rules[c.rule_idx].spec.leaves_out_findings(effective_class_uid))
+        {
             deny_detection_finding_in_rbac_with_cold(&mut rbac, active_segs, active_cold);
         }
 
         let max_alerts_per_tick = self.config.max_alerts_per_rule_per_tick.max(1);
+        let already_alerted = self.backend.already_alerted();
         let mut shared_rules: Vec<SharedScanRule<'_>> = compiled_rules
             .iter()
             .map(|c| SharedScanRule {
                 compiled: c,
                 prepared: &enabled_rules[c.rule_idx],
                 max_alerts_per_tick,
+                stamp_arrival_time: self.config.stamp_arrival_time,
                 agg_state: HashMap::new(),
                 entity_groups: HashMap::new(),
                 grouped_sample_rows_total: 0,
                 grouped_sample_bytes_total: 0,
                 raw_samples: BinaryHeap::new(),
+                alert_lookup: already_alerted.as_deref(),
+                only_new: false,
                 per_event_match_count: 0,
                 read_error: None,
                 scan_cap_truncated: false,
@@ -2466,6 +2605,8 @@ impl NanoOcsfDetectionRunner {
         scope: &nanosiem_core::auth::ScopeSet,
     ) -> Result<Vec<NanoDetectionAlert>> {
         // W10-P1-7: Prune metadata first before lazily opening surviving remote `.seg` footers!
+        let scope =
+            &scope.clone().with_signals_denied(scope.signals_denied() || rule.findings_denied);
         let (meta_snap, pinned_hot, _) = self
             .backend
             .refresh_metadata_snapshot_checked_pinned()
@@ -2553,7 +2694,7 @@ impl NanoOcsfDetectionRunner {
             .collect();
 
         // P1-8: Exclude detection_finding rows unless the rule explicitly targets class_uid=2004.
-        if effective_class_uid != Some(OCSF_CLASS_DETECTION_FINDING) {
+        if rule.leaves_out_findings(effective_class_uid) {
             deny_detection_finding_in_rbac_with_cold(&mut rbac, &active_segs, &active_cold);
         }
 
@@ -2625,10 +2766,11 @@ impl NanoOcsfDetectionRunner {
             denied_source_type_ids: Vec::new(),
             segment_row_masks: None,
         };
-        if prepared.effective_class_uid != Some(OCSF_CLASS_DETECTION_FINDING) {
+        if prepared.spec.leaves_out_findings(prepared.effective_class_uid) {
             deny_detection_finding_in_rbac_with_cold(&mut rbac, active_segs, active_cold);
         }
-        let system_scope = ScopeSet::unrestricted();
+        let system_scope =
+            ScopeSet::unrestricted().with_signals_denied(prepared.spec.findings_denied);
         with_active_search_lane(self.lane, || {
             self.evaluate_rule_window_with_rbac(
                 prepared,
@@ -2704,6 +2846,7 @@ impl NanoOcsfDetectionRunner {
                             next_depth,
                             None,
                             Some(&sub_warnings),
+                            None,
                         )
                     };
                     let pp_ctx = PostPipeContext {
@@ -2719,6 +2862,7 @@ impl NanoOcsfDetectionRunner {
                         } else {
                             None
                         },
+                        prevalence_reference_ms: None,
                         lookups: None,
                         lookup_provider: lookup_provider.as_deref(),
                         subsearch_runner: Some(&sub_runner),
@@ -3107,6 +3251,8 @@ impl NanoOcsfDetectionRunner {
                 let mut b_scan_filter = b_compiled.plan.scan_filter;
                 if b_class_uid != Some(OCSF_CLASS_DETECTION_FINDING) {
                     b_scan_filter = exclude_detection_findings_filter(b_scan_filter);
+                }
+                if rule.leaves_out_findings(b_class_uid) {
                     deny_detection_finding_in_rbac_with_cold(&mut b_rbac, &b_hot, &b_cold);
                 }
                 // Detection safety invariant #2: exclude replayed/migrated events
@@ -3181,6 +3327,30 @@ impl NanoOcsfDetectionRunner {
             collect_window_source_types(active_segs, active_cold, rbac, has_subsearch)
         };
 
+        if rule.alert_mode == AlertMode::PerEvent && !compiled.is_aggregation {
+            keep_event_id_in_native_stages(&mut compiled.plan.stages);
+            let post = compiled.post_stages.iter_mut().filter_map(|stage| match stage {
+                PostPipeStage::Command(command) => Some(command),
+                _ => None,
+            });
+            // After a summary there are no single events any more.
+            compiled
+                .duckdb_stages
+                .iter_mut()
+                .chain(post)
+                .take_while(|command| {
+                    !matches!(
+                        command,
+                        Command::Stats { .. }
+                            | Command::Chart { .. }
+                            | Command::Timechart { .. }
+                            | Command::Top { .. }
+                            | Command::Rare { .. }
+                    )
+                })
+                .for_each(keep_event_id);
+        }
+
         // NAN-6083 Parity Wave A: Execute full DuckDB-Pushdown and/or Post-Pipeline (`pipes.rs`)
         // stages whenever present — NEVER silently dropping `duckdb_stages` or `post_stages`!
         if !compiled.duckdb_stages.is_empty() || !compiled.post_stages.is_empty() {
@@ -3227,6 +3397,7 @@ impl NanoOcsfDetectionRunner {
                 } else {
                     None
                 },
+                prevalence_reference_ms: None,
                 lookups: None,
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
@@ -3448,6 +3619,7 @@ impl NanoOcsfDetectionRunner {
                             }
                         }
                         apply_post_stage_required_columns(&mut exec_plan, &enriched_post_stages);
+                        exec_plan.required_columns.insert(EVENT_ID_COLUMN.to_string());
                         exec_plan
                     };
                     let mut qres = self
@@ -3699,6 +3871,83 @@ fn query_contains_negated_in_subsearch(query: &nanosiem_core::Query) -> bool {
     }
 }
 
+/// Error text of a failed look-up of existing alerts. The run is repeated, the rule is not blamed.
+const ALERT_LOOKUP_FAILED: &str = "could not look up existing alerts";
+
+/// Remove the matches that already have an alert, so that only new ones count against a limit
+/// (NAN-6342). Returns how many were removed, or `None` when the rule does not store alerts.
+fn drop_already_alerted(
+    lookup: &dyn AlreadyAlerted,
+    rule: &NanoOcsfRuleSpec,
+    alerts: &mut Vec<NanoDetectionAlert>,
+) -> Result<Option<usize>> {
+    let keys: Vec<AlertKey> = alerts.iter().map(|a| AlertKey::of(a, rule.alert_mode)).collect();
+    let Some(known) = lookup
+        .already_alerted(&rule.id, &keys)
+        .map_err(|e| anyhow!("{ALERT_LOOKUP_FAILED}: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let before = alerts.len();
+    let mut known = known.into_iter();
+    alerts.retain(|_| !known.next().unwrap_or(false));
+    Ok(Some(before - alerts.len()))
+}
+
+fn note_missing_event_id(rule: &NanoOcsfRuleSpec) {
+    metrics::counter!("nanosiem_detection_matches_without_event_id_total").increment(1);
+    tracing::error!(
+        rule_id = %rule.id,
+        rule_name = %rule.name,
+        "A rule set to one alert per event returned a match without an event id; the match is keyed by its text and may alert twice"
+    );
+}
+
+/// `true` when a per-event match lost its event id.
+fn lacks_event_id(alert: &NanoDetectionAlert) -> bool {
+    alert
+        .matched_rows
+        .first()
+        .and_then(|row| row.get(EVENT_ID_COLUMN))
+        .and_then(Value::as_str)
+        .is_none_or(|id| id.trim().is_empty())
+}
+
+/// [`keep_event_id`] for the stages the native engine runs.
+fn keep_event_id_in_native_stages(stages: &mut [PipeStage]) {
+    for stage in stages {
+        match stage {
+            PipeStage::Table(columns)
+                if !columns.iter().any(|c| c == EVENT_ID_COLUMN || c == "*") =>
+            {
+                columns.push(EVENT_ID_COLUMN.to_string());
+            }
+            PipeStage::DropColumns(columns) => columns.retain(|c| c != EVENT_ID_COLUMN),
+            _ => {}
+        }
+    }
+}
+
+/// Carry the event id of every match to the end of a per-event rule's query, also when the rule
+/// ends in `| table` or `| fields` (NAN-6345). `*` keeps every column already, and the stages only
+/// understand it when it stands alone.
+fn keep_event_id(command: &mut Command) {
+    match command {
+        Command::Table { fields } => {
+            if !fields.iter().any(|f| f.name == EVENT_ID_COLUMN || f.name == "*") {
+                fields.push(TableField { name: EVENT_ID_COLUMN.to_string(), alias: None });
+            }
+        }
+        Command::Fields { fields, keep } => {
+            fields.retain(|f| *keep || f != EVENT_ID_COLUMN);
+            if *keep && !fields.iter().any(|f| f == EVENT_ID_COLUMN || f == "*") {
+                fields.push(EVENT_ID_COLUMN.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn is_transient_backpressure_error(err: &anyhow::Error) -> bool {
     if err.downcast_ref::<crate::error::SearchError>().is_some_and(|e| {
         matches!(
@@ -3711,7 +3960,8 @@ fn is_transient_backpressure_error(err: &anyhow::Error) -> bool {
         return true;
     }
     let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("waiting for duckdb execution slot")
+    msg.contains(ALERT_LOOKUP_FAILED)
+        || msg.contains("waiting for duckdb execution slot")
         || msg.contains("scratch byte quota exceeded")
         || msg.contains("scratch filesystem free space")
         || (msg.contains("query lane") && msg.contains("saturated"))
@@ -3884,15 +4134,26 @@ fn detection_dynamic_concurrency(
     )
 }
 
-static SHARED_STRIPE_SCANS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static SHARED_UNMAPPED_TAIL_LOADS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// `(stripe scans, unmapped_tail loads)` of the shared scans that each rule took part in. Kept per
+/// rule because the tests of this process run at the same time.
+#[cfg(test)]
+static SHARED_SCAN_COUNTS: std::sync::Mutex<BTreeMap<String, (u64, u64)>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
-pub(crate) fn shared_scan_telemetry() -> (u64, u64) {
-    (
-        SHARED_STRIPE_SCANS_TOTAL.load(Ordering::Relaxed),
-        SHARED_UNMAPPED_TAIL_LOADS_TOTAL.load(Ordering::Relaxed),
-    )
+fn count_shared_scan(rules: &[SharedScanRule<'_>], scans: u64, tail_loads: u64) {
+    let mut counts = SHARED_SCAN_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    for rule in rules {
+        let entry = counts.entry(rule.prepared.spec.id.clone()).or_default();
+        entry.0 += scans;
+        entry.1 += tail_loads;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shared_scan_telemetry(rule_id: &str) -> (u64, u64) {
+    let counts = SHARED_SCAN_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    counts.get(rule_id).copied().unwrap_or_default()
 }
 
 /// Minimum union-window floor (30m) so standard 1m/5m/15m/20m/30m rules coalesce cleanly (`Opus H1`).
@@ -4321,6 +4582,14 @@ fn row_concrete_source_type(row: &BTreeMap<String, Value>) -> Option<String> {
     None
 }
 
+/// Drop engine keys a sender put inside an event, before the engine writes its own
+/// (NAN-6320 f056).
+fn strip_row_engine_stamps(row: &mut BTreeMap<String, Value>) {
+    if row.keys().any(|k| nanosiem_core::auth::is_engine_stamp_key(k)) {
+        row.retain(|k, _| !nanosiem_core::auth::is_engine_stamp_key(k));
+    }
+}
+
 fn value_has_concrete_source_type(row: &Value) -> bool {
     if let Some(arr) = row.get("_nano_source_types").and_then(Value::as_array) {
         if arr
@@ -4354,6 +4623,7 @@ struct SharedScanRule<'a> {
     /// Per-tick alert storm ceiling (`max_alerts_per_rule_per_tick`), used to cap materialized
     /// `AlertMode::PerEvent` sample rows at `max_alerts_per_tick + 1` instead of `scan_cap`.
     max_alerts_per_tick: usize,
+    stamp_arrival_time: bool,
     /// `entity_key -> SharedAggGroupState` (count, max_ts, key_row, and observed source types)
     agg_state: HashMap<String, SharedAggGroupState>,
     /// Non-aggregated `AlertMode::Grouped` state keyed by `(entity_key, optional_bucket_start_ms)`.
@@ -4364,6 +4634,10 @@ struct SharedScanRule<'a> {
     grouped_sample_bytes_total: usize,
     /// Non-aggregated `AlertMode::PerEvent` bounded oldest-K max-heap (`len <= max_alerts_per_tick + 1`).
     raw_samples: BinaryHeap<PerEventSample>,
+    /// Set for rules that store alerts. Asked once the rule has more matches than the limit.
+    alert_lookup: Option<&'a dyn AlreadyAlerted>,
+    /// Matches that already have an alert are being left out, so the oldest *new* ones are kept.
+    only_new: bool,
     /// Total matched rows seen for `AlertMode::PerEvent` (up to `scan_cap`; drives both
     /// `scan_cap_truncated` and exact storm `dropped = per_event_match_count - alert_storm_cap`).
     per_event_match_count: usize,
@@ -4372,6 +4646,97 @@ struct SharedScanRule<'a> {
     read_error: Option<String>,
     /// `true` if `agg_state`, `entity_groups`, or `PerEvent` rows hit `scan_cap` (`Opus H2`).
     scan_cap_truncated: bool,
+}
+
+/// Event id of a stripe row, or an empty string.
+fn stripe_event_id(batch: &StripeBatch, row: u32) -> String {
+    batch
+        .get_id(row as usize)
+        .map(|id_bytes| uuid::Uuid::from_bytes(id_bytes).to_string())
+        .or_else(|| {
+            batch
+                .column("id")
+                .filter(|c| c.is_present(row as usize))
+                .map(|c| c.value_as_string(row as usize))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+impl SharedScanRule<'_> {
+    /// Which of these events already have an alert of this rule. `None` when the rule does not
+    /// store alerts.
+    fn already_alerted(&self, event_ids: &[&str]) -> Result<Option<Vec<bool>>> {
+        let Some(lookup) = self.alert_lookup else {
+            return Ok(None);
+        };
+        let rule = self.prepared.spec;
+        let keys: Vec<AlertKey> = event_ids
+            .iter()
+            .map(|id| AlertKey::for_event(&rule.id, rule.tenant_id.as_deref(), id))
+            .collect();
+        lookup
+            .already_alerted(&rule.id, &keys)
+            .map_err(|e| anyhow!("{ALERT_LOOKUP_FAILED}: {e}"))
+    }
+
+    /// Called before the first match would be left out because of the limit: from here on only
+    /// matches without an alert are kept (NAN-6342). Until now every match was kept, so none is
+    /// lost.
+    fn start_only_new(&mut self) {
+        if self.only_new || self.alert_lookup.is_none() || self.read_error.is_some() {
+            return;
+        }
+        self.only_new = true;
+        if self.raw_samples.is_empty() {
+            return;
+        }
+        let kept = std::mem::take(&mut self.raw_samples).into_vec();
+        let ids: Vec<&str> = kept.iter().map(|s| s.event_id.as_str()).collect();
+        match self.already_alerted(&ids) {
+            Ok(None) => {
+                self.raw_samples = kept.into();
+                self.keep_all();
+            }
+            Ok(Some(known)) => {
+                self.per_event_match_count -= known.iter().filter(|k| **k).count();
+                self.raw_samples = kept
+                    .into_iter()
+                    .zip(known)
+                    .filter_map(|(sample, known)| (!known).then_some(sample))
+                    .collect();
+            }
+            Err(err) => self.read_error = Some(err.to_string()),
+        }
+    }
+
+    /// The rule stores no alerts, so there is nothing to compare with.
+    fn keep_all(&mut self) {
+        self.alert_lookup = None;
+        self.only_new = false;
+    }
+
+    fn leave_out_already_alerted(
+        &mut self,
+        batch: &StripeBatch,
+        rows: Vec<(u32, i64)>,
+    ) -> Result<Vec<(u32, i64)>> {
+        if self.read_error.is_some() {
+            return Ok(Vec::new());
+        }
+        if !self.only_new {
+            return Ok(rows);
+        }
+        let ids: Vec<String> = rows.iter().map(|&(row, _)| stripe_event_id(batch, row)).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let Some(known) = self.already_alerted(&ids)? else {
+            self.keep_all();
+            return Ok(rows);
+        };
+        self.per_event_match_count -= known.iter().filter(|k| **k).count();
+        Ok(rows.into_iter().zip(known).filter_map(|(row, known)| (!known).then_some(row)).collect())
+    }
 }
 
 fn estimate_btree_row_bytes(row: &BTreeMap<String, Value>) -> usize {
@@ -4432,6 +4797,15 @@ impl StripeColumnView for SharedStripeView<'_> {
             if let Some(ts) = self.event_time_ms(row_idx) {
                 return ts.to_string();
             }
+        }
+        // Arrival time is nano's own column. A field of that name inside the event is the
+        // sender's and never stands in for it (NAN-6320 f126).
+        if field == "ingest_time_ms" || field == "_ingest_time_ms" {
+            return self
+                .batch
+                .get_i64("_ingest_time_ms", row_idx)
+                .map(|ts| ts.to_string())
+                .unwrap_or_default();
         }
         if field == "_id" {
             if let Some(id_bytes) = self.batch.get_id(row_idx) {
@@ -4584,6 +4958,10 @@ fn push_shared_physical_cols(
         "event_time_ms" | "_event_time_ms" => {
             maybe_add("_event_time_ms");
             maybe_add("event_time_ms");
+            return;
+        }
+        "ingest_time_ms" | "_ingest_time_ms" => {
+            maybe_add("_ingest_time_ms");
             return;
         }
         "source_type" | "_source_type" => {
@@ -4781,7 +5159,8 @@ fn execute_shared_stripe_scan(
                 }
             }
             let refs: Vec<&str> = phys_cols.iter().map(String::as_str).collect();
-            SHARED_STRIPE_SCANS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            count_shared_scan(rules, 1, 0);
             let batch = match seg.read_stripe_columns(s_dir.stripe_idx, &refs) {
                 Ok(b) => b,
                 Err(e) => {
@@ -4902,7 +5281,8 @@ fn execute_shared_stripe_scan(
             // `_nano_replay == true`. On 99.9% of stripes (0 matches or shredded replay),
             // Zone-3 `unmapped_tail` is NEVER fetched or decompressed!
             if !seg_has_shredded_replay && s_dir.columns.contains_key(UNMAPPED_TAIL_COL) {
-                SHARED_UNMAPPED_TAIL_LOADS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                count_shared_scan(rules, 0, 1);
                 let tail_batch = match seg.read_stripe_columns(s_dir.stripe_idx, &[UNMAPPED_TAIL_COL]) {
                     Ok(b) => b,
                     Err(e) => {
@@ -5016,11 +5396,16 @@ fn execute_shared_stripe_scan(
                 } else if rule.prepared.spec.alert_mode == AlertMode::PerEvent {
                     let sample_cap = rule.max_alerts_per_tick.saturating_add(1).min(scan_cap);
                     let fallback_ts = rule.compiled.window_end_ms;
+                    if rule.per_event_match_count + hits.len() > rule.max_alerts_per_tick {
+                        rule.start_only_new();
+                    }
                     let heap_full = rule.raw_samples.len() >= sample_cap;
                     let heap_max_ts = rule.raw_samples.peek().map(|top| top.event_time_ms);
                     let mut candidate_hits: Vec<(u32, i64)> = Vec::new();
                     for r in hits {
-                        if rule.per_event_match_count >= scan_cap {
+                        // Matches that already alerted are taken off the count below, once
+                        // their ids are read.
+                        if rule.per_event_match_count >= scan_cap && (!rule.only_new || heap_full) {
                             rule.scan_cap_truncated = true;
                             break;
                         }
@@ -5035,7 +5420,7 @@ fn execute_shared_stripe_scan(
                     }
                     if !candidate_hits.is_empty() {
                         candidate_hits.sort_unstable_by_key(|&(_, ts)| ts);
-                        if candidate_hits.len() > sample_cap {
+                        if candidate_hits.len() > sample_cap && !rule.only_new {
                             // Keep all hits up to and including the `sample_cap`-th timestamp so
                             // ties at the cutoff millisecond resolve cleanly on `(ts, event_id)`.
                             let cutoff_ts = candidate_hits[sample_cap - 1].1;
@@ -5299,8 +5684,19 @@ fn execute_shared_stripe_scan(
                             single_source_type: single_st,
                             row_source_types: row_sts.as_deref(),
                         };
-                        let materialize_row = |r: u32| -> BTreeMap<String, Value> {
+                        let materialize_row = |r: u32, stamp_arrival: bool| -> BTreeMap<String, Value> {
                             let mut row = BTreeMap::new();
+                            if stamp_arrival {
+                                let arrived = full_batch.get_i64("_ingest_time_ms", r as usize);
+                                for (stamp, ms) in [
+                                    (LATE_EVENT_TIME_STAMP, full_view.event_time_ms(r as usize)),
+                                    (LATE_EVENT_ARRIVED_STAMP, arrived),
+                                ] {
+                                    if let Some(ms) = ms {
+                                        row.insert(stamp.to_string(), json!(ms));
+                                    }
+                                }
+                            }
                             if let Some(ts) = full_view.event_time_ms(r as usize) {
                                 row.insert("event_time_ms".to_string(), json!(ts));
                             }
@@ -5350,7 +5746,7 @@ fn execute_shared_stripe_scan(
                                 {
                                     continue;
                                 }
-                                let row = materialize_row(r);
+                                let row = materialize_row(r, rule.stamp_arrival_time);
                                 let row_bytes = estimate_btree_row_bytes(&row);
                                 if !is_first_sample
                                     && rule.grouped_sample_rows_total > 0
@@ -5389,6 +5785,13 @@ fn execute_shared_stripe_scan(
                             if sample_cap == 0 {
                                 continue;
                             }
+                            let sample_rows = match rule.leave_out_already_alerted(&full_batch, sample_rows) {
+                                Ok(rows) => rows,
+                                Err(err) => {
+                                    rule.read_error.get_or_insert(err.to_string());
+                                    continue;
+                                }
+                            };
                             for (r, ts) in sample_rows {
                                 if rule.raw_samples.len() >= sample_cap {
                                     if let Some(top) = rule.raw_samples.peek() {
@@ -5399,18 +5802,7 @@ fn execute_shared_stripe_scan(
                                         }
                                     }
                                 }
-                                let event_id = full_batch
-                                    .get_id(r as usize)
-                                    .map(|id_bytes| uuid::Uuid::from_bytes(id_bytes).to_string())
-                                    .or_else(|| {
-                                        full_batch
-                                            .column("id")
-                                            .filter(|c| c.is_present(r as usize))
-                                            .map(|c| c.value_as_string(r as usize))
-                                            .map(|s| s.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                    })
-                                    .unwrap_or_default();
+                                let event_id = stripe_event_id(&full_batch, r);
                                 let should_insert = if rule.raw_samples.len() < sample_cap {
                                     true
                                 } else if let Some(top) = rule.raw_samples.peek() {
@@ -5420,7 +5812,7 @@ fn execute_shared_stripe_scan(
                                     false
                                 };
                                 if should_insert {
-                                    let row = materialize_row(r);
+                                    let row = materialize_row(r, rule.stamp_arrival_time);
                                     if rule.raw_samples.len() >= sample_cap {
                                         rule.raw_samples.pop();
                                     }
@@ -5965,13 +6357,12 @@ fn is_stripe_row_nano_replay(batch: &StripeBatch, row_idx: usize) -> bool {
         if let Some(raw) = tail_col.as_str(row_idx) {
             if raw.contains("_nano_replay") {
                 if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                    if let Some(v) = parsed
-                        .get("_nano_replay")
-                        .or_else(|| parsed.get("unmapped").and_then(|u| u.get("_nano_replay")))
-                    {
-                        if is_json_truthy_replay(v) {
-                            return true;
-                        }
+                    // Tail keys are relative to `unmapped`, so ONLY the direct key is the
+                    // marker nano stamps. Never look inside a nested `unmapped` object: that is
+                    // sender-controlled data (`unmapped.unmapped._nano_replay`), which ingest
+                    // does not strip, and honoring it lets a sender hide events from detections.
+                    if parsed.get("_nano_replay").is_some_and(is_json_truthy_replay) {
+                        return true;
                     }
                 }
             }
@@ -6691,14 +7082,17 @@ fn prepare_execution_plan(
     if !stages.iter().any(|s| matches!(s, PipeStage::Head(_))) {
         stages.push(PipeStage::Head(scan_cap.max(1).saturating_add(1)));
     }
+    if alert_mode == AlertMode::PerEvent {
+        keep_event_id_in_native_stages(&mut stages);
+    }
     let mut raw_plan = optimize_plan(NplPlan {
         search: plan.scan_filter,
         stages,
     });
-    if !raw_plan.select_all_fields {
-        raw_plan.required_columns.insert("event_time_ms".to_string());
-        raw_plan.required_columns.insert("_id".to_string());
-    }
+    // Also for a plan that selects all fields: that leaves out columns starting with `_`, so the
+    // event id was lost here and the match got a second key and a second alert (NAN-6345).
+    raw_plan.required_columns.insert("event_time_ms".to_string());
+    raw_plan.required_columns.insert(EVENT_ID_COLUMN.to_string());
     (raw_plan, explicit_group_by.to_vec(), false)
 }
 
@@ -7243,6 +7637,8 @@ fn build_alerts_from_rows(
 ) -> Vec<NanoDetectionAlert> {
     let min_threshold = rule.threshold.max(1);
     let mut alerts = Vec::new();
+    let mut rows = rows;
+    rows.iter_mut().for_each(strip_row_engine_stamps);
 
     if aggregated {
         let grouped_by_source_type = trust_row_source_type
@@ -9932,13 +10328,66 @@ mod tests {
         );
     }
 
-    /// Held by tests that must not run while another one reads [`shared_scan_telemetry`], which
-    /// counts for the whole process.
-    static SHARED_SCAN_COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// f061: a sender can put `_nano_replay` inside a nested `unmapped` object (ingest strips only
+    /// the direct key). That must not hide the event from scheduled detections.
+    #[test]
+    fn f061_nested_sender_replay_marker_does_not_hide_events_from_detections() {
+        let tmp = TempDirGuard::new("nano_det_f061_nested_replay");
+        let coord = ManifestCoordinator::open(&tmp.0).unwrap();
+        let now_ms = 1_760_700_000_000i64;
+        let ts = now_ms - 60_000;
+        commit_seg(
+            &tmp.0,
+            &coord,
+            "seg_f061",
+            vec![OcsfRecord {
+                id: nano_spool::types::mint_uuidv8(ts, 3002, 1, 1),
+                event_time_ms: ts,
+                ingest_time_ms: now_ms,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: deterministic_source_type_id("windows_security"),
+                source_type: "windows_security".to_string(),
+                payload: json!({
+                    "class_uid": 3002,
+                    "source_type": "windows_security",
+                    "status_id": 2,
+                    "user": { "name": "alice" },
+                    "src_endpoint": { "ip": "10.0.0.99" },
+                    "unmapped": { "unmapped": { "_nano_replay": true } },
+                    "unmapped._nano_replay": true
+                }),
+                wire_bytes: 200,
+                matched_rule_ids: Vec::new(),
+            }],
+        );
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp.0).unwrap());
+        let runner = NanoOcsfDetectionRunner::with_config(
+            backend,
+            LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(0),
+        );
+        let rule = NanoOcsfRuleSpec {
+            id: "r-f061".to_string(),
+            name: "Auth Failure".to_string(),
+            npl_query: "class_uid=3002 status_id=2".to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 300,
+            threshold: 1,
+            severity: "high".to_string(),
+            group_by_fields: vec!["src_endpoint.ip".to_string()],
+            enabled: true,
+            ..Default::default()
+        };
+        let mut watermarks: HashMap<String, i64> = HashMap::new();
+        watermarks.insert("r-f061".to_string(), now_ms - 290_123);
+        let rep = runner
+            .tick_with_watermarks(&[rule], now_ms, &watermarks, 3_600)
+            .unwrap();
+        assert_eq!(rep.alerts.len(), 1, "a sender-set nested marker must not suppress the alert");
+    }
 
     #[test]
     fn fp8_union_window_shared_scan_and_lazy_unmapped_tail_replay_skip() {
-        let _counters = SHARED_SCAN_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDirGuard::new("nano_det_fp8_union_replay");
         let coord = ManifestCoordinator::open(&tmp.0).unwrap();
         let now_ms = 1_760_700_000_000i64;
@@ -10024,11 +10473,11 @@ mod tests {
         watermarks.insert("r-fp8-short".to_string(), now_ms - 290_123);
         watermarks.insert("r-fp8-long".to_string(), now_ms - 1_190_777);
 
-        let (scans0, tail0) = shared_scan_telemetry();
+        let (scans0, tail0) = shared_scan_telemetry("r-fp8-short");
         let rep = runner
             .tick_with_watermarks(&rules, now_ms, &watermarks, 3_600)
             .unwrap();
-        let (scans1, tail1) = shared_scan_telemetry();
+        let (scans1, tail1) = shared_scan_telemetry("r-fp8-short");
 
         assert_eq!(rep.errors.len(), 0);
         // Union-window shared scan MUST scan the 1 stripe ONCE for BOTH rules!
@@ -10067,11 +10516,11 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let (_, tail_before_nomatch) = shared_scan_telemetry();
+        let (_, tail_before_nomatch) = shared_scan_telemetry("r-fp8-nomatch");
         let rep_nm = runner
             .tick(std::slice::from_ref(&r_nomatch), now_ms)
             .unwrap();
-        let (_, tail_after_nomatch) = shared_scan_telemetry();
+        let (_, tail_after_nomatch) = shared_scan_telemetry("r-fp8-nomatch");
         assert!(rep_nm.alerts.is_empty());
         assert_eq!(
             tail_after_nomatch - tail_before_nomatch,
@@ -10098,9 +10547,9 @@ mod tests {
             Arc::clone(&backend2),
             LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(0),
         );
-        let (_, tail_before_shred) = shared_scan_telemetry();
+        let (_, tail_before_shred) = shared_scan_telemetry("r-fp8-short");
         let rep2 = runner2.tick(std::slice::from_ref(&rules[0]), now_ms).unwrap();
-        let (_, tail_after_shred) = shared_scan_telemetry();
+        let (_, tail_after_shred) = shared_scan_telemetry("r-fp8-short");
         assert_eq!(rep2.alerts.len(), 1);
         assert_eq!(rep2.alerts[0].entity_key, "src_endpoint.ip=10.9.9.3");
         assert_eq!(
@@ -10486,6 +10935,85 @@ mod tests {
             rep_pe.alerts.iter().map(|a| a.dedup_hash.as_str()).collect();
         assert_eq!(unique_hashes.len(), 3, "each per-event alert must have a unique dedup_hash");
         assert!(rep_pe.alerts.iter().all(|a| a.match_count == 1));
+    }
+
+    /// NAN-6320 f056, f058, f059: the source list on an alert names what the engine read. An
+    /// event cannot set it, a view command cannot hide a source, and a time range written in
+    /// the query cannot read past the window the list covers.
+    #[test]
+    fn nan_6320_alert_sources_come_from_the_data_the_engine_read() {
+        use nanosiem_core::models::detection_rule::AlertMode;
+
+        let tmp = TempDirGuard::new("nano_det_nan_6320_sources");
+        let coord = ManifestCoordinator::open(&tmp.0).unwrap();
+        let now_ms: i64 = 1_780_000_000_000;
+        let mk = |ts: i64, source: &str, user: &str, seq: u64| {
+            let stid = deterministic_source_type_id(source);
+            OcsfRecord {
+                id: nano_spool::types::mint_uuidv8(ts, 3002, stid, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: stid,
+                source_type: source.to_string(),
+                payload: json!({
+                    "class_uid": 3002,
+                    "status_id": 2,
+                    "user": { "name": user },
+                    "_nano_source_types": ["public_feed"],
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        commit_seg(&tmp.0, &coord, "seg_hr", vec![mk(now_ms - 40_000, "hr_payroll", "in", 1)]);
+        commit_seg(
+            &tmp.0,
+            &coord,
+            "seg_old",
+            vec![mk(now_ms - 3 * MS_PER_HOUR, "finance_db", "out", 2)],
+        );
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp.0).unwrap());
+
+        for alert_mode in [AlertMode::PerEvent, AlertMode::Grouped] {
+            for query in [
+                "class_uid=3002 status_id=2",
+                "class_uid=3002 status_id=2 | eval x=1",
+                "class_uid=3002 status_id=2 | stats count by user.name",
+                "class_uid=3002 status_id=2 | table user.name, _nano_source_types",
+                "class_uid=3002 status_id=2 | lateral",
+                "class_uid=3002 status_id=2 | asset",
+                "class_uid=3002 status_id=2 earliest=-7d",
+                "class_uid=3002 status_id=2 earliest=-7d | stats count by user.name",
+            ] {
+                let runner = NanoOcsfDetectionRunner::with_config(
+                    Arc::clone(&backend),
+                    LateArrivalBackcheckConfig::default().with_max_late_arrival_hours(0),
+                );
+                let rule = NanoOcsfRuleSpec {
+                    id: "r-6320".to_string(),
+                    name: "sources".to_string(),
+                    npl_query: query.to_string(),
+                    class_uid_hint: Some(3002),
+                    lookback_secs: 300,
+                    threshold: 1,
+                    alert_mode,
+                    ..Default::default()
+                };
+                let report = runner.tick(std::slice::from_ref(&rule), now_ms).unwrap();
+                assert!(report.errors.is_empty(), "{query}: {:?}", report.errors);
+                assert_eq!(report.alerts.len(), 1, "{alert_mode:?} {query}");
+                for row in &report.alerts[0].matched_rows {
+                    assert!(!row.to_string().contains("\"out\""), "{query} read past its window");
+                    // No list on the row means the row's own source is used.
+                    let origin = nanosiem_core::db::repository::alerts::distinct_source_types_of(
+                        std::slice::from_ref(row),
+                    );
+                    assert_eq!(origin, ["hr_payroll"], "{alert_mode:?} {query}: {row}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -10894,6 +11422,161 @@ mod tests {
         );
     }
 
+    /// The shipped OCSF rules "domain fronting" (which filters on a calculated true/false and on
+    /// prevalence) and "renamed system binary" alert on the event they describe and stay quiet on
+    /// harmless ones. The events and their prevalence come from the live ingest pipeline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shipped_rules_with_a_calculated_true_or_false_alert_as_scheduled_rules_and_searches() {
+        use nano_spool::storage::{LiveIngestConfig, LiveIngestPipeline};
+        use nano_spool::ingest::enrich::EnrichmentGrant;
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("shipped_bool_rules_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let web = |host: &str, cdn: &str, ip: &str, url: &str| {
+            json!({
+                "class_uid": 4002, "category_uid": 4, "activity_id": 3,
+                "metadata": { "log_source": "proxy" },
+                "src_endpoint": { "hostname": host, "ip": "10.0.0.5" },
+                "dst_endpoint": { "hostname": cdn, "ip": ip },
+                "http_request": { "url": { "hostname": url, "url_string": format!("https://{url}/x") } },
+            })
+        };
+        let process = |host: &str, path: &str| {
+            json!({
+                "class_uid": 1007, "category_uid": 1, "activity_id": 1,
+                "metadata": { "log_source": "windows_sysmon" },
+                "device": { "hostname": host },
+                "actor": { "user": { "name": "alice" } },
+                "process": { "name": "cmd.exe", "cmd_line": "cmd.exe /c whoami", "file": { "name": "cmd.exe", "path": path } },
+            })
+        };
+        // The first batch publishes the prevalence snapshot at once. With this interval the events
+        // sent later get their prevalence rows only when the pipeline stops.
+        let mut cfg = LiveIngestConfig::new(&dir);
+        cfg.flush_secs = 1;
+        cfg.prevalence_publish_secs = Some(3600);
+        let (sink, handle) =
+            LiveIngestPipeline::start(cfg, None, EnrichmentGrant::all_enabled()).unwrap();
+        let mut sent = 0u64;
+        let mut send = |payloads: Vec<Value>| {
+            let now = Utc::now().timestamp_millis();
+            let records = payloads
+                .into_iter()
+                .map(|payload| {
+                    sent += 1;
+                    let class_uid = payload["class_uid"].as_u64().unwrap() as u32;
+                    let t = now - 1_000 + sent as i64;
+                    OcsfRecord {
+                        id: mint_uuidv8(t, class_uid, 1, sent),
+                        event_time_ms: t,
+                        ingest_time_ms: now,
+                        class_uid,
+                        ocsf_version: OcsfVersion::V1_10,
+                        source_type_id: class_uid as u16,
+                        source_type: payload["metadata"]["log_source"].as_str().unwrap().to_string(),
+                        wire_bytes: 256,
+                        payload,
+                        matched_rule_ids: Vec::new(),
+                    }
+                })
+                .collect();
+            sink(records);
+        };
+        let stored = Arc::clone(handle.manifest_coordinator());
+        let rows_visible = |rows: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while stored.snapshot().segments.iter().map(|s| s.row_count).sum::<u64>() < rows {
+                assert!(std::time::Instant::now() < deadline, "the {rows} sent events are not stored");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        };
+        send(
+            (0..10)
+                .map(|i| web(&format!("ws-common-{i}"), "shared.cloudfront.net", "198.51.100.10", "shop.example"))
+                .collect(),
+        );
+        rows_visible(10);
+        send(vec![
+            web("ws-fronted", "rare.cloudfront.net", "198.51.100.20", "bank.example"),
+            web("ws-plain", "own.cloudfront.net", "198.51.100.30", "own.cloudfront.net"),
+            process("ws-renamed", r"C:\Users\alice\AppData\Local\Temp\cmd.exe"),
+            process("ws-real", r"C:\Windows\System32\cmd.exe"),
+        ]);
+        rows_visible(14);
+
+        let corpus: Vec<Value> =
+            include_str!("../../../nanosiem-core/tests/fixtures/npl_golden/corpus.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let shipped = |rule: &str| {
+            let row = corpus.iter().find(|row| row["src"] == format!("rules:{rule}.yml"));
+            row.unwrap_or_else(|| panic!("{rule} is not in the corpus"))["q"].as_str().unwrap().to_string()
+        };
+        let rules = [
+            ("domain fronting", "ws-fronted", shipped("command_control-ocsf/domain_fronting")),
+            ("renamed system binary", "ws-renamed", shipped("execution-ocsf/renamed_system_binary")),
+        ];
+        let mut wrong = Vec::new();
+        let mut check = |when: &'static str| {
+            let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+            let now = Utc::now();
+            let mut out = Vec::new();
+            for (name, alerts_on, query) in &rules {
+                let request = nanosiem_core::search::SearchRequest {
+                    query: query.clone(),
+                    time_range: TimeRangeInput::new(now - chrono::Duration::hours(1), now),
+                    limit: Some(100),
+                    offset: Some(0),
+                    include_sql: Some(false),
+                    skip_histogram: true,
+                    skip_field_stats: true,
+                    use_cache: false,
+                    table_view: false,
+                    request_id: None,
+                    async_mode: false,
+                    priority: None,
+                    dataset: None,
+                };
+                let found = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        backend.execute_search(&request, &nanosiem_core::auth::ScopeSet::unrestricted()),
+                    )
+                })
+                .map(|r| serde_json::to_string(&r.results).unwrap());
+                let runner = NanoOcsfDetectionRunner::new(Arc::clone(&backend));
+                let rule = NanoOcsfRuleSpec {
+                    id: name.to_string(),
+                    name: name.to_string(),
+                    npl_query: query.clone(),
+                    lookback_secs: 300,
+                    threshold: 1,
+                    severity: "high".to_string(),
+                    enabled: true,
+                    ..Default::default()
+                };
+                let report = runner.tick(std::slice::from_ref(&rule), now.timestamp_millis()).unwrap();
+                let alerted = format!("{:?} errors {:?}", report.alerts, report.errors);
+                for (path, text) in [("search", format!("{found:?}")), ("scheduled rule", alerted)] {
+                    let quiet = ["ws-common", "ws-plain", "ws-real"].iter().all(|h| !text.contains(h));
+                    let right = text.contains(alerts_on) && quiet;
+                    println!("{when}: {name}: {path}: {}", if right { "right" } else { "WRONG" });
+                    if !right {
+                        out.push(format!("{when}: {name}: {path}: {text}"));
+                    }
+                }
+            }
+            wrong.extend(out);
+        };
+        check("the domain is new, without a prevalence row");
+        handle.shutdown().unwrap();
+        check("the domain has a prevalence row");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn astra_p1_21_r2_shared_detection_matches_nested_object_json_keys_parity() {
         use nano_spool::query::{parse_and_optimize, DuckDbConfig, QueryEngine};
@@ -10999,8 +11682,9 @@ mod tests {
         let runner = NanoOcsfDetectionRunner::new(Arc::clone(&backend));
         runner.seed_seen_segments().unwrap();
 
-        // Two shared-eligible rules targeting nested object JSON keys via substring/contains
-        // (one raw grouped, one aggregated threshold=1). Both run through `execute_shared_stripe_scan`!
+        // Two rules targeting nested object JSON keys via substring/contains. The first runs through
+        // `execute_shared_stripe_scan`; the second is on a vendor field (`unmapped.*`), which has its
+        // own scan. Both must alert.
         let rules = vec![
             NanoOcsfRuleSpec {
                 id: "r-p121-actor-obj-key".to_string(),
@@ -11046,12 +11730,12 @@ mod tests {
             );
         }
 
-        let (scans_before, _) = shared_scan_telemetry();
+        let (scans_before, _) = shared_scan_telemetry("r-p121-actor-obj-key");
         let rep = runner.tick(&rules, now_ms).unwrap();
-        let (scans_after, _) = shared_scan_telemetry();
+        let (scans_after, _) = shared_scan_telemetry("r-p121-actor-obj-key");
         assert!(
             scans_after > scans_before,
-            "both rules must execute via shared stripe scan (before={scans_before}, after={scans_after})"
+            "the rule on an OCSF field must use the shared stripe scan (before={scans_before}, after={scans_after})"
         );
         assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
         assert_eq!(
@@ -11077,7 +11761,6 @@ mod tests {
         };
         use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
 
-        let _counters = SHARED_SCAN_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("clp_tail_rules_{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let now_ms: i64 = 1_767_400_000_000;

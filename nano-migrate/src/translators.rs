@@ -13,7 +13,7 @@
 //! 8. Sumo Logic Cloud SIEM (Match, Threshold, Aggregation `count_distinct`, Chain, `LIKE`, `success`)
 //! 9. IBM QRadar AQL (`SELECT ... FROM events WHERE ... IN (...) ILIKE ... GROUP BY ... HAVING COUNT/UNIQUECOUNT`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -345,38 +345,74 @@ fn build_list_clause(field: &str, values: &[String], negated: bool) -> String {
     }
 }
 
-fn replace_field_token(query: &str, old_field: &str, new_field: &str) -> String {
+/// Replace each whole-word use of `old_field` (any case) outside double quotes.
+pub(crate) fn replace_field_token(query: &str, old_field: &str, new_field: &str) -> String {
+    if old_field.is_empty() {
+        return query.to_string();
+    }
     let mut out = String::with_capacity(query.len());
     let mut in_quotes = false;
     let bytes = query.as_bytes();
-    let old_bytes = old_field.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
+    while let Some(c) = query[i..].chars().next() {
+        if c == '"' {
             in_quotes = !in_quotes;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if !in_quotes
-            && i + old_bytes.len() <= bytes.len()
-            && query[i..i + old_bytes.len()].eq_ignore_ascii_case(old_field)
-        {
-            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-            let after_idx = i + old_bytes.len();
-            let after_ok = old_field.ends_with('.')
-                || after_idx >= bytes.len()
-                || !is_ident_byte(bytes[after_idx]);
-            if before_ok && after_ok {
+        } else if !in_quotes {
+            let after_idx = i + old_field.len();
+            // `get` is None when the end falls inside a multibyte character.
+            if query.get(i..after_idx).is_some_and(|word| word.eq_ignore_ascii_case(old_field))
+                && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                && (old_field.ends_with('.')
+                    || after_idx >= bytes.len()
+                    || !is_ident_byte(bytes[after_idx]))
+            {
                 out.push_str(new_field);
                 i = after_idx;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        out.push(c);
+        i += c.len_utf8();
     }
     out
+}
+
+/// How much text one rule's named parts (Sigma blocks, KQL `let` values) may
+/// add to its translation (NAN-6307). A few hundred bytes of parts that name
+/// each other can otherwise expand to gigabytes.
+struct ExpansionBudget {
+    left: usize,
+}
+
+impl ExpansionBudget {
+    /// Room for every part of an ordinary rule to be used several times, and
+    /// never more than the longest query nPL accepts.
+    fn for_rule(raw_rule: &str) -> Self {
+        Self { left: raw_rule.len().saturating_mul(4).saturating_add(64 * 1024).min(1024 * 1024) }
+    }
+
+    /// Append `text` to `out`, or fail when the rule's budget is used up.
+    fn push(&mut self, out: &mut String, text: &str) -> Result<(), RuleTooLarge> {
+        self.left = self.left.checked_sub(text.len()).ok_or(RuleTooLarge)?;
+        out.push_str(text);
+        Ok(())
+    }
+}
+
+/// The rule's named parts expand past its [`ExpansionBudget`].
+#[derive(Debug, PartialEq)]
+struct RuleTooLarge;
+
+impl RuleTooLarge {
+    /// The translation of a refused rule: no query (a partial one would match
+    /// the wrong events), so the proof gates fail it, and a note saying why.
+    fn refuse(self, mut notes: Vec<String>) -> (String, Vec<String>, bool) {
+        notes.push(
+            "Not converted: this rule's named parts refer to each other and expand to too much text. Shorten or split the rule, then convert it again"
+                .into(),
+        );
+        (String::new(), notes, true)
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -432,7 +468,10 @@ fn translate_sigma(rule: &VendorRule, skill: &NanoDetectionSkill) -> (String, Ve
         None => (condition.trim(), None),
     };
 
-    let body = resolve_sigma_condition(cond_head, &named_blocks);
+    let body = match resolve_sigma_condition(cond_head, &named_blocks, &mut ExpansionBudget::for_rule(&rule.raw_rule)) {
+        Ok(body) => body,
+        Err(too_large) => return too_large.refuse(notes),
+    };
     let mut full = if body.is_empty() {
         format!("class_uid={class_uid}")
     } else {
@@ -586,45 +625,79 @@ fn sigma_value_clause(field: &str, op: &str, val: &Value, require_all: bool) -> 
     }
 }
 
-fn resolve_sigma_condition(cond: &str, blocks: &BTreeMap<String, String>) -> String {
-    let mut expr = cond.to_string();
+/// Put each block's nPL in place of its name in a Sigma condition.
+///
+/// One pass over the condition as written: inserted text is never searched for
+/// names again, so a block whose value spells another block's name stays as it
+/// is and the result cannot grow exponentially.
+fn resolve_sigma_condition(
+    cond: &str,
+    blocks: &BTreeMap<String, String>,
+    budget: &mut ExpansionBudget,
+) -> Result<String, RuleTooLarge> {
     static QUANT_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b(1|all)\s+of\s+([A-Za-z0-9_]+)\*").expect("static quant regex"));
-    expr = QUANT_RE
-        .replace_all(&expr, |caps: &regex::Captures| {
-            let quant = caps[1].to_ascii_lowercase();
-            let prefix = &caps[2];
-            let joiner = if quant == "all" { " AND " } else { " OR " };
-            let matched: Vec<String> = blocks
-                .iter()
-                .filter(|(k, _)| k.starts_with(prefix))
-                .map(|(_, v)| format!("({v})"))
-                .collect();
-            if matched.is_empty() {
-                "true".into()
-            } else {
-                format!("({})", matched.join(joiner))
-            }
-        })
-        .into_owned();
+        LazyLock::new(|| Regex::new(r"(?i)^(1|all)\s+of\s+([A-Za-z0-9_]+)\*").expect("static quant regex"));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
 
-    let mut keys: Vec<&String> = blocks.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()));
-    for k in keys {
-        let pat = format!(r"\b{}\b", regex::escape(k));
-        if let Ok(re) = Regex::new(&pat) {
-            let repl = format!("({})", blocks[k]);
-            expr = re.replace_all(&expr, repl.as_str()).into_owned();
+    // Names are looked up by length, longest first, so `selection_a` is never
+    // read as `selection`.
+    let mut lengths: Vec<usize> = blocks.keys().map(String::len).filter(|len| *len > 0).collect();
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    lengths.dedup();
+
+    let mut out = String::with_capacity(cond.len());
+    let mut i = 0usize;
+    let mut previous: Option<char> = None;
+    while let Some(c) = cond[i..].chars().next() {
+        let rest = &cond[i..];
+        if !is_word(c) || previous.is_some_and(is_word) {
+            budget.push(&mut out, &rest[..c.len_utf8()])?;
+            previous = Some(c);
+            i += c.len_utf8();
+            continue;
         }
+        let taken = if let Some(caps) = QUANT_RE.captures(rest) {
+            let joiner = if caps[1].eq_ignore_ascii_case("all") { " AND " } else { " OR " };
+            let mut matched = blocks.iter().filter(|(k, _)| k.starts_with(&caps[2])).map(|(_, v)| v).peekable();
+            if matched.peek().is_none() {
+                budget.push(&mut out, "true")?;
+            } else {
+                budget.push(&mut out, "(")?;
+                for (n, block) in matched.enumerate() {
+                    if n > 0 {
+                        budget.push(&mut out, joiner)?;
+                    }
+                    budget.push(&mut out, "(")?;
+                    budget.push(&mut out, block)?;
+                    budget.push(&mut out, ")")?;
+                }
+                budget.push(&mut out, ")")?;
+            }
+            caps[0].len()
+        } else {
+            let ends_word = |len: usize| {
+                !(rest[..len].ends_with(is_word) && rest[len..].starts_with(is_word))
+            };
+            let named = lengths
+                .iter()
+                .filter_map(|len| rest.get(..*len))
+                .find_map(|name| blocks.get(name).filter(|_| ends_word(name.len())).map(|b| (name.len(), b)));
+            if let Some((len, block)) = named {
+                budget.push(&mut out, "(")?;
+                budget.push(&mut out, block)?;
+                budget.push(&mut out, ")")?;
+                len
+            } else {
+                let word = &rest[..rest.find(|c| !is_word(c)).unwrap_or(rest.len())];
+                let operator = ["AND", "OR", "NOT"].into_iter().find(|op| word.eq_ignore_ascii_case(op));
+                budget.push(&mut out, operator.unwrap_or(word))?;
+                word.len()
+            }
+        };
+        i += taken;
+        previous = cond[..i].chars().next_back();
     }
-
-    static AND_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\band\b").unwrap());
-    static OR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bor\b").unwrap());
-    static NOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bnot\b").unwrap());
-    expr = AND_RE.replace_all(&expr, "AND").into_owned();
-    expr = OR_RE.replace_all(&expr, "OR").into_owned();
-    expr = NOT_RE.replace_all(&expr, "NOT").into_owned();
-    expr
+    Ok(out)
 }
 
 fn parse_sigma_aggregation(tail: &str, class_uid: u32, skill: &NanoDetectionSkill) -> Option<String> {
@@ -1077,7 +1150,10 @@ fn translate_kql(rule: &VendorRule, skill: &NanoDetectionSkill) -> (String, Vec<
     let raw = rule.raw_rule.trim();
 
     // 1. Parse and substitute top-level `let name = value;` declarations (scalars + dynamic([...])).
-    let (let_scalars, let_lists, body_kql) = parse_kql_let_bindings(raw);
+    let mut budget = ExpansionBudget::for_rule(raw);
+    let Ok((lets, body_kql)) = parse_kql_let_bindings(raw, &mut budget) else {
+        return RuleTooLarge.refuse(notes);
+    };
     let class_uid = infer_kql_class_uid(&body_kql);
 
     let segments = split_pipes_outside_quotes(&body_kql);
@@ -1101,7 +1177,9 @@ fn translate_kql(rule: &VendorRule, skill: &NanoDetectionSkill) -> (String, Vec<
         } else if sl.starts_with("project ") || sl.starts_with("project-away ") {
             continue;
         } else if sl.starts_with("where ") {
-            let cond = substitute_kql_lets(s[6..].trim(), &let_scalars, &let_lists);
+            let Ok(cond) = substitute_kql_lets(s[6..].trim(), &lets, &mut budget) else {
+                return RuleTooLarge.refuse(notes);
+            };
             let cond_l = cond.to_ascii_lowercase();
             if cond_l.contains("timegenerated") && !cond_l.contains(" and ") {
                 continue;
@@ -1142,9 +1220,16 @@ fn translate_kql(rule: &VendorRule, skill: &NanoDetectionSkill) -> (String, Vec<
     (query, notes, has_degraded)
 }
 
-fn parse_kql_let_bindings(raw: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>, String) {
-    let mut scalars = BTreeMap::new();
-    let mut lists = BTreeMap::new();
+/// The `let` values of a KQL rule, by lowercased name, each with the earlier
+/// `let`s it uses already put in.
+#[derive(Default)]
+struct KqlLets {
+    scalars: HashMap<String, String>,
+    lists: HashMap<String, String>,
+}
+
+fn parse_kql_let_bindings(raw: &str, budget: &mut ExpansionBudget) -> Result<(KqlLets, String), RuleTooLarge> {
+    let mut lets = KqlLets::default();
     static LET_DYN_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)^let\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*dynamic\s*\(\s*\[([^\]]*)\]\s*\)\s*;?$"#).unwrap());
     static LET_SCALAR_RE: LazyLock<Regex> =
@@ -1153,33 +1238,49 @@ fn parse_kql_let_bindings(raw: &str) -> (BTreeMap<String, String>, BTreeMap<Stri
     let mut body_lines = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
+        // KQL lets only see the ones above them.
         if let Some(cap) = LET_DYN_RE.captures(t) {
-            lists.insert(cap[1].to_string(), cap[2].trim().to_string());
+            let value = substitute_kql_lets(cap[2].trim(), &lets, budget)?;
+            lets.lists.insert(cap[1].to_ascii_lowercase(), value);
         } else if let Some(cap) = LET_SCALAR_RE.captures(t) {
-            scalars.insert(cap[1].to_string(), cap[2].trim().to_string());
+            let value = substitute_kql_lets(cap[2].trim(), &lets, budget)?;
+            lets.scalars.insert(cap[1].to_ascii_lowercase(), value);
         } else if !t.is_empty() {
             body_lines.push(t);
         }
     }
-    (scalars, lists, body_lines.join("\n"))
+    Ok((lets, body_lines.join("\n")))
 }
 
-fn substitute_kql_lets(
-    cond: &str,
-    scalars: &BTreeMap<String, String>,
-    lists: &BTreeMap<String, String>,
-) -> String {
-    let mut out = cond.to_string();
-    for (k, v) in lists {
-        let pat = format!(r"\(\s*{}\s*\)", regex::escape(k));
-        if let Ok(re) = Regex::new(&pat) {
-            out = re.replace_all(&out, format!("({v})").as_str()).into_owned();
+/// Put `let` values in place of their names, outside double quotes, in one
+/// pass (inserted text is not searched again). A list name is replaced only
+/// alone in parentheses: `x in (names)`.
+fn substitute_kql_lets(cond: &str, lets: &KqlLets, budget: &mut ExpansionBudget) -> Result<String, RuleTooLarge> {
+    let mut out = String::with_capacity(cond.len());
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while let Some(c) = cond[i..].chars().next() {
+        let rest = &cond[i..];
+        let word_len = if in_quotes { 0 } else { rest.bytes().take_while(|b| is_ident_byte(*b)).count() };
+        if word_len == 0 {
+            in_quotes ^= c == '"';
+            budget.push(&mut out, &rest[..c.len_utf8()])?;
+            i += c.len_utf8();
+            continue;
         }
+        let word = &rest[..word_len];
+        let name = word.to_ascii_lowercase();
+        let alone_in_parens =
+            || cond[..i].trim_end().ends_with('(') && rest[word_len..].trim_start().starts_with(')');
+        let value = lets
+            .lists
+            .get(&name)
+            .filter(|_| alone_in_parens())
+            .or_else(|| lets.scalars.get(&name));
+        budget.push(&mut out, value.map_or(word, String::as_str))?;
+        i += word_len;
     }
-    for (k, v) in scalars {
-        out = replace_field_token(&out, k, v);
-    }
-    out
+    Ok(out)
 }
 
 fn infer_kql_class_uid(kql: &str) -> u32 {

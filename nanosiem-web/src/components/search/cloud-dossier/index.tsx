@@ -19,7 +19,9 @@ import { TopActions } from './TopActions';
 import { TopResources } from './TopResources';
 import { ErrorRate } from './ErrorRate';
 import { Stream } from './Stream';
-import { nplExactEquals, nplQuotedBody } from '@/lib/npl-quote';
+import { addSearchFilter, nplSearchFieldRef, removeStage, setCloudArgs, unsearchableFieldMessage } from '@/lib/npl-pipeline';
+import { toast } from 'sonner';
+import { nplExactEquals } from '@/lib/npl-quote';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 
 interface CloudPrincipalDossierProps {
@@ -191,21 +193,7 @@ export function CloudPrincipalDossier({
     if (!id || id === principal) return;
     if (!fieldMap.ready) return fieldMap.guard(() => {})();
     if (query && onSetQuery) {
-      const rewritten = query.replace(
-        /\|\s*cloud\b([^|]*)/i,
-        (_match, args: string) => {
-          // Drop any existing principal= arg, keep the others (by=, show_mfa=,
-          // account=, provider=, positional). The simplest way is to rebuild
-          // from scratch — the parser accepts repeated args gracefully but we
-          // prefer a clean single-principal command.
-          const kept = args.replace(/\bprincipal\s*=\s*("([^"\\]|\\.)*"|\S+)/i, '').trim();
-          const prefix = kept ? `| cloud ${kept}` : '| cloud';
-          const needsQuote = !/^[A-Za-z0-9_]+$/.test(id);
-          const escaped = nplQuotedBody(id);
-          return `${prefix} principal=${needsQuote ? `"${escaped}"` : escaped}`;
-        }
-      );
-      onSetQuery(rewritten);
+      onSetQuery(setCloudArgs(query, { principal: id }) ?? query);
     } else {
       onAddToQuery?.(fieldMap.field('user'), id, false);
     }
@@ -223,10 +211,13 @@ export function CloudPrincipalDossier({
     // NAN-4903: pivot columns come from the profile; none until it is known.
     if (!fieldMap.ready) return fieldMap.guard(() => {})();
     if (query && onSetQuery) {
-      const withoutCloud = query.replace(/\s*\|\s*cloud\b[^|]*/i, '').trim();
-      const filter = nplExactEquals(field, value);
-      const rewritten = withoutCloud ? `${withoutCloud} ${filter}` : filter;
-      onSetQuery(rewritten);
+      const fieldRef = nplSearchFieldRef(field);
+      if (!fieldRef) {
+        toast.warning(unsearchableFieldMessage(field));
+        return;
+      }
+      const filter = nplExactEquals(fieldRef, value);
+      onSetQuery(addSearchFilter(removeStage(query, 'cloud'), filter));
     } else {
       onAddToQuery?.(field, value, false);
     }

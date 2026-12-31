@@ -662,6 +662,19 @@ impl PostgresLookupRepository {
         Ok(())
     }
 
+    /// Upper bound on rows per multi-row `INSERT` statement.
+    const MAX_INSERT_BATCH_ROWS: usize = 500;
+    /// Conservative bind-parameter budget per PostgreSQL extended-query statement
+    /// (PostgreSQL wire protocol enforces `u16::MAX` = 65,535 parameters).
+    const MAX_BIND_PARAMS_PER_STATEMENT: usize = 65_000;
+
+    /// Compute a safe multi-row `INSERT` batch size so `batch_size * params_per_row`
+    /// never exceeds PostgreSQL's 65,535 bind-parameter protocol limit.
+    fn insert_batch_size(params_per_row: usize) -> usize {
+        let per_row = params_per_row.max(1);
+        (Self::MAX_BIND_PARAMS_PER_STATEMENT / per_row).clamp(1, Self::MAX_INSERT_BATCH_ROWS)
+    }
+
     /// Insert records into a dynamic lookup table
     #[instrument(skip(self, records))]
     pub async fn insert_records(
@@ -681,10 +694,12 @@ impl PostgresLookupRepository {
         }
 
         let column_names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        let batch_size = Self::insert_batch_size(column_names.len());
         let mut inserted = 0usize;
 
-        // Insert in batches of 500
-        for chunk in records.chunks(500) {
+        // Bound each multi-row INSERT to PostgreSQL's 65,535 bind-parameter wire limit
+        // (and at most 500 rows per statement).
+        for chunk in records.chunks(batch_size) {
             let mut values_parts = Vec::new();
             let mut param_idx = 1;
 
@@ -815,9 +830,11 @@ impl PostgresLookupRepository {
 
         let column_names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
         let row_ids = Self::idempotent_pg_row_ids(idempotency_key, records.len());
+        // Each row binds `_row_id` plus every table column.
+        let batch_size = Self::insert_batch_size(column_names.len().saturating_add(1));
         let mut inserted = 0usize;
 
-        for (chunk_index, chunk) in records.chunks(500).enumerate() {
+        for (chunk_index, chunk) in records.chunks(batch_size).enumerate() {
             let mut values_parts = Vec::with_capacity(chunk.len());
             let mut param_idx = 1;
             for _ in chunk {
@@ -841,7 +858,7 @@ impl PostgresLookupRepository {
             );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()));
             for (offset, record) in chunk.iter().enumerate() {
-                query = query.bind(row_ids[chunk_index * 500 + offset]);
+                query = query.bind(row_ids[chunk_index * batch_size + offset]);
                 for (column_index, column_name) in column_names.iter().enumerate() {
                     query = Self::bind_value(
                         query,
@@ -1824,5 +1841,28 @@ mod tests {
             PostgresLookupRepository::json_value_to_string(&serde_json::Value::Null),
             ""
         );
+    }
+
+    #[test]
+    fn test_insert_batch_size_respects_postgres_param_budget() {
+        // Narrow tables remain capped at 500 rows per INSERT.
+        assert_eq!(PostgresLookupRepository::insert_batch_size(1), 500);
+        assert_eq!(PostgresLookupRepository::insert_batch_size(10), 500);
+        assert_eq!(PostgresLookupRepository::insert_batch_size(130), 500);
+
+        // Wide tables shrink batch size so `batch_size * params_per_row <= 65_000 < u16::MAX`.
+        for params_per_row in [131usize, 302, 303, 1_000, 10_000] {
+            let batch = PostgresLookupRepository::insert_batch_size(params_per_row);
+            assert!(batch >= 1 && batch <= 500);
+            assert!(
+                batch * params_per_row <= u16::MAX as usize,
+                "params_per_row={params_per_row} produced batch={batch} exceeding u16::MAX"
+            );
+        }
+        assert_eq!(PostgresLookupRepository::insert_batch_size(302), 215);
+
+        // Extreme or zero widths never return 0 (which would panic `slice::chunks(0)`).
+        assert_eq!(PostgresLookupRepository::insert_batch_size(0), 500);
+        assert_eq!(PostgresLookupRepository::insert_batch_size(70_000), 1);
     }
 }

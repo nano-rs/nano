@@ -806,6 +806,122 @@ fn ocsf_row_merges_promoted_columns_defaults_metadata_version_and_preserves_repl
     assert_eq!(ev2["metadata"]["version"], "1.3.0");
 }
 
+/// f099: rows a log sender wrote must not become platform records through the trusted replay lane.
+#[test]
+fn migrated_sender_rows_cannot_become_platform_records() {
+    let map = default_legacy_source_type_map();
+    let ocsf = |source_type: &str, class_uid: Value, event: Value| {
+        let row = json!({
+            "timestamp": "2026-11-01T12:00:00.500Z",
+            "id": "evt-forged",
+            "source_type": source_type,
+            "class_uid": class_uid,
+            "event": event.to_string(),
+        });
+        transform_ocsf_row(&row, "nanosiem", "ocsf_logs", &map).unwrap()
+    };
+
+    for claimed in [
+        "signals", "Signals", "detection_finding", "synthetics", " audit ", "AUDIT", "Findings",
+        "audit_ocsf", "Findings_Ocsf", "signals_OCSF", "detection_finding_ocsf", "synthetics_ocsf",
+        "detection_findings", "Nanosiem_Detection", "nanosiem_detection_ocsf",
+    ] {
+        let (ev, st) = ocsf(claimed, json!(2004), json!({}));
+        assert_eq!(st, "reserved_spoof", "{claimed}");
+        assert_eq!(ev["source_type"], "reserved_spoof", "{claimed}");
+        assert_eq!(ev["metadata"]["log_source"], "reserved_spoof", "{claimed}");
+        assert_eq!(ev["class_uid"], 0, "{claimed}");
+        assert_eq!(ev["unmapped"]["_downgraded_class_uid"], 2004, "{claimed}");
+        assert_eq!(
+            ev["unmapped"]["claimed_source_type"].as_str().map(str::trim),
+            Some(claimed.trim())
+        );
+        let legacy = json!({
+            "timestamp": "2026-11-01T12:00:00.500Z", "id": "l1",
+            "source_type": claimed, "message": "x",
+        });
+        let (ev, st) = transform_legacy_log_row(&legacy, "nanosiem", "logs", &map).unwrap();
+        assert_eq!(st, "reserved_spoof", "{claimed}");
+        assert_eq!(ev["source_type"], "reserved_spoof", "{claimed}");
+    }
+
+    // The event body cannot name a platform source for a row that has none.
+    let (ev, st) = ocsf("", json!("2004"), json!({ "metadata": { "log_source": "findings" } }));
+    assert_eq!(st, "reserved_spoof");
+    assert_eq!(ev["class_uid"], 0);
+    let (ev, _) = ocsf("unknown", json!(2004), json!({}));
+    assert_eq!(ev["class_uid"], 0);
+
+    // Engine annotations in the row are dropped; the drainer's own are stamped.
+    let (ev, _) = ocsf(
+        "acme_firewall",
+        json!(4001),
+        json!({
+            "_nano_source_types": ["x"],
+            "metadata": { "_nano_tenant_id": "other" },
+            "unmapped": {
+                "_nano_source_types": ["x"], "_nano_direct_ocsf": true,
+                "_nano_dedup_key": "forged", "kept": 1
+            }
+        }),
+    );
+    assert!(ev.get("_nano_source_types").is_none());
+    assert!(ev["metadata"].get("_nano_tenant_id").is_none());
+    assert!(ev["unmapped"].get("_nano_source_types").is_none());
+    assert!(ev["unmapped"].get("_nano_direct_ocsf").is_none());
+    assert_eq!(ev["unmapped"]["_nano_dedup_key"], "ch:nanosiem:ocsf_logs:evt-forged");
+    assert_eq!(ev["unmapped"]["kept"], 1);
+}
+
+/// f099: the shared list (also used by the Python script) has every name that ingest refuses.
+#[test]
+fn platform_names_cover_what_ingest_refuses() {
+    use nano_spool::ingest::registry::is_privileged_internal_source_type;
+    let listed = super::drainer::PLATFORM_SOURCE_TYPES;
+    for name in nano_spool::types::RESERVED_FINDING_SOURCE_TYPES.iter().chain(&["audit", "synthetics"]) {
+        assert!(is_privileged_internal_source_type(name), "{name}");
+        assert!(listed.contains(name), "{name}");
+    }
+    // The rest matters only to search, which reads these as nano's own findings.
+    let search_only: Vec<_> =
+        listed.iter().filter(|name| !is_privileged_internal_source_type(name)).copied().collect();
+    assert_eq!(search_only, ["detection_findings", "nanosiem_detection"]);
+}
+
+/// f099: what nano itself stored, and what vendors report, migrates as before.
+#[test]
+fn migrated_platform_and_vendor_records_are_unchanged() {
+    let map = default_legacy_source_type_map();
+    for (source_type, class_uid) in [
+        ("audit", 6003),
+        ("findings", 2004),
+        ("aws_guardduty", 2004),
+        ("acme_firewall", 4001),
+    ] {
+        let row = json!({
+            "timestamp": "2026-11-01T12:00:00.500Z",
+            "id": "evt-1",
+            "source_type": source_type,
+            "class_uid": class_uid,
+            "event": json!({ "unmapped": { "rule_id": "r1" } }).to_string(),
+        });
+        let (ev, st) = transform_ocsf_row(&row, "nanosiem", "ocsf_logs", &map).unwrap();
+        assert_eq!(st, source_type);
+        assert_eq!(ev["source_type"], source_type);
+        assert_eq!(ev["metadata"]["log_source"], source_type);
+        assert_eq!(ev["class_uid"], class_uid);
+        assert_eq!(ev["unmapped"]["rule_id"], "r1");
+        assert!(ev["unmapped"].get("claimed_source_type").is_none());
+
+        let legacy = json!({
+            "timestamp": "2026-11-01T12:00:00.500Z", "id": "l1",
+            "source_type": source_type, "message": "x",
+        });
+        let (_, st) = transform_legacy_log_row(&legacy, "nanosiem", "logs", &map).unwrap();
+        assert_eq!(st, source_type);
+    }
+}
+
 #[test]
 fn slice_sql_uses_scale_9_precision_single_where_without_prewhere_and_rejects_bad_idents() {
     let sql = build_slice_sql(&SliceQuery {

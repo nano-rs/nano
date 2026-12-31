@@ -85,8 +85,11 @@ fn plus_operand(
             "lower" | "tolower" | "upper" | "toupper" | "substr" | "substring" | "trim" | "ltrim"
             | "rtrim" | "replace" | "tostring" | "urldecode" | "md5" | "sha1" | "sha256" | "sha512"
             | "base64_encode" | "base64_decode" | "defang" | "extract_domain" | "printf" | "concat"
-            | "mvjoin" => PlusOperand::Text,
-            "len" | "length" | "tonumber" | "abs" | "round" | "floor" | "ceil" | "ceiling" | "sqrt"
+            | "mvjoin" | "strftime" | "to_char" => PlusOperand::Text,
+            "len" | "length" | "tonumber" | "to_number" | "tofloat" | "to_float"
+            | "tofloatorzero" | "tofloat64orzero" | "to_float_or_zero" | "toint" | "to_int"
+            | "tolong" | "tointorzero" | "to_int_or_zero" | "toint64orzero" | "toint32orzero"
+            | "to_int32_or_zero" | "abs" | "round" | "floor" | "ceil" | "ceiling" | "sqrt"
             | "pow" | "exp" | "ln" | "log" => PlusOperand::Number,
             _ => PlusOperand::Unknown,
         },
@@ -273,7 +276,9 @@ fn typed_eval_expression_to_sql_inner(
 ) -> Result<String, SqlGenError> {
     // NAN-4917: guarded recursion point (one per expression level).
     crate::query::complexity::ensure_sufficient_stack(|| {
-        typed_eval_expression_to_sql_inner_unguarded(gen, expr, numeric_context, field_override)
+        with_eval_budget(|| {
+            typed_eval_expression_to_sql_inner_unguarded(gen, expr, numeric_context, field_override)
+        })
     })
 }
 
@@ -303,12 +308,9 @@ fn typed_eval_expression_to_sql_inner_unguarded(
         EvalExpression::FunctionCall { name, args }
             if matches!(name.to_ascii_lowercase().as_str(), "min" | "max") =>
         {
-            let arg_sqls = args
-                .iter()
-                .map(|arg| {
-                    typed_eval_expression_to_sql_inner(gen, arg, numeric_context, field_override)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let arg_sqls = lower_args(args, |arg| {
+                typed_eval_expression_to_sql_inner(gen, arg, numeric_context, field_override)
+            })?;
             scalar_min_max_to_sql(name, &arg_sqls)
         }
         EvalExpression::FunctionCall { .. } => {
@@ -450,6 +452,142 @@ fn guarded_edit_distance_sql(a: &str, b: &str) -> String {
     )
 }
 
+/// Longest SQL one eval expression may expand to. Some functions repeat an
+/// argument in their SQL (`edit_distance` four times), so nesting them
+/// multiplies the text at every level (NAN-6307).
+const MAX_EVAL_SQL_BYTES: usize = 4 * 1024 * 1024;
+/// Most SQL text generated while lowering one eval expression, summed over
+/// every sub-expression.
+const MAX_EVAL_SQL_WORK_BYTES: usize = 256 * 1024 * 1024;
+/// Most lowering steps for one eval expression. One pass over the largest
+/// admitted query is far below this; only repeated passes reach it.
+const MAX_EVAL_SQL_STEPS: usize = 1_000_000;
+
+#[derive(Clone, Copy, Default)]
+struct EvalBudget {
+    depth: usize,
+    steps: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    static EVAL_BUDGET: std::cell::Cell<EvalBudget> =
+        const { std::cell::Cell::new(EvalBudget { depth: 0, steps: 0, bytes: 0 }) };
+}
+
+fn too_complex() -> SqlGenError {
+    SqlGenError::InvalidQuery(
+        "This expression is too complex: its nested function calls expand to too much SQL. \
+         Split it into several `eval` steps."
+            .into(),
+    )
+}
+
+/// Refuse SQL that repeats `sql` `copies` times when that alone passes
+/// [`MAX_EVAL_SQL_BYTES`].
+///
+/// [`with_eval_budget`] sees a step's SQL only after it exists, so a function
+/// that writes an argument once per LIST ITEM must ask here before it starts:
+/// 500 copies of a 3 MiB argument is 1.5 GiB (NAN-6307).
+fn check_repeated_sql(sql: &str, copies: usize) -> Result<(), SqlGenError> {
+    if sql.len().saturating_mul(copies) > MAX_EVAL_SQL_BYTES {
+        return Err(too_complex());
+    }
+    Ok(())
+}
+
+/// Lower a function's arguments, refusing once they are too long TOGETHER.
+/// Each is within the budget on its own, but the function's SQL holds them all.
+fn lower_args(
+    args: &[EvalExpression],
+    lower: impl Fn(&EvalExpression) -> Result<String, SqlGenError>,
+) -> Result<Vec<String>, SqlGenError> {
+    let mut total = 0usize;
+    let mut sqls = Vec::with_capacity(args.len());
+    for arg in args {
+        let sql = lower(arg)?;
+        total = total.saturating_add(sql.len());
+        if total > MAX_EVAL_SQL_BYTES {
+            return Err(too_complex());
+        }
+        sqls.push(sql);
+    }
+    Ok(sqls)
+}
+
+/// Run one lowering step under the budget of the outermost expression on this
+/// thread, so no nesting of functions can make the generator run or allocate
+/// without bound.
+fn with_eval_budget(
+    lower: impl FnOnce() -> Result<String, SqlGenError>,
+) -> Result<String, SqlGenError> {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            EVAL_BUDGET.with(|b| {
+                let mut now = b.get();
+                now.depth = now.depth.saturating_sub(1);
+                b.set(now);
+            });
+        }
+    }
+    let steps = EVAL_BUDGET.with(|b| {
+        let mut now = b.get();
+        if now.depth == 0 {
+            now = EvalBudget::default();
+        }
+        now.depth += 1;
+        now.steps += 1;
+        b.set(now);
+        now.steps
+    });
+    let _leave = Leave;
+    if steps > MAX_EVAL_SQL_STEPS {
+        return Err(too_complex());
+    }
+    let sql = lower()?;
+    let bytes = EVAL_BUDGET.with(|b| {
+        let mut now = b.get();
+        now.bytes = now.bytes.saturating_add(sql.len());
+        b.set(now);
+        now.bytes
+    });
+    if sql.len() > MAX_EVAL_SQL_BYTES || bytes > MAX_EVAL_SQL_WORK_BYTES {
+        return Err(too_complex());
+    }
+    Ok(sql)
+}
+
+/// Whether [`datetime_sql`] yields SQL for `expr`, without generating any.
+///
+/// Callers that only need the answer, or that need BOTH sides to be datetimes,
+/// must ask here first. Generating a side and then throwing it away doubled
+/// the work at every nesting level (NAN-6307).
+fn is_datetime_valued(
+    gen: &ClickHouseSqlGenerator,
+    expr: &EvalExpression,
+    field_override: Option<&EvalFieldOverride<'_>>,
+) -> bool {
+    let mut expr = expr;
+    loop {
+        match expr {
+            EvalExpression::Field(name) => {
+                return !(field_override.is_some_and(|resolve| resolve(name, false).is_some())
+                    || gen.is_upstream_computed_field(name))
+                    && field_to_sql_expr(name, gen).0
+                        == field_to_sql_expr(gen.time_column(), gen).0;
+            }
+            EvalExpression::FunctionCall { name, .. } => return is_datetime_function(name),
+            EvalExpression::BinaryOp {
+                left,
+                op: BinaryOperator::Add | BinaryOperator::Sub,
+                right,
+            } if matches!(**right, EvalExpression::Literal(Value::Interval(..))) => expr = left,
+            _ => return false,
+        }
+    }
+}
+
 /// The DateTime SQL of a datetime-valued expression, or `None`: the event
 /// time column, a datetime function, or `<datetime> ± INTERVAL …`.
 fn datetime_sql(
@@ -457,16 +595,11 @@ fn datetime_sql(
     expr: &EvalExpression,
     field_override: Option<&EvalFieldOverride<'_>>,
 ) -> Result<Option<String>, SqlGenError> {
+    if !is_datetime_valued(gen, expr, field_override) {
+        return Ok(None);
+    }
     match expr {
-        EvalExpression::Field(name) => {
-            if field_override.is_some_and(|resolve| resolve(name, false).is_some())
-                || gen.is_upstream_computed_field(name)
-            {
-                return Ok(None);
-            }
-            let (sql, _) = field_to_sql_expr(name, gen);
-            Ok((sql == field_to_sql_expr(gen.time_column(), gen).0).then_some(sql))
-        }
+        EvalExpression::Field(name) => Ok(Some(field_to_sql_expr(name, gen).0)),
         EvalExpression::FunctionCall { name, args } if is_datetime_function(name) => {
             eval_function_to_sql(gen, name, args, field_override).map(Some)
         }
@@ -525,7 +658,10 @@ fn datetime_difference_sql(
     right: &EvalExpression,
     field_override: Option<&EvalFieldOverride<'_>>,
 ) -> Result<Option<String>, SqlGenError> {
-    if op != BinaryOperator::Sub {
+    if op != BinaryOperator::Sub
+        || !is_datetime_valued(gen, left, field_override)
+        || !is_datetime_valued(gen, right, field_override)
+    {
         return Ok(None);
     }
     let Some(left_sql) = datetime_sql(gen, left, field_override)? else {
@@ -549,7 +685,9 @@ fn eval_expression_to_sql_inner(
 ) -> Result<String, SqlGenError> {
     // NAN-4917: guarded recursion point (one per expression level).
     crate::query::complexity::ensure_sufficient_stack(|| {
-        eval_expression_to_sql_inner_unguarded(gen, expr, numeric_context, field_override)
+        with_eval_budget(|| {
+            eval_expression_to_sql_inner_unguarded(gen, expr, numeric_context, field_override)
+        })
     })
 }
 
@@ -1191,6 +1329,7 @@ fn in_sql(args: &[EvalExpression], arg_sqls: &[String]) -> Result<String, SqlGen
     }
     // Non-constant members: ClickHouse needs a constant IN set, so compare
     // pairwise (still case-insensitive for strings).
+    check_repeated_sql(subject, members.len())?;
     let legs = arg_sqls[1..]
         .iter()
         .map(|member| format!("lower(toString({subject})) = lower(toString({member}))"))
@@ -1216,11 +1355,9 @@ fn eval_function_to_sql(
     args: &[EvalExpression],
     field_override: Option<&EvalFieldOverride<'_>>,
 ) -> Result<String, SqlGenError> {
-    let arg_sqls: Result<Vec<String>, SqlGenError> = args
-        .iter()
-        .map(|arg| eval_expression_to_sql_inner(gen, arg, false, field_override))
-        .collect();
-    let arg_sqls = arg_sqls?;
+    let arg_sqls = lower_args(args, |arg| {
+        eval_expression_to_sql_inner(gen, arg, false, field_override)
+    })?;
 
     match name.to_lowercase().as_str() {
         // ============================================================
@@ -1423,6 +1560,7 @@ fn eval_function_to_sql(
             } else if arg_sqls.len() > 2 {
                 // Multi-CIDR: cidr_match(ip, cidr1, cidr2, ...) → OR chain
                 let ip = &arg_sqls[0];
+                check_repeated_sql(ip, arg_sqls.len())?;
                 let checks: Vec<String> = arg_sqls[1..]
                     .iter()
                     .map(|cidr| format!("isIPAddressInRange(toString({ip}), {cidr})"))
@@ -1585,7 +1723,7 @@ fn eval_function_to_sql(
             // `toUnixTimestamp`, which throws on one unparseable row and aborts
             // the whole query. Cast it without throwing; a known datetime keeps
             // the direct form.
-            if datetime_sql(gen, &args[0], field_override)?.is_some() {
+            if is_datetime_valued(gen, &args[0], field_override) {
                 Ok(format!("toUnixTimestamp({})", arg))
             } else {
                 Ok(format!("toUnixTimestamp({})", non_throwing_datetime_sql(arg)))
@@ -1992,7 +2130,8 @@ fn eval_function_to_sql(
         // ============================================================
         // Type Conversion Functions
         // ============================================================
-        "tonumber" | "to_number" => {
+        "tonumber" | "to_number" | "tofloat" | "to_float" | "tofloatorzero"
+        | "tofloat64orzero" | "to_float_or_zero" => {
             let arg = arg_sqls.first().ok_or_else(|| {
                 SqlGenError::InvalidQuery("tonumber() requires 1 argument".into())
             })?;
@@ -2023,11 +2162,17 @@ fn eval_function_to_sql(
                 None => Ok(format!("toString({})", arg)),
             }
         }
-        "toint" | "to_int" => {
+        "toint" | "to_int" | "tointorzero" | "to_int_or_zero" | "toint64orzero" => {
             let arg = arg_sqls
                 .first()
                 .ok_or_else(|| SqlGenError::InvalidQuery("toint() requires 1 argument".into()))?;
-            Ok(format!("toInt64OrZero({})", arg))
+            Ok(format!("toInt64OrZero(toString({}))", arg))
+        }
+        "toint32orzero" | "to_int32_or_zero" => {
+            let arg = arg_sqls.first().ok_or_else(|| {
+                SqlGenError::InvalidQuery("toInt32OrZero() requires 1 argument".into())
+            })?;
+            Ok(format!("toInt32OrZero(toString({}))", arg))
         }
 
         // ============================================================
@@ -2851,5 +2996,65 @@ mod tests {
             &override_first_seen,
         )
         .is_err());
+    }
+
+    #[test]
+    fn nan6432_or_zero_conversion_aliases_lower_to_non_throwing_clickhouse_sql() {
+        let gen = ClickHouseSqlGenerator::new()
+            .with_profile(std::sync::Arc::new(crate::schema::OcsfProfile::new()));
+        let field = EvalExpression::Field("http_response.code".into());
+
+        for name in ["toIntOrZero", "toInt64OrZero", "to_int_or_zero", "toint", "to_int"] {
+            let sql = eval_expression_to_sql(
+                &gen,
+                &EvalExpression::FunctionCall {
+                    name: name.into(),
+                    args: vec![field.clone()],
+                },
+            )
+            .unwrap();
+            assert!(
+                sql.starts_with("toInt64OrZero(toString("),
+                "{name} expected toInt64OrZero(toString(...)), got: {sql}"
+            );
+        }
+
+        for name in ["toInt32OrZero", "to_int32_or_zero"] {
+            let sql = eval_expression_to_sql(
+                &gen,
+                &EvalExpression::FunctionCall {
+                    name: name.into(),
+                    args: vec![field.clone()],
+                },
+            )
+            .unwrap();
+            assert!(
+                sql.starts_with("toInt32OrZero(toString("),
+                "{name} expected toInt32OrZero(toString(...)), got: {sql}"
+            );
+        }
+
+        for name in [
+            "toFloat",
+            "to_float",
+            "toFloatOrZero",
+            "toFloat64OrZero",
+            "to_float_or_zero",
+            "tonumber",
+            "to_number",
+        ] {
+            let sql = eval_expression_to_sql(
+                &gen,
+                &EvalExpression::FunctionCall {
+                    name: name.into(),
+                    args: vec![field.clone()],
+                },
+            )
+            .unwrap();
+            assert!(
+                sql.starts_with("toFloat64OrZero(toString("),
+                "{name} expected toFloat64OrZero(toString(...)), got: {sql}"
+            );
+        }
     }
 }

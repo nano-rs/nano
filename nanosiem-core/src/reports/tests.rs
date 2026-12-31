@@ -110,8 +110,8 @@ fn csv_neutralizes_spreadsheet_formula_injection() {
     assert!(text.contains("'=cmd|'/c calc'!A0"), "got: {text}");
     assert!(text.contains("'@SUM(1+9)*cmd"), "got: {text}");
     assert!(text.contains("'+1+1"), "got: {text}");
-    // A formula behind leading whitespace is still neutralized.
-    assert!(text.contains("'\t=1+1"), "got: {text}");
+    // A formula behind a leading tab is guarded at the start and after the tab.
+    assert!(text.contains("'\t'=1+1"), "got: {text}");
     // No raw formula survives at the start of a field.
     assert!(!text.contains(",=cmd"), "raw formula must not be emitted");
 }
@@ -685,6 +685,19 @@ fn report_owner_tenant_resolution_fails_closed_on_conflicts_and_malformed_claims
     let body = &source[start..end];
     assert!(body.contains("self.owner_tenant(def)"));
     assert!(body.contains("with_gdpr_tenant("));
+    // NAN-6308: the owner's own tenant also limits the rule names the run reads.
+    assert!(body.contains(".with_watch_tenant(limited_to)"));
+}
+
+#[test]
+fn only_an_owner_with_a_tenant_is_limited_to_it() {
+    use crate::reports::service::owner_run_tenants;
+    let run = |captured, roles: &[&str]| {
+        let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
+        owner_run_tenants(captured, &roles, "default").unwrap()
+    };
+    assert_eq!(run(None, &["analyst", "tenant:acme"]), ("acme".into(), Some("acme".into())));
+    assert_eq!(run(Some("default"), &["analyst"]), ("default".into(), None));
 }
 
 #[test]

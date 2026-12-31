@@ -436,6 +436,7 @@ impl MitreRepository {
         &self,
         include_repaired: bool,
         limit: i64,
+        visible_rules: Option<&[uuid::Uuid]>,
     ) -> Result<Vec<MitreQuarantinedMapping>, sqlx::Error> {
         sqlx::query_as::<_, MitreQuarantinedMapping>(
             r#"
@@ -452,13 +453,15 @@ impl MitreRepository {
                 quarantine.repaired_techniques
             FROM detection_rule_mitre_mapping_quarantine AS quarantine
             LEFT JOIN detection_rules AS rule ON rule.id = quarantine.rule_id
-            WHERE $1 OR quarantine.repaired_at IS NULL
+            WHERE ($1 OR quarantine.repaired_at IS NULL)
+              AND ($3::uuid[] IS NULL OR quarantine.rule_id = ANY($3))
             ORDER BY quarantine.quarantined_at DESC, quarantine.id DESC
             LIMIT $2
             "#,
         )
         .bind(include_repaired)
         .bind(limit)
+        .bind(visible_rules)
         .fetch_all(&self.pool)
         .await
     }
@@ -634,8 +637,10 @@ impl MitreRepository {
         &self,
         severity_filter: Option<&[String]>,
         mode_filter: Option<&[String]>,
+        visible_rules: Option<&[uuid::Uuid]>,
     ) -> Result<MitreCoverageResponse, sqlx::Error> {
-        let (rule_filter, bind_values) = coverage_rule_filter(severity_filter, mode_filter);
+        let (rule_filter, bind_values) =
+            coverage_rule_filter(severity_filter, mode_filter, visible_rules.is_some());
         let mapped = format!(
             "WITH mapped AS (
                 SELECT r.id AS rule_id, unnest(r.mitre_techniques) AS technique_id
@@ -670,6 +675,10 @@ impl MitreRepository {
             tactics = tactics.bind(value);
             totals = totals.bind(value);
         }
+        if let Some(rules) = visible_rules {
+            tactics = tactics.bind(rules);
+            totals = totals.bind(rules);
+        }
         let tactics = tactics.fetch_all(&self.pool).await?;
         let (total_techniques, covered_techniques, total_rules_with_mitre) = totals.fetch_one(&self.pool).await?;
 
@@ -695,6 +704,7 @@ impl MitreRepository {
         &self,
         severity_filter: Option<&[String]>,
         mode_filter: Option<&[String]>,
+        visible_rules: Option<&[uuid::Uuid]>,
         telemetry: &TelemetryReadinessSnapshot,
     ) -> Result<MitreCoverageResponse, sqlx::Error> {
         // Get all tactics
@@ -703,7 +713,8 @@ impl MitreRepository {
         // Get all techniques with their tactic associations
         let techniques = self.get_techniques().await?;
 
-        let (rule_filter, bind_values) = coverage_rule_filter(severity_filter, mode_filter);
+        let (rule_filter, bind_values) =
+            coverage_rule_filter(severity_filter, mode_filter, visible_rules.is_some());
 
         // Query detection rules with MITRE mappings.
         //
@@ -731,6 +742,9 @@ impl MitreRepository {
             let mut q = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()));
             for val in &bind_values {
                 q = q.bind(val);
+            }
+            if let Some(rules) = visible_rules {
+                q = q.bind(rules);
             }
             q.fetch_all(&self.pool).await?
         };
@@ -851,6 +865,7 @@ fn coverage_summary(
 fn coverage_rule_filter(
     severity_filter: Option<&[String]>,
     mode_filter: Option<&[String]>,
+    limit_rules: bool,
 ) -> (String, Vec<String>) {
     let mut rule_conditions = vec!["r.archived = false".to_string()];
     let mut bind_values: Vec<String> = vec![];
@@ -881,6 +896,10 @@ fn coverage_rule_filter(
         }
     } else {
         rule_conditions.push("r.mode IN ('alerting', 'live')".to_string());
+    }
+    // NAN-6308: the caller's visible rule ids, bound after `bind_values`.
+    if limit_rules {
+        rule_conditions.push(format!("r.id = ANY(${})", bind_values.len() + 1));
     }
     (rule_conditions.join(" AND "), bind_values)
 }

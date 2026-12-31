@@ -81,7 +81,7 @@ import { parseMonitorAlert } from '@/components/alerts/monitorAlert';
 import { AlertTriageBar } from '@/components/alerts/AlertTriageBar';
 import { AssociateCaseButton } from '@/components/alerts/AssociateCaseButton';
 import { RuleLogicBlock } from '@/components/alerts/RuleLogicBlock';
-import { topEntities as rankEntities } from '@/components/alerts/alertHeroModel';
+import { lateEventNote, topEntities as rankEntities } from '@/components/alerts/alertHeroModel';
 import {
   deriveAlertHeadline,
   extractAlertFacts,
@@ -461,7 +461,7 @@ export function AlertDetail() {
 
   if (error || !alert || !apiAlert) {
     return (
-      <div className="w-full px-6 pt-5 pb-6">
+      <div className="w-full px-1 sm:px-6 pt-5 pb-6">
         <div className="max-w-[520px] rounded-md border border-destructive/30 bg-destructive/[0.05] p-5 flex flex-col gap-2">
           <div className="flex items-center gap-2 text-destructive">
             <AlertTriangle className="w-4 h-4" strokeWidth={1.5} />
@@ -483,7 +483,7 @@ export function AlertDetail() {
   // Observability monitor alerts keep the dedicated MonitorAlertHero surface.
   if (monitor) {
     return (
-      <div className="w-full px-6 pt-5 pb-6 space-y-6">
+      <div className="w-full px-1 sm:px-6 pt-5 pb-6 space-y-6">
         <MonitorAlertHero
           alert={{
             id: alert.id,
@@ -535,6 +535,7 @@ export function AlertDetail() {
   const caseButtonLabel =
     linkedCaseNumber != null ? `Open CASE-${linkedCaseNumber}` : 'Open case';
   const caseShortLabel = linkedCaseNumber != null ? `CASE-${linkedCaseNumber}` : 'case';
+  const lateNote = lateEventNote(matchedEvents);
   const retro = matchedEvents[0] ? retroMatchOf(matchedEvents[0]) : null;
   const entityBaselineUrl = primaryBaselineEntity
     ? `/baselines?tab=baselines&subject=${encodeURIComponent(primaryBaselineEntity)}`
@@ -660,7 +661,7 @@ export function AlertDetail() {
   };
 
   return (
-    <div className="w-full px-6 pt-5 pb-6">
+    <div className="w-full px-1 sm:px-6 pt-5 pb-6">
       {/* Header + Actions */}
       <div className="flex flex-wrap items-start gap-3 sm:gap-5">
         <h1 className="flex-1 min-w-[240px] text-[20px] leading-[26px] font-semibold tracking-tight text-foreground break-words">
@@ -810,6 +811,12 @@ export function AlertDetail() {
           {fmtHeaderTimestamp(alert.timestamp)}
         </span>
       </div>
+
+      {lateNote && (
+        <p data-testid="alert-late-event" className="mt-2 text-[12.5px] text-muted-foreground">
+          {lateNote}
+        </p>
+      )}
 
       {/* Facts First (3-column clean key/value grid + calm Baseline slot) */}
       <section aria-label="Facts" data-testid="alert-facts-grid" className="mt-6 border-t border-border">

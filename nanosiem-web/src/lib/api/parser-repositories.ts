@@ -9,6 +9,7 @@
 // Types
 // =============================================================================
 
+import { pathSegment } from './path-segment';
 export interface ParserRepository {
   id: string;
   name: string;
@@ -223,7 +224,7 @@ export class ParserRepositoriesApi {
   }
 
   async getRepository(id: string): Promise<ParserRepository> {
-    return this.request(`/api/parser-repositories/${id}`);
+    return this.request(`/api/parser-repositories/${pathSegment(id)}`);
   }
 
   async createRepository(req: CreateParserRepositoryRequest): Promise<ParserRepository> {
@@ -234,14 +235,14 @@ export class ParserRepositoriesApi {
   }
 
   async updateRepository(id: string, req: UpdateParserRepositoryRequest): Promise<ParserRepository> {
-    return this.request(`/api/parser-repositories/${id}`, {
+    return this.request(`/api/parser-repositories/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(req),
     });
   }
 
   async deleteRepository(id: string): Promise<void> {
-    return this.request(`/api/parser-repositories/${id}`, {
+    return this.request(`/api/parser-repositories/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -250,13 +251,13 @@ export class ParserRepositoriesApi {
 
   /** Start syncing a repository (async - returns immediately, sync runs in background) */
   async syncRepository(id: string): Promise<ParserSyncStartResponse> {
-    return this.request(`/api/parser-repositories/${id}/sync`, {
+    return this.request(`/api/parser-repositories/${pathSegment(id)}/sync`, {
       method: 'POST',
     });
   }
 
   async getSyncStatus(id: string): Promise<ParserSyncStatus> {
-    return this.request(`/api/parser-repositories/${id}/sync/status`);
+    return this.request(`/api/parser-repositories/${pathSegment(id)}/sync/status`);
   }
 
   // Browse parsers
@@ -269,21 +270,21 @@ export class ParserRepositoriesApi {
     if (filter?.offset) params.set('offset', String(filter.offset));
 
     const query = params.toString();
-    return this.request(`/api/parser-repositories/${repositoryId}/parsers${query ? `?${query}` : ''}`);
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/parsers${query ? `?${query}` : ''}`);
   }
 
   async getParser(repositoryId: string, path: string): Promise<RepositoryParser> {
-    return this.request(`/api/parser-repositories/${repositoryId}/parsers/by-path/${encodeURIComponent(path)}`);
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/parsers/by-path/${encodeURIComponent(path)}`);
   }
 
   // Import
 
   async previewImport(repositoryId: string, path: string): Promise<ParserImportPreview> {
-    return this.request(`/api/parser-repositories/${repositoryId}/parsers/preview/${encodeURIComponent(path)}`);
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/parsers/preview/${encodeURIComponent(path)}`);
   }
 
   async importParser(repositoryId: string, path: string, req?: ParserImportRequest): Promise<ParserImportResult> {
-    return this.request(`/api/parser-repositories/${repositoryId}/parsers/import/${encodeURIComponent(path)}`, {
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/parsers/import/${encodeURIComponent(path)}`, {
       method: 'POST',
       body: JSON.stringify(req ?? {}),
     });
@@ -292,14 +293,14 @@ export class ParserRepositoriesApi {
   // Batch operations
 
   async batchImport(repositoryId: string, items: BatchImportParserItem[]): Promise<ParserBatchImportResponse> {
-    return this.request(`/api/parser-repositories/${repositoryId}/parsers/import-batch`, {
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/parsers/import-batch`, {
       method: 'POST',
       body: JSON.stringify({ items }),
     });
   }
 
   async removeAllImported(repositoryId: string): Promise<ParserBatchRemoveResponse> {
-    return this.request(`/api/parser-repositories/${repositoryId}/parsers/remove-all-imported`, {
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/parsers/remove-all-imported`, {
       method: 'POST',
     });
   }
@@ -307,27 +308,27 @@ export class ParserRepositoriesApi {
   // Upstream change tracking
 
   async getUpstreamUpdates(repositoryId: string): Promise<{ updates: ParserUpstreamUpdate[] }> {
-    return this.request(`/api/parser-repositories/${repositoryId}/upstream-updates`);
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/upstream-updates`);
   }
 
   async getUpstreamDiff(logSourceId: string): Promise<UpstreamParserDiff> {
-    return this.request(`/api/log-sources/${logSourceId}/upstream-diff`);
+    return this.request(`/api/log-sources/${pathSegment(logSourceId)}/upstream-diff`);
   }
 
   async dismissUpstreamChanges(logSourceId: string): Promise<void> {
-    return this.request(`/api/log-sources/${logSourceId}/upstream-diff/dismiss`, {
+    return this.request(`/api/log-sources/${pathSegment(logSourceId)}/upstream-diff/dismiss`, {
       method: 'POST',
     });
   }
 
   async applyUpstreamUpdate(logSourceId: string): Promise<ApplyUpstreamUpdateResult> {
-    return this.request(`/api/log-sources/${logSourceId}/apply-upstream-update`, {
+    return this.request(`/api/log-sources/${pathSegment(logSourceId)}/apply-upstream-update`, {
       method: 'POST',
     });
   }
 
   async applyAllUpstreamUpdates(repositoryId: string): Promise<BulkApplyUpstreamResult> {
-    return this.request(`/api/parser-repositories/${repositoryId}/apply-all-upstream-updates`, {
+    return this.request(`/api/parser-repositories/${pathSegment(repositoryId)}/apply-all-upstream-updates`, {
       method: 'POST',
     });
   }

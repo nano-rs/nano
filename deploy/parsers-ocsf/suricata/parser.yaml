@@ -1,6 +1,6 @@
 name: suricata_ocsf
 display_name: Suricata IDS/IPS (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Suricata EVE JSON into OCSF 1.10.0, routed on event_type:
@@ -88,6 +88,11 @@ parser_vrl: |
   disposition = "Logged"
   status_id = 1
   status_str = "Success"
+  # A cut or broken JSON record says nothing about an outcome.
+  if perr != null && match(raw_log, r'^\s*\{') {
+      status_id = 0
+      status_str = "Unknown"
+  }
   severity_id = 1
   severity = "Informational"
 
@@ -171,6 +176,17 @@ parser_vrl: |
       activity_name = "Other"
   }
   if event_type == "" { activity_id = 99; activity_name = "Other" }
+  known_types = [
+      "alert", "anomaly", "arp", "bittorrent_dht", "dcerpc", "dhcp", "dnp3", "dns", "drop", "enip",
+      "fileinfo", "flow", "frame", "ftp", "ftp_data", "http", "ike", "krb5", "ldap", "mdns",
+      "metadata", "modbus", "mqtt", "netflow", "nfs", "pgsql", "pop3", "quic", "rdp", "rfb",
+      "sip", "smb", "smtp", "snmp", "ssh", "stats", "tftp", "tls", "websocket"
+  ]
+  # An unread record that talks about a failure or a block does not say Success.
+  if !includes(known_types, event_type) && match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+      status_id = 0
+      status_str = "Unknown"
+  }
 
   # ---- shared objects ----
   src = {}
@@ -326,10 +342,12 @@ parser_vrl: |
       if sig_category != "" { .finding_info.types = [sig_category] }
       if sig_gid != "" { .metadata.event_code = sig_gid + ":" + sig_id + ":" + sig_rev }
       if length(mitre_ids) > 0 {
-          attacks = []
-          for_each(mitre_ids) -> |_i, t| {
-              attacks = push(attacks, { "technique": { "uid": to_string(t) ?? "" }, "version": "v15" })
+          rows = map_values(mitre_ids) -> |t| {
+              row = null
+              row = { "technique": { "uid": to_string(t) ?? "" }, "version": "v15" }
+              row
           }
+          attacks = filter(rows) -> |_ri, row| { row != null }
           .attacks = attacks
       }
       if has_device { .device = device }
@@ -376,8 +394,8 @@ parser_vrl: |
       txid = to_int(to_string(dnso.id) ?? "") ?? 0
       if txid > 0 { .transaction_id = txid }
       if is_array(dnso.answers) {
-          answers = []
-          for_each(array!(dnso.answers)) -> |_i, a2| {
+          rows = map_values(array!(dnso.answers)) -> |a2| {
+              row = null
               if is_object(a2) {
                   ao = object!(a2)
                   rd = to_string(ao.rdata) ?? ""
@@ -387,10 +405,12 @@ parser_vrl: |
                       if at != "" { ans.type = at }
                       ttl = to_int(to_string(ao.ttl) ?? "") ?? 0
                       if ttl > 0 { ans.ttl = ttl }
-                      answers = push(answers, ans)
+                      row = ans
                   }
               }
+              row
           }
+          answers = filter(rows) -> |_ri, row| { row != null }
           if length(answers) > 0 { .answers = answers }
       }
       if length(src) > 0 { .src_endpoint = src }
@@ -688,3 +708,16 @@ samples:
     src_endpoint.ip: 10.10.1.55
     dst_endpoint.ip: 93.184.216.34
     disposition_id: 17
+- raw: "{\"timestamp\":\"2026-08-12T09:15:22Z\",\"event_type\":\"alert\",\"alert\":{\"action\":\"blocked\",\"signa"
+  hostile: true
+  expect:
+    class_uid: 4001
+    status_id: 0
+- raw: "{\"timestamp\":\"2026-08-12T09:15:22Z\",\"event_type\":\"custom\",\"note\":\"the request was blocked\"}"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "{\"timestamp\":\"2026-08-12T09:15:22Z\",\"event_type\":\"custom\",\"note\":\"the request is ready\"}"
+  hostile: true
+  expect:
+    status_id: 1

@@ -274,7 +274,8 @@ pub(crate) async fn load_owned_job(
         .await
         .map_err(SearchError::from)?
         .ok_or_else(|| not_found(public_id))?;
-    if !is_admin && job.owner_user_id != auth.claims.sub {
+    // This store records no tenant.
+    if !auth.administers_every_tenant() && job.owner_user_id != auth.claims.sub {
         return Err(not_found(public_id));
     }
     Ok(job)
@@ -335,6 +336,7 @@ pub async fn submit_search_job(
             nano.lane_controller().record_elevation_denied();
         }
     }
+    super::search::enforce_ai_query_policy(&state, &request.query, "search_job").await?;
     let scope = super::search::effective_scope(&auth);
     let outcome = submit_job(&state, &auth, &request, &scope, JobOrigin::Submitted).await?;
     Ok((
@@ -427,7 +429,7 @@ pub async fn get_search_job_results(
         )?;
         // A6.1 + Fable R3-13: For identity-enrichment jobs, drop matching erased rows completely
         // instead of field-by-field redaction so pre-erasure IP-to-hostname bindings are never
-        // served after GDPR Art. 17 erasure; ordinary jobs re-redact field-by-field.
+        // served after GDPR Art. 17 erasure. The rows that stay are redacted field-by-field.
         if uses_identity {
             let dropped = crate::drop_gdpr_matching_rows_for_tenant(
                 &mut page.rows,
@@ -437,9 +439,8 @@ pub async fn get_search_job_results(
             if dropped > 0 {
                 page.row_count = page.row_count.saturating_sub(dropped as u64);
             }
-        } else {
-            crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
         }
+        crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
         return Ok(Json(page));
     }
     let mut page = state
@@ -456,9 +457,8 @@ pub async fn get_search_job_results(
         if dropped > 0 {
             page.row_count = page.row_count.saturating_sub(dropped as u64);
         }
-    } else {
-        crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
     }
+    crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
     Ok(Json(page))
 }
 

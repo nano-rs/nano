@@ -222,6 +222,10 @@ fn eval_expression_until_keyword(input: &str) -> ParseResult<'_, EvalExpression>
 /// `window=` scopes the host counts only: `*_first_seen` is always the first
 /// sighting in the 30d prevalence data, whatever `window=` is (NAN-4372).
 ///
+/// Enrichment mode (bare shorthand):
+///   | prevalence
+///   | prevalence | where is_rare=true
+///
 /// Enrichment mode (explicit):
 ///   | prevalence enrich=true
 ///   | prevalence enrich=true window=24h
@@ -232,6 +236,21 @@ fn eval_expression_until_keyword(input: &str) -> ParseResult<'_, EvalExpression>
 ///   | prevalence src_ip | where is_rare=true   (rarity filter after enrichment)
 pub(super) fn prevalence_command(input: &str) -> ParseResult<'_, Command> {
     let (input, _) = tag_no_case("prevalence").parse(input)?;
+    // NAN-6428: accept bare `| prevalence` (at end-of-input, before the next `|` pipe,
+    // or at the closing `]` of a subsearch) as shorthand for `| prevalence enrich=true`
+    // so the canonical AST parser matches NanoStore's runtime shorthand and prevalence
+    // warning detection never misses it.
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with(']') {
+        return Ok((
+            trimmed,
+            Command::Prevalence {
+                conditions: vec![],
+                time_window: None,
+                enrich: true,
+            },
+        ));
+    }
     let (input, _) = multispace1(input)?;
 
     // Check if this is enrichment mode (enrich=true)
@@ -268,7 +287,7 @@ pub(super) fn prevalence_command(input: &str) -> ParseResult<'_, Command> {
         let mut remaining = cond_remaining;
         loop {
             let trimmed = remaining.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('|') {
+            if trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with(']') {
                 remaining = trimmed;
                 break;
             }
@@ -317,7 +336,7 @@ pub(super) fn prevalence_command(input: &str) -> ParseResult<'_, Command> {
         let mut remaining = remaining;
         loop {
             let trimmed = remaining.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('|') {
+            if trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with(']') {
                 remaining = trimmed;
                 break;
             }
@@ -825,78 +844,13 @@ pub(super) fn eventstats_command(input: &str) -> ParseResult<'_, Command> {
 
 /// Parse content inside sequence brackets, handling nested ] in regex and strings
 fn sequence_bracket_content(input: &str) -> ParseResult<'_, &str> {
-    let mut depth = 0; // Track nested brackets in regex character classes
-    let mut in_regex = false;
-    let mut in_string = false;
-    let mut string_char = '"';
-    let mut chars = input.char_indices().peekable();
-    let mut end_pos = 0;
-
-    while let Some((pos, c)) = chars.next() {
-        if in_string {
-            if c == '\\' {
-                // Skip escaped character
-                chars.next();
-            } else if c == string_char {
-                in_string = false;
-            }
-        } else if in_regex {
-            if c == '\\' {
-                // Skip escaped character in regex
-                chars.next();
-            } else if c == '[' {
-                depth += 1;
-            } else if c == ']' {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            } else if c == '/' {
-                // End of regex - consume optional flags
-                in_regex = false;
-                while let Some(&(_, fc)) = chars.peek() {
-                    if fc.is_ascii_alphabetic() {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
-        } else {
-            match c {
-                '"' | '\'' => {
-                    in_string = true;
-                    string_char = c;
-                }
-                '/' => {
-                    // Check if this looks like start of regex (preceded by = or space)
-                    in_regex = true;
-                }
-                ']' => {
-                    // Found the closing bracket
-                    end_pos = pos;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        end_pos = pos + c.len_utf8();
-    }
-
-    if end_pos == 0 && !input.is_empty() {
-        end_pos = input.len();
-    }
-
-    let content = &input[..end_pos];
-    let remaining = &input[end_pos..];
-
-    if content.is_empty() {
-        return Err(nom::Err::Error(nom::error::Error::new(
+    match super::search_expr::closing_bracket(input, b'[', b']') {
+        Some(end) if end > 0 => Ok((&input[end..], &input[..end])),
+        _ => Err(nom::Err::Error(nom::error::Error::new(
             input,
             nom::error::ErrorKind::TakeWhile1,
-        )));
+        ))),
     }
-
-    Ok((remaining, content))
 }
 
 pub(super) fn sequence_command(input: &str) -> ParseResult<'_, Command> {

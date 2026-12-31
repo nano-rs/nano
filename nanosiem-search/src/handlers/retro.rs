@@ -47,6 +47,8 @@ pub async fn retro(
         ));
     }
 
+    super::search::enforce_ai_query_policy(&state, &request.query, "retro").await?;
+
     // NAN-1801: compose the caller's effective source scope (per-user deny-set
     // ∪ audit gate) ONCE. The retro rollup is hand-built SQL over the logs
     // table that bypasses the nPL search path — the P1 injector never sees
@@ -86,15 +88,34 @@ pub async fn retro(
         }
     }
 
-    let _agent_permit =
+    let agent_permit =
         super::search::acquire_agent_companion_permit(&state, &auth, "agent-retro").await?;
     let start = Instant::now();
     if let Some(ref nano) = state.nano_ocsf {
-        let result = super::search::run_with_agent_class_if_needed(
-            &auth,
-            nano.retro_view_for_tenant(&request, &scope, caller_tenant.as_deref()),
-        )
-        .await;
+        let result = if auth.agent_credential {
+            // Same pool as `/api/search`: per-key rate limit, concurrency, timeout and row cap.
+            let mut request = request.clone();
+            let max_rows = state.agentlane.quota().max_rows;
+            request.limit = Some(request.limit.unwrap_or(max_rows).clamp(1, max_rows));
+            let (scope, tenant) = (scope.clone(), caller_tenant.clone());
+            super::search::run_with_agent_class_if_needed(
+                &auth,
+                state.agentlane.run_within_limits(
+                    &auth.credential_principal_id().to_string(),
+                    agent_permit,
+                    |cancel| {
+                        let nano =
+                            nano.for_search_lane_and_cancel(nano.default_search_lane(), Some(cancel));
+                        async move {
+                            nano.retro_view_for_tenant(&request, &scope, tenant.as_deref()).await
+                        }
+                    },
+                ),
+            )
+            .await
+        } else {
+            nano.retro_view_for_tenant(&request, &scope, caller_tenant.as_deref()).await
+        };
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("retro_nano_ocsf", duration_ms, result.is_ok());
         let mut response = result?;

@@ -80,6 +80,7 @@ import {
 // EAGER IMPORTS - Essential for initial load (public routes + core pages)
 // ============================================================================
 import { Login } from '@/pages/Login';
+import { AcceptInvite } from '@/pages/AcceptInvite';
 import { MfaSetup } from '@/pages/MfaSetup';
 import { Demo } from '@/enterprise/pages/Demo';
 import { DemoClaim } from '@/enterprise/pages/DemoClaim';
@@ -227,6 +228,7 @@ const PrevalenceSettings = lazyWithRetryNamed(() => import('@/pages/Settings/Pre
 const CaseSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/CaseSettings'), 'CaseSettings');
 const QueueSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/QueueSettings'), 'QueueSettings');
 const UserSettings = lazyWithRetryNamed(() => import('@/pages/Settings/UserSettings'), 'UserSettings');
+const BrandingSettings = lazyWithRetryNamed(() => import('@/pages/Settings/BrandingSettings'), 'BrandingSettings');
 const NotificationSettings = lazyWithRetryNamed(() => import('@/pages/Settings/NotificationSettings'), 'NotificationSettings');
 const SearchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/SearchSettings'), 'SearchSettings');
 const EtchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/EtchSettings'), 'EtchSettings');
@@ -1303,6 +1305,15 @@ function ProtectedAppRoutes() {
               </LoadingIconScope>
             } />
           } />
+          <Route path="/settings/branding" element={
+            <PermissionRoute permission="settings:system" element={
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <BrandingSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
+            } />
+          } />
           <Route path="/settings/etch" element={
             <PermissionRoute anyPermission={['settings:view', 'settings:system', 'parsers:view']} element={
               <LoadingIconScope variant="parse">
@@ -1564,6 +1575,7 @@ function App() {
                 <Routes>
                 {/* Public routes - outside ProtectedRoute */}
                 <Route path="/login" element={<LoadingIconScope variant="nano"><Login /></LoadingIconScope>} />
+                <Route path="/invite" element={<LoadingIconScope variant="nano"><AcceptInvite /></LoadingIconScope>} />
                 <Route path="/mfa-setup" element={<LoadingIconScope variant="nano"><MfaSetup /></LoadingIconScope>} />
                 <Route path="/demo" element={<LoadingIconScope variant="nano"><Demo /></LoadingIconScope>} />
                 <Route path="/d/:token" element={<LoadingIconScope variant="nano"><DemoClaim /></LoadingIconScope>} />

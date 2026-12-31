@@ -9,6 +9,7 @@ import type { LogSourceConnectDetail } from '@/lib/api/log-source-connect';
 import { CLOUD_PULL_PATH, INGEST_CREDENTIALS_PATH } from '@/lib/ingestion-paths';
 import { logSourceTransportLabel } from '@/lib/log-source-transports';
 import { cn } from '@/lib/utils';
+import { Term } from '@/components/ui/term';
 
 export interface SourceDeliveryStripProps {
   source: LogSource;
@@ -154,7 +155,7 @@ export function SourceDeliveryStrip({
                 : source.deployed
                   ? activeVersion
                     ? `Active parser (v${activeVersion})`
-                    : 'Active OCSF parser'
+                    : <>Active <Term id="ocsf">OCSF</Term> parser</>
                   : source.validated
                     ? 'Ready to deploy'
                     : 'Needs validation'}

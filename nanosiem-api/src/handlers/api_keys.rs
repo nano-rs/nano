@@ -192,10 +192,13 @@ pub async fn list_keys(
     check_permission(&auth, permissions::APIKEYS_VIEW)
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
 
-    let keys = state.api_key_service.list_keys().await.map_err(|e| {
+    let mut keys = state.api_key_service.list_keys().await.map_err(|e| {
         let (status, err) = ApiKeyApiError::from_service_error(&e);
         (status, Json(err))
     })?;
+    if let Some(accounts) = readable_accounts(&state, &auth).await? {
+        keys.retain(|key| key_in_reach(&accounts, key));
+    }
 
     let total = keys.len() as i64;
     let mut api_keys = Vec::with_capacity(keys.len());
@@ -241,12 +244,47 @@ pub async fn get_key(
     check_permission(&auth, permissions::APIKEYS_VIEW)
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
 
-    let key = state.api_key_service.get_key(*id).await.map_err(|e| {
+    let key = readable_key(&state, &auth, *id).await?;
+
+    Ok(Json(ApiKeySummary::from(key)))
+}
+
+async fn readable_accounts(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<Option<Vec<Uuid>>, (StatusCode, Json<ApiKeyApiError>)> {
+    auth.readable_accounts(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "tenant account lookup failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiKeyApiError::new("database_error", "An error occurred")),
+        )
+    })
+}
+
+/// NAN-6308: a tenant-limited caller reaches the keys owned by accounts in its
+/// own tenant. An ownerless key belongs to no tenant.
+fn key_in_reach(accounts: &[Uuid], key: &ApiKey) -> bool {
+    key.created_by.is_some_and(|owner| accounts.contains(&owner))
+}
+
+/// Key `id`, or the same 404 for a missing key and one outside the caller's tenant.
+async fn readable_key(
+    state: &AppState,
+    auth: &AuthContext,
+    id: Uuid,
+) -> Result<ApiKey, (StatusCode, Json<ApiKeyApiError>)> {
+    let key = state.api_key_service.get_key(id).await.map_err(|e| {
         let (status, err) = ApiKeyApiError::from_service_error(&e);
         (status, Json(err))
     })?;
-
-    Ok(Json(ApiKeySummary::from(key)))
+    match readable_accounts(state, auth).await? {
+        Some(accounts) if !key_in_reach(&accounts, &key) => {
+            let (status, err) = ApiKeyApiError::from_service_error(&ApiKeyServiceError::NotFound);
+            Err((status, Json(err)))
+        }
+        _ => Ok(key),
+    }
 }
 
 /// Query parameters for the per-key usage endpoint
@@ -317,10 +355,7 @@ pub async fn get_key_usage(
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
 
     // 404 for unknown keys rather than silently returning an empty series.
-    state.api_key_service.get_key(*id).await.map_err(|e| {
-        let (status, err) = ApiKeyApiError::from_service_error(&e);
-        (status, Json(err))
-    })?;
+    readable_key(&state, &auth, *id).await?;
 
     let days = query.days.unwrap_or(14).clamp(1, 90);
     let now = chrono::Utc::now();
@@ -1006,6 +1041,11 @@ fn foreign_owner(auth: &AuthContext, key: &ApiKey) -> Option<Uuid> {
     }
 }
 
+/// NAN-6308: there is no owner whose tenant could be checked.
+fn refuses_ownerless_key(auth: &AuthContext, key: &ApiKey) -> bool {
+    key.created_by.is_none() && auth.is_limited_to_one_tenant()
+}
+
 /// NAN-5029: changing, re-enabling or re-secreting ANOTHER user's key is
 /// managing that user — require authority over the owner (NAN-5027).
 /// A key acting on itself, and a session acting on its own keys, pass.
@@ -1014,12 +1054,21 @@ async fn ensure_can_manage_key_owner(
     auth: &AuthContext,
     key: &ApiKey,
 ) -> Result<(), (StatusCode, Json<ApiKeyApiError>)> {
-    let Some(owner) = foreign_owner(auth, key) else {
-        return Ok(());
-    };
     if auth.api_key_id == Some(key.id) {
         return Ok(());
     }
+    if refuses_ownerless_key(auth, key) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiKeyApiError::new(
+                "forbidden",
+                "This API key has no owner, so it is outside your tenant.",
+            )),
+        ));
+    }
+    let Some(owner) = foreign_owner(auth, key) else {
+        return Ok(());
+    };
     crate::handlers::grant_authz::ensure_can_manage_principal(
         auth,
         &state.pool,
@@ -1120,14 +1169,12 @@ pub async fn delete_key(
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
 
     // Get key name for audit before deleting
-    let existing = state.api_key_service.get_key(*id).await.ok();
-    if let Some(ref key) = existing {
-        ensure_can_manage_key_owner(&state, &auth, key).await?;
-    }
-    let key_name = existing
-        .as_ref()
-        .map(|k| k.name.clone())
-        .unwrap_or_else(|| "unknown".to_string());
+    let existing = state.api_key_service.get_key(*id).await.map_err(|e| {
+        let (status, err) = ApiKeyApiError::from_service_error(&e);
+        (status, Json(err))
+    })?;
+    ensure_can_manage_key_owner(&state, &auth, &existing).await?;
+    let key_name = existing.name.clone();
 
     // NAN-4954: the delete and its `apikey_deleted` audit record commit in ONE
     // PostgreSQL transaction; only the ClickHouse delivery is detached.
@@ -1136,7 +1183,7 @@ pub async fn delete_key(
         .api_key(auth.api_key_id, auth.api_key_name.clone())
         .resource("api_key", Some(*id), Some(key_name))
         .client_context(&client)
-        .details(existing.as_ref().map(api_key_audit_snapshot).unwrap_or(serde_json::Value::Null))
+        .details(api_key_audit_snapshot(&existing))
         .build();
     state
         .api_key_service
@@ -1500,6 +1547,43 @@ pub struct ApiKeysApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::test_callers::caller;
+
+    fn key(created_by: Option<Uuid>) -> ApiKey {
+        ApiKey {
+            id: Uuid::now_v7(),
+            name: "k".into(),
+            description: None,
+            key_hash: String::new(),
+            key_prefix: String::new(),
+            permissions: vec![],
+            enabled: true,
+            expires_at: None,
+            rate_limit: None,
+            last_used_at: None,
+            last_used_ip: None,
+            created_by,
+            created_at: chrono::Utc::now(),
+            agent_lane: false,
+        }
+    }
+
+    /// NAN-6308 review round 1, P1 6 and P2 13.
+    #[test]
+    fn an_ownerless_key_is_out_of_a_tenant_callers_reach() {
+        let (owner, stranger) = (Uuid::now_v7(), Uuid::now_v7());
+        for limited in [&["admin", "tenant:acme"][..], &["tenant:"], &["tenant:a", "tenant:b"]] {
+            let limited = caller(limited, &["*"], &[]);
+            assert!(refuses_ownerless_key(&limited, &key(None)));
+            assert!(!refuses_ownerless_key(&limited, &key(Some(owner))));
+        }
+        for unlimited in [&["admin"][..], &["analyst"], &["viewer"]] {
+            assert!(!refuses_ownerless_key(&caller(unlimited, &["*"], &["hr"]), &key(None)));
+        }
+        assert!(key_in_reach(&[owner], &key(Some(owner))));
+        assert!(!key_in_reach(&[owner], &key(Some(stranger))));
+        assert!(!key_in_reach(&[owner], &key(None)));
+    }
 
     // Tri-state partial-update semantics (NAN-1088): an absent field must leave
     // the column unchanged, an explicit JSON `null` must clear it, and a value

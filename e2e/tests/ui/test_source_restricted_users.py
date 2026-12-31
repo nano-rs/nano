@@ -126,7 +126,10 @@ def test_source_restricted_user_sees_only_granted_sources(
     # Values unique to this run: nothing left over from an earlier run on the
     # same stack (whose restriction is gone) can match them.
     octets = secrets.token_bytes(2)
-    IP_A, IP_B = f"10.{octets[0]}.{octets[1]}.10", f"10.{octets[0]}.{octets[1]}.20"
+    # 198.18.0.0/15 (benchmarking, owned by nobody): prevalence leaves private
+    # addresses out, so with 10.x the prevalence check could never see B.
+    net = f"198.{18 + octets[0] % 2}.{octets[1]}"
+    IP_A, IP_B = f"{net}.110", f"{net}.210"
     lane_a = ocsf_lane_factory(f"scope-a-{tag}")
     lane_b = ocsf_lane_factory(f"scope-b-{tag}")
     user_a, user_b = f"scope-a-{tag}", f"scope-b-{tag}"
@@ -137,6 +140,7 @@ def test_source_restricted_user_sees_only_granted_sources(
                ok=lambda n: n == 4)
 
     created: list[str] = []
+    hunt = None
     try:
         # ANALYST names enterprise permissions (hunts:view); open cannot grant them.
         analyst = edition_permissions(nano.api, ANALYST, stack.edition)
@@ -171,6 +175,15 @@ def test_source_restricted_user_sees_only_granted_sources(
             created.append(f"/api/cases/{case_b}")
             eventually(lambda: nano.api.get("/api/risk/entities", params={"limit": 500, "refresh": "true"}).text, timeout=DETECTION,
                        interval=5, desc="B's user has risk (admin view)", ok=lambda t: user_b in t)
+            from nano_e2e import hunt_coverage as hc  # enterprise only
+            from nano_e2e.soar_ui import psql, sql_text
+
+            # No hunt runs here, so give the leads list a finding from B that names
+            # B's user. The hunt's title must not: titles are not source-scoped.
+            hunt = hc.seed_hunt(stack.admin_email, f"e2e_scope_hunt_{tag}", "T1110", "TA0006",
+                                leads=[("lead", lane_b.lane)])
+            psql(f"UPDATE hunt_leads SET entity_type = 'user', entity_value = {sql_text(user_b)} "
+                 f"WHERE id = {sql_text(hunt.leads[0])}::uuid;")
         dash = expect(nano.api.post("/api/dashboards", json={
             "name": f"e2e scope {tag}", "description": "nano-e2e (NAN-5686)", "visibility": "public",
             "layout": {"columns": 12, "rowHeight": 80, "autoRun": True,
@@ -193,10 +206,14 @@ def test_source_restricted_user_sees_only_granted_sources(
             r = _client(stack, restricted.email, restricted.password, Journal(artifact_dir / "restricted-api.jsonl"))
             leaks: list[str] = []
             vacuous: list[str] = []
+            stored_risk_missing: list[str] = []
             try:
-                eventually(lambda: g.search(f'"{mark}"')["total_count"], timeout=30, desc="granted sees A+B",
+                # nano/spool stores a rule's findings (class 2004) next to the events, and
+                # they carry the mark too: count the events alone.
+                events = f'class_uid!=2004 "{mark}"'
+                eventually(lambda: g.search(events)["total_count"], timeout=30, desc="granted sees A+B",
                            ok=lambda n: n == 4)
-                eventually(lambda: r.search(f'"{mark}"')["total_count"], timeout=30, desc="restricted sees A only",
+                eventually(lambda: r.search(events)["total_count"], timeout=30, desc="restricted sees A only",
                            ok=lambda n: n == 2)
 
                 # Prevalence is built by a background job: give the control time to
@@ -209,6 +226,19 @@ def test_source_restricted_user_sees_only_granted_sources(
                 except AssertionError as exc:
                     timeline.step("prevalence not computed in time", detail=str(exc)[:200])
 
+                # The stored risk list has one entry per scope, computed in the
+                # background. Wait until both viewers read their own stored entry.
+                if enterprise:
+                    for who, client, user in (("granted", g, user_b), ("restricted", r, user_a)):
+                        client.api.get("/api/risk/entities", params={"limit": 500, "refresh": "true"})
+                        try:
+                            eventually(lambda c=client: c.api.get("/api/risk/entities", params={"limit": 500}).json(),
+                                       timeout=180, interval=5, desc=f"stored risk list ({who})",
+                                       ok=lambda b, u=user: b.get("cached") is True and u in json.dumps(b))
+                        except AssertionError as exc:
+                            timeline.step(f"stored risk list not computed in time ({who})", detail=str(exc)[:200])
+                            stored_risk_missing.append(who)
+
                 # Every data surface: the control must show B, the restricted view must not.
                 seen_g = _surfaces(g, mark, lane_b.lane, IP_B, enterprise)
                 seen_r = _surfaces(r, mark, lane_b.lane, IP_B, enterprise)
@@ -220,6 +250,20 @@ def test_source_restricted_user_sees_only_granted_sources(
                         vacuous.append(f"{surface}: the granted control sees no B data either ({control[:120]!r})")
                     if surface in ("search", "field values") and user_a not in text:
                         leaks.append(f"{surface}: restricted analyst lost A as well (over-restricted)")
+
+                # The findings themselves: B's must not name B's rule or source to the
+                # restricted analyst. ClickHouse keeps them in a table of their own.
+                if stack.backend == "spool":
+                    findings = f'class_uid=2004 "{mark}"'
+                    names_b = (lane_b.lane, rule_b["name"])
+                    f_g, f_r = (json.dumps(c.rows(findings, limit=100)) for c in (g, r))
+                    if any(v in f_r for v in names_b):
+                        leaks.append("rule findings: B's finding is visible to the restricted analyst")
+                    if not any(v in f_g for v in names_b):
+                        vacuous.append("rule findings: the granted control does not see B's finding")
+
+                if stored_risk_missing:
+                    vacuous.append(f"risk entities (precomputed): no stored list for {stored_risk_missing}")
 
                 # Alerts: absent everywhere, and 404 (not 403) by id: existence is not confirmed.
                 listed = _alerts(r)
@@ -262,7 +306,7 @@ def test_source_restricted_user_sees_only_granted_sources(
                 try:
                     uilib.login(page, restricted.email, restricted.password)
                     since_ms = page.now_ms()
-                    uilib.run_search(page, f'"{mark}"')
+                    uilib.run_search(page, events)
                     if uilib.results_count(page) != 2:
                         leaks.append(f"search UI shows {uilib.results_count(page)} events (expected A's 2)")
                     paths = ["/alerts", f"/dashboards/{dash['id']}", "/prevalence"]
@@ -300,5 +344,7 @@ def test_source_restricted_user_sees_only_granted_sources(
                     if not v.startswith(("prevalence explorer", "hunts leads", "risk entities (precomputed)"))]
             assert not hard, "vacuous controls (the granted analyst saw no B data):\n" + "\n".join(hard)
     finally:
+        if hunt:
+            hc.drop_hunt(hunt)
         for path in reversed(created):
             expect(nano.api.delete(path), 200, 204, 404)

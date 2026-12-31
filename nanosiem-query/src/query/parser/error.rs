@@ -627,65 +627,30 @@ pub fn find_similar_command(input: &str) -> Option<&'static str> {
         "output",
     ];
 
+    // Two edits at most; `levenshtein_within` rejects a token of any other
+    // length without reading it all, and the token can be the whole query
+    // (NAN-6307).
+    const MAX_DISTANCE: usize = 2;
+    let longest = COMMANDS.iter().map(|c| c.len()).max().unwrap_or(0);
+    if input.chars().nth(longest + MAX_DISTANCE).is_some() {
+        return None;
+    }
     let input_lower = input.to_lowercase();
     let mut best_match = None;
     let mut best_distance = usize::MAX;
 
     for cmd in COMMANDS {
-        let distance = levenshtein(&input_lower, cmd);
-        // Only suggest if distance is small and reasonable compared to word length
-        if distance <= 2 && distance < cmd.len() / 2 && distance < best_distance {
+        let Some(distance) = crate::query::validation::levenshtein_within(&input_lower, cmd, MAX_DISTANCE) else {
+            continue;
+        };
+        // Only suggest if distance is reasonable compared to word length
+        if distance < cmd.len() / 2 && distance < best_distance {
             best_match = Some(*cmd);
             best_distance = distance;
         }
     }
 
     best_match
-}
-
-/// Calculate Levenshtein distance between two strings
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let a_len = a_chars.len();
-    let b_len = b_chars.len();
-
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let mut matrix = vec![vec![0; b_len + 1]; a_len + 1];
-
-    // Initialize first row and column
-    for i in 0..=a_len {
-        matrix[i][0] = i;
-    }
-    for j in 0..=b_len {
-        matrix[0][j] = j;
-    }
-
-    // Fill the matrix
-    for i in 1..=a_len {
-        for j in 1..=b_len {
-            let cost = if a_chars[i - 1] == b_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-            matrix[i][j] = std::cmp::min(
-                std::cmp::min(
-                    matrix[i - 1][j] + 1, // deletion
-                    matrix[i][j - 1] + 1, // insertion
-                ),
-                matrix[i - 1][j - 1] + cost, // substitution
-            );
-        }
-    }
-
-    matrix[a_len][b_len]
 }
 
 /// Calculate line and column from byte position

@@ -100,3 +100,46 @@ fn compose_edges_can_opt_in_to_cdn_headers() {
     }
 }
 
+
+/// NAN-6322: the nanostore Compose files trust their own load balancer by name and nothing else,
+/// and that load balancer replaces whatever address the client claims.
+#[test]
+fn nanostore_compose_trusts_only_its_own_load_balancer() {
+    for (compose, edge) in [
+        ("deploy/compose/docker-compose.nanostore.yml", "deploy/compose/config/nanostore-single-lb.conf"),
+        ("deploy/compose/docker-compose.nanostore-multivm.yml", "deploy/compose/config/nanostore-multivm-lb.conf"),
+    ] {
+        let Some(src) = read_if_present(compose) else { continue };
+        let services = src.matches("TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-lb}").count();
+        assert!(services >= 2, "{compose}: nano-api and nano-search must know the lb is a proxy");
+        assert_eq!(
+            src.matches("TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}").count(),
+            services,
+            "{compose}: no address range may be trusted by default"
+        );
+        assert_replaces_client_address(edge, &read_if_present(edge).expect("lb config"));
+    }
+    if let Some(edge) = read_if_present("deploy/helm/nanosiem/templates/_edge_nginx.tpl") {
+        assert_replaces_client_address("_edge_nginx.tpl", &edge);
+    }
+}
+
+fn assert_replaces_client_address(name: &str, edge: &str) {
+    assert!(edge.contains("proxy_set_header X-Forwarded-For $remote_addr;"), "{name}");
+    assert!(!edge.contains("$proxy_add_x_forwarded_for"), "{name}: keeps the client's own entries");
+}
+
+/// NAN-6322: inside a hosted enclave every request reaches the app from the local nginx, so the
+/// app must read the address the Edge Worker measured, never treat the user as loopback.
+#[test]
+fn hosted_enclave_passes_the_measured_client_address() {
+    let Some(nginx) = read_if_present("deploy/cloudflare-mssp/container/enclave-nginx.conf") else { return };
+    assert!(nginx.contains("proxy_set_header X-Forwarded-For $nano_client_ip;"));
+    assert!(!nginx.contains("$proxy_add_x_forwarded_for"));
+    let entrypoint = read_if_present("deploy/cloudflare-mssp/container/entrypoint.sh").expect("entrypoint");
+    assert!(entrypoint.contains("TRUSTED_PROXY_CIDRS=\"127.0.0.1/32\""));
+    assert!(entrypoint.contains("TRUSTED_CLIENT_IP_HEADERS=\"x-forwarded-for\""));
+    // Only an address the current Worker proves (scripts/tests/nginx-bundled-edge-client-ip.sh).
+    assert!(nginx.contains("map \"$nano_client_ip_proven $http_x_nano_client_ip\" $nano_client_ip {"));
+    assert!(entrypoint.contains("NANO_IP_ALLOWLIST_IGNORE_LOOPBACK_ONLY=\"true\""));
+}

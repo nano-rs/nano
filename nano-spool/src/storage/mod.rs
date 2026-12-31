@@ -20,7 +20,9 @@ pub(crate) mod clp_read;
 pub mod dremel;
 pub mod entity_directory;
 pub mod filter;
+pub(crate) mod gdpr_fit;
 pub mod hot_tail;
+pub(crate) mod json_depth;
 pub mod live_store;
 pub mod multivm;
 pub mod object_store;
@@ -28,6 +30,7 @@ pub mod otel_store;
 pub mod packfile;
 pub mod peer_cache;
 pub mod peer_groups;
+pub mod prevalence_backfill;
 pub mod prevalence_disk;
 pub mod reader;
 #[forbid(unsafe_code)]
@@ -381,6 +384,10 @@ pub use otel_store::{
     RemoteOtelGcPlan, RemoteOtelGcReport, DEFAULT_REMOTE_OTEL_GC_MAX_DELETES,
 };
 pub use live_store::*;
+pub use prevalence_backfill::{
+    run_prevalence_backfill, PrevalenceBackfillConfig, PrevalenceBackfillReport,
+    DEFAULT_BACKFILL_WINDOW_DAYS, MAX_BACKFILL_WINDOW_DAYS, MIN_BACKFILL_WINDOW_DAYS,
+};
 pub use writer::{estimate_json_ast_heap_bytes, estimate_record_heap_bytes};
 
 /// Bounded Zstd bulk decompression (anti-zip-bomb cap at `MAX_DECOMPRESSED_CHUNK_BYTES`).

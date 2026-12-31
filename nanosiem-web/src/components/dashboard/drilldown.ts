@@ -18,6 +18,7 @@ import {
   getBaseSearch,
   getPipeCommands,
   nplFilterFieldRef,
+  nplSearchFieldRef,
 } from '@/lib/npl-pipeline';
 import { vendorFieldQueryName, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 
@@ -164,6 +165,16 @@ export function escapeFilterValue(value: string): string {
   return nplQuotedBody(value);
 }
 
+/** Clicked fields a search term cannot name: their filters are left out, and the caller must say so. */
+export function unsearchableFilterFields(
+  filters: ReadonlyArray<{ field: string }>,
+  opts: FormatVendorFieldOptions = {},
+): string[] {
+  return filters
+    .map((filter) => filter.field)
+    .filter((field) => nplSearchFieldRef(vendorFieldQueryName(field, opts)) === null);
+}
+
 /**
  * Construct a filter query string from drilldown filters.
  * Generates a piped query format filter clause.
@@ -177,7 +188,8 @@ export function constructFilterQuery(
 ): string {
   return filters
     .map(filter => {
-      const fieldRef = nplFilterFieldRef(vendorFieldQueryName(filter.field, opts));
+      const fieldRef = nplSearchFieldRef(vendorFieldQueryName(filter.field, opts));
+      if (!fieldRef) return ''; // see unsearchableFilterFields
       const op = filter.operator ?? '=';
       if (op === '=') return nplExactEquals(fieldRef, filter.value);
       if (op === '!=') return nplExactNotEquals(fieldRef, filter.value) ?? '';

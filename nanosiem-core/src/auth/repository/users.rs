@@ -4,6 +4,8 @@
 //!
 //! Requirements: 1.1, 1.6, 1.7
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use thiserror::Error;
@@ -11,9 +13,11 @@ use uuid::Uuid;
 
 use crate::auth::password::{hash_password, validate_password, PasswordError};
 use crate::auth::types::{
-    builtin_groups, builtin_roles, CreateUserRequest, GroupSummary, LandingPage, QueryMode, SearchHubStyle,
+    builtin_groups, builtin_roles, AcceptedInviteUser, CreateUserRequest, GroupSummary,
+    InvitePreviewResponse, InviteUserRequest, LandingPage, QueryMode, SearchHubStyle,
     TimeRangePreset, UpdateUserRequest, User, UserPreferences,
 };
+use crate::nanostore_control_plane::is_undefined_column_error;
 
 #[derive(Error, Debug)]
 pub enum UserRepositoryError {
@@ -33,6 +37,26 @@ pub enum UserRepositoryError {
     InvalidResetToken,
     #[error("Password reset token expired")]
     ResetTokenExpired,
+    /// NAN-6301: target user is not a pending local invite (already active,
+    /// accepted, disabled with a password, or SSO-managed).
+    #[error("User does not have a pending invite")]
+    InviteNotPending,
+    /// NAN-6301: attempting to activate a passwordless local account before
+    /// the recipient accepts their invite link and sets a password.
+    #[error("User must accept their invite link before activation")]
+    InviteMustBeAcceptedFirst,
+    /// NAN-6301: uniform error for unknown, malformed, expired, revoked, or
+    /// already-consumed invite tokens (zero token-state enumeration).
+    #[error("This invite link is invalid or has expired.")]
+    InvalidOrExpiredInvite,
+    /// NAN-6301: rolling-upgrade guard when a new binary serves an invite
+    /// creation or regeneration request before migration 454 has applied.
+    #[error("User invite links are temporarily unavailable while database migrations complete")]
+    InviteSchemaUnavailable,
+    /// NAN-6301: invalid display name supplied during invite acceptance
+    /// (e.g., NUL/control bytes or length > 255).
+    #[error("Invalid display name: {0}")]
+    InvalidDisplayName(String),
     #[error("MFA is already enabled for this user")]
     MfaAlreadyEnabled,
     #[error("grant authority changed during validation; retry the request")]
@@ -96,6 +120,24 @@ pub enum PrincipalAction {
     ResetMfa,
 }
 
+/// N-1 rolling-upgrade check: true once migration 454 (`invite_token_hash`)
+/// is present on the visible `users` table. Safe to call inside or outside a
+/// transaction without risking `25P02` transaction abort.
+async fn users_has_invite_columns(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             WHERE c.relname = 'users' \
+               AND pg_table_is_visible(c.oid) \
+               AND a.attname = 'invite_token_hash' \
+               AND NOT a.attisdropped \
+         )",
+    )
+    .fetch_one(&mut *conn)
+    .await
+}
+
 /// F-32 invariant, in ONE place: everything issued for `user_id` before now
 /// stops working.
 ///
@@ -103,7 +145,7 @@ pub enum PrincipalAction {
 ///   search) rejects every access token whose `iat` predates it, and
 ///   `refresh_token` rejects every session created before it;
 /// - every session row is deleted (current AND grace refresh hash);
-/// - any outstanding password-reset token is cleared.
+/// - any outstanding password-reset token and pending invite token are cleared.
 ///
 /// Runs on the CALLER's connection so it commits atomically with the
 /// credential / status mutation that triggered it. Keyed on the TARGET user —
@@ -123,11 +165,123 @@ pub async fn revoke_credentials_in(
     .bind(user_id)
     .execute(&mut *conn)
     .await?;
+    if users_has_invite_columns(conn).await? {
+        // NAN-6301 P1-R2: Always revoke any active `invite_token_hash`, but
+        // NEVER clear `invite_expires_at` to NULL on an unaccepted passwordless
+        // local invite row (`password_hash IS NULL AND oidc_provider_id IS NULL
+        // AND invite_accepted_at IS NULL`). Clamping `invite_expires_at <= NOW()`
+        // keeps `is_invite_pending() == true` and `is_invite_expired() == true`
+        // so `disable -> enable` can never act as a 2-step passwordless
+        // activation bypass, while leaving detached OIDC accounts (whose invite
+        // columns are already both NULL) completely untouched.
+        sqlx::query(
+            "UPDATE users \
+             SET invite_token_hash = NULL, \
+                 invite_expires_at = CASE \
+                     WHEN password_hash IS NULL AND oidc_provider_id IS NULL AND invite_accepted_at IS NULL \
+                         THEN LEAST(COALESCE(invite_expires_at, NOW()), NOW()) \
+                     ELSE NULL \
+                 END \
+             WHERE id = $1 AND (invite_token_hash IS NOT NULL OR invite_expires_at IS NOT NULL)",
+        )
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(user_id)
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// NAN-6301: pure model of the invite-column revocation transition executed by
+/// [`revoke_credentials_in`] for unit testing without a live database.
+#[cfg(test)]
+pub(crate) fn apply_revoke_invite_transition(user: &mut User, now: DateTime<Utc>) {
+    if user.invite_token_hash.is_none() && user.invite_expires_at.is_none() {
+        return;
+    }
+    user.invite_token_hash = None;
+    if user.password_hash.is_none()
+        && user.oidc_provider_id.is_none()
+        && user.invite_accepted_at.is_none()
+    {
+        user.invite_expires_at = Some(user.invite_expires_at.map_or(now, |exp| exp.min(now)));
+    } else {
+        user.invite_expires_at = None;
+    }
+}
+
+/// NAN-6301: true when activating `existing` without setting a password must be
+/// refused because the user is a pending invite (never blocking detached OIDC
+/// accounts whose `oidc_provider_id` was cleared with no invite metadata).
+pub(crate) fn requires_invite_acceptance_before_activation(
+    existing: &User,
+    resulting_password_hash: Option<&str>,
+) -> bool {
+    existing.is_invite_pending() && resulting_password_hash.is_none()
+}
+
+/// NAN-6301: how `PUT /api/users/{id}` should mutate invite columns when
+/// migration 454 columns exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InviteColumnMutation {
+    /// Leave `invite_token_hash` and `invite_expires_at` untouched.
+    Unchanged,
+    /// Revoke the old token (`invite_token_hash = NULL`) and clamp the invite
+    /// immediately expired (`invite_expires_at <= NOW()`) so the old link is
+    /// dead, `is_invite_pending()` stays `true` (blocking 2-step passwordless
+    /// activation via `enable`/`unlock`/`PUT status=active`), and an admin can
+    /// 1-click regenerate a fresh link.
+    ExpireForReissue,
+    /// Clear both `invite_token_hash = NULL` and `invite_expires_at = NULL`
+    /// (only when a password is set or the user is NOT a pending invite).
+    Clear,
+}
+
+pub(crate) fn plan_invite_column_mutation(
+    existing: &User,
+    request: &UpdateUserRequest,
+    resulting_email: &str,
+) -> InviteColumnMutation {
+    if request.password.is_some()
+        || (!existing.is_invite_pending() && request.status.as_deref() == Some("disabled"))
+    {
+        InviteColumnMutation::Clear
+    } else if existing.is_invite_pending()
+        && (request.status.as_deref() == Some("disabled") || resulting_email != existing.email)
+    {
+        InviteColumnMutation::ExpireForReissue
+    } else {
+        InviteColumnMutation::Unchanged
+    }
+}
+
+/// NAN-6301: validate an optional display name override supplied on invite
+/// acceptance, rejecting NUL/control characters and lengths above 255 bytes
+/// before hitting PostgreSQL (`22021`).
+pub(crate) fn sanitize_accept_invite_name(
+    display_name: Option<&str>,
+) -> Result<Option<String>, UserRepositoryError> {
+    let Some(raw) = display_name else {
+        return Ok(None);
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(UserRepositoryError::InvalidDisplayName(
+            "Display name cannot contain control characters.".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 255 {
+        return Err(UserRepositoryError::InvalidDisplayName(
+            "Display name must be 255 characters or fewer.".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Reject a plaintext that does not satisfy the single authoritative policy
@@ -269,6 +423,273 @@ impl UserRepository {
         Ok(user)
     }
 
+    /// NAN-6301: create a pending-invite local user (`status = 'disabled'`,
+    /// `password_hash = NULL`) storing ONLY the SHA-256 hex digest of the
+    /// single-use invite token, under the authoritative privilege-grant stamp.
+    pub async fn create_invited_user_authorized(
+        &self,
+        request: &InviteUserRequest,
+        invite_token_hash: &str,
+        invite_expires_at: DateTime<Utc>,
+        stamp: crate::auth::GrantAuthorityStamp,
+    ) -> Result<User, UserRepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        if !crate::auth::lock_and_verify_grant_authority(&mut tx, stamp).await? {
+            return Err(UserRepositoryError::GrantAuthorityChanged);
+        }
+        // N-1 rolling-upgrade guard: fail cleanly with 503 if migration 454
+        // has not finished applying yet rather than surfacing Postgres 42703.
+        if !users_has_invite_columns(&mut tx).await? {
+            return Err(UserRepositoryError::InviteSchemaUnavailable);
+        }
+
+        // Case-insensitive shadow-duplicate guard: `users_email_key` is
+        // case-sensitive, while OIDC/SCIM match by `lower(email)`. Rejecting
+        // case variants inside the serialized transaction prevents duplicate
+        // shadow accounts that collide on login or SSO linking.
+        let normalized_email = request.email.trim().to_ascii_lowercase();
+        let duplicate: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower($1))",
+        )
+        .bind(&normalized_email)
+        .fetch_one(&mut *tx)
+        .await?;
+        if duplicate {
+            return Err(UserRepositoryError::EmailExists(normalized_email));
+        }
+
+        let user = sqlx::query_as::<_, User>(
+            r#"
+            INSERT INTO users (
+                email, name, password_hash, status,
+                invite_token_hash, invite_expires_at, invite_accepted_at
+            )
+            VALUES ($1, $2, NULL, 'disabled', $3, $4, NULL)
+            RETURNING *
+            "#,
+        )
+        .bind(&normalized_email)
+        .bind(&request.name)
+        .bind(invite_token_hash)
+        .bind(invite_expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(ref db_err) = e {
+                if db_err.constraint() == Some("users_email_key") {
+                    return UserRepositoryError::EmailExists(normalized_email.clone());
+                }
+            }
+            UserRepositoryError::DatabaseError(e)
+        })?;
+
+        for group_id in &request.group_ids {
+            if *group_id != builtin_groups::EVERYONE_ID {
+                sqlx::query(
+                    "INSERT INTO user_groups (user_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(user.id)
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    /// NAN-6301: rotate the single-use invite token for a user that is STILL
+    /// pending invite (`status = 'disabled' AND password_hash IS NULL AND
+    /// invite_accepted_at IS NULL AND oidc_provider_id IS NULL AND
+    /// (invite_token_hash IS NOT NULL OR invite_expires_at IS NOT NULL)`).
+    /// Immediately invalidates the previous link and refuses active, accepted,
+    /// detached/plain-disabled, or OIDC users (`InviteNotPending`) so this can
+    /// never act as an account-takeover path.
+    pub async fn regenerate_invite_authorized(
+        &self,
+        user_id: Uuid,
+        new_token_hash: &str,
+        new_expires_at: DateTime<Utc>,
+        stamp: crate::auth::GrantAuthorityStamp,
+    ) -> Result<User, UserRepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        if !crate::auth::lock_and_verify_grant_authority(&mut tx, stamp).await? {
+            return Err(UserRepositoryError::GrantAuthorityChanged);
+        }
+        // N-1 rolling-upgrade guard before reading/writing migration 454 columns.
+        if !users_has_invite_columns(&mut tx).await? {
+            return Err(UserRepositoryError::InviteSchemaUnavailable);
+        }
+
+        let locked: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            return Err(UserRepositoryError::NotFound(user_id));
+        }
+
+        let updated = sqlx::query_as::<_, User>(
+            r#"
+            UPDATE users
+            SET invite_token_hash = $2,
+                invite_expires_at = $3,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status = 'disabled'
+              AND password_hash IS NULL
+              AND invite_accepted_at IS NULL
+              AND oidc_provider_id IS NULL
+              AND (invite_token_hash IS NOT NULL OR invite_expires_at IS NOT NULL)
+            RETURNING *
+            "#,
+        )
+        .bind(user_id)
+        .bind(new_token_hash)
+        .bind(new_expires_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(user) = updated else {
+            return Err(UserRepositoryError::InviteNotPending);
+        };
+
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    /// NAN-6301: look up minimal preview metadata for an unexpired, unaccepted
+    /// invite by its SHA-256 token digest without consuming it. Returns a
+    /// uniform [`UserRepositoryError::InvalidOrExpiredInvite`] for unknown,
+    /// expired, revoked, or already-accepted tokens (and during N-1 rolling
+    /// upgrade before migration 454 applies).
+    pub async fn preview_invite(
+        &self,
+        token_hash: &str,
+    ) -> Result<InvitePreviewResponse, UserRepositoryError> {
+        let row = sqlx::query_as::<_, (String, String, Option<DateTime<Utc>>)>(
+            r#"
+            SELECT email, name, invite_expires_at
+            FROM users
+            WHERE invite_token_hash = $1
+              AND status = 'disabled'
+              AND password_hash IS NULL
+              AND invite_accepted_at IS NULL
+              AND oidc_provider_id IS NULL
+              AND invite_expires_at > NOW()
+            "#,
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await;
+
+        match row {
+            Ok(Some((email, name, Some(expires_at)))) => Ok(InvitePreviewResponse {
+                email,
+                name,
+                expires_at,
+            }),
+            Ok(_) => Err(UserRepositoryError::InvalidOrExpiredInvite),
+            Err(err) if is_undefined_column_error(&err) => {
+                Err(UserRepositoryError::InvalidOrExpiredInvite)
+            }
+            Err(err) => Err(UserRepositoryError::DatabaseError(err)),
+        }
+    }
+
+    /// NAN-6301: validate password complexity, verify an unexpired pending invite
+    /// exists (preventing unauthenticated bogus-token bcrypt DoS), hash the
+    /// password, and atomically consume the single-use invite token in a single
+    /// SQL `UPDATE ... WHERE ... RETURNING` so concurrent double-accepts can
+    /// only succeed once.
+    pub async fn accept_invite(
+        &self,
+        token_hash: &str,
+        new_password: &str,
+        display_name: Option<&str>,
+    ) -> Result<AcceptedInviteUser, UserRepositoryError> {
+        // Validate policy and display name first so weak/oversized passwords or
+        // control/NUL bytes fail fast with 400 without disclosing token validity
+        // or burning bcrypt work.
+        let trimmed_name = sanitize_accept_invite_name(display_name)?;
+        reject_noncompliant_password(new_password)?;
+
+        // Fast indexed check before bcrypt so unauthenticated bogus-token
+        // probes cannot saturate the password-hashing blocking pool.
+        let exists = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM users
+                WHERE invite_token_hash = $1
+                  AND status = 'disabled'
+                  AND password_hash IS NULL
+                  AND invite_accepted_at IS NULL
+                  AND oidc_provider_id IS NULL
+                  AND invite_expires_at > NOW()
+            )
+            "#,
+        )
+        .bind(token_hash)
+        .fetch_one(&self.pool)
+        .await;
+
+        match exists {
+            Ok(true) => {}
+            Ok(false) => return Err(UserRepositoryError::InvalidOrExpiredInvite),
+            Err(err) if is_undefined_column_error(&err) => {
+                return Err(UserRepositoryError::InvalidOrExpiredInvite);
+            }
+            Err(err) => return Err(UserRepositoryError::DatabaseError(err)),
+        }
+
+        let password_hash = validate_and_hash_password(new_password).await?;
+
+        // Atomic single-use consumption: concurrent accepts on the same token
+        // contend on the row lock, and only the first sees invite_token_hash = $3
+        // AND status = 'disabled' AND password_hash IS NULL AND invite_accepted_at IS NULL.
+        let accepted = sqlx::query_as::<_, AcceptedInviteUser>(
+            r#"
+            UPDATE users
+            SET password_hash = $1,
+                name = COALESCE(NULLIF(BTRIM($2), ''), name),
+                status = 'active',
+                failed_login_attempts = 0,
+                locked_until = NULL,
+                password_reset_token = NULL,
+                password_reset_expires = NULL,
+                invite_token_hash = NULL,
+                invite_expires_at = NULL,
+                invite_accepted_at = NOW(),
+                tokens_valid_from = clock_timestamp(),
+                updated_at = NOW()
+            WHERE invite_token_hash = $3
+              AND status = 'disabled'
+              AND password_hash IS NULL
+              AND invite_accepted_at IS NULL
+              AND oidc_provider_id IS NULL
+              AND invite_expires_at > NOW()
+            RETURNING id, email, name
+            "#,
+        )
+        .bind(&password_hash)
+        .bind(trimmed_name.as_deref().unwrap_or(""))
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await;
+
+        match accepted {
+            Ok(Some(user)) => Ok(user),
+            Ok(None) => Err(UserRepositoryError::InvalidOrExpiredInvite),
+            Err(err) if is_undefined_column_error(&err) => {
+                Err(UserRepositoryError::InvalidOrExpiredInvite)
+            }
+            Err(err) => Err(UserRepositoryError::DatabaseError(err)),
+        }
+    }
+
     /// Get a user by ID
     pub async fn get_user_by_id(&self, id: Uuid) -> Result<User, UserRepositoryError> {
         sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
@@ -306,6 +727,42 @@ impl UserRepository {
         .await?;
 
         Ok(users)
+    }
+
+    /// One page of `accounts`, newest first.
+    pub async fn list_users_among(
+        &self,
+        accounts: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<User>, UserRepositoryError> {
+        Ok(sqlx::query_as::<_, User>(
+            "SELECT * FROM users WHERE id = ANY($1) ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(accounts)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The groups of each of `users`, by user id.
+    pub async fn groups_by_user(
+        &self,
+        users: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<GroupSummary>>, UserRepositoryError> {
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT ug.user_id, g.id, g.name FROM user_groups ug \
+             JOIN groups g ON g.id = ug.group_id WHERE ug.user_id = ANY($1) ORDER BY g.name",
+        )
+        .bind(users)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut groups: HashMap<Uuid, Vec<GroupSummary>> = HashMap::new();
+        for (user, id, name) in rows {
+            groups.entry(user).or_default().push(GroupSummary { id, name });
+        }
+        Ok(groups)
     }
 
     /// Get groups for a user
@@ -489,6 +946,15 @@ impl UserRepository {
             existing.oidc_provider_id.is_some() && existing.local_login_break_glass && !break_glass;
         let password_hash = if drop_local_password { None } else { password_hash };
 
+        // NAN-6301: refuse flipping a pending-invite account to `active`
+        // without setting a password. Detached OIDC accounts (no invite
+        // metadata) are NOT blocked.
+        if status == "active"
+            && requires_invite_acceptance_before_activation(existing, password_hash.as_deref())
+        {
+            return Err(UserRepositoryError::InviteMustBeAcceptedFirst);
+        }
+
         // F-32 / NAN-5014: a password set, an email change (OIDC links an
         // existing local account BY EMAIL, so the email is a credential) or a
         // move out of `active` revokes everything already issued to the target.
@@ -497,20 +963,65 @@ impl UserRepository {
             || email != &existing.email
             || (status != &existing.status && status != "active");
 
+        // NAN-6301:
+        // - password set (or disable on a non-pending user) => Clear both invite columns.
+        // - email change (including case-only) or disable on a pending invite without
+        //   setting a password => ExpireForReissue (revokes old token hash while
+        //   clamping invite_expires_at <= NOW() so the user stays pending/expired
+        //   and cannot be activated passwordless in a 2-step disable->enable bypass).
+        // - name/group-only edits => Unchanged.
+        let invite_mutation = plan_invite_column_mutation(existing, request, email);
+        let apply_invite_mutation =
+            invite_mutation != InviteColumnMutation::Unchanged && users_has_invite_columns(conn).await?;
+
         // Rely on unique constraint for email uniqueness (race-condition safe)
-        let user = sqlx::query_as::<_, User>(
-            r#"
-            UPDATE users SET
-                email = $2,
-                name = $3,
-                status = $4,
-                password_hash = $5,
-                local_login_break_glass = $6,
-                updated_at = NOW()
-            WHERE id = $1
-            RETURNING *
-            "#,
-        )
+        let update_sql = match (apply_invite_mutation, invite_mutation) {
+            (true, InviteColumnMutation::Clear) => {
+                r#"
+                UPDATE users SET
+                    email = $2,
+                    name = $3,
+                    status = $4,
+                    password_hash = $5,
+                    local_login_break_glass = $6,
+                    invite_token_hash = NULL,
+                    invite_expires_at = NULL,
+                    updated_at = NOW()
+                WHERE id = $1
+                RETURNING *
+                "#
+            }
+            (true, InviteColumnMutation::ExpireForReissue) => {
+                r#"
+                UPDATE users SET
+                    email = $2,
+                    name = $3,
+                    status = $4,
+                    password_hash = $5,
+                    local_login_break_glass = $6,
+                    invite_token_hash = NULL,
+                    invite_expires_at = LEAST(COALESCE(invite_expires_at, NOW()), NOW()),
+                    updated_at = NOW()
+                WHERE id = $1
+                RETURNING *
+                "#
+            }
+            _ => {
+                r#"
+                UPDATE users SET
+                    email = $2,
+                    name = $3,
+                    status = $4,
+                    password_hash = $5,
+                    local_login_break_glass = $6,
+                    updated_at = NOW()
+                WHERE id = $1
+                RETURNING *
+                "#
+            }
+        };
+
+        let user = sqlx::query_as::<_, User>(update_sql)
         .bind(id)
         .bind(email)
         .bind(name)
@@ -651,6 +1162,23 @@ impl UserRepository {
         match action {
             PrincipalAction::Delete => Self::delete_user_in(&mut tx, id).await?,
             PrincipalAction::Disable | PrincipalAction::Enable | PrincipalAction::Unlock => {
+                if matches!(action, PrincipalAction::Enable | PrincipalAction::Unlock) {
+                    // NAN-6301: a pending-invite user must accept their invite
+                    // link and set a password before becoming `active` —
+                    // Enable/Unlock cannot bypass onboarding. Detached OIDC
+                    // accounts (no invite metadata) are NOT blocked.
+                    let target: Option<User> =
+                        sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1 FOR UPDATE")
+                            .bind(id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    let Some(target) = target else {
+                        return Err(UserRepositoryError::NotFound(id));
+                    };
+                    if target.is_invite_pending() {
+                        return Err(UserRepositoryError::InviteMustBeAcceptedFirst);
+                    }
+                }
                 let sql = match action {
                     PrincipalAction::Disable => {
                         "UPDATE users SET status = 'disabled', updated_at = NOW() WHERE id = $1"
@@ -1010,16 +1538,23 @@ impl UserRepository {
 
     /// Enable a user account
     pub async fn enable_user(&self, id: Uuid) -> Result<(), UserRepositoryError> {
-        let result =
-            sqlx::query("UPDATE users SET status = 'active', updated_at = NOW() WHERE id = $1")
+        let mut tx = self.pool.begin().await?;
+        let target: Option<User> =
+            sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1 FOR UPDATE")
                 .bind(id)
-                .execute(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
-
-        if result.rows_affected() == 0 {
+        let Some(target) = target else {
             return Err(UserRepositoryError::NotFound(id));
+        };
+        if target.is_invite_pending() {
+            return Err(UserRepositoryError::InviteMustBeAcceptedFirst);
         }
-
+        sqlx::query("UPDATE users SET status = 'active', updated_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1470,5 +2005,241 @@ mod password_policy_tests {
             invocations, 1,
             "every password write must go through validate_and_hash_password"
         );
+    }
+
+    fn sample_user() -> User {
+        let now = Utc::now();
+        User {
+            id: Uuid::new_v4(),
+            email: "alice@example.com".to_string(),
+            name: "Alice".to_string(),
+            password_hash: None,
+            status: "disabled".to_string(),
+            failed_login_attempts: 0,
+            locked_until: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            oidc_provider_id: None,
+            oidc_subject: None,
+            last_oidc_groups: None,
+            last_login_at: None,
+            preferred_query_mode: None,
+            default_time_range: None,
+            search_hub_style: None,
+            landing_page: None,
+            mfa_enabled: false,
+            totp_secret_encrypted: None,
+            totp_secret_nonce: None,
+            backup_codes_encrypted: None,
+            backup_codes_nonce: None,
+            mfa_setup_pending: false,
+            local_login_break_glass: false,
+            invite_token_hash: None,
+            invite_expires_at: None,
+            invite_accepted_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// NAN-6301 P1-2: pending-invite activation guard blocks pending/expired
+    /// invites when no password is set, but NEVER falsely blocks detached OIDC
+    /// accounts (`password_hash = None, oidc_provider_id = None, invite_* = None`).
+    #[test]
+    fn pending_invite_activation_guard_allows_detached_oidc_accounts() {
+        let now = Utc::now();
+
+        let mut pending = sample_user();
+        pending.invite_token_hash = Some("a".repeat(64));
+        pending.invite_expires_at = Some(now + chrono::Duration::hours(48));
+        assert!(requires_invite_acceptance_before_activation(&pending, None));
+        assert!(!requires_invite_acceptance_before_activation(
+            &pending,
+            Some("$2b$12$hash")
+        ));
+
+        // Revoked-on-email-edit pending invite (`invite_token_hash = None, invite_expires_at = Some(now)`)
+        let mut email_edited_pending = sample_user();
+        email_edited_pending.invite_expires_at = Some(now);
+        assert!(email_edited_pending.is_invite_pending());
+        assert!(email_edited_pending.is_invite_expired(now));
+        assert!(requires_invite_acceptance_before_activation(
+            &email_edited_pending,
+            None
+        ));
+
+        // Detached OIDC account (oidc_provider_id = None, password_hash = None, invite_* = None)
+        let detached_oidc = sample_user();
+        assert!(!detached_oidc.is_invite_pending());
+        assert!(!requires_invite_acceptance_before_activation(
+            &detached_oidc,
+            None
+        ));
+    }
+
+    /// NAN-6301 P1-2: editing email on a pending invite transitions to
+    /// `ExpireForReissue` (revoking old token while keeping `Invite expired`
+    /// for 1-click regeneration); password/disable clears both; name-only leaves intact.
+    #[test]
+    fn plan_invite_column_mutation_transitions() {
+        let now = Utc::now();
+        let mut pending = sample_user();
+        pending.invite_token_hash = Some("a".repeat(64));
+        pending.invite_expires_at = Some(now + chrono::Duration::hours(48));
+
+        let empty_req = UpdateUserRequest {
+            name: None,
+            email: None,
+            password: None,
+            status: None,
+            group_ids: None,
+            revoke_api_keys: None,
+            local_login_break_glass: None,
+        };
+
+        // Name-only edit preserves active invite token.
+        let name_edit = UpdateUserRequest {
+            name: Some("Alice Renamed".to_string()),
+            ..empty_req.clone()
+        };
+        assert_eq!(
+            plan_invite_column_mutation(&pending, &name_edit, &pending.email),
+            InviteColumnMutation::Unchanged
+        );
+
+        // Email-typo edit AND case-only email edit revoke token hash and mark
+        // expired for 1-click reissue (staying in lockstep with `revoke`).
+        let email_edit = UpdateUserRequest {
+            email: Some("alice.fixed@example.com".to_string()),
+            ..empty_req.clone()
+        };
+        assert_eq!(
+            plan_invite_column_mutation(&pending, &email_edit, "alice.fixed@example.com"),
+            InviteColumnMutation::ExpireForReissue
+        );
+
+        let case_only_email_edit = UpdateUserRequest {
+            email: Some("ALICE@EXAMPLE.COM".to_string()),
+            ..empty_req.clone()
+        };
+        assert_eq!(
+            plan_invite_column_mutation(&pending, &case_only_email_edit, "ALICE@EXAMPLE.COM"),
+            InviteColumnMutation::ExpireForReissue
+        );
+
+        // Explicitly disabling a pending invite without setting a password MUST
+        // also use `ExpireForReissue` (never clearing `invite_expires_at` to NULL)
+        // so a follow-up `enable`/`unlock`/`PUT {status:active}` stays blocked.
+        let disable_edit = UpdateUserRequest {
+            status: Some("disabled".to_string()),
+            ..empty_req.clone()
+        };
+        assert_eq!(
+            plan_invite_column_mutation(&pending, &disable_edit, &pending.email),
+            InviteColumnMutation::ExpireForReissue
+        );
+
+        // Setting a password on a pending invite clears both invite columns.
+        let pw_edit = UpdateUserRequest {
+            password: Some("Strong-Pass-123!".to_string()),
+            ..empty_req.clone()
+        };
+        assert_eq!(
+            plan_invite_column_mutation(&pending, &pw_edit, &pending.email),
+            InviteColumnMutation::Clear
+        );
+
+        // Disabling a non-pending (already active) user clears both columns.
+        let mut active_user = sample_user();
+        active_user.status = "active".to_string();
+        active_user.password_hash = Some("$2b$12$hash".to_string());
+        assert_eq!(
+            plan_invite_column_mutation(&active_user, &disable_edit, &active_user.email),
+            InviteColumnMutation::Clear
+        );
+    }
+
+    /// NAN-6301 P1-R2: `revoke_credentials_in` (used by `POST /disable`,
+    /// `PUT {email}`, etc.) revokes `invite_token_hash` while clamping
+    /// `invite_expires_at <= NOW()` on pending-invite rows so a 2-step
+    /// `disable -> enable` (or case-only email edit -> enable) can NEVER
+    /// bypass `invite_must_be_accepted_first`, while detached OIDC accounts
+    /// remain completely untouched and re-enableable.
+    #[test]
+    fn revoke_credentials_blocks_two_step_passwordless_activation_bypass() {
+        let now = Utc::now();
+
+        // 1. Active pending invite disabled via `POST /api/users/{id}/disable`
+        let mut pending = sample_user();
+        pending.invite_token_hash = Some("a".repeat(64));
+        pending.invite_expires_at = Some(now + chrono::Duration::hours(48));
+
+        apply_revoke_invite_transition(&mut pending, now);
+        assert!(
+            pending.invite_token_hash.is_none(),
+            "old invite token hash must be immediately revoked"
+        );
+        assert!(
+            pending.invite_expires_at.is_some_and(|exp| exp <= now),
+            "invite_expires_at must be clamped <= now, never NULL"
+        );
+        assert!(pending.is_invite_pending());
+        assert!(pending.is_invite_expired(now));
+        assert!(
+            requires_invite_acceptance_before_activation(&pending, None),
+            "subsequent enable/unlock/PUT active MUST remain refused with invite_must_be_accepted_first"
+        );
+
+        // 2. Already-expired pending invite retains its earlier expiry timestamp
+        let past = now - chrono::Duration::hours(5);
+        let mut already_expired = sample_user();
+        already_expired.invite_token_hash = Some("b".repeat(64));
+        already_expired.invite_expires_at = Some(past);
+        apply_revoke_invite_transition(&mut already_expired, now);
+        assert_eq!(already_expired.invite_expires_at, Some(past));
+        assert!(already_expired.is_invite_pending());
+        assert!(already_expired.is_invite_expired(now));
+
+        // 3. Detached OIDC account (both invite columns already NULL) stays untouched & re-enableable
+        let mut detached_oidc = sample_user();
+        apply_revoke_invite_transition(&mut detached_oidc, now);
+        assert!(detached_oidc.invite_token_hash.is_none());
+        assert!(detached_oidc.invite_expires_at.is_none());
+        assert!(!detached_oidc.is_invite_pending());
+        assert!(!requires_invite_acceptance_before_activation(
+            &detached_oidc,
+            None
+        ));
+
+        // 4. User with a password has both invite columns cleared cleanly
+        let mut with_password = sample_user();
+        with_password.password_hash = Some("$2b$12$hash".to_string());
+        with_password.invite_expires_at = Some(now);
+        apply_revoke_invite_transition(&mut with_password, now);
+        assert!(with_password.invite_token_hash.is_none());
+        assert!(with_password.invite_expires_at.is_none());
+    }
+
+    #[test]
+    fn sanitize_accept_invite_name_rejects_control_chars_and_oversized() {
+        assert_eq!(sanitize_accept_invite_name(None).unwrap(), None);
+        assert_eq!(sanitize_accept_invite_name(Some("   ")).unwrap(), None);
+        assert_eq!(
+            sanitize_accept_invite_name(Some("  Alice Analyst  ")).unwrap(),
+            Some("Alice Analyst".to_string())
+        );
+        assert!(matches!(
+            sanitize_accept_invite_name(Some("Alice\0Bob")),
+            Err(UserRepositoryError::InvalidDisplayName(_))
+        ));
+        assert!(matches!(
+            sanitize_accept_invite_name(Some("Alice\nBob")),
+            Err(UserRepositoryError::InvalidDisplayName(_))
+        ));
+        let too_long = "a".repeat(256);
+        assert!(matches!(
+            sanitize_accept_invite_name(Some(&too_long)),
+            Err(UserRepositoryError::InvalidDisplayName(_))
+        ));
     }
 }

@@ -14,8 +14,10 @@ pub mod types;
 
 pub use repository::{JobStats, SchedulerRepository, SchedulerRepositoryError};
 pub use secrets::{
-    merge_auth_headers, merge_auth_headers_for_url, redact_auth_headers, same_url_origin,
-    AuthHeadersOriginChanged,
+    merge_auth_headers, merge_auth_headers_for_url, redact_auth_headers, redact_job_error,
+    redact_job_for_response,
+    redact_job_url, restore_job_url, same_url_origin, AuthHeadersOriginChanged,
+    JobUrlNotRestorable,
 };
 pub use service::{
     calculate_next_run, calculate_next_runs, describe_cron, normalize_cron, validate_cron,

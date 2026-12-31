@@ -28,6 +28,14 @@ import {
   MasterDetailLayout,
 } from '@/components/ui/inspector-card';
 import { StatusText } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -2008,19 +2016,19 @@ export function LogSources() {
                 </div>
                 <span className="tabular-nums">{standaloneParsers.length}</span>
               </div>
-              <table className="w-full table-fixed text-[11.5px] tabular-nums">
-                <thead>
-                  <tr className="border-b border-border text-left text-[11px] text-muted-foreground">
-                    <th className="py-1.5 pr-3 font-medium">Parser</th>
-                    <th className="py-1.5 pr-3 font-medium w-[68px]">Status</th>
-                    <th className="py-1.5 pr-3 font-medium w-[112px] hidden sm:table-cell">Drift</th>
-                    <th className="py-1.5 pr-3 font-medium w-[44px] hidden md:table-cell">Rev</th>
-                    <th className="py-1.5 pr-3 font-medium w-[116px] hidden xl:table-cell">Fingerprints</th>
-                    <th className="py-1.5 pr-3 font-medium w-[92px] hidden xl:table-cell">Updated</th>
-                    <th className="py-1.5 font-medium text-right w-[168px]">Manage</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/60">
+              <Table density="compact" bleed tableClassName="table-fixed min-w-[620px] text-[11.5px]">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Parser</TableHead>
+                    <TableHead className="w-[78px]">Status</TableHead>
+                    <TableHead className="w-[120px] hidden sm:table-cell">Drift</TableHead>
+                    <TableHead className="w-[54px] hidden md:table-cell">Rev</TableHead>
+                    <TableHead className="w-[124px] hidden xl:table-cell">Fingerprints</TableHead>
+                    <TableHead className="w-[100px] hidden xl:table-cell">Updated</TableHead>
+                    <TableHead className="text-right w-[180px]">Manage</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {standaloneParsers.map((p) => {
                     const isDisabled = p.status === 'disabled';
                     const isParserDrifted = p.drift?.drifted === true;
@@ -2029,21 +2037,21 @@ export function LogSources() {
                     const firstFp = p.fingerprints[0] ?? null;
                     const extraFp = Math.max(0, p.fingerprints.length - 1);
                     return (
-                      <tr key={p.parserName} className="hover:bg-card/50" data-testid={`standalone-parser-row-${p.parserName}`}>
-                        <td className="py-1.5 pr-3 font-mono text-[11.5px] text-foreground min-w-0">
+                      <TableRow key={p.parserName} data-testid={`standalone-parser-row-${p.parserName}`}>
+                        <TableCell mono wrap className="text-foreground min-w-0">
                           <div className="truncate" title={p.parserName}>{p.parserName}</div>
                           {p.sourceType && p.sourceType !== p.parserName && (
                             <div className="text-[10.5px] text-muted-foreground truncate" title={p.sourceType}>
                               {p.sourceType}
                             </div>
                           )}
-                        </td>
-                        <td className="py-1.5 pr-3 text-[11px]">
+                        </TableCell>
+                        <TableCell className="text-[11px]">
                           <StatusText tone={isDisabled ? 'warning' : 'success'}>
                             {isDisabled ? 'Disabled' : 'Active'}
                           </StatusText>
-                        </td>
-                        <td className="py-1.5 pr-3 text-[11px] hidden sm:table-cell">
+                        </TableCell>
+                        <TableCell className="text-[11px] hidden sm:table-cell">
                           {isParserDrifted && p.drift ? (
                             <span className="inline-flex items-center gap-1 text-warning font-medium">
                               <span className="truncate">{driftReasonText(p.drift.snapshot, driftPolicy)}</span>
@@ -2056,10 +2064,11 @@ export function LogSources() {
                           ) : (
                             <span className="text-muted-foreground">-</span>
                           )}
-                        </td>
-                        <td className="py-1.5 pr-3 font-mono text-[11.5px] hidden md:table-cell">v{p.revision}</td>
-                        <td
-                          className="py-1.5 pr-3 font-mono text-[11px] text-muted-foreground hidden xl:table-cell"
+                        </TableCell>
+                        <TableCell mono className="hidden md:table-cell">v{p.revision}</TableCell>
+                        <TableCell
+                          mono
+                          className="text-[11px] text-muted-foreground hidden xl:table-cell"
                           title={p.fingerprints.length > 0 ? p.fingerprints.join(', ') : undefined}
                         >
                           {firstFp ? (
@@ -2070,11 +2079,11 @@ export function LogSources() {
                           ) : (
                             '-'
                           )}
-                        </td>
-                        <td className="py-1.5 pr-3 font-mono text-[11px] text-muted-foreground truncate hidden xl:table-cell" title={p.updatedTitle || undefined}>
+                        </TableCell>
+                        <TableCell mono className="text-[11px] text-muted-foreground truncate hidden xl:table-cell" title={p.updatedTitle || undefined}>
                           {p.updatedLabel}
-                        </td>
-                        <td className="py-1.5 text-right">
+                        </TableCell>
+                        <TableCell className="text-right">
                           <div className="inline-flex items-center gap-1">
                             <Button
                               type="button"
@@ -2154,12 +2163,12 @@ export function LogSources() {
                               </DropdownMenu>
                             )}
                           </div>
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     );
                   })}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </section>
           )}
           </div>
@@ -2526,39 +2535,42 @@ function LogSourceTable({
   canEdit: boolean;
 }) {
   return (
-    <div className="@container/table min-w-0 overflow-x-auto">
-      <table className="w-full table-fixed text-[13px]">
-        <thead>
-          <tr className="border-b border-border text-left text-[12px] text-muted-foreground">
-            <th className="font-normal py-2.5 pr-4 w-[24%]">Source</th>
-            <th className="font-normal py-2.5 pr-4 w-[13%] @max-[860px]/table:hidden">Arrives by</th>
-            <th className="font-normal py-2.5 pr-4 w-[25%] @max-[720px]/table:hidden">Last 24 hours</th>
-            <th className="font-normal py-2.5 pr-4 w-[11%] @max-[920px]/table:hidden">Last event</th>
-            <th className="font-normal py-2.5 pr-4 w-[8%] @max-[1020px]/table:hidden">Parsed</th>
-            <th className="font-normal py-2.5 w-[19%]">State</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/60">
-          {rows.map((ls) => (
-            <LogSourceRow
-              key={ls.id}
-              source={ls}
-              isSelected={selectedId === ls.id}
-              onSelect={() => onSelect(ls)}
-              connect={connectById.get(ls.id)}
-              connectStatusLoading={connectStatusLoading}
-              connectStatusError={connectStatusError}
-              attention={attentionBySource?.get(ls.id)}
-              savedSession={savedSessionBySource?.get(ls.id)}
-              driftInfo={driftBySourceId.get(ls.id)}
-              driftPolicy={driftPolicy}
-              restricted={isRestrictedSource(ls, restrictedSet)}
-              canEdit={canEdit}
-            />
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <Table
+      density="comfortable"
+      bleed
+      containerQuery
+      tableClassName="table-fixed min-w-[340px] text-[13px]"
+    >
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-[24%]">Source</TableHead>
+          <TableHead className="w-[13%] @max-[860px]/table:hidden">Arrives by</TableHead>
+          <TableHead className="w-[25%] @max-[720px]/table:hidden">Last 24 hours</TableHead>
+          <TableHead className="w-[11%] @max-[920px]/table:hidden">Last event</TableHead>
+          <TableHead className="w-[8%] @max-[1020px]/table:hidden">Parsed</TableHead>
+          <TableHead className="w-[19%]">State</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((ls) => (
+          <LogSourceRow
+            key={ls.id}
+            source={ls}
+            isSelected={selectedId === ls.id}
+            onSelect={() => onSelect(ls)}
+            connect={connectById.get(ls.id)}
+            connectStatusLoading={connectStatusLoading}
+            connectStatusError={connectStatusError}
+            attention={attentionBySource?.get(ls.id)}
+            savedSession={savedSessionBySource?.get(ls.id)}
+            driftInfo={driftBySourceId.get(ls.id)}
+            driftPolicy={driftPolicy}
+            restricted={isRestrictedSource(ls, restrictedSet)}
+            canEdit={canEdit}
+          />
+        ))}
+      </TableBody>
+    </Table>
   );
 }
 
@@ -2605,20 +2617,21 @@ function LogSourceRow({
   const parsed = formatParsedPct(connect?.recent_parsed_pct ?? connect?.parsed_pct, notParsed);
 
   return (
-    <tr
+    <TableRow
+      interactive
+      selected={isSelected}
       data-testid="log-source-row"
       data-selected={isSelected ? 'true' : 'false'}
       data-highlighted={highlighted || undefined}
       className={cn(
-        'cursor-pointer group transition-colors',
-        isSelected ? 'bg-primary/[0.08] hover:bg-primary/[0.10]' : 'hover:bg-card/50',
+        'group',
         highlighted && 'bg-accent outline outline-1 outline-primary -outline-offset-1',
       )}
       onClick={onSelect}
       onDoubleClick={() => navigate(`/ingestion/log-sources/${source.id}`)}
     >
       {/* Source */}
-      <td className="pr-4 py-3 align-middle min-w-0">
+      <TableCell className="min-w-0">
         <div className="min-w-0">
           <div className="flex items-center gap-2 min-w-0">
             <Link
@@ -2680,17 +2693,17 @@ function LogSourceRow({
             </div>
           )}
         </div>
-      </td>
+      </TableCell>
 
       {/* Arrives by */}
-      <td className="py-3 pr-4 align-middle @max-[860px]/table:hidden">
+      <TableCell className="@max-[860px]/table:hidden">
         <span className="block truncate text-[13px] text-muted-foreground" title={transportLabel}>
           {transportLabel}
         </span>
-      </td>
+      </TableCell>
 
       {/* Last 24 hours */}
-      <td className="py-3 pr-4 align-middle @max-[720px]/table:hidden">
+      <TableCell className="@max-[720px]/table:hidden">
         <div className="flex items-center gap-3.5 min-w-0">
           <SourceSparkline
             buckets={connect?.hourly_24h}
@@ -2710,10 +2723,10 @@ function LogSourceRow({
             )}
           </div>
         </div>
-      </td>
+      </TableCell>
 
       {/* Last event */}
-      <td className="py-3 pr-4 align-middle @max-[920px]/table:hidden">
+      <TableCell className="@max-[920px]/table:hidden">
         <span
           className={cn(
             'block truncate font-mono text-[12.5px] tabular-nums',
@@ -2723,10 +2736,10 @@ function LogSourceRow({
         >
           {formatLastEvent(connect?.last_seen)}
         </span>
-      </td>
+      </TableCell>
 
       {/* Parsed */}
-      <td className="py-3 pr-4 align-middle @max-[1020px]/table:hidden">
+      <TableCell className="@max-[1020px]/table:hidden">
         <span
           data-testid="row-parsed-pct"
           className={cn(
@@ -2742,10 +2755,10 @@ function LogSourceRow({
         >
           {parsed.text}
         </span>
-      </td>
+      </TableCell>
 
       {/* State */}
-      <td className="py-3 align-middle">
+      <TableCell>
         {(() => {
           const isLifecycleState =
             source.enabled &&
@@ -2888,8 +2901,8 @@ function LogSourceRow({
             Finish setup
           </Link>
         )}
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }
 

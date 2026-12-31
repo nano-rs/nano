@@ -231,12 +231,15 @@ fn map_nano_search_error(err: NanoSearchError) -> SearchError {
 
 fn map_agentlane_error(err: AgentLaneError) -> SearchError {
     match err {
-        AgentLaneError::RateLimited { .. } | AgentLaneError::PoolBusy { .. } => {
+        AgentLaneError::RateLimited { .. }
+        | AgentLaneError::PoolBusy { .. }
+        | AgentLaneError::SqlCheckerBusy => {
             SearchError::AdmissionDenied(err.to_string())
         }
         AgentLaneError::SqlRejected(msg) | AgentLaneError::BadRequest(msg) => {
             SearchError::SqlValidationError(msg)
         }
+        AgentLaneError::PermissionDenied(msg) => SearchError::Forbidden(msg),
         AgentLaneError::QueryTimeout { timeout_secs } => {
             SearchError::Timeout(timeout_secs.saturating_mul(1000))
         }
@@ -427,7 +430,8 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
         let effective_scope = match audit {
             RawSqlAuditAccess::Visible => scope.clone(),
             RawSqlAuditAccess::Hidden => nanosiem_core::auth::compose_viewer_scope(scope, false)
-                .with_signals_denied(scope.signals_denied()),
+                .with_signals_denied(scope.signals_denied())
+                .with_watch_tenant(scope.watch_tenant().map(str::to_string)),
         };
         let offset = request.offset.unwrap_or(0);
         let requested_limit = request.limit.unwrap_or(1_000).clamp(1, 10_000);
@@ -1983,6 +1987,194 @@ mod tests {
         .await;
     }
 
+    /// NAN-6332: what a person sees in the preview and gets in the export is what the erasure
+    /// takes. All three read the same segments here, with the real search and the real purge.
+    #[tokio::test]
+    async fn the_preview_the_export_and_the_erasure_select_the_same_events() {
+        use nano_spool::storage::live_store::{
+            read_all_records_from_segment, GdprErasureMode, GdprErasureRule, LiveOcsfStore,
+        };
+        use nanosiem_core::gdpr::{AnonymizationService, IdentifierType, SubjectEventCount};
+        use std::collections::BTreeSet;
+
+        // (events that name the subject, events that name or could name someone else)
+        let email = "alice@corp.local";
+        let ip = "10.0.0.1";
+        let v6 = "2001:db8::1";
+        let user = "bob";
+        let events = |tenant: Option<&str>| {
+            let ev = |class_uid: u32, fields: serde_json::Value| {
+                let mut ev = serde_json::json!({
+                    "class_uid": class_uid, "category_uid": class_uid / 1000, "activity_id": 1,
+                    "type_uid": class_uid * 100 + 1, "severity_id": 1,
+                    "metadata": { "version": "1.10.0", "product": { "name": "Test" } },
+                });
+                ev.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                if let Some(tenant) = tenant {
+                    ev["tenant_id"] = serde_json::json!(tenant);
+                }
+                ev
+            };
+            use serde_json::json;
+            vec![
+                ev(3002, json!({"user": {"name": "Alice@Corp.Local"}, "message": "signed in"})),
+                ev(3002, json!({"user": {"name": "x", "email_addr": email}})),
+                ev(6003, json!({"actor": {"user": {"name": email}}, "api": {"operation": "Get"}})),
+                ev(1007, json!({"process": {"cmd_line": "sendmail -f alice@corp.local -v"}})),
+                ev(4002, json!({"http_request": {"url": {"url_string": "https://x.example/?u=alice%40corp.local"}}})),
+                ev(3002, json!({"message": "mail to <alice@corp.local>.", "unmapped": {"n": 1}})),
+                ev(3002, json!({"unmapped": {"contact": {"who": email}}})),
+                ev(3002, json!({"user": {"name": "mary.alice@corp.local"}})),
+                ev(3002, json!({"message": "to alice@corp.local.example"})),
+                ev(4001, json!({"src_endpoint": {"ip": ip}, "dst_endpoint": {"ip": "10.0.0.9"}})),
+                ev(4001, json!({"device": {"ip": ip}, "message": "conn"})),
+                ev(4001, json!({"message": "conn 10.0.0.1:443"})),
+                ev(4001, json!({"message": "oid 1.10.0.0.1"})),
+                ev(4001, json!({"src_endpoint": {"ip": "10.0.0.10"}})),
+                ev(4001, json!({"src_endpoint": {"ip": v6}})),
+                ev(4001, json!({"message": "from [2001:0DB8:0:0:0:0:0:1]:443"})),
+                ev(4001, json!({"src_endpoint": {"ip": "2001:db8::10"}})),
+                ev(4001, json!({"src_endpoint": {"ip": "2001:0db8:0:0:0:0:0:1"}})),
+                ev(4002, json!({"http_request": {"url": {"url_string": "https://x.example/?ip=2001%3Adb8%3A%3A1"}}})),
+                ev(3002, json!({"user": {"uid": user}})),
+                ev(3002, json!({"message": "CORP\\bob logged in"})),
+                ev(6003, json!({"actor": {"user": {"uid": "Bob"}}})),
+                ev(3002, json!({"user": {"name": "bob@corp.local"}})),
+                ev(3002, json!({"message": "bob-pc is up, smith.bob"})),
+                // Text where the two matchers could differ.
+                ev(3002, json!({"message": "o'alice@corp.local wrote"})),
+                ev(3002, json!({"message": "alice@corp.local's mailbox"})),
+                ev(3002, json!({"message": "m\u{fc}ller-alice@corp.local"})),
+                ev(4001, json!({"message": "peer ::ffff:10.0.0.1 up"})),
+                ev(4001, json!({"message": "rule::v1::10.0.0.1"})),
+                ev(4001, json!({"message": "64:ff9b::10.0.0.1"})),
+                ev(4001, json!({"message": "10.0.0.1.nip.example"})),
+                ev(3002, json!({"message": "\u{201c}bob\u{201d} and q=%20bob%20"})),
+                ev(3002, json!({"message": "bob%40corp.local"})),
+                // A backslash or an escape next to the name is unclear.
+                ev(3002, json!({"user": {"name": "CORP\\tom"}})),
+                ev(1007, json!({"process": {"cmd_line": "type c:\\users\\tom\\x.txt"}})),
+                ev(1007, json!({"process": {"cmd_line": "type \\\\files\\tom\\x.txt"}})),
+                ev(3002, json!({"message": "user corp\\tom logged in"})),
+            ]
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_ms = Utc::now().timestamp_millis();
+        let stid = deterministic_source_type_id("okta");
+        let coord = ManifestCoordinator::open(dir.path()).expect("manifest");
+        // Events without a tenant, with the own one, and with a value the log source chose.
+        let mut seq = 0u64;
+        for (segment, tenant, written) in [
+            ("bare", "acme", None),
+            ("stamped", "acme", Some("acme")),
+            ("vendor", "acme", Some("vendor-tenant-7")),
+            ("other", "globex", None),
+        ] {
+            for (n, mut payload) in events(written).into_iter().enumerate() {
+                seq += 1;
+                // The first event of each segment group has a clock two days ahead.
+                let ahead = if n == 0 { 2 * 86_400_000 } else { 0 };
+                let time = now_ms + ahead - 60_000 - seq as i64;
+                payload["time"] = serde_json::json!(time);
+                if segment == "vendor" {
+                    // Microsoft Entra logs carry the ID of their own directory here.
+                    payload["metadata"]["tenant_uid"] =
+                        serde_json::json!("6f1c2a52-0000-4000-8000-000000000001");
+                }
+                let class_uid = payload["class_uid"].as_u64().unwrap() as u32;
+                let rec = OcsfRecord {
+                    id: mint_uuidv8(time, class_uid, stid, seq),
+                    event_time_ms: time,
+                    ingest_time_ms: time,
+                    class_uid,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: stid,
+                    source_type: "okta".to_string(),
+                    wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                    payload,
+                    matched_rule_ids: Vec::new(),
+                };
+                let id = format!("{segment}_{n}");
+                let filename = format!("{id}.seg");
+                let cfg = WriterConfig {
+                    segment_id: id,
+                    tenant_id: tenant.to_string(),
+                    ..Default::default()
+                };
+                let (meta, _) =
+                    write_segment_atomic_with_sidecar(&dir.path().join(&filename), vec![rec], cfg)
+                        .expect("write segment");
+                coord
+                    .commit_segment(ManifestSegmentEntry::from_meta(&meta, filename, "l0"), None)
+                    .expect("commit segment");
+            }
+        }
+        let stored = |coord: &ManifestCoordinator| -> BTreeSet<String> {
+            coord
+                .snapshot()
+                .segments
+                .iter()
+                .flat_map(|s| {
+                    let reader = nano_spool::storage::SegmentReader::open_local(
+                        dir.path().join(&s.file_name),
+                    )
+                    .unwrap();
+                    read_all_records_from_segment(&reader).unwrap()
+                })
+                .map(|r| uuid::Uuid::from_bytes(r.id).to_string())
+                .collect()
+        };
+
+        for (id_type, value, per_segment, cloud, unclear) in [
+            (IdentifierType::Email, email, 8, 1, 4),
+            (IdentifierType::Ip, ip, 5, 0, 3),
+            (IdentifierType::Ip, v6, 2, 0, 2),
+            (IdentifierType::Username, user, 3, 1, 4),
+            (IdentifierType::Username, "tom", 0, 0, 4),
+        ] {
+            let backend = Arc::new(NanoOcsfBackend::open(dir.path()).expect("open nano-ocsf"));
+            let dual = nanosiem_core::db::DualPool::new_lazy_standalone("postgres://127.0.0.1:1/unused").unwrap();
+            let search = nanosiem_core::SearchService::with_dual_pool(&dual)
+                .with_external_executor(Arc::new(NanoOcsfCoreSearchExecutor::new(backend)));
+            let service = AnonymizationService::new(dual.postgres().clone(), dual.clone())
+                .with_search_service(search);
+
+            let count = service.count_subject_events_for_tenant("acme", id_type, value).await.unwrap();
+            let exported: BTreeSet<String> = service
+                .export_subject_data_for_tenant("acme", id_type, value, &ScopeSet::unrestricted(), 1_000)
+                .await
+                .unwrap()
+                .iter()
+                .map(|event| event["id"].as_str().expect("an event ID").to_string())
+                .collect();
+
+            let before = stored(&coord);
+            let rule = GdprErasureRule {
+                rule_id: String::new(),
+                tenant_id: "acme".into(),
+                subject_values: vec![value.to_string()],
+                subject_hashes: Vec::new(),
+                subject_lengths: Vec::new(),
+                created_at_ms: 0,
+                mode: GdprErasureMode::DropMatchingRows,
+                subject_hash_alg: None,
+            };
+            let report = LiveOcsfStore::purge_gdpr_erased_segments(&coord, &[rule], 0).unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            let erased: BTreeSet<String> = before.difference(&stored(&coord)).cloned().collect();
+
+            assert_eq!(erased.len(), 3 * per_segment, "{value}: erased in the three segments of acme");
+            assert_eq!(exported, erased, "{value}: the export is what the erasure takes");
+            assert_eq!(
+                count,
+                SubjectEventCount { total: erased.len() as i64, cloud: 3 * cloud, unclear: 3 * unclear, at_most: false },
+                "{value}: the preview counts what the erasure takes"
+            );
+            assert_eq!(report.rows_unclear, 3 * unclear as u64, "{value}: both count the unclear events");
+        }
+    }
+
     #[test]
     fn carbon_480_shared_sql_executor_is_clamped_and_shared_across_services() {
         let dir = std::env::temp_dir().join(format!(
@@ -2602,6 +2794,53 @@ mod tests {
             .is_none(),
             "hydrated cold segment in hot_segments with empty tenant_ids MUST fail closed to None"
         );
+    }
+
+    /// NAN-6308: report SQL runs here under its owner's scope; callers without a
+    /// user (detection engine, jobs) run without a tenant and still read findings.
+    #[tokio::test]
+    async fn raw_sql_withholds_findings_from_users_of_one_tenant() {
+        use crate::findings_sql_fixture as fx;
+        if !fx::in_enclave_process(concat!(
+            module_path!(),
+            "::raw_sql_withholds_findings_from_users_of_one_tenant"
+        )) {
+            return;
+        }
+        let dir = fx::store();
+        let exec = NanoOcsfCoreSearchExecutor::new(Arc::new(NanoOcsfBackend::open(&dir).unwrap()));
+        let now = Utc::now();
+        for (who, tenant, reads) in fx::CALLERS {
+            let scope = ScopeSet::unrestricted().with_watch_tenant(tenant.map(str::to_string));
+            for hidden in [false, true] {
+                for (sql, named, seen) in [
+                    (fx::NAMED, true, reads),
+                    (fx::UNNAMED[0], false, reads),
+                    (fx::UNNAMED[1], false, reads),
+                    (fx::LOGS, false, true),
+                ] {
+                    let request = RawSqlRequest {
+                        sql: sql.to_string(),
+                        time_range: TimeRangeInput::new(
+                            now - Duration::hours(1),
+                            now + Duration::minutes(1),
+                        ),
+                        limit: None,
+                        offset: None,
+                    };
+                    let audit = if hidden { RawSqlAuditAccess::Hidden } else { RawSqlAuditAccess::Visible };
+                    let result = exec.execute_raw_sql(request, &scope, audit).await;
+                    if named && !reads {
+                        let error = result.expect_err(who).to_string();
+                        assert!(error.contains(fx::TENANT_REFUSAL), "{error}");
+                    } else {
+                        let rows = result.unwrap_or_else(|e| panic!("{who} {sql}: {e}")).results;
+                        assert_eq!(rows[0]["cnt"].as_i64().unwrap() > 0, seen, "{who} {hidden} {sql}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

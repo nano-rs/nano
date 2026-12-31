@@ -104,10 +104,20 @@ pub struct UpdateDashboardRequest {
     pub expected_updated_at: Option<DateTime<Utc>>,
 }
 
+/// Request to give an owner-less dashboard to another user
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ReassignDashboardRequest {
+    /// The new owner; must be an active user
+    #[serde(with = "nanosiem_core::typeid::user")]
+    #[schema(value_type = String)]
+    pub owner_id: Uuid,
+}
+
 /// Query parameters for listing dashboards
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 pub struct ListDashboardsQuery {
-    /// Filter: "my" for user's own dashboards, "all" for all accessible
+    /// Filter: "my" for user's own dashboards, "all" for all accessible,
+    /// "orphaned" (administrators only) for unshared dashboards whose owner was deleted
     #[serde(default = "default_filter")]
     pub filter: String,
     /// Page size, clamped to 1..=1000 (default 1000)

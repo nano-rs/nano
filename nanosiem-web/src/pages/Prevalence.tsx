@@ -706,10 +706,10 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
 
   return (
     <TooltipProvider delayDuration={300}>
-    <div className={cn('flex flex-col', embedded ? 'pt-3 pb-4' : 'px-6 pt-5 pb-6')}>
+    <div className={cn('flex flex-col', embedded ? 'pt-3 pb-4' : 'px-1 sm:px-6 pt-5 pb-6')}>
       {/* Header */}
       {embedded ? (
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="font-mono text-[11px] text-muted-foreground">
             Fleet-wide artifact rarity across hashes, domains, IPs, and processes
           </div>
@@ -796,8 +796,8 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
       </StatStrip>
 
       {/* Filter bar */}
-      <div className="mt-4 flex items-center gap-2.5">
-        <div className="relative flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-border bg-transparent px-3 transition-colors focus-within:border-primary/50">
+      <div className="mt-4 flex flex-wrap items-center gap-2.5">
+        <div className="relative flex h-8 w-full sm:w-auto min-w-0 sm:flex-1 items-center gap-2 rounded-md border border-border bg-transparent px-3 transition-colors focus-within:border-primary/50">
           <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           <input
             // NAN-871: in bulk mode the raw paste value contains newlines that
@@ -990,7 +990,7 @@ export function PrevalenceContent({ embedded = false }: { embedded?: boolean } =
               onArtifactClick={handleDrilldown}
             />
           </div>
-          <div className="flex items-center gap-4 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-destructive" />
               Rare
@@ -1433,8 +1433,12 @@ function ExpandedArtifactDetail({
         <p className="px-1 py-2 text-[11.5px] text-muted-foreground">No detail data found for this artifact</p>
       ) : (
         <div
-          className="grid gap-6"
-          style={{ gridTemplateColumns: `repeat(${Math.min(cards.length, 4)}, minmax(0, 1fr))` }}
+          className={cn(
+            'grid grid-cols-1 gap-6',
+            cards.length >= 2 && 'sm:grid-cols-2',
+            cards.length === 3 && 'lg:grid-cols-3',
+            cards.length >= 4 && 'lg:grid-cols-4',
+          )}
         >
           {cards}
         </div>

@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { registerEnclaveCleanup } from '@/lib/enclave-isolation';
+import { registerSessionCleanup } from '@/lib/session-cleanup';
 import type { CacheMeta } from '@/lib/api';
 import { useReportPhase2Status } from '../footer-reporter';
 import { useIsLiveRun } from '../live-run-context';
@@ -73,13 +74,18 @@ interface CachedPage {
 const pageCache = new Map<string, CachedPage>();
 const inflight = new Map<string, Promise<RetroResponse>>();
 
-/** Clear the module-level page-0 cache (used by unit tests and enclave resets for clean isolation). */
+/** Bumped on every clear, so a response requested before it is never cached after it. */
+let cacheGeneration = 0;
+
+/** Clear the module-level page-0 cache (session changes, enclave resets, unit tests). */
 export function clearRetroPageCache(): void {
+  cacheGeneration += 1;
   pageCache.clear();
   inflight.clear();
 }
 
 registerEnclaveCleanup(clearRetroPageCache);
+registerSessionCleanup(clearRetroPageCache);
 
 /** Bound the cache so a long session with many distinct retro queries can't
  * grow it without limit. Entries are evicted on stale-read (TTL) but ones never
@@ -137,7 +143,8 @@ export function fetchRetroPage(
     if (existing) return existing;
   }
 
-  const promise = api
+  const generation = cacheGeneration;
+  const promise: Promise<RetroResponse> = api
     .getRetro(
       {
         query: p.query,
@@ -156,13 +163,13 @@ export function fetchRetroPage(
           norm.indicators_truncated ||
           (norm.warnings && norm.warnings.length > 0),
       );
-      if (!isDegraded) {
+      if (!isDegraded && generation === cacheGeneration) {
         cacheSet(key, norm);
       }
       return norm;
     })
     .finally(() => {
-      inflight.delete(key);
+      if (inflight.get(key) === promise) inflight.delete(key);
     });
 
   if (!cacheOpts?.bypass) inflight.set(key, promise);

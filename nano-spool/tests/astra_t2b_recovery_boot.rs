@@ -960,6 +960,7 @@ async fn astra_p2_04_failed_final_signal_flush_records_stopped_dirty() {
         pipeline_control: Arc::new(PipelineControlStore::new()),
         vector_native_live: None,
         otel_store: None,
+        deployed_retention_days: 0,
         flusher,
         control_plane_hydrated: Arc::new(AtomicBool::new(true)),
         draining: Arc::new(AtomicBool::new(true)),

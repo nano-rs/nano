@@ -153,7 +153,7 @@ import { AddToDashboardDialog } from '@/components/dashboard';
 import { nplExactEquals, nplExactNotEquals } from '@/lib/npl-quote';
 // NAN-2209: shared with SearchResults so both group-by entry points and the
 // query-rewrite paths split the pipeline identically (regex-aware).
-import { appendBaseSearchFilter, endsWithLineComment, getBaseSearch, getPipeCommands, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { appendBaseSearchFilter, endsWithLineComment, getBaseSearch, getPipeCommands, buildGroupByQuery, nplFilterFieldRef, nplSearchFieldRef, unsearchableFieldMessage } from '@/lib/npl-pipeline';
 import {
   buildSearchCacheKey,
   clearSearchResultCache,
@@ -3136,9 +3136,9 @@ export function Search() {
     const isNumeric = !isNaN(Number(value)) && value.trim() !== '';
 
     let newQuery: string;
-    const safeField = nplFilterFieldRef(field);
 
     if (isEnrichedField) {
+      const safeField = nplFilterFieldRef(field);
       // For enriched fields, append a | where clause at the end
       const op = exclude ? '!=' : '=';
       let predicate: string;
@@ -3159,16 +3159,21 @@ export function Search() {
       newQuery = query ? `${query}${sep}${whereClause}` : `* ${whereClause}`;
     } else {
       // For regular fields, add an exact filter BEFORE pipe commands.
+      const searchField = nplSearchFieldRef(field);
+      if (!searchField) {
+        toast.warning(unsearchableFieldMessage(field));
+        return;
+      }
       let newFilter: string;
       if (exclude) {
-        const excluded = nplExactNotEquals(safeField, value);
+        const excluded = nplExactNotEquals(searchField, value);
         if (excluded === null) {
           toast.warning('Cannot exclude this value safely: multiline or mixed-quote values over 1024 bytes exceed the exact-match limit.');
           return;
         }
         newFilter = excluded;
       } else {
-        newFilter = nplExactEquals(safeField, value);
+        newFilter = nplExactEquals(searchField, value);
       }
 
       if (!query) {
@@ -3258,13 +3263,23 @@ export function Search() {
         : undefined;
 
     // Build filter clauses from the row's grouping fields
+    const unsearchable: string[] = [];
     const filterClauses = Object.entries(filters)
       .filter(([field, value]) => value !== null && value !== undefined && !excludeFromDrilldown.has(field))
-      .map(([field, value]) => {
+      .flatMap(([field, value]) => {
         const strValue = typeof value === 'string' ? value : String(value);
-        const queryField = vendorFieldQueryName(field, { knownSchemaFields, isOcsf });
-        return nplExactEquals(nplFilterFieldRef(queryField), strValue);
+        const fieldRef = nplSearchFieldRef(vendorFieldQueryName(field, { knownSchemaFields, isOcsf }));
+        if (!fieldRef) {
+          unsearchable.push(field);
+          return [];
+        }
+        return [nplExactEquals(fieldRef, strValue)];
       });
+    if (unsearchable.length > 0) {
+      toast.warning(unsearchableFieldMessage(unsearchable.join(', ')));
+      // Without any filter left this would only rerun the base search.
+      if (filterClauses.length === 0 && !identityClause && !filters._rawClause && !filters._tableCommand && !filters._timeRangeOverride) return;
+    }
 
     // Add identity clause if present (from asset view drilldown)
     if (identityClause) {
@@ -3797,8 +3812,9 @@ export function Search() {
         handleSearch(1, false, q, 'piped', timeRange);
       },
       savedTimeRange: () => savedSearchTimeRange(timeRange),
+      canShare,
     }),
-    [executedQuery, query, queryMode, timeRange, hasSearched, displayTotalCount, executionTimeMs, fieldStats, displayResults, selectedSearchEvent, handleSearch],
+    [canShare, executedQuery, query, queryMode, timeRange, hasSearched, displayTotalCount, executionTimeMs, fieldStats, displayResults, selectedSearchEvent, handleSearch],
   );
   useSearchPivtPage(pivtState);
 
@@ -4401,6 +4417,7 @@ export function Search() {
                 value={timeRange}
                 onChange={setTimeRange}
                 variant="search"
+                className="flex-1 min-w-0 md:flex-initial"
                 displayOverride={tailRangeLabel?.label}
                 displayTitle={tailRangeLabel?.title}
               />
@@ -4419,12 +4436,12 @@ export function Search() {
                   <SearchIcon className="w-[15px] h-[15px]" />
                 )}
               </Button>
+              {isSearching && (
+                <Button data-testid="search-stop" aria-label="Stop search" variant="outline" className="search-console-action border-destructive/50 text-destructive hover:bg-destructive/10 rounded-md h-[34px] w-[34px] p-0 self-start" onClick={handleStopSearch}>
+                  <Square className="w-[13px] h-[13px]" />
+                </Button>
+              )}
             </div>
-            {isSearching && (
-              <Button data-testid="search-stop" aria-label="Stop search" variant="outline" className="search-console-action border-destructive/50 text-destructive hover:bg-destructive/10 rounded-md h-[34px] w-[34px] p-0 self-start" onClick={handleStopSearch}>
-                <Square className="w-[13px] h-[13px]" />
-              </Button>
-            )}
           </div>
 
           {/* Tree view breadcrumb - shows when viewing a tree with a previous query to return to */}
@@ -4674,7 +4691,7 @@ export function Search() {
               </Button>
             )}
 
-            <div className="flex-1" />
+            <div className="hidden sm:block flex-1" />
 
             {/* Contextual post-search actions (compact, unobtrusive) */}
             {canPromoteToRule && queryMode === 'piped' && query?.trim() && (
@@ -5350,7 +5367,14 @@ export function Search() {
                     onRefreshCache={() => { setCachedResultsTimestamp(null); handleSearch(1, false, undefined, undefined, undefined, false); }}
                     fieldsCollapsed={showFieldsPanel && !fieldsPanelExpanded}
                     fieldsCount={fieldStats.length}
-                    onExpandFields={() => { userToggledFieldsPanel.current = true; setFieldsPanelExpanded(true); }}
+                    onExpandFields={() => {
+                      if (isMobile) {
+                        setMobileFieldsOpen(true);
+                        return;
+                      }
+                      userToggledFieldsPanel.current = true;
+                      setFieldsPanelExpanded(true);
+                    }}
                   />
                   </LiveRunProvider>
                   </SearchFooterProvider>
@@ -5475,6 +5499,7 @@ export function Search() {
 
       <SaveQueryDialog
         open={saveDialogOpen}
+        canShare={canShare}
         onOpenChange={setSaveDialogOpen}
         timeRangeLabel={
           timeRange.type === 'preset' && isTimeRangePreset(timeRange.preset)

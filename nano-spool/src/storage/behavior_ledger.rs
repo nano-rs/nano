@@ -279,6 +279,10 @@ const ROUTE_ADMISSION_MIN_BLOCKS: u32 = 2;
 const SPA_CATCH_ALL_MIN_PATHS: usize = 8;
 /// Maximum k-way spill merge fan-in matching `prevalence_disk.rs`.
 const MAX_KWAY_MERGE_FANIN: usize = 64;
+/// Eviction victims collected per scan of a full delta edge map.
+const EDGE_EVICT_SCAN_BATCH: usize = 4_096;
+/// Maximum `(edge, day)` marks for novel pairs scored while their definition is over budget.
+const MAX_CUSTOM_SHED_SCORED_ENTRIES: usize = 65_536;
 /// Default chunk size (`32 MiB`) for chunked `.bhl` R2/S3 uploads.
 pub const DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 /// Bounded overflow subject bucket when hot-profile capacity is exhausted.
@@ -2244,6 +2248,33 @@ fn cohort_hash(cohort: &str) -> u64 {
     xxh3_64(cohort.as_bytes())
 }
 
+/// Internal bucket and marker names that share a namespace with values read from events.
+const RESERVED_ENTITY_KEYS: &[&str] = &[
+    OVERFLOW_SUBJECT,
+    AUTH_FAILED_OVERFLOW_SUBJECT,
+    ROUTE_OVERFLOW_KEY,
+    TENANT_DEVICE_SHAPES_SUBJECT,
+    IP_ACTIVITY_OBJ,
+    SPN_FANOUT_HISTORY_OBJ,
+];
+
+/// Keep a value read from an event out of the reserved bucket/marker namespace. Without this, an
+/// actor named `__overflow__` lands in the overflow bucket, which is never scored.
+#[inline]
+fn escape_reserved_entity_key(value: String) -> String {
+    if RESERVED_ENTITY_KEYS.contains(&value.as_str()) {
+        format!("literal:{value}")
+    } else {
+        value
+    }
+}
+
+/// [`canonical_subject`] for values read from an event: never returns a reserved bucket name.
+#[inline]
+fn observed_subject(raw: &str) -> Option<String> {
+    canonical_subject(raw).map(escape_reserved_entity_key)
+}
+
 /// Canonicalize CloudTrail / IAM principals (leaf-role format matching
 /// `nanosiem_behavior::canon::canonical_subject`). Returns `""` for placeholders.
 pub fn canonicalize_cloud_principal(raw: &str) -> String {
@@ -3679,7 +3710,8 @@ fn collapse_delimited_volatile_nums(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'-' {
             let h_start = i + 1;
-            if h_start + 36 <= bytes.len() && is_uuid_token(&s[h_start..h_start + 36]) {
+            // `get` (not slicing): the 36-byte window can end inside a multibyte character.
+            if s.get(h_start..h_start + 36).is_some_and(is_uuid_token) {
                 let u_end = h_start + 36;
                 if u_end == bytes.len() || !bytes[u_end].is_ascii_alphanumeric() {
                     out.push_str(&s[last_copy..h_start]);
@@ -10374,6 +10406,12 @@ pub struct BehaviorDeltaAccumulator {
     /// Conservative `(max_evicted_ev_ms, max_evicted_ing_ms)` bounds across evicted Pareto pairs (`P1-22`).
     source_live_heartbeat_evicted_bounds: BTreeMap<u64, (i64, i64)>,
     edges: HashMap<EdgeDeltaKey, BehaviorEdgeDelta>,
+    /// Eviction victims collected by the last scan of `edges`, so one scan serves many evictions.
+    edge_evict_candidates: Vec<EdgeDeltaKey>,
+    /// The last scan found no evictable edge and none was inserted since.
+    edge_evict_exhausted: bool,
+    /// Edges visited by eviction scans.
+    edge_evict_scan_steps: u64,
     /// Exact accumulated UTC-day outbound byte sums + exact max UTC event timestamp for
     /// `NetHostBytesOut` (`(subject, object, source_name, utc_day) -> (sum_bytes, max_ev_ts)`, P1-11).
     edge_sum_bytes: BTreeMap<(String, String, String, i32), (f64, i64)>,
@@ -10437,6 +10475,9 @@ impl BehaviorDeltaAccumulator {
             source_live_heartbeat_saturated: BTreeSet::new(),
             source_live_heartbeat_evicted_bounds: BTreeMap::new(),
             edges: HashMap::new(),
+            edge_evict_candidates: Vec::new(),
+            edge_evict_exhausted: false,
+            edge_evict_scan_steps: 0,
             edge_sum_bytes: BTreeMap::new(),
             edge_sum_bytes_capped: false,
             denied_ops: HashMap::new(),
@@ -10548,9 +10589,10 @@ impl BehaviorDeltaAccumulator {
             return;
         }
         let max_keys = self.budget.max_edges_in_ram.max(1_024);
+        // Same object key as the edge, so the reducer can match the two.
         let key = (
             subject.to_string(),
-            object.to_string(),
+            escape_reserved_entity_key(object.to_string()),
             source_name.to_string(),
             utc_day_bucket(ev_ts),
         );
@@ -10571,6 +10613,11 @@ impl BehaviorDeltaAccumulator {
 
     #[inline]
     fn has_edge(&self, relation: BehaviorRelation, subject: &str, object: &str, source_name: &str) -> bool {
+        // `record_edge` stores the escaped object, so look that one up.
+        let escaped = RESERVED_ENTITY_KEYS
+            .contains(&object)
+            .then(|| escape_reserved_entity_key(object.to_string()));
+        let object = escaped.as_deref().unwrap_or(object);
         let key_ref = EdgeDeltaKeyRef(relation as u8, subject, object, source_name);
         self.edges.contains_key(&key_ref as &dyn EdgeDeltaKeyLookup)
     }
@@ -10642,12 +10689,46 @@ impl BehaviorDeltaAccumulator {
         );
     }
 
+    /// Routine edge that may be shed to make room for a high-priority one.
+    #[inline]
+    fn is_evictable_edge(edge: &BehaviorEdgeDelta) -> bool {
+        !edge.relation.is_high_priority_delta_lane()
+            && (edge.flags & (EDGE_FLAG_PRIVILEGED | EDGE_FLAG_OVERFLOW)) == 0
+    }
+
+    /// Next edge to shed at the edge cap. Scans `edges` at most once per
+    /// `EDGE_EVICT_SCAN_BATCH` evictions, and not at all while nothing is evictable, so a full
+    /// map cannot turn every event into a full scan.
+    fn next_evictable_edge_key(&mut self) -> Option<EdgeDeltaKey> {
+        loop {
+            // An edge can turn privileged after it was collected, so check again.
+            while let Some(key) = self.edge_evict_candidates.pop() {
+                if self.edges.get(&key).is_some_and(Self::is_evictable_edge) {
+                    return Some(key);
+                }
+            }
+            if self.edge_evict_exhausted {
+                return None;
+            }
+            for (key, edge) in &self.edges {
+                self.edge_evict_scan_steps += 1;
+                if Self::is_evictable_edge(edge) {
+                    self.edge_evict_candidates.push(key.clone());
+                    if self.edge_evict_candidates.len() >= EDGE_EVICT_SCAN_BATCH {
+                        break;
+                    }
+                }
+            }
+            self.edge_evict_exhausted = self.edge_evict_candidates.is_empty();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_edge_with_seq(
         &mut self,
         relation: BehaviorRelation,
         subject: String,
-        object: String,
+        mut object: String,
         source_name: &str,
         ev_ts: i64,
         ingest_ts: i64,
@@ -10665,6 +10746,8 @@ impl BehaviorDeltaAccumulator {
         if !relation.is_custom() && !self.is_builtin_enabled(relation) {
             return;
         }
+        // Extractors escape subjects; objects come straight from event fields.
+        object = escape_reserved_entity_key(object);
         if relation.is_shadow() {
             flags |= EDGE_FLAG_SHADOW;
         }
@@ -10745,15 +10828,7 @@ impl BehaviorDeltaAccumulator {
             // privileged observations are NEVER blindly shed to `__overflow__`!
             let mut made_room = false;
             for _ in 0..2 {
-                let victim_key = self
-                    .edges
-                    .iter()
-                    .find(|(_, v)| {
-                        !v.relation.is_high_priority_delta_lane()
-                            && (v.flags & (EDGE_FLAG_PRIVILEGED | EDGE_FLAG_OVERFLOW)) == 0
-                    })
-                    .map(|(k, _)| k.clone());
-                let Some(vk) = victim_key else {
+                let Some(vk) = self.next_evictable_edge_key() else {
                     break;
                 };
                 if let Some(evicted) = self.edges.remove(&vk) {
@@ -10836,6 +10911,11 @@ impl BehaviorDeltaAccumulator {
             }
         }
 
+        // Only an admitted routine edge can be evicted later; a shed one lands in the overflow
+        // bucket and must not trigger another full scan.
+        if admitted && !is_high_prio && (flags & EDGE_FLAG_OVERFLOW) == 0 {
+            self.edge_evict_exhausted = false;
+        }
         let final_key = EdgeDeltaKey {
             relation: relation as u8,
             subject: eff_subject.clone(),
@@ -11277,7 +11357,9 @@ impl BehaviorDeltaAccumulator {
                 .entry(def_key.clone())
                 .or_insert_with(|| def.scoring_meta());
 
-            for obs in observations {
+            for mut obs in observations {
+            obs.subject = escape_reserved_entity_key(obs.subject);
+            obs.object = escape_reserved_entity_key(obs.object);
             match def.mode {
                 CustomBaselineMode::Categorical => {
                     let key = (
@@ -11696,10 +11778,10 @@ impl BehaviorDeltaAccumulator {
         let raw_actor_uid = get_str(root, &["actor", "user", "uid"]);
         let raw_user_uid = get_str(root, &["user", "uid"]);
         let principal = raw_actor_name
-            .and_then(canonical_subject)
-            .or_else(|| raw_user_name.and_then(canonical_subject))
-            .or_else(|| raw_actor_uid.and_then(canonical_subject))
-            .or_else(|| raw_user_uid.and_then(canonical_subject));
+            .and_then(observed_subject)
+            .or_else(|| raw_user_name.and_then(observed_subject))
+            .or_else(|| raw_actor_uid.and_then(observed_subject))
+            .or_else(|| raw_user_uid.and_then(observed_subject));
         let Some(principal) = principal else {
             return;
         };
@@ -12042,10 +12124,10 @@ impl BehaviorDeltaAccumulator {
         sample_device_hostname: Option<&str>,
     ) {
         let actor = get_str(root, &["actor", "user", "name"])
-            .and_then(canonical_subject)
-            .or_else(|| get_str(root, &["actor", "user", "uid"]).and_then(canonical_subject))
-            .or_else(|| get_str(root, &["user", "name"]).and_then(canonical_subject))
-            .or_else(|| get_str(root, &["user", "uid"]).and_then(canonical_subject));
+            .and_then(observed_subject)
+            .or_else(|| get_str(root, &["actor", "user", "uid"]).and_then(observed_subject))
+            .or_else(|| get_str(root, &["user", "name"]).and_then(observed_subject))
+            .or_else(|| get_str(root, &["user", "uid"]).and_then(observed_subject));
         let Some(actor) = actor else {
             return;
         };
@@ -12123,8 +12205,8 @@ impl BehaviorDeltaAccumulator {
             candidate_groups.push(res_uid);
         }
         let has_explicit_actor = get_str(root, &["actor", "user", "name"])
-            .and_then(canonical_subject)
-            .or_else(|| get_str(root, &["actor", "user", "uid"]).and_then(canonical_subject))
+            .and_then(observed_subject)
+            .or_else(|| get_str(root, &["actor", "user", "uid"]).and_then(observed_subject))
             .is_some();
         let target_member = get_str(root, &["unmapped", "MemberName"])
             .or_else(|| get_str(root, &["unmapped", "member_name"]))
@@ -12136,7 +12218,7 @@ impl BehaviorDeltaAccumulator {
                     None
                 }
             })
-            .and_then(canonical_subject)
+            .and_then(observed_subject)
             .filter(|m| !m.is_empty());
         let mut emitted: BTreeSet<String> = BTreeSet::new();
         for cand in candidate_groups {
@@ -12181,7 +12263,7 @@ impl BehaviorDeltaAccumulator {
             .or_else(|| get_str(root, &["user", "uid"]))
             .or_else(|| get_str(root, &["actor", "user", "name"]))
             .or_else(|| get_str(root, &["actor", "user", "uid"]));
-        let user = user_raw.and_then(canonical_subject).unwrap_or_default();
+        let user = user_raw.and_then(observed_subject).unwrap_or_default();
         let status_id = get_i64(root, &["status_id"]);
         let is_failure = status_id == Some(2);
         let is_authenticated = status_id == Some(1) || (class_uid == 3003 && !is_failure);
@@ -12195,6 +12277,7 @@ impl BehaviorDeltaAccumulator {
                         .parse::<IpAddr>()
                         .is_ok_and(|ip| ip.is_unspecified() || ip.is_loopback())
             })
+            .map(escape_reserved_entity_key)
             .unwrap_or_default();
         let max_spray = self.budget.max_spray_buckets.max(256);
 
@@ -12213,7 +12296,8 @@ impl BehaviorDeltaAccumulator {
                 })
             })
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && !is_placeholder_subject(s));
+            .filter(|s| !s.is_empty() && !is_placeholder_subject(s))
+            .map(escape_reserved_entity_key);
         let workstation_host = workstation_host_owned.as_deref();
 
         // AuthNonstandardDeviceName: baseline tenant-wide naming shapes (scored on both success &
@@ -12756,7 +12840,7 @@ impl BehaviorDeltaAccumulator {
                 if target_proc.to_ascii_lowercase().contains("lsass") {
                     if let Some(lsass_host) = get_str(root, &["device", "hostname"])
                         .or_else(|| get_str(root, &["device", "uid"]))
-                        .and_then(canonical_subject)
+                        .and_then(observed_subject)
                     {
                         let eff_h = sample_device_hostname.or(Some(lsass_host.as_str()));
                         self.observe_sequence_state(
@@ -12776,11 +12860,11 @@ impl BehaviorDeltaAccumulator {
         }
         let host = get_str(root, &["device", "hostname"])
             .or_else(|| get_str(root, &["device", "uid"]))
-            .and_then(canonical_subject)
+            .and_then(observed_subject)
             .unwrap_or_default();
         let user = get_str(root, &["actor", "user", "name"])
             .or_else(|| get_str(root, &["user", "name"]))
-            .and_then(canonical_subject)
+            .and_then(observed_subject)
             .unwrap_or_default();
         let eff_host = sample_device_hostname.or_else(|| (!host.is_empty()).then_some(host.as_str()));
 
@@ -12973,12 +13057,12 @@ impl BehaviorDeltaAccumulator {
     ) {
         let host = get_str(root, &["device", "hostname"])
             .or_else(|| get_str(root, &["device", "uid"]))
-            .and_then(canonical_subject);
+            .and_then(observed_subject);
         let actor = get_str(root, &["actor", "user", "name"])
             .or_else(|| get_str(root, &["actor", "user", "uid"]))
             .or_else(|| get_str(root, &["user", "name"]))
             .or_else(|| get_str(root, &["user", "uid"]))
-            .and_then(canonical_subject);
+            .and_then(observed_subject);
         let Some(subject) = host.clone().or(actor) else {
             return;
         };
@@ -13094,11 +13178,11 @@ impl BehaviorDeltaAccumulator {
     ) {
         let host = get_str(root, &["device", "hostname"])
             .or_else(|| get_str(root, &["device", "uid"]))
-            .and_then(canonical_subject)
+            .and_then(observed_subject)
             .or_else(|| {
                 get_str(root, &["actor", "user", "name"])
                     .or_else(|| get_str(root, &["user", "name"]))
-                    .and_then(canonical_subject)
+                    .and_then(observed_subject)
             });
         let Some(subject) = host else {
             return;
@@ -13323,6 +13407,7 @@ impl BehaviorDeltaAccumulator {
             .or_else(|| get_str(root, &["dst_endpoint", "ip"]))
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && !is_placeholder_subject(s))
+            .map(escape_reserved_entity_key)
             .unwrap_or_default();
         let raw_url = get_str(root, &["http_request", "url", "path"])
             .or_else(|| get_str(root, &["http_request", "url", "url_string"]))
@@ -13407,7 +13492,7 @@ impl BehaviorDeltaAccumulator {
             .or_else(|| get_str(root, &["actor", "user", "uid"]))
             .or_else(|| get_str(root, &["user", "name"]))
             .or_else(|| get_str(root, &["user", "uid"]))
-            .and_then(canonical_subject);
+            .and_then(observed_subject);
 
         if let Some(principal) = auth_principal {
             let route_obj = format!("{method} {eff_host}{eff_route}");
@@ -13622,19 +13707,19 @@ impl BehaviorDeltaAccumulator {
             && src_ip_is_private_host
         {
             get_str(root, &["src_endpoint", "hostname"])
-                .and_then(canonical_subject)
-                .or_else(|| src_ip_raw.and_then(canonical_subject))
+                .and_then(observed_subject)
+                .or_else(|| src_ip_raw.and_then(observed_subject))
                 .or_else(|| {
                     get_str(root, &["device", "hostname"])
                         .or_else(|| get_str(root, &["device", "uid"]))
-                        .and_then(canonical_subject)
+                        .and_then(observed_subject)
                 })
                 .unwrap_or_default()
         } else {
             let named_host = get_str(root, &["device", "hostname"])
                 .or_else(|| get_str(root, &["device", "uid"]))
                 .or_else(|| get_str(root, &["src_endpoint", "hostname"]))
-                .and_then(canonical_subject);
+                .and_then(observed_subject);
             // Only fall back to `src_endpoint.ip` when it is an internal/non-public host IP.
             // External internet client IPs (e.g. Cloudflare DNS resolvers or perimeter scanners)
             // must NEVER become per-IP subjects in `profiles` (prevents saturating `max_hot_subjects`
@@ -13643,7 +13728,7 @@ impl BehaviorDeltaAccumulator {
                 .or_else(|| {
                     src_ip_raw
                         .filter(|ip| canonical_public_ip(ip).is_none())
-                        .and_then(canonical_subject)
+                        .and_then(observed_subject)
                 })
                 .unwrap_or_default()
         };
@@ -21881,6 +21966,9 @@ pub struct BehaviorLedgerReducer {
     /// Per-definition isolated edge count `(tenant_hash, slug, version) -> non-overflow edge count`
     /// enforcing `limits.max_edges_per_tenant` so custom specs NEVER starve built-ins!
     custom_def_edge_counts: BTreeMap<(u64, String, u32), usize>,
+    /// Day a novel custom pair was last reported while its definition was over its edge budget.
+    /// Such pairs cannot be learned, so this keeps them to one deviation per day. In-memory only.
+    custom_shed_scored_day: HashMap<BehaviorEdgeKey, i32>,
     /// Isolated peer-eligible subject count per `(tenant_hash, slug, version, source_name_hash)`.
     custom_def_active_subjects: BTreeMap<(u64, String, u32, u64), u32>,
     /// Sticky set of graduated custom namespaced subjects `(tenant_hash, ns_subject_hash, source_hash)`.
@@ -22162,6 +22250,7 @@ impl BehaviorLedgerReducer {
             dns_nxdomain_window: BTreeMap::new(),
             file_burst_window: BTreeMap::new(),
             custom_def_edge_counts: BTreeMap::new(),
+            custom_shed_scored_day: HashMap::new(),
             custom_def_active_subjects: BTreeMap::new(),
             custom_graduated_peer_subjects: HashSet::new(),
             custom_peer_object_breadth: BTreeMap::new(),
@@ -22685,7 +22774,8 @@ impl BehaviorLedgerReducer {
             + self.custom_ratio_baselines.estimated_ram_bytes()
             + self.source_absence.estimated_ram_bytes()
             + self.minhash_peers.estimated_ram_bytes()
-            + self.op_sequence_state.estimated_ram_bytes();
+            + self.op_sequence_state.estimated_ram_bytes()
+            + self.custom_shed_scored_day.len() * 96;
         edges_b + profiles_b + routes_b + spa_b + spill_b + v2_win_b + rc5_b
     }
 
@@ -23041,7 +23131,7 @@ impl BehaviorLedgerReducer {
                             Ok(h) => handles.push(h),
                             Err(err) => {
                                 tracing::warn!(
-                                    error = %err,
+                                    error = %format!("{err:#}"),
                                     "failed spawning bhl-cand-keys worker thread; running chunk inline"
                                 );
                                 inline_parts.push(run_chunk());
@@ -23142,7 +23232,7 @@ impl BehaviorLedgerReducer {
                         Ok(h) => handles.push(h),
                         Err(err) => {
                             tracing::warn!(
-                                error = %err,
+                                error = %format!("{err:#}"),
                                 "failed spawning bhl-spill-pref worker thread; running chunk inline"
                             );
                             inline_results.push(run_chunk());
@@ -28728,7 +28818,8 @@ impl BehaviorLedgerReducer {
                 .unwrap_or(0);
             let is_seg_overflow =
                 item.subject == OVERFLOW_SUBJECT || item.object == OVERFLOW_SUBJECT;
-            let budget_overflow = is_seg_overflow || (is_novel && def_edge_cnt >= def.max_edges_per_tenant);
+            // Over budget, a novel pair is still scored; it just cannot be learned.
+            let budget_shed = is_novel && def_edge_cnt >= def.max_edges_per_tenant;
 
             // Score BEFORE learn! Enforce minimum 1 active day on non-privileged definitions (no
             // Day-0 flood), while allowing `min_active_days == 0` on `privileged: true` definitions
@@ -28740,7 +28831,7 @@ impl BehaviorLedgerReducer {
             } else {
                 def.thresholds.min_active_days.max(1)
             };
-            if !item_learn_only && !budget_overflow && is_novel && subj_days >= eff_min_days {
+            if !item_learn_only && !is_seg_overflow && is_novel && subj_days >= eff_min_days {
                 let active_peers = self
                     .custom_def_active_subjects
                     .get(&(t_hash, item.slug.to_string(), item.version, sh))
@@ -28776,12 +28867,27 @@ impl BehaviorLedgerReducer {
                 } else {
                     raw_surprise
                 };
-                if !fleet_common && surprise >= def.thresholds.surprise_floor_bits {
-                    let anchored_ts = if within_skew {
-                        item.last_event_time_ms
-                    } else {
-                        ingest_ts
-                    };
+                let anchored_ts = if within_skew {
+                    item.last_event_time_ms
+                } else {
+                    ingest_ts
+                };
+                // Never later than our own ingest clock, so a future-dated event cannot get past
+                // the once-per-day rule.
+                let shed_day = utc_day_bucket(if delta_max_ing_ms > 0 {
+                    anchored_ts.min(delta_max_ing_ms)
+                } else {
+                    anchored_ts
+                });
+                let already_reported = budget_shed
+                    && self
+                        .custom_shed_scored_day
+                        .get(&ekey)
+                        .is_some_and(|&d| d == shed_day || d == shed_day.saturating_add(1));
+                if !fleet_common
+                    && !already_reported
+                    && surprise >= def.thresholds.surprise_floor_bits
+                {
                     let win_hour = utc_hour_bucket(anchored_ts);
                     match self.try_consume_custom_deviation_quota(
                         t_hash,
@@ -28790,6 +28896,9 @@ impl BehaviorLedgerReducer {
                         win_hour,
                     ) {
                         CustomQuotaOutcome::Allowed => {
+                            if budget_shed {
+                                self.mark_custom_shed_scored(ekey, shed_day);
+                            }
                             deviations.push(DeviationRecord {
                                 tenant_id: norm_tenant.to_string(),
                                 event_time_ms: anchored_ts,
@@ -28945,6 +29054,12 @@ impl BehaviorLedgerReducer {
                 let was_peer = self
                     .custom_graduated_peer_subjects
                     .contains(&(t_hash, ns_s_hash, sh));
+                // Known subjects keep building tenure while the definition is over budget. New
+                // ones do too, unless that would evict another subject's profile.
+                let profile_to_overflow = is_seg_overflow
+                    || (budget_shed
+                        && !self.custom_subject_profiles.contains_key(&pkey)
+                        && self.custom_profiles_at_capacity(t_hash, item.slug, item.version));
                 let now_peer = self.record_custom_profile_activity(
                     t_hash,
                     sh,
@@ -28960,7 +29075,7 @@ impl BehaviorLedgerReducer {
                     is_novel,
                     def.privileged,
                     o_hash,
-                    budget_overflow,
+                    profile_to_overflow,
                 );
                 let mut rec_flags = 0u8;
                 if def.privileged {
@@ -30360,6 +30475,41 @@ impl BehaviorLedgerReducer {
         );
     }
 
+    /// `(global, per-tenant, per-definition)` caps on `custom_subject_profiles`.
+    fn custom_profile_caps(&self) -> (usize, usize, usize) {
+        let global_cap = self.cfg.budget.max_hot_subjects.max(256);
+        let per_tenant_cap = (global_cap / 2).max(256).min(global_cap);
+        let per_def_cap = (per_tenant_cap / 2).max(128).min(per_tenant_cap);
+        (global_cap, per_tenant_cap, per_def_cap)
+    }
+
+    /// True when one more profile for this definition could evict an existing one.
+    fn custom_profiles_at_capacity(&self, t_hash: u64, slug: &str, version: u32) -> bool {
+        let (global_cap, per_tenant_cap, per_def_cap) = self.custom_profile_caps();
+        let def_key = format!("{slug}::v{version}");
+        self.custom_profile_index.def_count(t_hash, &def_key) >= per_def_cap
+            || self.custom_profile_index.tenant_count(t_hash) >= per_tenant_cap
+            || self.custom_subject_profiles.len() >= global_cap
+    }
+
+    /// Entry cap for `custom_shed_scored_day`: a small share of the node's edge budget.
+    fn custom_shed_scored_cap(&self) -> usize {
+        (self.cfg.budget.max_edges_in_ram / 8).clamp(256, MAX_CUSTOM_SHED_SCORED_ENTRIES)
+    }
+
+    /// Remember that an over-budget novel pair was reported on `day`.
+    fn mark_custom_shed_scored(&mut self, key: BehaviorEdgeKey, day: i32) {
+        let cap = self.custom_shed_scored_cap();
+        if self.custom_shed_scored_day.len() >= cap {
+            self.custom_shed_scored_day
+                .retain(|_, d| *d >= day.saturating_sub(1));
+            if self.custom_shed_scored_day.len() >= cap {
+                self.custom_shed_scored_day.clear();
+            }
+        }
+        self.custom_shed_scored_day.insert(key, day);
+    }
+
     /// Record activity in the dedicated isolated `custom_subject_profiles` map (strictly separate
     /// from built-in `self.profiles` so custom definitions can NEVER evict built-in subjects or
     /// another tenant's/definition's custom profiles!), using O(1) amortized indexed isolation!
@@ -30386,9 +30536,7 @@ impl BehaviorLedgerReducer {
             let raw_subject = strip_custom_subject_namespace(ns_subject).to_string();
             self.record_global_subject_tenure(t_hash, &raw_subject, i64::from(day) * 86_400_000);
         }
-        let global_cap = self.cfg.budget.max_hot_subjects.max(256);
-        let per_tenant_cap = (global_cap / 2).max(256).min(global_cap);
-        let per_def_cap = (per_tenant_cap / 2).max(128).min(per_tenant_cap);
+        let (global_cap, per_tenant_cap, per_def_cap) = self.custom_profile_caps();
         let def_key = format!("{slug}::v{version}");
         let pkey = SubjectProfileKey {
             tenant_hash: t_hash,
@@ -30605,6 +30753,15 @@ impl BehaviorLedgerReducer {
             if let Some((existing, _, _)) = self.edges.get_mut(&ov_key) {
                 existing.merge_same_key(&ov_rec);
             } else if self.edges.len() < self.cfg.budget.max_edges_in_ram.max(1_024) {
+                if !is_explicit_overflow {
+                    tracing::warn!(
+                        tenant_hash = t_hash,
+                        slug,
+                        version,
+                        max_edges_per_tenant,
+                        "custom baseline definition reached its edge budget; new pairs are still scored but no longer learned"
+                    );
+                }
                 self.insert_resident_edge(ov_key, ov_rec, ov_sub, OVERFLOW_SUBJECT.to_string());
             }
             return false;
@@ -33450,6 +33607,7 @@ impl BehaviorLedgerReducer {
             dns_nxdomain_window: BTreeMap::new(),
             file_burst_window: BTreeMap::new(),
             custom_def_edge_counts: BTreeMap::new(),
+            custom_shed_scored_day: HashMap::new(),
             custom_def_active_subjects: BTreeMap::new(),
             custom_graduated_peer_subjects: HashSet::new(),
             custom_peer_object_breadth: BTreeMap::new(),
@@ -33694,6 +33852,7 @@ impl BehaviorLedgerReducer {
             dns_nxdomain_window: BTreeMap::new(),
             file_burst_window: BTreeMap::new(),
             custom_def_edge_counts: BTreeMap::new(),
+            custom_shed_scored_day: HashMap::new(),
             custom_def_active_subjects: BTreeMap::new(),
             custom_graduated_peer_subjects: HashSet::new(),
             custom_peer_object_breadth: BTreeMap::new(),
@@ -35272,6 +35431,7 @@ impl BehaviorLedgerReducer {
     where
         F: FnMut(&str, &str) -> bool,
     {
+        self.custom_shed_scored_day.clear();
         let mut removed = 0usize;
         let tenant_dict = self.tenant_dict.clone();
         let resolve_tenant = |th: u64| -> &str {
@@ -63770,6 +63930,384 @@ mod tests {
                     actual, expected,
                     "cohort hash mismatch for rel={rel:?} subject={s:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn skeletonize_cmdline_never_splits_multibyte_chars_after_a_dash() {
+        // The 36-byte GUID window after a `-` used to be sliced by byte offset, so any multibyte
+        // character straddling its end panicked. Sweep every alignment for 2/3/4-byte chars.
+        for ch in ["é", "漢", "🔥"] {
+            for pad in 0..48usize {
+                let tok = format!("run-{}{ch}{}", "z".repeat(pad), "b".repeat(48));
+                assert_eq!(skeletonize_cmdline(&tok), tok);
+                let all_wide = format!("x-{}{}", "z".repeat(pad), ch.repeat(40));
+                assert!(skeletonize_cmdline(&all_wide).starts_with("x-"));
+            }
+        }
+        // Volatile tokens next to non-ASCII text still collapse.
+        assert_eq!(
+            skeletonize_cmdline("é-550e8400-e29b-41d4-a716-446655440000"),
+            "é-<GUID>"
+        );
+        assert_eq!(skeletonize_cmdline("é-0a1b2c3d4e"), "é-<HEX>");
+        assert_eq!(skeletonize_cmdline("é_20261223é"), "é_<NUM>é");
+    }
+
+    fn budget_test_def_payload(max_edges: usize) -> SpoolBaselineDefinitionsPayload {
+        serde_json::from_value(json!({
+            "revision": 5,
+            "tenants": [{
+                "tenant_id": "t-bud",
+                "definitions": [{
+                    "slug": "doc_access",
+                    "version": 1,
+                    "family": "custom",
+                    "mode": "categorical",
+                    "spec": {
+                        "match": { "class_uids": [6003], "source_types": ["noisy_saas"] },
+                        "subject": { "fields": ["actor.user.name"] },
+                        "object": { "fields": ["resources.0.name"] },
+                        "thresholds": { "min_active_days": 1, "surprise_floor_bits": 4.0 },
+                        "limits": { "max_edges_per_tenant": max_edges }
+                    }
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn budget_test_record(ts: i64, user: &str, doc: &str) -> OcsfRecord {
+        make_custom_test_record(
+            ts,
+            6003,
+            "noisy_saas",
+            json!({
+                "class_uid": 6003,
+                "actor": { "user": { "name": user } },
+                "resources": [{ "name": doc }],
+                "metadata": { "uid": format!("{user}-{doc}-{ts}") }
+            }),
+        )
+    }
+
+    /// Reducer where `alice` has a 4-day `doc-a` baseline on the `doc_access` definition.
+    fn budget_test_warm_reducer(
+        max_edges: usize,
+        base_ts: i64,
+    ) -> (
+        BehaviorLedgerReducer,
+        Arc<CompiledBaselineDefinitions>,
+        BehaviorLedgerBudget,
+    ) {
+        let budget = RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2)
+            .behavior_ledger_budget();
+        let (compiled, _) =
+            CompiledBaselineDefinitions::compile(budget_test_def_payload(max_edges)).unwrap();
+        let defs = Arc::new(compiled);
+        let mut reducer = BehaviorLedgerReducer::new(BehaviorLedgerConfig {
+            budget,
+            ..Default::default()
+        });
+        reducer.baseline_definitions().store(Arc::clone(&defs));
+        for d in 0..4i64 {
+            let delta = build_behavior_delta_from_records_with_defs(
+                &format!("warm-{d}"),
+                "t-bud",
+                &[budget_test_record(base_ts + d * 86_400_000, "alice", "doc-a")],
+                budget,
+                0,
+                false,
+                Some(Arc::clone(&defs)),
+            );
+            let _ = reducer.fold_delta(&delta);
+        }
+        (reducer, defs, budget)
+    }
+
+    fn custom_cat_devs(devs: &[DeviationRecord], subject: &str, object: &str) -> usize {
+        devs.iter()
+            .filter(|d| {
+                d.relation == BehaviorRelation::CustomCategorical
+                    && d.subject == subject
+                    && d.object == object
+            })
+            .count()
+    }
+
+    #[test]
+    fn custom_edge_budget_exhaustion_does_not_disable_novelty_scoring() {
+        let base_ts = 1_780_000_000_000i64;
+        let (mut reducer, defs, budget) = budget_test_warm_reducer(100, base_ts);
+        let mut fold_as = |seg: &str, recs: &[OcsfRecord], learn_only: bool| {
+            let delta = build_behavior_delta_from_records_with_defs(
+                seg,
+                "t-bud",
+                recs,
+                budget,
+                0,
+                learn_only,
+                Some(Arc::clone(&defs)),
+            );
+            reducer.fold_delta(&delta)
+        };
+
+        // One noisy user burns the whole 100-edge budget (learn-only, so the hourly deviation
+        // quota does not pause learning first).
+        let flood: Vec<OcsfRecord> = (0..150)
+            .map(|i| budget_test_record(base_ts + 4 * 86_400_000 + i, "flooder", &format!("junk-{i}")))
+            .collect();
+        let _ = fold_as("flood", &flood, true);
+        let mut fold = |seg: &str, recs: &[OcsfRecord]| fold_as(seg, recs, false);
+
+        // A later first-ever access by a tenured user must still be scored.
+        let t = base_ts + 5 * 86_400_000;
+        let devs = fold("novel-1", &[budget_test_record(t, "alice", "payroll-export")]);
+        assert_eq!(
+            custom_cat_devs(&devs, "alice", "payroll-export"),
+            1,
+            "novel pair must score after the edge budget is exhausted: {devs:?}"
+        );
+        // The pair cannot be learned, so it is reported once per day, not once per segment.
+        let again = fold("novel-2", &[budget_test_record(t + 60_000, "alice", "payroll-export")]);
+        assert_eq!(custom_cat_devs(&again, "alice", "payroll-export"), 0);
+        // Known pairs stay known.
+        let known = fold("known", &[budget_test_record(t + 120_000, "alice", "doc-a")]);
+        assert_eq!(custom_cat_devs(&known, "alice", "doc-a"), 0);
+
+        assert_eq!(
+            reducer
+                .custom_def_edge_counts
+                .get(&(tenant_hash("t-bud"), "doc_access".to_string(), 1))
+                .copied(),
+            Some(100),
+            "the edge budget itself must still hold"
+        );
+    }
+
+    #[test]
+    fn event_values_equal_to_the_overflow_marker_are_still_scored() {
+        let base_ts = 1_780_000_000_000i64;
+        let (mut reducer, defs, budget) = budget_test_warm_reducer(5_000, base_ts);
+        let t = base_ts + 5 * 86_400_000;
+        let delta = build_behavior_delta_from_records_with_defs(
+            "spoof",
+            "t-bud",
+            &[budget_test_record(t, "alice", "__overflow__")],
+            budget,
+            0,
+            false,
+            Some(Arc::clone(&defs)),
+        );
+        let devs = reducer.fold_delta(&delta);
+        assert!(
+            devs.iter().any(|d| d.relation == BehaviorRelation::CustomCategorical
+                && d.subject == "alice"
+                && d.object.contains("__overflow__")),
+            "an attacker-supplied `__overflow__` object must be scored: {devs:?}"
+        );
+
+        // Built-in relations: a principal that calls itself `__overflow__` keeps its own edges,
+        // sequence events and denied-op tracker instead of merging into the overflow bucket.
+        for name in ["__overflow__", "__OVERFLOW__", " __overflow__ "] {
+            let rec = make_custom_test_record(
+                t,
+                6003,
+                "aws_cloudtrail",
+                json!({
+                    "class_uid": 6003,
+                    "status_id": 2,
+                    "actor": { "user": { "name": name } },
+                    "api": { "operation": "PutRolePolicy", "service": { "name": "iam" } },
+                    "cloud": { "provider": "aws" },
+                    "metadata": { "uid": "spoof-1" }
+                }),
+            );
+            let d = build_behavior_delta_from_records_with_defs(
+                "spoof-builtin",
+                "t-bud",
+                &[rec],
+                budget,
+                0,
+                false,
+                None,
+            );
+            assert!(!d.edges.is_empty());
+            assert!(d.edges.iter().all(|e| e.subject != OVERFLOW_SUBJECT), "{name:?}");
+            assert!(d.op_events.iter().all(|e| e.subject != OVERFLOW_SUBJECT));
+            assert!(d.denied_ops.iter().all(|e| e.principal != OVERFLOW_SUBJECT));
+        }
+    }
+
+    #[test]
+    fn delta_edge_cap_eviction_does_not_rescan_the_whole_map_per_event() {
+        let mut budget = RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2)
+            .behavior_ledger_budget();
+        budget.max_edges_in_ram = 20_000;
+        let mut acc = BehaviorDeltaAccumulator::new("t-cap", budget, 0);
+        let put = |acc: &mut BehaviorDeltaAccumulator, rel, subj: String| {
+            acc.record_edge(
+                rel, subj, "obj".to_string(), "src", 1_000, 1_000, 0, 0, 0.0, None, None, None,
+            );
+        };
+        // A map full of high-priority edges has no eviction victim at all.
+        for i in 0..20_000 {
+            put(&mut acc, BehaviorRelation::NetHostInternalLateral, format!("h-{i}"));
+        }
+        for i in 0..20_000 {
+            put(&mut acc, BehaviorRelation::NetHostInternalLateral, format!("n-{i}"));
+        }
+        assert!(acc.edge_evict_scan_steps <= 40_000, "{}", acc.edge_evict_scan_steps);
+
+        // Routine edges are still shed one by one to admit high-priority ones.
+        let mut acc = BehaviorDeltaAccumulator::new("t-cap", budget, 0);
+        for i in 0..20_000 {
+            put(&mut acc, BehaviorRelation::HostProcess, format!("r-{i}"));
+        }
+        for i in 0..15_000 {
+            put(&mut acc, BehaviorRelation::NetHostInternalLateral, format!("n-{i}"));
+        }
+        let admitted = acc
+            .edges
+            .values()
+            .filter(|e| e.relation == BehaviorRelation::NetHostInternalLateral)
+            .filter(|e| e.subject != OVERFLOW_SUBJECT)
+            .count();
+        assert_eq!(admitted, 15_000);
+        assert!(acc.edges.len() <= 20_001);
+        assert!(acc.edge_evict_scan_steps <= 20_000 * 6, "{}", acc.edge_evict_scan_steps);
+    }
+
+    #[test]
+    fn delta_edge_cap_shed_routine_edges_do_not_restart_the_eviction_scan() {
+        let mut budget = RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2)
+            .behavior_ledger_budget();
+        budget.max_edges_in_ram = 20_000;
+        let mut acc = BehaviorDeltaAccumulator::new("t-cap", budget, 0);
+        let put = |acc: &mut BehaviorDeltaAccumulator, rel, subj: String| {
+            acc.record_edge(
+                rel, subj, "obj".to_string(), "src", 1_000, 1_000, 0, 0, 0.0, None, None, None,
+            );
+        };
+        for i in 0..20_000 {
+            put(&mut acc, BehaviorRelation::NetHostInternalLateral, format!("h-{i}"));
+        }
+        for i in 0..2_000 {
+            put(&mut acc, BehaviorRelation::HostProcess, format!("r-{i}"));
+            put(&mut acc, BehaviorRelation::NetHostInternalLateral, format!("n-{i}"));
+        }
+        assert!(acc.edge_evict_scan_steps <= 40_010, "{}", acc.edge_evict_scan_steps);
+    }
+
+    #[test]
+    fn reserved_names_match_between_edges_lookups_and_byte_sums() {
+        let budget = RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2)
+            .behavior_ledger_budget();
+        let mut acc = BehaviorDeltaAccumulator::new("t-res", budget, 0);
+        for name in RESERVED_ENTITY_KEYS {
+            acc.add_edge_sum_bytes("host-1", name, "src", 1_000, 5_000.0);
+            acc.record_edge(
+                BehaviorRelation::NetHostBytesOut,
+                "host-1".to_string(),
+                name.to_string(),
+                "src", 1_000, 1_000, 0, 0, 0.0, None, None, None,
+            );
+            assert!(acc.has_edge(BehaviorRelation::NetHostBytesOut, "host-1", name, "src"), "{name}");
+        }
+        assert_eq!(acc.edge_sum_bytes.len(), RESERVED_ENTITY_KEYS.len());
+        for (sub, obj, src, _) in acc.edge_sum_bytes.keys() {
+            assert!(
+                acc.edges.values().any(|e| &e.subject == sub && &e.object == obj && &e.source_name == src),
+                "byte sum for {obj} has no edge"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_logon_from_a_reserved_name_does_not_join_the_overflow_bucket() {
+        let budget = RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2)
+            .behavior_ledger_budget();
+        let t = 1_780_000_000_000i64;
+        for (ip, workstation) in [
+            (Some("__overflow__"), None),
+            (Some("__auth_failed_overflow__"), None),
+            (None, Some("__overflow__")),
+        ] {
+            let mut ev = json!({
+                "class_uid": 3002,
+                "activity_id": 1,
+                "status_id": 2,
+                "user": { "name": "alice" },
+                "metadata": { "uid": "logon-1" }
+            });
+            if let Some(ip) = ip {
+                ev["src_endpoint"] = json!({ "ip": ip });
+            }
+            if let Some(w) = workstation {
+                ev["unmapped"] = json!({ "workstation_name": w });
+            }
+            let rec = make_custom_test_record(t, 3002, "windows_security", ev);
+            let d = build_behavior_delta_from_records_with_defs(
+                "s", "t-res", &[rec], budget, 0, false, None,
+            );
+            let probe = d
+                .edges
+                .iter()
+                .find(|e| e.relation == BehaviorRelation::AuthNonexistentUserProbe)
+                .expect("probe edge");
+            assert!(probe.subject.starts_with("literal:"), "{}", probe.subject);
+            assert_eq!(probe.exemplar_uids, vec!["logon-1".to_string()]);
+            for a in d.auth_outcomes.iter() {
+                assert!(!a.spray_by_client.contains_key(AUTH_FAILED_OVERFLOW_SUBJECT));
+            }
+        }
+    }
+
+    #[test]
+    fn over_budget_reports_follow_the_trusted_day_and_stay_within_the_ram_budget() {
+        let base_ts = 1_780_000_000_000i64;
+        let (mut reducer, defs, budget) = budget_test_warm_reducer(100, base_ts);
+        let mut fold = |seg: &str, recs: &[OcsfRecord], learn_only: bool| {
+            let delta = build_behavior_delta_from_records_with_defs(
+                seg, "t-bud", recs, budget, 0, learn_only, Some(Arc::clone(&defs)),
+            );
+            reducer.fold_delta(&delta)
+        };
+        let flood: Vec<OcsfRecord> = (0..150)
+            .map(|i| budget_test_record(base_ts + 4 * 86_400_000 + i, "flooder", &format!("junk-{i}")))
+            .collect();
+        let _ = fold("flood", &flood, true);
+
+        // The same pair with a different made-up event day in every segment.
+        let t = base_ts + 5 * 86_400_000;
+        let mut reported = 0;
+        for k in 0..6i64 {
+            let mut rec = budget_test_record(t + (400 + k * 30) * 86_400_000, "alice", "payroll-export");
+            rec.ingest_time_ms = t + k * 1_000;
+            let devs = fold(&format!("future-{k}"), &[rec], false);
+            reported += custom_cat_devs(&devs, "alice", "payroll-export");
+        }
+        assert_eq!(reported, 1, "event-time days must not reset the once-per-day rule");
+        let today = utc_day_bucket(t);
+        assert!(reducer.custom_shed_scored_day.values().all(|&d| d == today));
+
+        let cap = reducer.custom_shed_scored_cap();
+        assert!(cap * 96 <= budget.max_edges_in_ram * 144 / 8);
+        reducer.custom_shed_scored_day.clear();
+        let before = reducer.estimated_ram_bytes();
+        for i in 0..(cap + 10) {
+            let key = BehaviorEdgeKey {
+                tenant_hash: 1,
+                relation: BehaviorRelation::CustomCategorical as u8,
+                subject_hash: i as u128,
+                object_hash: 1,
+                source_name_hash: 1,
+            };
+            reducer.mark_custom_shed_scored(key, today);
+            assert!(reducer.custom_shed_scored_day.len() <= cap);
+            if i + 1 == cap {
+                assert_eq!(reducer.estimated_ram_bytes() - before, cap * 96);
             }
         }
     }

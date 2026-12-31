@@ -16,7 +16,6 @@
 //! carries it, and `source_type != 'audit'` names nothing secret.
 
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -88,13 +87,6 @@ fn secret_values(deny: &BTreeSet<String>) -> BTreeSet<String> {
     out
 }
 
-static NOT_IN_LIST: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)NOT\s+IN\s*\(\s*('(?:[^'\\]|\\.)*'(?:\s*,\s*'(?:[^'\\]|\\.)*')*)\s*\)")
-        .expect("static regex")
-});
-static STRING_LITERAL: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"'((?:[^'\\]|\\.)*)'").expect("static regex"));
-
 /// The pure redaction (see [`DisplaySql::for_scope`]).
 ///
 /// 1. A `NOT IN ( … )` list made ONLY of deny values (the injected gate, in
@@ -103,37 +95,51 @@ static STRING_LITERAL: LazyLock<regex::Regex> =
 /// 2. Any remaining string literal equal to a restricted deny value (the
 ///    single-value `!= 'x'` form, or a deny value inside a mixed list) becomes
 ///    `'<restricted source>'`.
+///
+/// Looks for the quoted names themselves and does not split the SQL into literals. The text mixes
+/// dialects (`\'` ends a literal in DuckDB but not in ClickHouse) and holds names the user chose,
+/// so one apostrophe in an alias could shift every literal after it (NAN-6312).
 pub fn redact_scope_literals(sql: &str, deny: &BTreeSet<String>) -> String {
     let secrets = secret_values(deny);
     if secrets.is_empty() {
         return sql.to_string();
     }
-    let mut allowed = secrets.clone();
-    allowed.insert("audit".to_string());
-
-    let step1 = NOT_IN_LIST.replace_all(sql, |caps: &regex::Captures<'_>| {
-        let list = &caps[1];
-        let values: Vec<String> = STRING_LITERAL
-            .captures_iter(list)
-            .map(|c| c[1].to_lowercase())
-            .collect();
-        let only_deny = !values.is_empty() && values.iter().all(|v| allowed.contains(v));
-        let names_secret = values.iter().any(|v| secrets.contains(v));
-        if only_deny && names_secret {
+    let secret = literal_pattern(secrets.iter().map(String::as_str));
+    let any_deny = literal_pattern(secrets.iter().map(String::as_str).chain(["audit"]));
+    let (Ok(gate), Ok(secret)) = (
+        regex::Regex::new(&format!(
+            r"(?i)NOT\s+IN\s*\(\s*{any_deny}(?:\s*,\s*{any_deny})*\s*\)"
+        )),
+        regex::Regex::new(&format!("(?i){secret}")),
+    ) else {
+        // Too many names for one pattern: show nothing instead of a name.
+        return REDACTED_SOURCE_SCOPE.to_string();
+    };
+    let gates_hidden = gate.replace_all(sql, |caps: &regex::Captures<'_>| {
+        if secret.is_match(&caps[0]) {
             format!("NOT IN ({REDACTED_SOURCE_SCOPE})")
         } else {
             caps[0].to_string()
         }
     });
-    STRING_LITERAL
-        .replace_all(&step1, |caps: &regex::Captures<'_>| {
-            if secrets.contains(&caps[1].to_lowercase()) {
-                REDACTED_SOURCE.to_string()
-            } else {
-                caps[0].to_string()
-            }
-        })
+    secret
+        .replace_all(&gates_hidden, regex::NoExpand(REDACTED_SOURCE))
         .into_owned()
+}
+
+/// A pattern for any of `values` as a single-quoted literal, in the spelling of either dialect.
+fn literal_pattern<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    let spelled = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| match c {
+                '\'' => r"(?:''|\\?')".to_string(),
+                '\\' => r"\\{1,2}".to_string(),
+                other => regex::escape(other.encode_utf8(&mut [0; 4])),
+            })
+            .collect()
+    };
+    format!("'(?:{})'", values.map(spelled).collect::<Vec<_>>().join("|"))
 }
 
 #[cfg(test)]

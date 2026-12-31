@@ -1,6 +1,6 @@
 name: okta_ocsf
 display_name: Okta (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Okta System Log events (/api/v1/logs) into complete OCSF 1.10.0 records,
@@ -124,8 +124,8 @@ parser_vrl: |
       have_subj_group = false
       app_name = ""
       app_uid = ""
-      resources = []
-      for_each(targets) -> |_i, tv| {
+      rows = map_values(targets) -> |tv| {
+          row = null
           tgt = object(tv) ?? {}
           ttype = string(tgt.type) ?? ""
           tname = string(tgt.displayName) ?? ""
@@ -149,8 +149,10 @@ parser_vrl: |
           }
           rname = tname
           if rname == "" { rname = talt }
-          resources = push(resources, { "type": ttype, "uid": tuid, "name": rname })
+          row = { "type": ttype, "uid": tuid, "name": rname }
+          row
       }
+      resources = filter(rows) -> |_ri, row| { row != null }
 
       # ---- class routing ----
       class_uid = 6003

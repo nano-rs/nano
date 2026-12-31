@@ -41,6 +41,14 @@ import { SectionLabel } from '@/components/ui/section-label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Stat, StatStrip } from '@/components/ui/stat-strip';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { VisuallyHidden } from '@radix-ui/react-visually-hidden';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
@@ -607,7 +615,7 @@ export function CredentialInspectorSheet({
         <SheetContent
           side="right"
           hideClose
-          className="w-[480px] max-w-[calc(100vw-24px)] sm:max-w-[calc(100vw-24px)] gap-0 p-0 bg-card border-l border-border text-foreground shadow-xl flex flex-col"
+          className="w-full sm:w-[480px] max-w-[calc(100vw-24px)] sm:max-w-[calc(100vw-24px)] gap-0 p-0 bg-card border-l border-border text-foreground shadow-xl flex flex-col"
           onInteractOutside={(e) => e.preventDefault()}
           onPointerDownOutside={(e) => e.preventDefault()}
           data-testid="credential-inspector"
@@ -847,7 +855,7 @@ export function CredentialsManager({
         onAdd={() => setAddOpen(true)}
       />
 
-      <div className="overflow-x-auto">
+      <div>
         {isLoading ? (
           <div className="flex items-center justify-center py-8">
             <LoadingIcon className="w-5 h-5 text-muted-foreground" />
@@ -1053,46 +1061,30 @@ function CredentialsTable({
   onOpen: (id: string) => void;
 }) {
   return (
-    <div className="@container/table">
-      <table className="w-full text-[12px]">
-        <thead>
-          <tr className="border-b border-border">
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 pr-4">
-              Credential
-            </th>
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[140px] @max-[780px]/table:hidden">
-              Provider
-            </th>
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[80px] @max-[900px]/table:hidden">
-              Env
-            </th>
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[110px] @max-[1000px]/table:hidden">
-              Region
-            </th>
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[120px]">
-              Used by
-            </th>
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[150px] @max-[1200px]/table:hidden">
-              Rotates
-            </th>
-            <th className="text-left font-medium text-[11.5px] text-muted-foreground py-2 w-[110px] @max-[1100px]/table:hidden">
-              Last used
-            </th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/60">
-          {rows.map((cred) => (
-            <CredentialRow
-              key={cred.id}
-              cred={cred}
-              active={cred.id === activeId}
-              usageCount={usageByCredential.get(cred.id)?.length ?? 0}
-              onOpen={() => onOpen(cred.id)}
-            />
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <Table density="comfortable" bleed containerQuery>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Credential</TableHead>
+          <TableHead className="w-[140px] @max-[780px]/table:hidden">Provider</TableHead>
+          <TableHead className="w-[80px] @max-[900px]/table:hidden">Env</TableHead>
+          <TableHead className="w-[110px] @max-[1000px]/table:hidden">Region</TableHead>
+          <TableHead className="w-[120px]">Used by</TableHead>
+          <TableHead className="w-[150px] @max-[1200px]/table:hidden">Rotates</TableHead>
+          <TableHead className="w-[110px] @max-[1100px]/table:hidden">Last used</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((cred) => (
+          <CredentialRow
+            key={cred.id}
+            cred={cred}
+            active={cred.id === activeId}
+            usageCount={usageByCredential.get(cred.id)?.length ?? 0}
+            onOpen={() => onOpen(cred.id)}
+          />
+        ))}
+      </TableBody>
+    </Table>
   );
 }
 
@@ -1109,11 +1101,13 @@ function CredentialRow({
 }) {
   const spec = providerSpec(cred.provider);
   return (
-    <tr
-      className={cn('cursor-pointer group transition-colors hover:bg-card/50', active && 'bg-muted')}
+    <TableRow
+      interactive
+      selected={active}
+      className="group"
       onClick={onOpen}
     >
-      <td className="py-2.5 pr-4 align-top">
+      <TableCell className="align-top">
         <div className="flex items-center gap-x-3 gap-y-0.5 flex-wrap">
           <span className="text-[12.5px] font-medium text-foreground truncate group-hover:text-primary transition-colors">
             {cred.name}
@@ -1130,25 +1124,25 @@ function CredentialRow({
             {cred.description}
           </div>
         )}
-      </td>
+      </TableCell>
 
-      <td className="py-2.5 align-top @max-[780px]/table:hidden">
+      <TableCell className="align-top @max-[780px]/table:hidden">
         <span className="text-[11.5px] text-foreground/80">{spec.label}</span>
-      </td>
+      </TableCell>
 
-      <td className="py-2.5 align-top @max-[900px]/table:hidden">
+      <TableCell className="align-top @max-[900px]/table:hidden">
         {cred.environment ? (
           <span className="text-[11.5px] text-foreground/80">{cred.environment}</span>
         ) : (
           <span className="text-[11px] text-muted-foreground/60">-</span>
         )}
-      </td>
+      </TableCell>
 
-      <td className="py-2.5 align-top @max-[1000px]/table:hidden">
-        <span className="font-mono text-[11px] text-muted-foreground">{cred.region || '-'}</span>
-      </td>
+      <TableCell mono className="align-top text-[11px] text-muted-foreground @max-[1000px]/table:hidden">
+        {cred.region || '-'}
+      </TableCell>
 
-      <td className="py-2.5 align-top">
+      <TableCell className="align-top">
         {usageCount === 0 ? (
           <span className="text-[11px] text-muted-foreground/70">Unused</span>
         ) : (
@@ -1156,16 +1150,16 @@ function CredentialRow({
             {usageCount} config{usageCount > 1 ? 's' : ''}
           </span>
         )}
-      </td>
+      </TableCell>
 
-      <td className="py-2.5 align-top @max-[1200px]/table:hidden">
+      <TableCell className="align-top @max-[1200px]/table:hidden">
         <RotatesCell expiresAt={cred.expires_at} />
-      </td>
+      </TableCell>
 
-      <td className="py-2.5 align-top @max-[1100px]/table:hidden">
+      <TableCell className="align-top @max-[1100px]/table:hidden">
         <LastUsedCell value={cred.last_used_at} />
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }
 

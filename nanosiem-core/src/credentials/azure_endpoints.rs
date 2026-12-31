@@ -118,7 +118,13 @@ pub fn check_connection_string(
         let (k, v) = part
             .split_once('=')
             .ok_or_else(|| "connection string has a malformed part".to_string())?;
-        fields.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        let name = k.trim().to_ascii_lowercase();
+        // Readers disagree on which copy of a repeated key wins, so the one
+        // checked here could differ from the one that is dialed.
+        if fields.iter().any(|(n, _)| *n == name) {
+            return Err(format!("connection string has more than one `{}`", k.trim()));
+        }
+        fields.push((name, v.trim().to_string()));
     }
     let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let refuse = |what: &str, host: &str| {

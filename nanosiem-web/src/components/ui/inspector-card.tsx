@@ -47,13 +47,30 @@ function hasOpenModalOverlay(): boolean {
   return Boolean(document.querySelector('[aria-modal="true"], [data-detail-sheet]'));
 }
 
+function isVerticallyScrollable(el: HTMLElement | null): boolean {
+  if (!el || typeof window === 'undefined') return false;
+  if (el.scrollHeight <= el.clientHeight + 1) return false;
+  const overflowY = window.getComputedStyle(el).overflowY;
+  return overflowY === 'auto' || overflowY === 'scroll';
+}
+
+function isInsideScrollableInspector(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    isVerticallyScrollable(target.closest<HTMLElement>('[data-inspector-body]')) ||
+    isVerticallyScrollable(target.closest<HTMLElement>('[data-inspector-card]'))
+  );
+}
+
 /**
  * Keyboard navigation for inline table inspectors:
  * - `Escape` closes the inspector.
  * - `ArrowDown` / `ArrowUp` steps cleanly through visible `itemIds`.
  *
  * Safely ignores keypresses inside form inputs, selects, textareas,
- * contentEditable regions, or while a modal/DetailSheet overlay is open.
+ * contentEditable regions, or while a modal/DetailSheet overlay is open, and
+ * lets `ArrowDown` / `ArrowUp` scroll natively when focus is inside a
+ * vertically overflowing inspector region.
  */
 // eslint-disable-next-line react-refresh/only-export-components -- hook is part of the primitive's API
 export function useInspectorKeyboard({
@@ -86,6 +103,7 @@ export function useInspectorKeyboard({
       }
 
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      if (isInsideScrollableInspector(event.target)) return;
       if (itemIds.length === 0) return;
 
       const currentIdx = itemIds.indexOf(selectedId);
@@ -108,6 +126,34 @@ export function useInspectorKeyboard({
   }, [enabled, itemIds, selectedId, onSelect, onClose]);
 }
 
+const NOOP = () => {};
+
+const DEFAULT_INSPECTOR_OFFSET_PX = 112; // 7rem default fallback
+const SCROLLPORT_VERTICAL_GUTTER_PX = 32; // sticky top-3 (12px) + bottom breathing room (20px)
+const MIN_INSPECTOR_HEIGHT_PX = 160;
+
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? React.useLayoutEffect : React.useEffect;
+
+interface MasterDetailContextValue {
+  selectedId: string | null;
+}
+
+const MasterDetailContext = React.createContext<MasterDetailContextValue | null>(null);
+
+function findVerticalScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  if (!el || typeof window === 'undefined') return null;
+  let current = el.parentElement;
+  while (current && current !== document.body && current !== document.documentElement) {
+    const overflowY = window.getComputedStyle(current).overflowY;
+    if (overflowY === 'auto' || overflowY === 'scroll') {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
 export interface MasterDetailLayoutProps {
   /** Primary browse/triage table or grouped list. */
   children: React.ReactNode;
@@ -121,15 +167,20 @@ export interface MasterDetailLayoutProps {
   keyboardEnabled?: boolean;
   className?: string;
   mainClassName?: string;
+  /** Optional classes applied to the sticky right-hand inspector rail wrapper. */
+  inspectorClassName?: string;
   'data-testid'?: string;
 }
 
-const NOOP = () => {};
-
 /**
  * Responsive master-detail container keeping the browse/triage table visible
- * beside a calm right-hand `InspectorCard` (`lg:flex-row`) and stacking cleanly
- * below on narrow viewports (`flex-col`).
+ * beside a sticky right-hand `InspectorCard` (`lg:flex-row`) and stacking
+ * cleanly below on narrow viewports (`flex-col`).
+ *
+ * The inspector rail pins to the active scroll container (`lg:sticky lg:top-3
+ * lg:self-start`) so selecting a row far down a long list opens the inspector
+ * immediately in view, and resets internal inspector scroll position whenever
+ * `selectedId` changes.
  */
 export function MasterDetailLayout({
   children,
@@ -141,8 +192,13 @@ export function MasterDetailLayout({
   keyboardEnabled = true,
   className,
   mainClassName,
+  inspectorClassName,
   'data-testid': testId,
 }: MasterDetailLayoutProps) {
+  const inspectorRailRef = React.useRef<HTMLDivElement>(null);
+  const hasInspector =
+    inspector !== null && inspector !== undefined && inspector !== false;
+
   useInspectorKeyboard({
     itemIds: itemIds ?? [],
     selectedId: onSelectId || onCloseInspector ? selectedId : null,
@@ -151,6 +207,95 @@ export function MasterDetailLayout({
     enabled: keyboardEnabled && Boolean(onSelectId || onCloseInspector),
   });
 
+  // Reset inspector scrollTop whenever the selected row changes so the newly
+  // inspected item always starts at the top of the card.
+  useIsomorphicLayoutEffect(() => {
+    const rail = inspectorRailRef.current;
+    if (!hasInspector || !rail) return;
+    rail.scrollTop = 0;
+    rail
+      .querySelectorAll<HTMLElement>('[data-inspector-body], [data-inspector-card]')
+      .forEach((el) => {
+        el.scrollTop = 0;
+      });
+  }, [selectedId, hasInspector]);
+
+  // Adapt --inspector-offset when extra page banners or a nested scroll
+  // container (such as Automation Runs) shrink the scrollport below 100dvh - 7rem.
+  useIsomorphicLayoutEffect(() => {
+    const rail = inspectorRailRef.current;
+    if (!hasInspector || !rail || typeof window === 'undefined') return;
+
+    const scrollContainer = findVerticalScrollContainer(rail);
+
+    const setOffset = (next: string) => {
+      if (rail.style.getPropertyValue('--inspector-offset') === next) return;
+      if (next) {
+        rail.style.setProperty('--inspector-offset', next);
+      } else {
+        rail.style.removeProperty('--inspector-offset');
+      }
+    };
+
+    const updateOffset = () => {
+      const inheritedOffset = rail.parentElement
+        ? window.getComputedStyle(rail.parentElement).getPropertyValue('--inspector-offset').trim()
+        : '';
+      if (inheritedOffset) {
+        setOffset('');
+        return;
+      }
+
+      const viewportHeight = window.innerHeight;
+      const scrollportHeight = scrollContainer?.clientHeight ?? 0;
+      if (viewportHeight <= 0 || scrollportHeight <= 0) {
+        setOffset('');
+        return;
+      }
+
+      const firstChild = rail.firstElementChild;
+      const childMarginTop =
+        firstChild instanceof HTMLElement
+          ? Math.max(0, parseFloat(window.getComputedStyle(firstChild).marginTop) || 0)
+          : 0;
+
+      const neededOffset = Math.ceil(
+        viewportHeight - scrollportHeight + SCROLLPORT_VERTICAL_GUTTER_PX + childMarginTop,
+      );
+      if (neededOffset > DEFAULT_INSPECTOR_OFFSET_PX) {
+        const maxSafeOffset = Math.max(
+          DEFAULT_INSPECTOR_OFFSET_PX,
+          viewportHeight - MIN_INSPECTOR_HEIGHT_PX,
+        );
+        setOffset(`${Math.min(neededOffset, maxSafeOffset)}px`);
+      } else {
+        setOffset('');
+      }
+    };
+
+    updateOffset();
+
+    const resizeObserver =
+      scrollContainer && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(updateOffset)
+        : null;
+    if (resizeObserver && scrollContainer) {
+      resizeObserver.observe(scrollContainer);
+    }
+    window.addEventListener('resize', updateOffset);
+
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', updateOffset);
+      rail.style.removeProperty('--inspector-offset');
+    };
+  }, [hasInspector]);
+
+  const contextValue = React.useMemo<MasterDetailContextValue>(
+    () => ({ selectedId }),
+    [selectedId],
+  );
+
   return (
     <div
       data-master-detail=""
@@ -158,7 +303,20 @@ export function MasterDetailLayout({
       className={cn('flex flex-col gap-5 lg:flex-row lg:items-start', className)}
     >
       <div className={cn('min-w-0 flex-1', mainClassName)}>{children}</div>
-      {inspector}
+      {hasInspector && (
+        <div
+          ref={inspectorRailRef}
+          data-master-detail-inspector=""
+          className={cn(
+            'w-full shrink-0 empty:hidden lg:sticky lg:top-3 lg:w-auto lg:self-start',
+            inspectorClassName,
+          )}
+        >
+          <MasterDetailContext.Provider value={contextValue}>
+            {inspector}
+          </MasterDetailContext.Provider>
+        </div>
+      )}
     </div>
   );
 }
@@ -196,6 +354,8 @@ export interface InspectorCardProps {
   inspectFullTestId?: string;
   /** Custom footer override when a surface manages its own footer button layout. */
   footer?: React.ReactNode;
+  /** Optional identity key that resets internal scrollTop to 0 when changed. */
+  scrollResetKey?: string | number | null;
   className?: string;
   'data-testid'?: string;
 }
@@ -203,7 +363,8 @@ export interface InspectorCardProps {
 /**
  * Calm inline right-hand selection card matching nano's Baselines aesthetic:
  * single 1px border, semantic tokens across all 11 themes, zero dimmed
- * backdrop, zero shadows, concise header, 2-column facts body, and quiet footer.
+ * backdrop, zero shadows, concise header, scrollable 2-column facts body, and
+ * quiet footer.
  */
 export function InspectorCard({
   title,
@@ -222,24 +383,51 @@ export function InspectorCard({
   inspectFullLabel = 'Inspect full details',
   inspectFullTestId,
   footer,
+  scrollResetKey,
   className,
   'data-testid': testId,
 }: InspectorCardProps) {
+  const asideRef = React.useRef<HTMLElement>(null);
+  const bodyRef = React.useRef<HTMLDivElement>(null);
+  const masterDetail = React.useContext(MasterDetailContext);
+
   const computedAriaLabel =
     ariaLabel ?? (typeof title === 'string' && title.trim() ? `Inspector for ${title}` : 'Details inspector');
+  const hasBody = children !== null && children !== undefined && children !== false;
   const hasFooter = footer != null || actions != null || onInspectFull != null;
+
+  const primitiveTitle =
+    typeof title === 'string' || typeof title === 'number' ? title : null;
+  const effectiveResetKey =
+    scrollResetKey !== undefined
+      ? scrollResetKey
+      : masterDetail?.selectedId != null
+        ? masterDetail.selectedId
+        : (primitiveTitle ?? ariaLabel ?? '');
+
+  useIsomorphicLayoutEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    if (asideRef.current) asideRef.current.scrollTop = 0;
+  }, [effectiveResetKey]);
 
   return (
     <aside
+      ref={asideRef}
       aria-label={computedAriaLabel}
       data-inspector-card=""
       data-testid={testId}
       className={cn(
-        'w-full shrink-0 rounded-md border border-border bg-card/70 p-4 lg:w-[320px] xl:w-[340px]',
+        'flex w-full shrink-0 flex-col rounded-md border border-border bg-card/70 scrollbar-thin lg:max-h-[calc(100dvh-var(--inspector-offset,7rem))] lg:w-[320px] lg:overflow-y-auto lg:overscroll-contain xl:w-[340px]',
         className,
       )}
     >
-      <div className="flex items-start justify-between gap-2 border-b border-border/60 pb-3">
+      <div
+        data-inspector-header=""
+        className={cn(
+          'flex shrink-0 items-start justify-between gap-2 px-4 pt-4',
+          hasBody ? 'border-b border-border/60 pb-3' : hasFooter ? 'pb-3' : 'pb-4',
+        )}
+      >
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-start gap-2">
             {icon && <span className="mt-0.5 shrink-0 text-muted-foreground">{icon}</span>}
@@ -271,10 +459,22 @@ export function InspectorCard({
         </button>
       </div>
 
-      {children != null && <div className="mt-3">{children}</div>}
+      {hasBody && (
+        <div
+          ref={bodyRef}
+          data-inspector-body=""
+          tabIndex={0}
+          className="min-h-0 flex-auto px-4 pt-3 pb-4 scrollbar-thin focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring lg:overflow-y-auto lg:overscroll-contain"
+        >
+          {children}
+        </div>
+      )}
 
       {hasFooter && (
-        <div className="mt-4 flex flex-col gap-2 border-t border-border/60 pt-3">
+        <div
+          data-inspector-footer=""
+          className="flex shrink-0 flex-col gap-2 border-t border-border/60 px-4 pt-3 pb-4"
+        >
           {footer != null ? (
             <div className="flex flex-wrap items-center gap-2">{footer}</div>
           ) : (

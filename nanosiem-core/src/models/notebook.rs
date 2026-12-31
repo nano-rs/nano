@@ -407,6 +407,9 @@ pub struct EvidenceEvent {
     pub message: String,
     /// Optional host / source IP, displayed adjacent to the service.
     pub host: Option<String>,
+    /// Log sources the event came from, for the per-source filter on reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin_source_types: Vec<String>,
 }
 
 // ============================================================================
@@ -564,10 +567,16 @@ pub struct NotebookShareResult {
 /// deny set and the entry's `source_types` provenance is missing/empty,
 /// incomplete, or overlaps the viewer's denied sources (or
 /// [`crate::auth::UNRESOLVED_SOURCE_SENTINEL`]).
+///
+/// Also removes stored search rows the viewer could not have searched for
+/// (NAN-6319, see [`hide_unreadable_rows`]).
 pub fn redact_restricted_soar_entries(
     mut entries: Vec<NotebookEntryWithCreator>,
     denied: &std::collections::BTreeSet<String>,
 ) -> Vec<NotebookEntryWithCreator> {
+    for entry in &mut entries {
+        hide_unreadable_rows(&mut entry.content, denied);
+    }
     if denied.is_empty() {
         return entries;
     }
@@ -665,10 +674,289 @@ pub fn redact_restricted_soar_entries(
     entries
 }
 
+/// Content keys under which an entry stores event rows.
+const ROW_KEYS: [&str; 4] = ["results_preview", "sample_results", "sample_events", "evidence_events"];
+
+/// Content key: the log sources that were hidden from the search which produced
+/// the entry's rows, as digests. Server-written, and removed on every read
+/// because the reader may not know these sources; a server from before this key
+/// does show it, so it carries no names.
+const SEARCHED_WITHOUT: &str = "searched_without";
+
+fn source_digest(source: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(source.trim().to_ascii_lowercase().as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+fn source_digests(sources: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
+    sources.iter().map(|s| source_digest(s)).collect()
+}
+
+/// Record that the rows in `content` came from a search which could not read
+/// `denied`. A viewer with no further restriction may then see them all, also
+/// rows that do not name their log source (`stats` output).
+pub fn with_search_scope(
+    mut content: serde_json::Value,
+    denied: &std::collections::BTreeSet<String>,
+) -> serde_json::Value {
+    if let Some(map) = content.as_object_mut() {
+        map.remove(SEARCHED_WITHOUT);
+        if !denied.is_empty() && ROW_KEYS.iter().any(|k| map.contains_key(*k)) {
+            map.insert(SEARCHED_WITHOUT.into(), serde_json::json!(source_digests(denied)));
+        }
+    }
+    content
+}
+
+/// Drop the stored search rows a viewer with `denied` sources may not read: a
+/// row stays when the search already ran without all of `denied`, or when the
+/// row names its log source and that source is allowed. Rows of older entries
+/// that do not name one are dropped.
+fn hide_unreadable_rows(
+    content: &mut serde_json::Value,
+    denied: &std::collections::BTreeSet<String>,
+) {
+    let Some(map) = content.as_object_mut() else {
+        return;
+    };
+    let searched_without: std::collections::BTreeSet<String> = map
+        .remove(SEARCHED_WITHOUT)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if source_digests(denied).is_subset(&searched_without) {
+        return;
+    }
+    let mut hidden = false;
+    let mut shown = 0;
+    for key in ROW_KEYS {
+        let Some(value) = map.get_mut(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match value.as_array_mut() {
+            Some(rows) => {
+                let before = rows.len();
+                rows.retain(|row| row_is_readable(row, denied));
+                hidden |= rows.len() < before;
+                shown = shown.max(rows.len());
+            }
+            None => {
+                *value = serde_json::json!([]);
+                hidden = true;
+            }
+        }
+    }
+    if hidden {
+        // The stored count includes the hidden rows.
+        if map.contains_key("result_count") {
+            map.insert("result_count".into(), serde_json::json!(shown));
+        }
+        map.insert("rows_hidden".into(), serde_json::json!(true));
+    }
+}
+
+/// `row` names at least one log source, and every one it names is allowed.
+fn row_is_readable(
+    row: &serde_json::Value,
+    denied: &std::collections::BTreeSet<String>,
+) -> bool {
+    let base = |s: &str| s.strip_suffix("_ocsf").unwrap_or(s).to_string();
+    let denied: std::collections::BTreeSet<String> =
+        denied.iter().map(|d| base(&d.trim().to_ascii_lowercase())).collect();
+    row_source_types(row).is_some_and(|sources| {
+        sources.iter().all(|source| {
+            source != "unknown"
+                && source != crate::auth::UNRESOLVED_SOURCE_SENTINEL
+                && !denied.contains(&base(source))
+        })
+    })
+}
+
+/// Every log source an event row says it comes from, lowercased. `None` when it
+/// names none, or in a form that cannot be read. A detection finding is made
+/// from other events: its own source type says nothing, so it counts only with
+/// the sources of those events.
+pub fn row_source_types(row: &serde_json::Value) -> Option<Vec<String>> {
+    let (mut own, mut origins) = (Vec::new(), Vec::new());
+    for path in [&["metadata", "log_source"][..], &["source_type"], &["origin_source_type"]] {
+        collect_sources(row, path, &mut own)?;
+    }
+    for path in [
+        &["origin_source_types"][..],
+        &["origin_source_types_csv"],
+        &["unmapped", "origin_source_types"],
+        &["unmapped", "origin_source_types_csv"],
+        &["unmapped_tail", "origin_source_types"],
+        &["unmapped_tail", "origin_source_types_csv"],
+        &["finding_info", "data_sources"],
+    ] {
+        collect_sources(row, path, &mut origins)?;
+    }
+    let finding = own.iter().any(|s| {
+        matches!(s.as_str(), "detection_finding" | "detection_finding_ocsf" | "detection_findings" | "signals")
+    }) || row.get("class_uid").is_some_and(|c| c.as_i64() == Some(2004) || c.as_str() == Some("2004"));
+    if finding && origins.is_empty() {
+        return None;
+    }
+    own.append(&mut origins);
+    own.sort();
+    own.dedup();
+    (!own.is_empty()).then_some(own)
+}
+
+/// Adds the sources stored at `path`, written as one dotted key, as a nested
+/// object, or as an object in a JSON string. `None` when a value is there but
+/// is not a name, a list of names, or a comma-separated list.
+fn collect_sources(row: &serde_json::Value, path: &[&str], out: &mut Vec<String>) -> Option<()> {
+    use serde_json::Value;
+    fn add(value: &Value, out: &mut Vec<String>) -> Option<()> {
+        match value {
+            Value::Null => Some(()),
+            Value::Array(items) => items.iter().try_for_each(|item| match item {
+                Value::String(s) if !s.trim().is_empty() => {
+                    out.push(s.trim().to_ascii_lowercase());
+                    Some(())
+                }
+                _ => None,
+            }),
+            Value::String(s) if s.trim_start().starts_with('[') => {
+                add(&serde_json::from_str::<Value>(s).ok().filter(Value::is_array)?, out)
+            }
+            Value::String(s) => {
+                out.extend(s.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()));
+                Some(())
+            }
+            _ => None,
+        }
+    }
+    if let Some(value) = row.get(path.join(".")) {
+        add(value, out)?;
+    }
+    if let [parent, child] = path {
+        match row.get(parent) {
+            Some(Value::String(s)) if s.trim_start().starts_with('{') => {
+                if let Some(value) = serde_json::from_str::<Value>(s).ok()?.get(child) {
+                    add(value, out)?;
+                }
+            }
+            Some(object) => {
+                if let Some(value) = object.get(child) {
+                    add(value, out)?;
+                }
+            }
+            None => {}
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn stored_search_rows_of_denied_sources_are_hidden() {
+        let deny = BTreeSet::from(["hr_payroll".to_string()]);
+        for key in ROW_KEYS {
+            for entry_type in ["search_executed", "ai_search_result", "manual_note"] {
+                let mut e = entry(serde_json::json!({
+                    "query": "salary",
+                    "result_count": 41,
+                    key: [
+                        {"metadata.log_source": "HR_Payroll", "message": "secret-1"},
+                        {"metadata": {"log_source": "hr_payroll"}, "message": "secret-2"},
+                        {"source_type": "okta", "metadata.log_source": "hr_payroll", "message": "secret-3"},
+                        {"message": "secret-4"},
+                        {"source_type": "unknown", "message": "secret-5"},
+                        {"source_type": ["okta", "hr_payroll"], "message": "secret-6"},
+                        {"metadata.log_source": "okta", "message": "fine"},
+                    ],
+                }));
+                e.entry_type = entry_type.to_string();
+                let out = redact_restricted_soar_entries(vec![e.clone()], &deny);
+                let text = out[0].content.to_string();
+                assert!(!text.contains("secret"), "{text}");
+                assert_eq!(out[0].content[key].as_array().unwrap().len(), 1);
+                assert_eq!(out[0].content["result_count"], 1);
+                assert_eq!(out[0].content["rows_hidden"], true);
+                let all = redact_restricted_soar_entries(vec![e.clone()], &BTreeSet::new());
+                assert_eq!(all[0].content, e.content);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_an_equally_restricted_search_stay_and_its_scope_never_leaves() {
+        let deny = BTreeSet::from(["hr_payroll".to_string()]);
+        let wider = BTreeSet::from(["hr_payroll".to_string(), "legal".to_string()]);
+        let rows = serde_json::json!({"sample_results": [{"count": 3}], "searched_without": ["legal"]});
+        let stored = entry(with_search_scope(rows, &deny));
+        let text = stored.content.to_string();
+        assert!(text.contains("searched_without") && !text.contains("hr_payroll"), "{text}");
+        for (viewer, shown) in [(&deny, 1), (&wider, 0), (&BTreeSet::new(), 1)] {
+            let out = redact_restricted_soar_entries(vec![stored.clone()], viewer);
+            assert_eq!(out[0].content["sample_results"].as_array().unwrap().len(), shown);
+            assert!(out[0].content.get("searched_without").is_none());
+        }
+        // A client cannot claim a scope for its own rows.
+        let forged = with_search_scope(
+            serde_json::json!({"results_preview": [{}], "searched_without": ["hr_payroll"]}),
+            &BTreeSet::new(),
+        );
+        assert!(forged.get("searched_without").is_none());
+    }
+
+    #[test]
+    fn a_finding_is_readable_only_with_the_sources_it_was_made_from() {
+        let deny = BTreeSet::from(["hr_payroll".to_string()]);
+        let hidden = [
+            serde_json::json!({"source_type": "detection_finding", "message": "x"}),
+            serde_json::json!({"source_type": "signals", "message": "x"}),
+            serde_json::json!({"class_uid": 2004, "metadata.log_source": "okta"}),
+            serde_json::json!({"class_uid": "2004", "source_type": "okta"}),
+            serde_json::json!({"source_type": "detection_finding", "origin_source_types": ["okta", "HR_Payroll"]}),
+            serde_json::json!({"source_type": "detection_finding", "unmapped.origin_source_types": "[\"hr_payroll\"]"}),
+            serde_json::json!({"source_type": "detection_finding", "unmapped": {"origin_source_types": ["hr_payroll"]}}),
+            serde_json::json!({"source_type": "detection_finding", "unmapped": "{\"origin_source_types_csv\":\"okta,hr_payroll\"}"}),
+            serde_json::json!({"source_type": "detection_finding", "unmapped.origin_source_types_csv": "okta, hr_payroll"}),
+            serde_json::json!({"source_type": "detection_finding", "finding_info.data_sources": ["hr_payroll_ocsf"]}),
+            serde_json::json!({"source_type": "detection_finding", "finding_info": {"data_sources": ["hr_payroll"]}}),
+            serde_json::json!({"source_type": "detection_finding", "origin_source_types": ["unknown"]}),
+            serde_json::json!({"source_type": "detection_finding", "origin_source_types": [7, "okta"]}),
+            serde_json::json!({"source_type": "detection_finding", "origin_source_types": []}),
+            serde_json::json!({"source_type": "okta", "finding_info": {"data_sources": ["hr_payroll"]}}),
+            serde_json::json!({"source_type": "okta", "unmapped": "{broken"}),
+        ];
+        let shown = [
+            serde_json::json!({"source_type": "detection_finding", "origin_source_types": ["okta"]}),
+            serde_json::json!({"class_uid": 2004, "finding_info.data_sources": "[\"okta\"]"}),
+            serde_json::json!({"class_uid": 2004, "unmapped": {"origin_source_types_csv": "okta,syslog"}}),
+            serde_json::json!({"source_type": "okta", "finding_info": {"title": "t"}, "unmapped": {"a": 1}}),
+        ];
+        for (rows, want) in [(&hidden[..], false), (&shown[..], true)] {
+            for row in rows {
+                assert_eq!(row_is_readable(row, &deny), want, "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_evidence_events_follow_the_reader() {
+        let deny = BTreeSet::from(["hr_payroll".to_string()]);
+        let mut summary = entry(serde_json::json!({"summary": "s", "evidence_events": [
+            // From before the stamp: `service` is display text, not provenance.
+            {"service": "okta", "message": "old-row"},
+            {"service": "hr", "message": "secret", "origin_source_types": ["hr_payroll"]},
+            {"service": "okta", "message": "fine", "origin_source_types": ["okta"]},
+        ]}));
+        summary.entry_type = "ai_summary".into();
+        let out = redact_restricted_soar_entries(vec![summary.clone()], &deny);
+        let text = out[0].content.to_string();
+        assert!(text.contains("fine") && !text.contains("secret") && !text.contains("old-row"), "{text}");
+        let all = redact_restricted_soar_entries(vec![summary.clone()], &BTreeSet::new());
+        assert_eq!(all[0].content, summary.content);
+    }
 
     fn entry(content: serde_json::Value) -> NotebookEntryWithCreator {
         NotebookEntryWithCreator {

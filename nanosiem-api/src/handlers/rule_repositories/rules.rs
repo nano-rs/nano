@@ -97,8 +97,10 @@ pub async fn list_repository_rules(
     // Get import status for all rules in this repository. A link to a deleted
     // (archived) rule is not "imported" (NAN-5672).
     let imports = service.get_active_imports_for_repository(*id).await?;
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
     let import_map: std::collections::HashMap<Uuid, (Uuid, bool)> = imports
         .into_iter()
+        .filter(|i| visible.as_ref().is_none_or(|v| v.contains(&i.detection_rule_id)))
         .map(|i| (i.repository_rule_id, (i.detection_rule_id, i.local_drift)))
         .collect();
 
@@ -230,7 +232,14 @@ pub async fn preview_import(
             }
         }
     }
-    let preview = service.preview_import(*id, &path, &access).await?;
+    let mut preview = service.preview_import(*id, &path, &access).await?;
+    if let Some(rule_id) = preview.existing_detection_rule_id {
+        if !auth.rule_read_scope().allows_rule(&state.pool, rule_id).await? {
+            preview.already_imported = false;
+            preview.existing_import_type = None;
+            preview.existing_detection_rule_id = None;
+        }
+    }
 
     Ok(Json(preview))
 }
@@ -310,11 +319,11 @@ pub async fn import_rule(
         source_type_mappings: req.source_type_mappings.clone(),
         merge_to_single_source_type: req.merge_to_single_source_type.clone(),
     };
-    let plan = service.plan_import(*id, &path, &import_request).await?;
-    ensure_target_effects(&auth, &plan.required_effects())?;
-    // Re-checked inside the service at the exact create/update branch so a
-    // concurrent import that flips the outcome cannot launder a missing cap.
     let grants = held_target_grants(&auth);
+    let plan = service.plan_import(*id, &path, &import_request, &grants).await?;
+    ensure_target_effects(&auth, &plan.required_effects())?;
+    // `grants` is re-checked inside the service at the exact create/update branch
+    // so a concurrent import that flips the outcome cannot launder a missing cap.
 
     let mv_gen = state.materialized_view_generator.as_ref();
 

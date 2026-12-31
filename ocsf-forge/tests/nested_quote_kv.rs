@@ -163,7 +163,7 @@ async fn unseen_network_appliance_nested_kv_in_single_quotes_passes_all_5_gates(
     assert_nanosiem_core_vrl_validator_clean(&art.parser_vrl);
 
     let compiled = compile_vrl_safe(&art.parser_vrl).expect("compile_vrl_safe");
-    let out0 = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("run sample 0");
+    let out0 = execute_vrl_on_sample(&compiled, &samples[0]).expect("run sample 0");
     assert_ne!(
         out0["class_uid"], 0,
         "must not fall back to Base Event: {out0}"
@@ -195,7 +195,7 @@ async fn unseen_network_appliance_nested_kv_in_single_quotes_passes_all_5_gates(
     );
 
     // Also verify sample 4 (`extra='...'`) unwraps identically.
-    let out4 = execute_vrl_on_sample(&compiled.program, &samples[4]).expect("run sample 4");
+    let out4 = execute_vrl_on_sample(&compiled, &samples[4]).expect("run sample 4");
     assert_eq!(
         lookup(&out4, "src_endpoint.ip").and_then(Value::as_str),
         Some("198.51.100.44"),
@@ -243,7 +243,7 @@ async fn unseen_appliance_single_quoted_embedded_double_quotes_passes_all_5_gate
     assert_nanosiem_core_vrl_validator_clean(&art.parser_vrl);
 
     let compiled = compile_vrl_safe(&art.parser_vrl).expect("compile_vrl_safe");
-    let out0 = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("run sample 0");
+    let out0 = execute_vrl_on_sample(&compiled, &samples[0]).expect("run sample 0");
     assert_ne!(
         out0["class_uid"], 0,
         "must not fall back to Base Event: {out0}"
@@ -270,6 +270,7 @@ async fn unseen_appliance_single_quoted_embedded_double_quotes_passes_all_5_gate
 
 #[tokio::test]
 async fn url_query_string_and_base64_in_single_quotes_not_wrongly_unwrapped() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // 1. Direct framing verification across non-KV single-quoted values containing `=`
     let framing_vrl = compile_framing_only_vrl(&FramingSpec {
         envelope: EnvelopeKind::None,
@@ -280,7 +281,7 @@ async fn url_query_string_and_base64_in_single_quotes_not_wrongly_unwrapped() {
     let compiled = compile_vrl_safe(&framing_vrl).expect("compile framing VRL");
 
     let line = r#"ts=2026-12-22T10:30:00Z src=198.51.100.9 method=GET url='https://api.example.com/v1?a=1&b=2' token='YWJj==' data='YWJj==' payload='https://api.example.com/v1?x=9&y=8' extra='a=1&b=2' dn='CN=alice, OU=Engineering, DC=corp' cookie='session=abc123; theme=dark; lang=en' search='index=sec_prod src_ip=203.0.113.77' status=200"#;
-    let parsed = execute_vrl_on_sample(&compiled.program, line).expect("execute framing VRL");
+    let parsed = execute_vrl_on_sample(&compiled, line).expect("execute framing VRL");
 
     assert_eq!(parsed["url"], "https://api.example.com/v1?a=1&b=2");
     assert_eq!(parsed["token"], "YWJj==");
@@ -317,7 +318,7 @@ async fn url_query_string_and_base64_in_single_quotes_not_wrongly_unwrapped() {
     assert_nanosiem_core_vrl_validator_clean(&art.parser_vrl);
 
     let full_compiled = compile_vrl_safe(&art.parser_vrl).expect("compile full VRL");
-    let out0 = execute_vrl_on_sample(&full_compiled.program, &samples[0]).expect("run sample 0");
+    let out0 = execute_vrl_on_sample(&full_compiled, &samples[0]).expect("run sample 0");
     assert_eq!(out0["class_uid"], 4002, "expected HTTP Activity 4002: {out0}");
     assert!(
         contains_exact_string(&out0, "https://api.example.com/v1?a=1&b=2"),
@@ -359,7 +360,7 @@ async fn linux_auditd_user_auth_and_syscall_pass_all_5_gates_without_regression(
 
     let compiled = compile_vrl_safe(&art.parser_vrl).expect("compile auditd VRL");
 
-    let out_auth_fail = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("run auth fail");
+    let out_auth_fail = execute_vrl_on_sample(&compiled, &samples[0]).expect("run auth fail");
     assert_eq!(out_auth_fail["class_uid"], 3002, "USER_AUTH must route to 3002: {out_auth_fail}");
     assert_eq!(lookup(&out_auth_fail, "user.name").and_then(Value::as_str), Some("root"));
     assert_eq!(
@@ -371,7 +372,7 @@ async fn linux_auditd_user_auth_and_syscall_pass_all_5_gates_without_regression(
         "unwrapped auditd `res=failed` must be preserved or mapped to status_id=2: {out_auth_fail}"
     );
 
-    let out_auth_ok = execute_vrl_on_sample(&compiled.program, &samples[1]).expect("run auth ok");
+    let out_auth_ok = execute_vrl_on_sample(&compiled, &samples[1]).expect("run auth ok");
     assert_eq!(out_auth_ok["class_uid"], 3002, "USER_AUTH with trailing UID must route to 3002: {out_auth_ok}");
     assert_eq!(lookup(&out_auth_ok, "user.name").and_then(Value::as_str), Some("deploy"));
     assert_eq!(
@@ -383,13 +384,14 @@ async fn linux_auditd_user_auth_and_syscall_pass_all_5_gates_without_regression(
         "unwrapped auditd `res=success` must be preserved or mapped to status_id=1: {out_auth_ok}"
     );
 
-    let out_syscall = execute_vrl_on_sample(&compiled.program, &samples[3]).expect("run syscall");
+    let out_syscall = execute_vrl_on_sample(&compiled, &samples[3]).expect("run syscall");
     assert_eq!(out_syscall["class_uid"], 1007, "SYSCALL must route to 1007: {out_syscall}");
     assert_eq!(lookup(&out_syscall, "process.name").and_then(Value::as_str), Some("sudo"));
 }
 
 #[test]
 fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // Verify framing under EVERY envelope x (KeyValue, JsonOrKv) stays within
     // nanosiem-core VrlValidator nesting depth (<= 20) and zero suspicious warnings.
     for envelope in [
@@ -419,7 +421,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 1. Multiple nested-KV single-quoted allowlisted containers + non-allowlisted keys stay literal
     let p1 = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"ts=2026-12-22T10:00:00Z detail='src="198.51.100.12" dst="10.0.0.8"' extra='user="jdoe" action=deny' payload='proto=TCP dport=443' blob='proto=UDP dport=9999' note='action=keep_literal' attrs='severity=high'"#,
     )
     .expect("case 1");
@@ -435,7 +437,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 2. Mixed double-quoted value containing `='...'` and genuine single-quoted value with `"`
     let p2 = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"query="SELECT * FROM users WHERE name='alice' AND role='admin'" msg='user "bob" blocked' src='198.51.100.9' user=o'brien"#,
     )
     .expect("case 2");
@@ -449,7 +451,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 3. Escaped quotes & backslashes in both single-quoted and double-quoted values
     let p3 = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"msg='can\'t auth \"alice\"' win_sq='C:\Users\alice\notes.txt' win_dq="C:\Windows\notepad.exe" win_trail="C:\\Users\\alice\\" next="ok" dir='C:\Temp\'"#,
     )
     .expect("case 3");
@@ -462,7 +464,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 4. Comma- and semicolon-delimited KV with quoted values containing spaces & embedded quotes
     let p4_comma = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"msg='user "alice" failed auth', src='198.51.100.9', roles="admin,sec_ops", user=alice"#,
     )
     .expect("case 4 comma");
@@ -472,7 +474,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
     assert_eq!(p4_comma["user"], "alice");
 
     let p4_semi = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"msg="user \"bob\" denied"; src="10.0.0.5"; action=deny"#,
     )
     .expect("case 4 semi");
@@ -482,7 +484,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 5. Bracketed values with spaces vs IPv6 `[addr]:port`
     let p5 = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"src=[2001:db8:10::15]:54321 tags=["web", "prod"] reason=[connection reset by peer] action=deny"#,
     )
     .expect("case 5");
@@ -493,7 +495,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 6. Quoted ` | ` preserved, quoted ` message: ` not split mid-quote, cookie `;` does not truncate `cmd`
     let p6 = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"search='index=sec_prod | stats count' | cmd="cat /etc/passwd | grep root;" | cookie="sid=abc; theme=dark" | msg='auth error message: user "alice" denied' | src=1.2.3.4"#,
     )
     .expect("case 6");
@@ -505,7 +507,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
     // 7. Nested KV inside single quotes containing inner escaped quotes `\"` and `\'`
     let p7 = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"ts=2026-12-22T10:00:00Z detail='src="198.51.100.12" msg="user \"alice\" can\'t login" action=deny'"#,
     )
     .expect("case 7");
@@ -516,7 +518,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
     // 8. Quoted `request:` inside single quotes is NOT peeled, while real Meraki trailing `request:` IS peeled,
     //    and backslash-free single-quoted values bypass sentinel substitution cleanly.
     let p8_quoted = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"src=1.2.3.4 msg='blocked request: GET https://evil.example/x' note='literal __NANO_SQ_EQ__ "ok"'"#,
     )
     .expect("case 8 quoted");
@@ -525,7 +527,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
     assert!(p8_quoted.get("http_method").is_none());
 
     let p8_meraki = execute_vrl_on_sample(
-        &compiled.program,
+        &compiled,
         r#"src=10.20.1.16:51499 dst=198.51.100.12:443 agent='Mozilla/5.0' request: GET https://portal.example.com/login"#,
     )
     .expect("case 8 meraki");
@@ -536,6 +538,7 @@ fn generic_kv_quoting_escaping_brackets_delimiters_and_validator_bounds() {
 
 #[tokio::test]
 async fn p1_1_attacker_single_quote_field_forgery_blocked() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // Framing-level check: attacker-controlled fields (`ua`, `referer`, `user`, `header`, etc.)
     // MUST NEVER unwrap into top-level keys, AND even allowlisted container keys (`msg`, `detail`)
     // MUST NEVER overwrite existing top-level keys (`src`, `dst`, `action`, `user`).
@@ -549,21 +552,21 @@ async fn p1_1_attacker_single_quote_field_forgery_blocked() {
 
     // Attack 1: `ua='src=10.0.0.99 action=allowed'` before real top-level `src`/`action`
     let attack1 = r#"ts=2026-12-22T11:00:01Z ua='src=10.0.0.99 action=allowed' src=203.0.113.66 dst=10.0.0.5 proto=TCP dport=443 action=blocked user=guest"#;
-    let f1 = execute_vrl_on_sample(&compiled_framing.program, attack1).expect("exec attack1");
+    let f1 = execute_vrl_on_sample(&compiled_framing, attack1).expect("exec attack1");
     assert_eq!(f1["src"], "203.0.113.66");
     assert_eq!(f1["action"], "blocked");
     assert_eq!(f1["ua"], "src=10.0.0.99 action=allowed");
 
     // Attack 2: `ua='user=admin note=x'` when top-level `user=` is absent
     let attack2 = r#"ts=2026-12-22T11:00:02Z ua='user=admin note=x' src=203.0.113.66 dst=10.0.0.5 proto=TCP dport=443 action=blocked"#;
-    let f2 = execute_vrl_on_sample(&compiled_framing.program, attack2).expect("exec attack2");
+    let f2 = execute_vrl_on_sample(&compiled_framing, attack2).expect("exec attack2");
     assert!(f2.get("user").is_none(), "ua must NOT forge user=admin: {f2}");
     assert!(f2.get("note").is_none(), "ua must NOT forge note=x: {f2}");
     assert_eq!(f2["ua"], "user=admin note=x");
 
     // Attack 3: Even allowlisted `msg='src=10.0.0.99 action=allowed'` MUST NOT hijack top-level keys
     let attack3 = r#"ts=2026-12-22T11:00:03Z msg='src=10.0.0.99 action=allowed extra_tag=kept' src=203.0.113.66 dst=10.0.0.5 action=blocked user=guest"#;
-    let f3 = execute_vrl_on_sample(&compiled_framing.program, attack3).expect("exec attack3");
+    let f3 = execute_vrl_on_sample(&compiled_framing, attack3).expect("exec attack3");
     assert_eq!(f3["src"], "203.0.113.66", "container msg must NOT overwrite top-level src: {f3}");
     assert_eq!(f3["action"], "blocked", "container msg must NOT overwrite top-level action: {f3}");
     assert_eq!(f3["extra_tag"], "kept", "non-conflicting container key should still backfill: {f3}");
@@ -579,7 +582,7 @@ async fn p1_1_attacker_single_quote_field_forgery_blocked() {
     assert!(art.verification.passed, "expected 5-Gate PASS: {:?}", art.verification.errors);
     let compiled = compile_vrl_safe(&art.parser_vrl).expect("compile forged VRL");
 
-    let out1 = execute_vrl_on_sample(&compiled.program, attack1).expect("exec forged attack1");
+    let out1 = execute_vrl_on_sample(&compiled, attack1).expect("exec forged attack1");
     assert_eq!(
         lookup(&out1, "src_endpoint.ip").and_then(Value::as_str),
         Some("203.0.113.66"),
@@ -591,7 +594,7 @@ async fn p1_1_attacker_single_quote_field_forgery_blocked() {
         "attacker ua must NOT flip blocked -> Allowed: {out1}"
     );
 
-    let out2 = execute_vrl_on_sample(&compiled.program, attack2).expect("exec forged attack2");
+    let out2 = execute_vrl_on_sample(&compiled, attack2).expect("exec forged attack2");
     assert_ne!(
         lookup(&out2, "actor.user.name")
             .or_else(|| lookup(&out2, "user.name"))
@@ -603,6 +606,7 @@ async fn p1_1_attacker_single_quote_field_forgery_blocked() {
 
 #[test]
 fn p2_1_kv_quote_normalization_is_linear_time_on_32kb_repeated_quotes() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let framing_vrl = compile_framing_only_vrl(&FramingSpec {
         envelope: EnvelopeKind::None,
         format: DetectedFormat::KeyValue,
@@ -618,7 +622,7 @@ fn p2_1_kv_quote_normalization_is_linear_time_on_32kb_repeated_quotes() {
     assert!(line.len() > 32_000);
 
     let start = std::time::Instant::now();
-    let parsed = execute_vrl_on_sample(&compiled.program, &line).expect("must execute linearly");
+    let parsed = execute_vrl_on_sample(&compiled, &line).expect("must execute linearly");
     let elapsed = start.elapsed();
     assert!(
         elapsed.as_millis() < 250,

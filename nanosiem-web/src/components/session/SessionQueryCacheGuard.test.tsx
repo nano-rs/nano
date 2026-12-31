@@ -12,6 +12,8 @@ const auth = vi.hoisted(() => ({ user: null as { id: string } | null }));
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: auth.user }) }));
 
 import { SessionQueryCacheGuard } from './SessionQueryCacheGuard';
+import { clearRetroPageCache, fetchRetroPage, prefetchRetro } from '@/components/search/retro/useRetro';
+import { api } from '@/lib/api';
 import { clearAccessToken, setAccessToken } from '@/lib/auth-token';
 import {
   buildSearchCacheKey,
@@ -137,5 +139,34 @@ describe('SessionQueryCacheGuard', () => {
     const { rerenderAs } = setup('u_a');
     rerenderAs('u_b');
     expect(getSearchResultCache(key)).toBeUndefined();
+  });
+
+  // NAN-6321: the retro page cache is a module-level Map, not a query.
+  it('drops cached retro pages, and a late retro response is not cached for the next user', async () => {
+    const retro = (indicator: string) => ({ submode: 'summary', indicator: { value: indicator } }) as never;
+    const spy = vi.spyOn(api, 'getRetro').mockResolvedValue(retro('a'));
+    const page = { query: 'ioc="x" | retro', axis: 'indicator' as const, offset: 0, limit: 50 };
+    const range = { start: '2026-01-01T00:00:00Z', end: '2026-01-02T00:00:00Z' };
+    const calls = () => spy.mock.calls.length;
+
+    setAccessToken('token-a', 900, 'u_a');
+    setup('u_a');
+    await fetchRetroPage(page, range);
+    prefetchRetro(page.query, range, page.axis);
+    expect(calls()).toBe(1); // served from the cache
+
+    let finish!: (v: never) => void;
+    spy.mockReturnValueOnce(new Promise<never>((r) => { finish = r; }));
+    const late = fetchRetroPage({ ...page, query: 'ioc="late" | retro' }, range);
+    setAccessToken('token-b', 900, 'u_b');
+    finish(retro('late'));
+    await late;
+
+    prefetchRetro(page.query, range, page.axis);
+    prefetchRetro('ioc="late" | retro', range, page.axis);
+    expect(calls()).toBe(4); // both fetched again for the new user
+    clearAccessToken();
+    clearRetroPageCache();
+    spy.mockRestore();
   });
 });

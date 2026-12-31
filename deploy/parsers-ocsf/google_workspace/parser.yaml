@@ -1,6 +1,6 @@
 name: google_workspace_ocsf
 display_name: Google Workspace Audit (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Google Workspace Admin SDK Reports API activities into complete OCSF
@@ -89,24 +89,27 @@ parser_vrl: |
       event_name = string(first.name) ?? ""
       event_kind = string(first.type) ?? ""
 
-      params = {}
-      for_each(array(first.parameters) ?? []) -> |_i, prm| {
+      param_pairs = map_values(array(first.parameters) ?? []) -> |prm| {
           po = object(prm) ?? {}
           pname = to_string(po.name) ?? ""
+          pair = [null, null]
           if pname != "" {
               # Dots in an unmapped key wedge lake publication.
               key = replace(pname, ".", "_")
               if exists(po.value) {
-                  params = set!(params, [key], to_string(po.value) ?? "")
+                  pair = [key, to_string(po.value) ?? ""]
               } else if exists(po.intValue) {
-                  params = set!(params, [key], to_string(po.intValue) ?? "")
+                  pair = [key, to_string(po.intValue) ?? ""]
               } else if exists(po.boolValue) {
-                  params = set!(params, [key], to_string(po.boolValue) ?? "")
+                  pair = [key, to_string(po.boolValue) ?? ""]
               } else if exists(po.multiValue) {
-                  params = set!(params, [key], encode_json(array(po.multiValue) ?? []))
+                  pair = [key, encode_json(array(po.multiValue) ?? [])]
               }
           }
+          pair
       }
+      # A null key is skipped; for a repeated name the last value wins.
+      params = object_from_array(param_pairs)
 
       # ---- acting principal ----
       actor_email = string(actor_in.email) ?? ""
@@ -295,6 +298,12 @@ parser_vrl: |
           ocsf.activity_name = activity_name
           op = event_name
           if op == "" { op = "unknown" }
+          # A record without an application or an operation, but with words about a
+          # failure or a block, does not say Success.
+          if (app == "" || event_name == "") && match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+              status_id = 0
+              status_str = "Unknown"
+          }
           svc_name = "Google Workspace"
           if app != "" { svc_name = "Google Workspace " + app }
           ocsf.api = { "operation": op, "service": { "name": svc_name } }
@@ -443,3 +452,17 @@ samples:
       "class_uid": 6003
       "activity_id": 1
       "metadata.version": "1.10.0"
+  - raw: "{\"note\":\"the request was blocked\"}"
+    hostile: true
+    expect:
+      status_id: 0
+  - raw: "{\"note\":\"the request is ready\"}"
+    hostile: true
+    expect:
+      status_id: 1
+  # NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+  - raw: "{\"id\": {\"time\": \"2026-08-12T09:15:22Z\", \"applicationName\": \"admin\"}, \"actor\": {\"email\": \"a@b.c\"}, \"events\": [{\"type\": \"X\", \"name\": \"edit_malware_policy\"}]}"
+    expect:
+      class_uid: 6003
+      status_id: 1
+      severity_id: 1

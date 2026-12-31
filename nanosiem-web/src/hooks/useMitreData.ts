@@ -163,7 +163,8 @@ export function useMitreCoverage(
  */
 export interface MitreQuarantinedMapping {
   id: number;
-  rule_id: string;
+  /** Null when the user may not read detection rules. */
+  rule_id: string | null;
   rule_name: string | null;
   original_tactics: string[];
   original_techniques: string[];

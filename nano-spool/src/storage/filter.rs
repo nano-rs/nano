@@ -259,6 +259,24 @@ fn emit_string_raw_keys_ascii(s: &str, emit: &mut impl FnMut(u64)) {
     }
 }
 
+/// Table position of a token key, from a secret drawn once per process.
+///
+/// The keys are `xxh3` hashes with a seed that is part of the file format, so a sender can compute
+/// thousands of tokens whose keys share their low bits and turn linear probing quadratic (f117).
+/// The secret only moves entries inside the table; the finished keys are sorted, so filter bytes
+/// stay the same.
+#[inline]
+fn secret_slot(key: u64) -> usize {
+    static SECRET: std::sync::LazyLock<(u64, u64)> = std::sync::LazyLock::new(|| {
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        (state.hash_one(1u8), state.hash_one(2u8) | 1)
+    });
+    let (mask, factor) = *SECRET;
+    let product = u128::from(key ^ mask) * u128::from(factor);
+    (product as u64 ^ (product >> 64) as u64) as usize
+}
+
 /// Bounded per-stripe raw-token hash set backed by a compact open-addressed `Vec<u64>` table.
 ///
 /// Every key is already a uniformly distributed 64-bit `xxh3_64` hash, so linear probing on
@@ -319,7 +337,7 @@ impl RawKeyCollector {
         let mask = new_cap - 1;
         for slot in self.table.drain(..) {
             if slot != 0 {
-                let mut idx = (slot as usize) & mask;
+                let mut idx = secret_slot(slot) & mask;
                 while new_table[idx] != 0 {
                     idx = (idx + 1) & mask;
                 }
@@ -365,7 +383,7 @@ impl RawKeyCollector {
             self.grow();
         }
         let mask = self.table.len() - 1;
-        let mut idx = (key as usize) & mask;
+        let mut idx = secret_slot(key) & mask;
         loop {
             let slot = self.table[idx];
             if slot == key {
@@ -1899,5 +1917,24 @@ mod determinism_tests {
             );
             assert!(keys.is_empty());
         }
+    }
+
+    /// f117: thousands of keys with equal low bits (cheap to find offline, the hash seed is part
+    /// of the file format) must not make the build quadratic, and the key set must not change.
+    #[test]
+    fn f117_colliding_token_keys_build_in_linear_time() {
+        let n = 200_000u64;
+        let mut keys: Vec<u64> = (1..=n).map(|i| i << 24).collect();
+        let mut collector = RawKeyCollector::new(4_096, 262_144);
+        let t = std::time::Instant::now();
+        for &k in &keys {
+            collector.insert(k);
+        }
+        // Quadratic probing over 200,000 keys takes minutes; linear takes milliseconds.
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        let mut got: Vec<u64> = collector.table.iter().copied().filter(|&k| k != 0).collect();
+        got.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(got, keys);
     }
 }

@@ -50,8 +50,7 @@ const CHANNEL_LABEL: Record<string, string> = {
   file: 'file import',
 };
 
-const HEAD = 'h-8 px-2 text-[11.5px] font-medium text-muted-foreground whitespace-nowrap';
-const CELL = 'px-2 py-1 font-mono text-[11px] whitespace-nowrap';
+const CELL = 'font-mono text-[11px]';
 
 /** Attribution text with its URLs as links (the text itself is unchanged). */
 function Linkified({ text }: { text: string }) {
@@ -283,12 +282,12 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
           </div>
         )}
         {status.feeds.length > 0 && (
-          <Table className="text-[12px]">
+          <Table density="compact" bleed>
             <TableHeader>
-              <TableRow className="border-border/60 hover:bg-transparent">
-                <TableHead className={cn(HEAD, 'pl-0')}>Feed</TableHead>
-                <TableHead className={HEAD}>License</TableHead>
-                <TableHead className={HEAD}>
+              <TableRow>
+                <TableHead>Feed</TableHead>
+                <TableHead>License</TableHead>
+                <TableHead>
                   <span className="inline-flex items-center gap-1">
                     State
                     <InfoTip label="About feed state">
@@ -296,12 +295,12 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
                     </InfoTip>
                   </span>
                 </TableHead>
-                <TableHead className={HEAD}>Revision</TableHead>
-                <TableHead className={HEAD}>Produced</TableHead>
-                <TableHead className={HEAD}>
+                <TableHead>Revision</TableHead>
+                <TableHead>Produced</TableHead>
+                <TableHead>
                   <Term id="feed-hard-expiry">Hard expiry</Term>
                 </TableHead>
-                <TableHead className={cn(HEAD, 'pr-4 text-right')}>Records</TableHead>
+                <TableHead className="text-right">Records</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -314,15 +313,15 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
                   </FeedState>
                 );
                 return (
-                  <TableRow key={feed.feed_id} className="h-7 border-border/60 hover:bg-card/50" data-testid={`platform-feed-${feed.feed_id}`}>
-                    <TableCell className="pl-0 pr-2 py-1 whitespace-nowrap">
+                  <TableRow key={feed.feed_id} data-testid={`platform-feed-${feed.feed_id}`}>
+                    <TableCell>
                       <span className="text-[12px] text-foreground">{feed.name}</span>
                       <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{feed.feed_id}</span>
                     </TableCell>
-                    <TableCell className="px-2 py-1">
+                    <TableCell>
                       <LicenceChip feed={feed} notice={notices.get(feed.feed_id)} />
                     </TableCell>
-                    <TableCell className="px-2 py-1">
+                    <TableCell>
                       {inactive && feed.detail ? (
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -332,7 +331,7 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
                         </Tooltip>
                       ) : pill}
                     </TableCell>
-                    <TableCell className={cn(CELL, 'tabular-nums')}>{feed.revision}</TableCell>
+                    <TableCell className={CELL}>{feed.revision}</TableCell>
                     <TableCell className={CELL} title={feed.produced_at ?? undefined}>
                       {feed.produced_at ? formatRelativeCompact(feed.produced_at) : '-'}
                     </TableCell>
@@ -340,7 +339,7 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
                       {formatUTCCompact(feed.hard_expiry)}
                     </TableCell>
                     <TableCell
-                      className={cn(CELL, 'pr-4 tabular-nums text-right')}
+                      className={cn(CELL, 'text-right')}
                       title={feed.loaded != null && feed.records != null && feed.loaded !== feed.records
                         ? `${formatNumber(feed.loaded)} loaded, ${formatNumber(feed.records)} in the signed descriptor`
                         : undefined}

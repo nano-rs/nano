@@ -30,6 +30,7 @@ struct Ctx {
 }
 
 async fn ctx() -> Ctx {
+    nanosiem_parsers::parsers::test_sandbox::permit_in_process_for_test_harness();
     let url = nanosiem_test_db::require_pg_url();
     let ch = nanosiem_test_db::require_ch_url();
     assert_eq!(

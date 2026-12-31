@@ -7,6 +7,7 @@
 // test-run sparkline). These helpers fold what we do have into the shape the
 // new components consume, and gracefully default the rest.
 
+import { nplLiteral } from '@/lib/npl-quote';
 import type {
   RepositoryRule,
   RuleRepository,
@@ -272,13 +273,11 @@ function escapeRegExp(str: string): string {
 }
 
 function formatSourceValue(value: string, quote?: string): string {
-  if (quote === '"' || quote === "'") {
-    const escaped = value.replace(/\\/g, '\\\\').replaceAll(quote, `\\${quote}`);
-    return `${quote}${escaped}${quote}`;
-  }
-  if (/^[a-zA-Z0-9_.:-]+$/.test(value)) return value;
-  const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return `"${escaped}"`;
+  if (!quote && /^[a-zA-Z0-9_.:-]+$/.test(value)) return value;
+  // Keep the rule's own quote style when the value cannot end it; nPL has no
+  // backslash escape, so otherwise let `nplLiteral` pick the delimiter.
+  if (quote === "'" && !value.includes("'")) return `'${value.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\')}'`;
+  return nplLiteral(value).literal;
 }
 
 /** Apply per-source-type mappings (individual mode). Skips empty / `__skip__`. */

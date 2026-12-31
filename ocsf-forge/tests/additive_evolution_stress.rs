@@ -239,7 +239,7 @@ async fn crowdstrike_phase1_create_to_phase2_mixed_drift_1250_variations() {
     for type_idx in 0..10usize {
         for v in 10..60usize {
             let raw = make_cs_phase1_event(type_idx, v, false);
-            let out = execute_vrl_on_sample(&v1_compiled.program, &raw)
+            let out = execute_vrl_on_sample(&v1_compiled, &raw)
                 .unwrap_or_else(|e| panic!("v1 exec error type={type_idx} var={v}: {e}"));
             let uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
             assert_ne!(uid, 0, "Phase 1 variation must map to non-Base OCSF class: {out}");
@@ -292,7 +292,7 @@ async fn crowdstrike_phase1_create_to_phase2_mixed_drift_1250_variations() {
 
     // 1. Replay ALL 500 Phase-1 variations on compiled v2 VRL -> 0 regressions!
     for (idx, (raw, expected_uid)) in phase1_expected_classes.iter().enumerate() {
-        let out = execute_vrl_on_sample(&v2_compiled.program, raw)
+        let out = execute_vrl_on_sample(&v2_compiled, raw)
             .unwrap_or_else(|e| panic!("v2 runtime error on Phase-1 variation {idx}: {e}"));
         let actual_uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
         assert_eq!(
@@ -326,7 +326,7 @@ async fn crowdstrike_phase1_create_to_phase2_mixed_drift_1250_variations() {
     for new_idx in 0..15usize {
         for v in 10..60usize {
             let raw = make_cs_phase2_unseen_event(new_idx, v);
-            let out = execute_vrl_on_sample(&v2_compiled.program, &raw)
+            let out = execute_vrl_on_sample(&v2_compiled, &raw)
                 .unwrap_or_else(|e| panic!("v2 runtime error on Phase-2 type={new_idx} var={v}: {e}"));
             let uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
             assert_ne!(
@@ -364,7 +364,7 @@ async fn crowdstrike_phase1_create_to_phase2_mixed_drift_1250_variations() {
     for existing_idx in 0..5usize {
         for v in 200..220usize {
             let raw = make_cs_phase1_event(existing_idx, v, true);
-            let out = execute_vrl_on_sample(&v2_compiled.program, &raw)
+            let out = execute_vrl_on_sample(&v2_compiled, &raw)
                 .unwrap_or_else(|e| panic!("v2 runtime error on drifted existing {existing_idx}: {e}"));
             assert_ne!(out["class_uid"].as_u64().unwrap_or(0), 0);
             assert!(out["time"].as_i64().unwrap_or(0) > 1_700_000_000_000);
@@ -633,7 +633,7 @@ async fn gcp_cloud_logging_2_branch_to_4_branch_unseen_projects_600_variations()
                 2 => make_gcp_audit(scope, idx),
                 _ => make_gcp_fw(scope, idx),
             };
-            let out = execute_vrl_on_sample(&v2_compiled.program, &raw)
+            let out = execute_vrl_on_sample(&v2_compiled, &raw)
                 .unwrap_or_else(|e| panic!("GCP v2 error idx={idx}: {e}"));
             let uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
             assert_ne!(uid, 0, "GCP v2 idx={idx} ({scope}) fell back to base: {out}");
@@ -792,7 +792,7 @@ async fn cloudtrail_single_branch_v1_to_multi_branch_v2_upgrade() {
     for ename in all_names {
         for v in 100..120usize {
             let raw = make_cloudtrail_event(ename, v);
-            let out = execute_vrl_on_sample(&v2_compiled.program, &raw)
+            let out = execute_vrl_on_sample(&v2_compiled, &raw)
                 .unwrap_or_else(|e| panic!("v2 error on {ename}/{v}: {e}"));
             let uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
             assert_ne!(uid, 0, "{ename}/{v} fell back to base: {out}");
@@ -1031,7 +1031,7 @@ async fn adversarial_mock_llm_50pct_branch_drop_recovered_by_construction() {
     );
     let direct_compiled = compile_vrl_safe(&direct_art.parser_vrl).expect("compile direct v2 VRL");
     for (i, et) in prior_types.iter().enumerate() {
-        let out = execute_vrl_on_sample(&direct_compiled.program, &make_adv_event(et, i, 77))
+        let out = execute_vrl_on_sample(&direct_compiled, &make_adv_event(et, i, 77))
             .expect("exec prior type on direct v2");
         assert_ne!(
             out["class_uid"].as_u64().unwrap_or(0),
@@ -1041,7 +1041,7 @@ async fn adversarial_mock_llm_50pct_branch_drop_recovered_by_construction() {
         assert!(contract.validate_event(&out).valid);
     }
     for (i, et) in new_types.iter().enumerate() {
-        let out = execute_vrl_on_sample(&direct_compiled.program, &make_adv_event(et, i, 88))
+        let out = execute_vrl_on_sample(&direct_compiled, &make_adv_event(et, i, 88))
             .expect("exec new type on direct v2");
         assert_ne!(
             out["class_uid"].as_u64().unwrap_or(0),
@@ -1083,14 +1083,14 @@ async fn adversarial_mock_llm_50pct_branch_drop_recovered_by_construction() {
 
     let repair_compiled = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile repair v2 VRL");
     for (i, et) in prior_types.iter().enumerate() {
-        let out = execute_vrl_on_sample(&repair_compiled.program, &make_adv_event(et, i, 91))
+        let out = execute_vrl_on_sample(&repair_compiled, &make_adv_event(et, i, 91))
             .expect("exec prior type on repair v2");
         assert_ne!(out["class_uid"].as_u64().unwrap_or(0), 0);
         assert!(!has_truthy_parse_fallback(&out));
         assert!(contract.validate_event(&out).valid);
     }
     for (i, et) in new_types.iter().enumerate() {
-        let out = execute_vrl_on_sample(&repair_compiled.program, &make_adv_event(et, i, 92))
+        let out = execute_vrl_on_sample(&repair_compiled, &make_adv_event(et, i, 92))
             .expect("exec new type on repair v2");
         assert_ne!(out["class_uid"].as_u64().unwrap_or(0), 0);
         assert!(!has_truthy_parse_fallback(&out));

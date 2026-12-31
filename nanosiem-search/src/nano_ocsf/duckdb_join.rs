@@ -1858,19 +1858,8 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
                 required_cols.insert(base_col.to_string());
             }
             for seg in b.segments {
-                let masked_visible_cols = b
-                    .rbac
-                    .segment_row_mask(
-                        &seg.meta().segment_id,
-                        seg.file_len(),
-                        seg.expected_sha256(),
-                    )
-                    .map(|m| {
-                        m.visible_columns
-                            .as_ref()
-                            .map(|c| c.as_ref().clone())
-                            .unwrap_or_else(|| seg.compute_visible_columns_for_row_mask(m))
-                    });
+                let masked_visible_cols =
+                    nano_spool::query::gear1::visible_columns_for_scope(seg, b.rbac);
                 for c in seg.scalar_columns() {
                     if !is_internal_envelope_disk_col(c)
                         && masked_visible_cols

@@ -20,7 +20,7 @@
 //!   and zero-allocation `lookup(&self, ip: IpAddr)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -62,6 +62,10 @@ pub const MAX_BULK_FEED_UNIQUE_RECORDS: usize = 5_000_000;
 
 /// Hard upper bound on compiled IOC entries per feed.
 pub const MAX_BULK_FEED_IOC_RECORDS: usize = 2_000_000;
+
+/// Hard upper bound on rows compiled by a `kind: lookup_table` BulkFeed
+/// (matches `crate::lookup::MAX_LOOKUP_TABLE_ROWS`).
+pub const MAX_BULK_FEED_LOOKUP_ROWS: usize = crate::lookup::MAX_LOOKUP_TABLE_ROWS as usize;
 
 /// Per-line cap (`256 KiB`) for NDJSON / Lines parsing (anti-long-line OOM).
 pub const MAX_BULK_FEED_LINE_BYTES: usize = 256 * 1024;
@@ -141,6 +145,7 @@ pub enum BulkFeedError {
 pub enum BulkFeedKind {
     IpCidr,
     Ioc,
+    LookupTable,
 }
 
 impl BulkFeedKind {
@@ -148,6 +153,7 @@ impl BulkFeedKind {
         match self {
             Self::IpCidr => "ip_cidr",
             Self::Ioc => "ioc",
+            Self::LookupTable => "lookup_table",
         }
     }
 }
@@ -159,6 +165,7 @@ pub enum BulkFeedSlot {
     IpGeo,
     IpContext,
     Ioc,
+    LookupTable,
 }
 
 impl BulkFeedSlot {
@@ -167,6 +174,7 @@ impl BulkFeedSlot {
             Self::IpGeo => "ip_geo",
             Self::IpContext => "ip_context",
             Self::Ioc => "ioc",
+            Self::LookupTable => "lookup_table",
         }
     }
 
@@ -175,6 +183,7 @@ impl BulkFeedSlot {
             "ip_geo" => Some(Self::IpGeo),
             "ip_context" => Some(Self::IpContext),
             "ioc" => Some(Self::Ioc),
+            "lookup_table" => Some(Self::LookupTable),
             _ => None,
         }
     }
@@ -183,7 +192,7 @@ impl BulkFeedSlot {
         match self {
             Self::IpGeo => NANOIPC1_SLOT_IP_GEO,
             Self::IpContext => NANOIPC1_SLOT_IP_CONTEXT,
-            Self::Ioc => 0,
+            Self::Ioc | Self::LookupTable => 0,
         }
     }
 }
@@ -230,6 +239,7 @@ pub enum BulkFeedCompression {
     None,
     Gzip,
     Zstd,
+    Zip,
 }
 
 /// Supported bulk feed source formats.
@@ -320,6 +330,28 @@ fn default_schedule() -> String {
     "0 */6 * * *".to_string()
 }
 
+/// Lookup table target specification for `kind: lookup_table` BulkFeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkFeedLookupTableSpec {
+    /// Strict target lookup table name (`^[a-z][a-z0-9_]{1,62}$`).
+    pub table_name: String,
+    /// Optional explicit column names (required for headerless multi-column CSV
+    /// feeds such as Tranco `rank,domain`).
+    #[serde(default)]
+    pub columns: Vec<String>,
+    /// Optional primary/indexed lookup key column (must exist in `columns` when
+    /// `columns` is non-empty).
+    #[serde(default)]
+    pub primary_key: Option<String>,
+    /// Optional row cap (`1..=1_000_000`).
+    #[serde(default)]
+    pub max_rows: Option<usize>,
+    /// Optional lookup table description persisted in the registry.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// Top-level declarative `BulkFeed` YAML specification (`version: 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +378,8 @@ pub struct BulkFeedSpec {
     pub extract: BTreeMap<String, String>,
     #[serde(default)]
     pub ocsf_stamp: Option<BulkFeedOcsfStamp>,
+    #[serde(default)]
+    pub lookup_table: Option<BulkFeedLookupTableSpec>,
 }
 
 impl BulkFeedSpec {
@@ -406,6 +440,7 @@ impl BulkFeedSpec {
         match (self.kind, self.slot) {
             (BulkFeedKind::IpCidr, BulkFeedSlot::IpGeo | BulkFeedSlot::IpContext) => {}
             (BulkFeedKind::Ioc, BulkFeedSlot::Ioc) => {}
+            (BulkFeedKind::LookupTable, BulkFeedSlot::LookupTable) => {}
             _ => {
                 return Err(BulkFeedError::Validation(format!(
                     "incompatible kind '{}' and slot '{}'",
@@ -493,6 +528,17 @@ impl BulkFeedSpec {
             }
         }
 
+        // Validate `source.delimiter` (P2-7: reject non-ASCII or control chars other than '\t'
+        // so `delim as u8` never silently truncates multi-byte Unicode delimiters).
+        if let Some(delim) = self.source.delimiter {
+            if !delim.is_ascii() || (delim.is_ascii_control() && delim != '\t') {
+                return Err(BulkFeedError::Validation(format!(
+                    "invalid source.delimiter {:?}: must be printable ASCII or tab",
+                    delim
+                )));
+            }
+        }
+
         // Validate auth header name when ApiKeyHeader.
         if let BulkFeedAuth::ApiKeyHeader { header, .. } = &self.auth {
             let h = header.trim();
@@ -508,9 +554,14 @@ impl BulkFeedSpec {
             }
         }
 
-        // Validate `key` requirements by kind & format.
+        // Validate `key` and `lookup_table` requirements by kind & format.
         match self.kind {
             BulkFeedKind::IpCidr => {
+                if self.lookup_table.is_some() {
+                    return Err(BulkFeedError::Validation(
+                        "lookup_table block is only valid for kind 'lookup_table'".to_string(),
+                    ));
+                }
                 if self.source.format != BulkFeedFormat::Mmdb
                     && self
                         .key
@@ -525,6 +576,11 @@ impl BulkFeedSpec {
                 }
             }
             BulkFeedKind::Ioc => {
+                if self.lookup_table.is_some() {
+                    return Err(BulkFeedError::Validation(
+                        "lookup_table block is only valid for kind 'lookup_table'".to_string(),
+                    ));
+                }
                 if self.source.format != BulkFeedFormat::Lines
                     && self
                         .key
@@ -538,6 +594,24 @@ impl BulkFeedSpec {
                             .to_string(),
                     ));
                 }
+            }
+            BulkFeedKind::LookupTable => {
+                if self.ocsf_stamp.is_some() {
+                    return Err(BulkFeedError::Validation(
+                        "lookup_table feed must not specify ocsf_stamp".to_string(),
+                    ));
+                }
+                if self.source.format == BulkFeedFormat::Mmdb {
+                    return Err(BulkFeedError::Validation(
+                        "lookup_table feed does not support format 'mmdb'".to_string(),
+                    ));
+                }
+                let Some(lt) = &self.lookup_table else {
+                    return Err(BulkFeedError::Validation(
+                        "lookup_table feed must specify lookup_table configuration".to_string(),
+                    ));
+                };
+                validate_lookup_table_spec(lt, self.source.format, self.source.has_header)?;
             }
         }
 
@@ -2374,24 +2448,69 @@ pub enum CompiledBulkFeed {
         sha256: String,
         record_count: u64,
     },
+    LookupTable {
+        table_name: String,
+        description: Option<String>,
+        columns: Vec<String>,
+        rows: Vec<HashMap<String, serde_json::Value>>,
+        sha256: String,
+        record_count: u64,
+    },
 }
 
 impl CompiledBulkFeed {
     pub fn sha256(&self) -> &str {
         match self {
-            Self::IpCidr { sha256, .. } | Self::Ioc { sha256, .. } => sha256,
+            Self::IpCidr { sha256, .. }
+            | Self::Ioc { sha256, .. }
+            | Self::LookupTable { sha256, .. } => sha256,
         }
     }
 
     pub fn record_count(&self) -> u64 {
         match self {
-            Self::IpCidr { record_count, .. } | Self::Ioc { record_count, .. } => *record_count,
+            Self::IpCidr { record_count, .. }
+            | Self::Ioc { record_count, .. }
+            | Self::LookupTable { record_count, .. } => *record_count,
         }
     }
 }
 
-/// Compile a compressed or uncompressed reader according to `spec` with bounded decompression.
-pub fn compile_bulk_feed_reader<R: Read>(
+fn zip_extensions_for_bulk_feed_format(format: BulkFeedFormat) -> (&'static [&'static str], &'static str) {
+    match format {
+        BulkFeedFormat::Csv => (&["csv", "tsv", "txt"], "csv"),
+        BulkFeedFormat::Ndjson => (&["ndjson", "jsonl", "json"], "ndjson"),
+        BulkFeedFormat::Lines => (&["txt", "list", "csv", "dat"], "lines"),
+        BulkFeedFormat::Mmdb => (&["mmdb"], "mmdb"),
+    }
+}
+
+fn compile_zip_archive<R: Read + Seek>(
+    spec: &BulkFeedSpec,
+    mut seekable: R,
+    now: DateTime<Utc>,
+    hard_expiry: Option<DateTime<Utc>>,
+    max_bytes: u64,
+) -> Result<CompiledBulkFeed, BulkFeedError> {
+    crate::upload::archive::preflight_zip_reader(&mut seekable)
+        .map_err(|e| BulkFeedError::Compile(format!("invalid zip archive: {e}")))?;
+    let mut archive = crate::upload::archive::open_zip_archive_strict(seekable)
+        .map_err(|e| BulkFeedError::Compile(format!("open zip archive: {e}")))?;
+    let (exts, label) = zip_extensions_for_bulk_feed_format(spec.source.format);
+    let idx = crate::upload::archive::select_zip_entry(&mut archive, exts, label)
+        .map_err(|e| BulkFeedError::Compile(format!("invalid zip archive: {e}")))?;
+    let entry = crate::upload::archive::open_zip_entry_strict(&mut archive, idx)
+        .map_err(|e| BulkFeedError::Compile(format!("open zip entry #{idx}: {e}")))?;
+    if entry.size() > max_bytes {
+        return Err(BulkFeedError::DecompressedTooLarge { limit: max_bytes });
+    }
+    let mut bounded = BoundedReader::new(entry, max_bytes);
+    compile_uncompressed_reader(spec, &mut bounded, now, hard_expiry)
+}
+
+/// Compile a seekable compressed or uncompressed reader according to `spec` with
+/// bounded decompression (zero extra temp-file copy for `compression: zip`).
+pub fn compile_bulk_feed_read_seek<R: Read + Seek>(
     spec: &BulkFeedSpec,
     reader: R,
     now: DateTime<Utc>,
@@ -2415,6 +2534,62 @@ pub fn compile_bulk_feed_reader<R: Read>(
             let mut bounded = BoundedReader::new(dec, max_bytes);
             compile_uncompressed_reader(spec, &mut bounded, now, hard_expiry)
         }
+        BulkFeedCompression::Zip => compile_zip_archive(spec, reader, now, hard_expiry, max_bytes),
+    }
+}
+
+/// Compile a compressed or uncompressed reader according to `spec` with bounded decompression.
+pub fn compile_bulk_feed_reader<R: Read>(
+    spec: &BulkFeedSpec,
+    mut reader: R,
+    now: DateTime<Utc>,
+    hard_expiry: Option<DateTime<Utc>>,
+) -> Result<CompiledBulkFeed, BulkFeedError> {
+    let max_bytes = spec.effective_max_decompressed_bytes();
+    match spec.source.compression {
+        BulkFeedCompression::None => {
+            let mut bounded = BoundedReader::new(reader, max_bytes);
+            compile_uncompressed_reader(spec, &mut bounded, now, hard_expiry)
+        }
+        BulkFeedCompression::Gzip => {
+            // MultiGzDecoder handles concatenated multi-member gzip streams without truncating.
+            let gz = flate2::read::MultiGzDecoder::new(reader);
+            let mut bounded = BoundedReader::new(gz, max_bytes);
+            compile_uncompressed_reader(spec, &mut bounded, now, hard_expiry)
+        }
+        BulkFeedCompression::Zstd => {
+            let dec = zstd::stream::read::Decoder::new(reader)
+                .map_err(|e| BulkFeedError::Compile(format!("open zstd stream: {e}")))?;
+            let mut bounded = BoundedReader::new(dec, max_bytes);
+            compile_uncompressed_reader(spec, &mut bounded, now, hard_expiry)
+        }
+        BulkFeedCompression::Zip => {
+            // Spool bounded compressed bytes into a scratch tempfile so ZIP central-directory
+            // seeks never buffer the full archive in heap memory.
+            let mut tmp = create_bulk_feed_staging_tempfile()
+                .map_err(|e| BulkFeedError::Compile(format!("create zip staging tempfile: {e}")))?;
+            let mut buf = [0u8; 16 * 1024];
+            let mut written: u64 = 0;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| BulkFeedError::Compile(format!("read zip stream: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                written = written.saturating_add(n as u64);
+                if written > max_bytes {
+                    return Err(BulkFeedError::DecompressedTooLarge { limit: max_bytes });
+                }
+                tmp.write_all(&buf[..n])
+                    .map_err(|e| BulkFeedError::Compile(format!("write zip staging tempfile: {e}")))?;
+            }
+            tmp.flush()
+                .map_err(|e| BulkFeedError::Compile(format!("flush zip staging tempfile: {e}")))?;
+            tmp.seek(SeekFrom::Start(0))
+                .map_err(|e| BulkFeedError::Compile(format!("rewind zip staging tempfile: {e}")))?;
+            compile_zip_archive(spec, tmp, now, hard_expiry, max_bytes)
+        }
     }
 }
 
@@ -2427,9 +2602,11 @@ pub async fn fetch_and_compile_bulk_feed(
 ) -> Result<CompiledBulkFeed, BulkFeedError> {
     let tmp = fetch_bulk_feed_to_tempfile(spec, credentials).await?;
     let spec_owned = spec.clone();
-    tokio::task::spawn_blocking(move || compile_bulk_feed_reader(&spec_owned, tmp, now, hard_expiry))
-        .await
-        .map_err(|e| BulkFeedError::Compile(format!("bulk feed compiler worker failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        compile_bulk_feed_read_seek(&spec_owned, tmp, now, hard_expiry)
+    })
+    .await
+    .map_err(|e| BulkFeedError::Compile(format!("bulk feed compiler worker failed: {e}")))?
 }
 
 enum ReadLineOutcome {
@@ -2569,6 +2746,7 @@ fn compile_uncompressed_reader<R: Read>(
     match spec.kind {
         BulkFeedKind::IpCidr => compile_ip_cidr(spec, reader, now, hard_expiry),
         BulkFeedKind::Ioc => compile_ioc(spec, reader, now, hard_expiry),
+        BulkFeedKind::LookupTable => compile_lookup_table(spec, reader),
     }
 }
 
@@ -3262,6 +3440,514 @@ fn compile_ioc<R: Read>(
         sha256,
         record_count,
     })
+}
+
+/// Reserved internal storage columns that declarative lookup_table feeds may not declare.
+const RESERVED_LOOKUP_COLUMNS: &[&str] = &[
+    "_row_id",
+    "row_id",
+    "version",
+    "deleted",
+    "key_lc",
+    "lookup_table_name",
+];
+
+fn is_valid_lookup_table_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (2..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_valid_lookup_column_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !RESERVED_LOOKUP_COLUMNS.contains(&name)
+}
+
+fn validate_lookup_table_spec(
+    lt: &BulkFeedLookupTableSpec,
+    format: BulkFeedFormat,
+    has_header: Option<bool>,
+) -> Result<(), BulkFeedError> {
+    if !is_valid_lookup_table_name(&lt.table_name) {
+        return Err(BulkFeedError::Validation(format!(
+            "invalid lookup_table.table_name '{}': must match ^[a-z][a-z0-9_]{{1,62}}$",
+            lt.table_name
+        )));
+    }
+    if lt.columns.len() > MAX_BULK_FEED_FIELDS_PER_RECORD {
+        return Err(BulkFeedError::Validation(format!(
+            "lookup_table.columns exceeds maximum of {MAX_BULK_FEED_FIELDS_PER_RECORD} columns"
+        )));
+    }
+    let mut seen_cols = BTreeSet::new();
+    for col in &lt.columns {
+        if !is_valid_lookup_column_name(col) {
+            return Err(BulkFeedError::Validation(format!(
+                "invalid lookup_table column name '{col}': must match ^[a-z][a-z0-9_]{{0,62}}$ and not be reserved"
+            )));
+        }
+        if !seen_cols.insert(col.as_str()) {
+            return Err(BulkFeedError::Validation(format!(
+                "duplicate lookup_table column name '{col}'"
+            )));
+        }
+    }
+    if format == BulkFeedFormat::Csv && has_header == Some(false) && lt.columns.is_empty() {
+        return Err(BulkFeedError::Validation(
+            "headerless CSV lookup_table feed must specify lookup_table.columns".to_string(),
+        ));
+    }
+    if format == BulkFeedFormat::Lines && lt.columns.len() > 1 {
+        return Err(BulkFeedError::Validation(
+            "lines lookup_table feed accepts at most one column name".to_string(),
+        ));
+    }
+    if let Some(ref pk) = lt.primary_key {
+        if !is_valid_lookup_column_name(pk) {
+            return Err(BulkFeedError::Validation(format!(
+                "invalid lookup_table.primary_key '{pk}'"
+            )));
+        }
+        if !lt.columns.is_empty() && !lt.columns.iter().any(|c| c == pk) {
+            return Err(BulkFeedError::Validation(format!(
+                "lookup_table.primary_key '{pk}' is not present in lookup_table.columns"
+            )));
+        }
+    }
+    if let Some(max_rows) = lt.max_rows {
+        if max_rows == 0 || max_rows > MAX_BULK_FEED_LOOKUP_ROWS {
+            return Err(BulkFeedError::Validation(format!(
+                "lookup_table.max_rows must be within 1..={MAX_BULK_FEED_LOOKUP_ROWS}"
+            )));
+        }
+    }
+    if let Some(ref desc) = lt.description {
+        if desc.len() > 1024 || desc.chars().any(char::is_control) {
+            return Err(BulkFeedError::Validation(
+                "invalid lookup_table.description (must be <= 1024 bytes without control chars)"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct Sha256Reader<'a, R> {
+    inner: &'a mut R,
+    hasher: Sha256,
+}
+
+impl<'a, R> Sha256Reader<'a, R> {
+    fn new(inner: &'a mut R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        hex::encode(self.hasher.finalize())
+    }
+}
+
+impl<R: Read> Read for Sha256Reader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn infer_lookup_csv_value(raw: &str) -> serde_json::Value {
+    let trimmed = truncate_utf8_bytes(raw.trim(), MAX_BULK_FEED_VALUE_BYTES);
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("nil")
+    {
+        return serde_json::Value::Null;
+    }
+    if trimmed.eq_ignore_ascii_case("true") {
+        return serde_json::Value::Bool(true);
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return serde_json::Value::Bool(false);
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return serde_json::Value::Number(n.into());
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if let Some(num) = serde_json::Number::from_f64(f) {
+            return serde_json::Value::Number(num);
+        }
+    }
+    serde_json::Value::String(trimmed.to_string())
+}
+
+const CSV_LINE_TOO_LONG_MSG: &str = "CSV line exceeded maximum length";
+
+/// Streaming reader wrapper that bounds the length of any single line (bytes between
+/// `\n` delimiters) so `csv::Reader` cannot allocate a multi-megabyte `StringRecord`
+/// when fed a newline-free payload (NAN-6430 P1-4).
+struct LineLengthBoundedReader<R> {
+    inner: R,
+    current_line_bytes: usize,
+    max_line_bytes: usize,
+}
+
+impl<R> LineLengthBoundedReader<R> {
+    fn new(inner: R, max_line_bytes: usize) -> Self {
+        Self {
+            inner,
+            current_line_bytes: 0,
+            max_line_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for LineLengthBoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                self.current_line_bytes = 0;
+            } else {
+                self.current_line_bytes = self.current_line_bytes.saturating_add(1);
+                if self.current_line_bytes > self.max_line_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{CSV_LINE_TOO_LONG_MSG} ({} bytes)", self.max_line_bytes),
+                    ));
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn is_csv_fatal_io_err(err: &csv::Error) -> bool {
+    if let csv::ErrorKind::Io(io_err) = err.kind() {
+        if io_err.kind() == std::io::ErrorKind::InvalidData {
+            let msg = io_err.to_string();
+            return msg.contains("decompressed bulk feed exceeded cap")
+                || msg.contains(CSV_LINE_TOO_LONG_MSG);
+        }
+    }
+    false
+}
+
+fn map_csv_or_cap_err(err: csv::Error, max_bytes: u64) -> BulkFeedError {
+    if let csv::ErrorKind::Io(io_err) = err.kind() {
+        if io_err.kind() == std::io::ErrorKind::InvalidData
+            && io_err
+                .to_string()
+                .contains("decompressed bulk feed exceeded cap")
+        {
+            return BulkFeedError::DecompressedTooLarge { limit: max_bytes };
+        }
+    }
+    BulkFeedError::Compile(format!("CSV parse error: {err}"))
+}
+
+fn compile_lookup_table<R: Read>(
+    spec: &BulkFeedSpec,
+    reader: &mut BoundedReader<R>,
+) -> Result<CompiledBulkFeed, BulkFeedError> {
+    let lt = spec.lookup_table.as_ref().ok_or_else(|| {
+        BulkFeedError::Validation("missing lookup_table configuration".to_string())
+    })?;
+    let max_bytes = reader.limit;
+    let max_rows = lt
+        .max_rows
+        .unwrap_or(MAX_BULK_FEED_LOOKUP_ROWS)
+        .min(MAX_BULK_FEED_LOOKUP_ROWS);
+
+    let mut hash_reader = Sha256Reader::new(reader);
+    let mut rows: Vec<HashMap<String, serde_json::Value>> = Vec::new();
+    let mut invalid_rows = 0u64;
+    let resolved_columns: Vec<String>;
+
+    match spec.source.format {
+        BulkFeedFormat::Csv => {
+            let delim = spec.source.delimiter.unwrap_or(',') as u8;
+            let has_header = spec.source.has_header.unwrap_or(true);
+            let comment = spec
+                .source
+                .comment_prefix
+                .as_deref()
+                .and_then(|s| s.as_bytes().first().copied());
+            let mut csv_builder = csv::ReaderBuilder::new();
+            csv_builder
+                .delimiter(delim)
+                .has_headers(has_header)
+                .flexible(true)
+                .comment(comment);
+            let mut line_bounded =
+                LineLengthBoundedReader::new(&mut hash_reader, MAX_BULK_FEED_LINE_BYTES);
+            let mut rdr = csv_builder.from_reader(&mut line_bounded);
+
+            let (col_names, col_indices): (Vec<String>, Vec<usize>) = if has_header {
+                let raw_headers: Vec<String> = rdr
+                    .headers()
+                    .map_err(|e| map_csv_or_cap_err(e, max_bytes))?
+                    .iter()
+                    .map(|h| h.trim().trim_matches('"').to_string())
+                    .collect();
+                if raw_headers.is_empty() {
+                    return Err(BulkFeedError::Compile(
+                        "CSV lookup_table feed has empty header row".to_string(),
+                    ));
+                }
+                if !lt.columns.is_empty() {
+                    // If every declared column matches a CSV header (raw or sanitized), project
+                    // those named columns; otherwise map declared columns positionally.
+                    let mut by_name: HashMap<String, usize> = HashMap::new();
+                    for (idx, h) in raw_headers.iter().enumerate() {
+                        by_name.entry(h.to_ascii_lowercase()).or_insert(idx);
+                        by_name
+                            .entry(crate::lookup::sanitize_identifier(h))
+                            .or_insert(idx);
+                    }
+                    if lt.columns.iter().all(|c| by_name.contains_key(c)) {
+                        let idxs = lt.columns.iter().map(|c| by_name[c]).collect();
+                        (lt.columns.clone(), idxs)
+                    } else {
+                        let idxs = (0..lt.columns.len()).collect();
+                        (lt.columns.clone(), idxs)
+                    }
+                } else {
+                    // P2-1: Deduplicate/disambiguate duplicate raw CSV headers per positional
+                    // column (`domain,domain` -> `domain,domain_2`) so DDL never fails on
+                    // duplicate column names.
+                    let mut seen_cols: BTreeSet<String> = BTreeSet::new();
+                    let mut cols =
+                        Vec::with_capacity(raw_headers.len().min(MAX_BULK_FEED_FIELDS_PER_RECORD));
+                    let mut idxs =
+                        Vec::with_capacity(raw_headers.len().min(MAX_BULK_FEED_FIELDS_PER_RECORD));
+                    for (i, h) in raw_headers
+                        .iter()
+                        .enumerate()
+                        .take(MAX_BULK_FEED_FIELDS_PER_RECORD)
+                    {
+                        let base = {
+                            let sanitized = crate::lookup::sanitize_identifier(h);
+                            if sanitized.is_empty() {
+                                format!("col_{}", i + 1)
+                            } else {
+                                sanitized
+                            }
+                        };
+                        if RESERVED_LOOKUP_COLUMNS.contains(&base.as_str()) {
+                            continue;
+                        }
+                        let mut candidate = base.clone();
+                        let mut suffix = 2usize;
+                        while seen_cols.contains(&candidate)
+                            || RESERVED_LOOKUP_COLUMNS.contains(&candidate.as_str())
+                        {
+                            let suffix_str = format!("_{suffix}");
+                            let max_base = 63usize.saturating_sub(suffix_str.len());
+                            let prefix = truncate_utf8_bytes(&base, max_base);
+                            candidate = format!("{prefix}{suffix_str}");
+                            suffix += 1;
+                        }
+                        seen_cols.insert(candidate.clone());
+                        cols.push(candidate);
+                        idxs.push(i);
+                    }
+                    (cols, idxs)
+                }
+            } else {
+                let idxs = (0..lt.columns.len()).collect();
+                (lt.columns.clone(), idxs)
+            };
+
+            if col_names.is_empty() {
+                return Err(BulkFeedError::Compile(
+                    "lookup_table feed resolved 0 usable columns".to_string(),
+                ));
+            }
+            resolved_columns = col_names;
+
+            for rec_res in rdr.records() {
+                if rows.len() >= max_rows {
+                    break;
+                }
+                let rec = match rec_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if is_csv_fatal_io_err(&e) {
+                            return Err(map_csv_or_cap_err(e, max_bytes));
+                        }
+                        invalid_rows += 1;
+                        continue;
+                    }
+                };
+                if rec.as_slice().len() > MAX_BULK_FEED_LINE_BYTES {
+                    invalid_rows += 1;
+                    continue;
+                }
+                let max_needed_idx = col_indices.iter().copied().max().unwrap_or(0);
+                if rec.len() <= max_needed_idx {
+                    invalid_rows += 1;
+                    continue;
+                }
+                let mut row = HashMap::with_capacity(resolved_columns.len());
+                for (col_name, &idx) in resolved_columns.iter().zip(&col_indices) {
+                    let raw = rec.get(idx).unwrap_or("");
+                    row.insert(col_name.clone(), infer_lookup_csv_value(raw));
+                }
+                rows.push(row);
+            }
+        }
+        BulkFeedFormat::Ndjson => {
+            let comment_prefix = spec.source.comment_prefix.as_deref();
+            let mut br = BufReader::new(&mut hash_reader);
+            let mut raw_line = Vec::new();
+            let mut discovered_cols: BTreeSet<String> = lt.columns.iter().cloned().collect();
+            loop {
+                if rows.len() >= max_rows {
+                    break;
+                }
+                match read_line_bounded(&mut br, &mut raw_line, MAX_BULK_FEED_LINE_BYTES)
+                    .map_err(|e| map_io_or_cap_err(e, max_bytes))?
+                {
+                    ReadLineOutcome::Eof => break,
+                    ReadLineOutcome::TooLong => {
+                        invalid_rows += 1;
+                        continue;
+                    }
+                    ReadLineOutcome::Line => {}
+                }
+                let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+                    invalid_rows += 1;
+                    continue;
+                };
+                let trimmed = line_str.trim();
+                if trimmed.is_empty()
+                    || comment_prefix.is_some_and(|p| !p.is_empty() && trimmed.starts_with(p))
+                {
+                    continue;
+                }
+                let obj = match serde_json::from_str::<serde_json::Value>(trimmed) {
+                    Ok(serde_json::Value::Object(obj)) => obj,
+                    _ => {
+                        invalid_rows += 1;
+                        continue;
+                    }
+                };
+                let mut row = HashMap::new();
+                if !lt.columns.is_empty() {
+                    for col in &lt.columns {
+                        let v = obj.get(col).cloned().unwrap_or(serde_json::Value::Null);
+                        row.insert(col.clone(), truncate_json_scalar(v));
+                    }
+                } else {
+                    // P2-2: Cap `discovered_cols` to `MAX_BULK_FEED_FIELDS_PER_RECORD` inside
+                    // the loop so sparse NDJSON feeds with distinct keys across lines cannot
+                    // grow schema state unboundedly.
+                    for (k, v) in obj.into_iter().take(MAX_BULK_FEED_FIELDS_PER_RECORD) {
+                        let sanitized = crate::lookup::sanitize_identifier(&k);
+                        if RESERVED_LOOKUP_COLUMNS.contains(&sanitized.as_str()) {
+                            continue;
+                        }
+                        if discovered_cols.contains(&sanitized) {
+                            row.insert(sanitized, truncate_json_scalar(v));
+                        } else if discovered_cols.len() < MAX_BULK_FEED_FIELDS_PER_RECORD {
+                            discovered_cols.insert(sanitized.clone());
+                            row.insert(sanitized, truncate_json_scalar(v));
+                        }
+                    }
+                }
+                if row.is_empty() {
+                    invalid_rows += 1;
+                    continue;
+                }
+                rows.push(row);
+            }
+            resolved_columns = if !lt.columns.is_empty() {
+                lt.columns.clone()
+            } else {
+                discovered_cols.into_iter().collect()
+            };
+        }
+        BulkFeedFormat::Lines => {
+            let comment_prefix = spec.source.comment_prefix.as_deref().unwrap_or("#");
+            let col_name = lt
+                .columns
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "value".to_string());
+            resolved_columns = vec![col_name.clone()];
+            let mut br = BufReader::new(&mut hash_reader);
+            let mut raw_line = Vec::new();
+            loop {
+                if rows.len() >= max_rows {
+                    break;
+                }
+                match read_line_bounded(&mut br, &mut raw_line, MAX_BULK_FEED_LINE_BYTES)
+                    .map_err(|e| map_io_or_cap_err(e, max_bytes))?
+                {
+                    ReadLineOutcome::Eof => break,
+                    ReadLineOutcome::TooLong => {
+                        invalid_rows += 1;
+                        continue;
+                    }
+                    ReadLineOutcome::Line => {}
+                }
+                let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+                    invalid_rows += 1;
+                    continue;
+                };
+                let trimmed = line_str.trim();
+                if trimmed.is_empty()
+                    || (!comment_prefix.is_empty() && trimmed.starts_with(comment_prefix))
+                {
+                    continue;
+                }
+                let val = truncate_utf8_bytes(trimmed, MAX_BULK_FEED_VALUE_BYTES).to_string();
+                let mut row = HashMap::with_capacity(1);
+                row.insert(col_name.clone(), serde_json::Value::String(val));
+                rows.push(row);
+            }
+        }
+        BulkFeedFormat::Mmdb => {
+            return Err(BulkFeedError::Validation(
+                "mmdb format is not supported for lookup_table feeds".to_string(),
+            ));
+        }
+    }
+
+    let record_count = rows.len() as u64;
+    validate_invalid_row_ratio(&spec.slug, record_count, invalid_rows)?;
+
+    let sha256 = hash_reader.finalize_hex();
+    Ok(CompiledBulkFeed::LookupTable {
+        table_name: lt.table_name.clone(),
+        description: lt.description.clone().or_else(|| spec.description.clone()),
+        columns: resolved_columns,
+        rows,
+        sha256,
+        record_count,
+    })
+}
+
+fn truncate_json_scalar(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) if s.len() > MAX_BULK_FEED_VALUE_BYTES => {
+            serde_json::Value::String(truncate_utf8_bytes(&s, MAX_BULK_FEED_VALUE_BYTES).to_string())
+        }
+        other => other,
+    }
 }
 
 // =============================================================================
@@ -4393,5 +5079,341 @@ extract:
             panic!("expected IpCidr");
         };
         assert!(snap.cidr_count() >= 250, "expected ~254 expanded CIDRs, got {}", snap.cidr_count());
+    }
+
+    fn zip_single_entry(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(data).unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn nan_6430_validates_lookup_table_zip_bulk_feed_spec_and_rejects_invalid_variants() {
+        let valid_tranco = r#"
+version: 1
+slug: tranco_top_domains
+name: "Tranco Top 100k Domains"
+description: "Daily Tranco top 100k popular domains for first-seen domain triage"
+kind: lookup_table
+slot: lookup_table
+schedule: "0 4 * * *"
+allow:
+  - host: tranco-list.eu
+    path_prefixes:
+      - "/top-1m.csv.zip"
+      - "/download/"
+auth:
+  type: none
+source:
+  url: "https://tranco-list.eu/top-1m.csv.zip"
+  compression: zip
+  format: csv
+  has_header: false
+  max_decompressed_bytes: 67108864
+lookup_table:
+  table_name: tranco_top_domains
+  columns:
+    - rank
+    - domain
+  primary_key: domain
+  max_rows: 100000
+  description: "Daily Tranco top 100k popular domains for first-seen domain triage"
+"#;
+        let spec = BulkFeedSpec::from_yaml(valid_tranco).expect("valid Tranco lookup_table spec");
+        assert_eq!(spec.kind, BulkFeedKind::LookupTable);
+        assert_eq!(spec.slot, BulkFeedSlot::LookupTable);
+        assert_eq!(spec.source.compression, BulkFeedCompression::Zip);
+        assert_eq!(spec.source.has_header, Some(false));
+        let lt = spec.lookup_table.as_ref().expect("lookup_table block");
+        assert_eq!(lt.table_name, "tranco_top_domains");
+        assert_eq!(lt.columns, vec!["rank", "domain"]);
+        assert_eq!(lt.primary_key.as_deref(), Some("domain"));
+        assert_eq!(lt.max_rows, Some(100_000));
+
+        // Optional primary_key omitted is also valid.
+        let without_pk = valid_tranco.replace("  primary_key: domain\n", "");
+        assert!(BulkFeedSpec::from_yaml(&without_pk).is_ok());
+
+        // Slot mismatch (`kind: lookup_table` with `slot: ioc`) rejected.
+        let bad_slot = valid_tranco.replace("slot: lookup_table", "slot: ioc");
+        assert!(BulkFeedSpec::from_yaml(&bad_slot).is_err());
+
+        // Reverse mismatch (`kind: ioc` with `slot: lookup_table`) rejected.
+        let bad_kind = r#"
+version: 1
+slug: bad_kind
+kind: ioc
+slot: lookup_table
+schedule: "0 4 * * *"
+allow:
+  - host: tranco-list.eu
+    path_prefixes: ["/"]
+source:
+  url: "https://tranco-list.eu/list.txt"
+  format: lines
+"#;
+        assert!(BulkFeedSpec::from_yaml(bad_kind).is_err());
+
+        // `replaces_slot` on `lookup_table` rejected.
+        let with_replaces = valid_tranco.replace(
+            "slot: lookup_table",
+            "slot: lookup_table\nreplaces_slot: ip_geo",
+        );
+        assert!(BulkFeedSpec::from_yaml(&with_replaces).is_err());
+
+        // `ocsf_stamp` on `lookup_table` rejected.
+        let with_stamp = format!("{valid_tranco}\nocsf_stamp:\n  namespace: tranco\n");
+        assert!(BulkFeedSpec::from_yaml(&with_stamp).is_err());
+
+        // Invalid table names rejected.
+        for bad_name in ["123_domains", "Upper_Case", "a", "bad-dash", "_leading", "a;drop"] {
+            let bad = valid_tranco.replace("table_name: tranco_top_domains", &format!("table_name: \"{bad_name}\""));
+            assert!(
+                BulkFeedSpec::from_yaml(&bad).is_err(),
+                "table_name '{bad_name}' must be rejected"
+            );
+        }
+
+        // `max_rows` > 1_000_000 or 0 rejected.
+        let too_many = valid_tranco.replace("max_rows: 100000", "max_rows: 1000001");
+        assert!(BulkFeedSpec::from_yaml(&too_many).is_err());
+        let zero_rows = valid_tranco.replace("max_rows: 100000", "max_rows: 0");
+        assert!(BulkFeedSpec::from_yaml(&zero_rows).is_err());
+
+        // Missing `lookup_table` block rejected.
+        let missing_block = valid_tranco
+            .split("lookup_table:\n")
+            .next()
+            .unwrap();
+        assert!(BulkFeedSpec::from_yaml(missing_block).is_err());
+
+        // Headerless CSV with empty `columns` rejected.
+        let no_cols = valid_tranco
+            .replace("  columns:\n    - rank\n    - domain\n  primary_key: domain\n", "  columns: []\n");
+        assert!(BulkFeedSpec::from_yaml(&no_cols).is_err());
+    }
+
+    #[test]
+    fn nan_6430_compiles_zipped_headerless_tranco_csv_with_max_rows_and_enforces_zip_bomb_cap() {
+        let yaml = r#"
+version: 1
+slug: tranco_top_domains
+kind: lookup_table
+slot: lookup_table
+schedule: "0 4 * * *"
+allow:
+  - host: tranco-list.eu
+    path_prefixes: ["/top-1m.csv.zip", "/download/"]
+auth:
+  type: none
+source:
+  url: "https://tranco-list.eu/top-1m.csv.zip"
+  compression: zip
+  format: csv
+  has_header: false
+  max_decompressed_bytes: 4096
+lookup_table:
+  table_name: tranco_top_domains
+  columns: [rank, domain]
+  primary_key: domain
+  max_rows: 2
+  description: "Daily Tranco top 100k popular domains for first-seen domain triage"
+"#;
+        let spec = BulkFeedSpec::from_yaml(yaml).unwrap();
+        let csv_payload = b"1,google.com\n2,microsoft.com\n3,cloudflare.com\n4,apple.com\n";
+        let zip_bytes = zip_single_entry("top-1m.csv", csv_payload);
+
+        // Compile via `compile_bulk_feed_reader` (streaming spool path).
+        let compiled = compile_bulk_feed_reader(
+            &spec,
+            std::io::Cursor::new(zip_bytes.clone()),
+            Utc::now(),
+            None,
+        )
+        .expect("compile zipped headerless CSV into LookupTable");
+
+        let CompiledBulkFeed::LookupTable {
+            table_name,
+            description,
+            columns,
+            rows,
+            sha256,
+            record_count,
+        } = compiled
+        else {
+            panic!("expected CompiledBulkFeed::LookupTable");
+        };
+
+        assert_eq!(table_name, "tranco_top_domains");
+        assert_eq!(
+            description.as_deref(),
+            Some("Daily Tranco top 100k popular domains for first-seen domain triage")
+        );
+        assert_eq!(columns, vec!["rank", "domain"]);
+        assert_eq!(record_count, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("rank"), Some(&serde_json::json!(1)));
+        assert_eq!(rows[0].get("domain"), Some(&serde_json::json!("google.com")));
+        assert_eq!(rows[1].get("rank"), Some(&serde_json::json!(2)));
+        assert_eq!(
+            rows[1].get("domain"),
+            Some(&serde_json::json!("microsoft.com"))
+        );
+        assert_eq!(sha256.len(), 64);
+
+        // Compile via `compile_bulk_feed_read_seek` (production tempfile path) produces identical result.
+        let compiled_seek = compile_bulk_feed_read_seek(
+            &spec,
+            std::io::Cursor::new(zip_bytes),
+            Utc::now(),
+            None,
+        )
+        .expect("compile_bulk_feed_read_seek");
+        assert_eq!(compiled_seek.record_count(), 2);
+        assert_eq!(compiled_seek.sha256(), sha256);
+
+        // Tight-cap ZIP bomb (~14 KiB repetitive CSV compressed to < 400 bytes under
+        // 4 KiB `max_decompressed_bytes`) fails closed.
+        let bomb_csv = "1,example.com\n".repeat(1_000);
+        let bomb_zip = zip_single_entry("top-1m.csv", bomb_csv.as_bytes());
+        assert!(bomb_zip.len() < 4096, "compressed zip must be smaller than cap");
+        let err = compile_bulk_feed_reader(
+            &spec,
+            std::io::Cursor::new(bomb_zip),
+            Utc::now(),
+            None,
+        )
+        .expect_err("zip bomb exceeding max_decompressed_bytes must fail");
+        assert!(
+            matches!(err, BulkFeedError::DecompressedTooLarge { limit: 4096 }),
+            "expected DecompressedTooLarge {{ limit: 4096 }}, got {err:?}"
+        );
+
+        // Path-traversal ZIP entry rejected through BulkFeed engine.
+        let evil_zip = zip_single_entry("../../etc/passwd", b"1,evil.com\n");
+        let err = compile_bulk_feed_reader(
+            &spec,
+            std::io::Cursor::new(evil_zip),
+            Utc::now(),
+            None,
+        )
+        .expect_err("path traversal zip entry must be rejected");
+        assert!(matches!(err, BulkFeedError::Compile(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn nan_6430_fable_hardening_delimiter_dup_headers_ndjson_col_cap_and_giant_csv_line() {
+        // P2-7: Non-ASCII and disallowed control delimiters must be rejected at validation time.
+        let base_yaml = r#"
+version: 1
+slug: lookup_hardening
+kind: lookup_table
+slot: lookup_table
+schedule: "0 4 * * *"
+allow:
+  - host: feeds.example.com
+    path_prefixes: ["/v1/"]
+auth:
+  type: none
+source:
+  url: "https://feeds.example.com/v1/feed.csv"
+  compression: none
+  format: csv
+  has_header: true
+  max_decompressed_bytes: 1048576
+lookup_table:
+  table_name: lookup_hardening
+  max_rows: 100
+"#;
+        let non_ascii_delim = base_yaml.replace("  has_header: true", "  has_header: true\n  delimiter: \"€\"");
+        assert!(
+            BulkFeedSpec::from_yaml(&non_ascii_delim).is_err(),
+            "non-ASCII CSV delimiter must be rejected"
+        );
+        let newline_delim = base_yaml.replace("  has_header: true", "  has_header: true\n  delimiter: \"\\n\"");
+        assert!(
+            BulkFeedSpec::from_yaml(&newline_delim).is_err(),
+            "newline CSV delimiter must be rejected"
+        );
+        let tab_delim = base_yaml.replace("  has_header: true", "  has_header: true\n  delimiter: \"\\t\"");
+        assert!(
+            BulkFeedSpec::from_yaml(&tab_delim).is_ok(),
+            "tab CSV delimiter must be accepted"
+        );
+
+        let csv_spec = BulkFeedSpec::from_yaml(base_yaml).unwrap();
+
+        // P2-1: Duplicate raw CSV headers are disambiguated per positional column.
+        let dup_csv = b"domain,domain,Domain\nalpha.com,beta.com,gamma.com\n";
+        let compiled_dup = compile_bulk_feed_reader(
+            &csv_spec,
+            std::io::Cursor::new(&dup_csv[..]),
+            Utc::now(),
+            None,
+        )
+        .expect("duplicate CSV headers must be disambiguated");
+        let CompiledBulkFeed::LookupTable { columns, rows, .. } = compiled_dup else {
+            panic!("expected LookupTable");
+        };
+        assert_eq!(columns, vec!["domain", "domain_2", "domain_3"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("domain"), Some(&serde_json::json!("alpha.com")));
+        assert_eq!(rows[0].get("domain_2"), Some(&serde_json::json!("beta.com")));
+        assert_eq!(rows[0].get("domain_3"), Some(&serde_json::json!("gamma.com")));
+
+        // P1-4: Newline-free CSV line exceeding MAX_BULK_FEED_LINE_BYTES fails closed immediately.
+        let mut giant_csv = b"col_a,col_b\n".to_vec();
+        giant_csv.extend(std::iter::repeat_n(b'x', MAX_BULK_FEED_LINE_BYTES + 1024));
+        giant_csv.push(b'\n');
+        let err = compile_bulk_feed_reader(
+            &csv_spec,
+            std::io::Cursor::new(giant_csv),
+            Utc::now(),
+            None,
+        )
+        .expect_err("newline-free CSV line > 256 KiB must fail closed");
+        assert!(
+            matches!(&err, BulkFeedError::Compile(msg) if msg.contains(CSV_LINE_TOO_LONG_MSG)),
+            "expected CSV line length error, got {err:?}"
+        );
+
+        // P2-2: NDJSON lookup_table without explicit columns caps discovered_cols inside loop to 64.
+        let ndjson_yaml = base_yaml
+            .replace("format: csv", "format: ndjson")
+            .replace("  has_header: true\n", "");
+        let ndjson_spec = BulkFeedSpec::from_yaml(&ndjson_yaml).unwrap();
+        let mut ndjson_body = String::new();
+        // 100 lines each introducing a distinct key (`k_000` .. `k_099`) -> must cap at 64 cols.
+        for i in 0..100 {
+            ndjson_body.push_str(&format!(r#"{{"k_{i:03}":{i},"shared":"ok"}}"#));
+            ndjson_body.push('\n');
+        }
+        let compiled_nd = compile_bulk_feed_reader(
+            &ndjson_spec,
+            std::io::Cursor::new(ndjson_body.as_bytes()),
+            Utc::now(),
+            None,
+        )
+        .expect("sparse NDJSON feed must compile within 64-column budget");
+        let CompiledBulkFeed::LookupTable { columns, rows, .. } = compiled_nd else {
+            panic!("expected LookupTable");
+        };
+        assert_eq!(columns.len(), MAX_BULK_FEED_FIELDS_PER_RECORD);
+        let col_set: BTreeSet<&str> = columns.iter().map(String::as_str).collect();
+        for row in &rows {
+            for key in row.keys() {
+                assert!(
+                    col_set.contains(key.as_str()),
+                    "row key '{key}' must be within capped 64-column schema"
+                );
+            }
+        }
     }
 }

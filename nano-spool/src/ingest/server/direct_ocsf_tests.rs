@@ -140,7 +140,7 @@ fn base_event_accept_direct_ocsf_is_not_quarantined_and_routes_class_zero() {
     assert_eq!(routing.class_uid, 0);
     // Clean Base Event (even with vendor unmapped._fingerprint) must never be flagged as
     // pipeline-quarantined or recorded in UnknownQuarantine.
-    assert!(!is_pipeline_quarantined_record(&rec));
+    assert!(!is_pipeline_failure_record(&rec));
     let stats = registry.stats();
     assert_eq!(stats.direct_ocsf_events, 1);
     assert_eq!(stats.unknown_events, 0);

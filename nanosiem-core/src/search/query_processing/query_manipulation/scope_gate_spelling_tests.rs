@@ -104,3 +104,54 @@ fn report_gate_survives_the_search_text_pipeline() {
         );
     }
 }
+
+/// NAN-6307: a quoted name holding nPL printed as nPL, so a viewer without
+/// `detections:view` could reach the detections through the source rewrite.
+#[test]
+fn a_quoted_name_cannot_add_a_detections_subsearch() {
+    use crate::query::Dataset;
+    use crate::search::service::{query_selects_dataset, touches_signals_dataset};
+    let scope = crate::auth::ScopeSet::from_denied(deny(&["audit", "okta"])).with_signals_denied(true);
+    for query in [
+        r#"* | where lower("x) OR a IN [dataset=signals * | table b] OR lower(c")="z""#,
+        r#"* | stats count by "x | join y [dataset=signals *]""#,
+        r#"* | table "a | append [dataset=signals *]""#,
+        r#"* | sort -"a | join b [dataset=signals *]""#,
+        r#"* | rename a as "b | join c [dataset=signals *]""#,
+        r#"* | eval "a=1 | join c [dataset=signals *] | eval b"=1"#,
+    ] {
+        // Refused, or run without the detections: never a rewrite that reads
+        // them. Either way the permission check passed on the original.
+        assert!(!touches_signals_dataset(None, query), "{query}");
+        if let Ok(enforced) = enforce_viewer_scope(query, None, &scope) {
+            let parsed = parse_query(&enforced).expect("the rewrite parses");
+            assert!(!query_selects_dataset(&parsed, Dataset::Signals), "{query}\n{enforced}");
+        }
+    }
+    // Asking for the detections outright is still a permission error.
+    for query in ["* | join a [dataset=signals *]", "* | where a IN [dataset=signals * | table b]"] {
+        assert!(matches!(
+            enforce_viewer_scope(query, None, &scope),
+            Err(crate::SearchError::Forbidden(_))
+        ));
+        let allowed = crate::auth::ScopeSet::from_denied(deny(&["audit", "okta"]));
+        enforce_viewer_scope(query, None, &allowed).expect("allowed with the permission");
+    }
+}
+
+/// The rewrite must keep the query's stages; an added or dropped one differs.
+#[test]
+fn query_stages_see_every_subsearch() {
+    let stages = |q: &str| query_stages(&parse_query(q).unwrap());
+    let base = stages("* | where a IN [b=1 | table a] | join c [d=1] | head 5");
+    assert_eq!(base, stages("* | where (a IN [b=2 | table a]) | join c [d=1 e=2] | head 9"));
+    for other in [
+        "* | where a IN [dataset=signals b=1 | table a] | join c [d=1] | head 5",
+        "* | where a IN [b=1 | table a] | join c [dataset=signals d=1] | head 5",
+        "* | where a IN [b=1 | table a] | join c [d=1]",
+        "* | where a IN [b=1 | table a] | join c [d=1 | append [e=1]] | head 5",
+        "* | where a=1 | join c [d=1] | head 5",
+    ] {
+        assert_ne!(base, stages(other), "{other}");
+    }
+}

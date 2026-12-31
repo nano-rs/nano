@@ -144,4 +144,37 @@ describe('GdprAnonymizationPage', () => {
     });
     expect(mockRefetch).toHaveBeenCalledTimes(1);
   });
+
+  it('shows what a completed request left alone', () => {
+    const note = 'Not erased: 2 matching baseline packet(s) attached to cases';
+    mockRequestsState = {
+      data: {
+        requests: [
+          {
+            id: '01950000-0000-7000-8000-000000000003',
+            identifier_type: 'email',
+            identifier_hash: 'abc',
+            status: 'completed',
+            logs_affected: 5,
+            identity_observations_affected: 0,
+            cloud_activity_affected: 0,
+            user_registry_affected: 0,
+            mutation_ids: ['case_packets_skipped_unknown_owner:2'],
+            justification: null,
+            error_message: note,
+            requested_by: null,
+            created_at: '2026-01-01T00:00:00Z',
+            started_at: '2026-01-01T00:00:01Z',
+            completed_at: '2026-01-01T00:00:02Z',
+          },
+        ],
+        total: 1,
+      },
+      loading: false,
+      error: null,
+      refetch: mockRefetch,
+    };
+    render(<GdprAnonymizationPage />);
+    expect(screen.getByText(note)).toBeTruthy();
+  });
 });

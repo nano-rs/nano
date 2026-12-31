@@ -223,11 +223,11 @@ async fn health_summary_noisy_count_counts_only_existing_running_rules() {
         record_matches(&mut tx, id, NOISY).await;
     }
 
-    assert_eq!(count_noisy_rules(&mut *tx, WEEKLY_THRESHOLD).await.expect("count"), 1);
+    assert_eq!(count_noisy_rules(&mut *tx, WEEKLY_THRESHOLD, None).await.expect("count"), 1);
 
     delete_rule(&mut tx, live).await;
     assert_eq!(
-        count_noisy_rules(&mut *tx, WEEKLY_THRESHOLD).await.expect("count"),
+        count_noisy_rules(&mut *tx, WEEKLY_THRESHOLD, None).await.expect("count"),
         0,
         "health-summary noisy_count drops the deleted rule"
     );

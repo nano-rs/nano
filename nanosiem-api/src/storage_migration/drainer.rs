@@ -306,6 +306,78 @@ fn value_as_non_empty_string(val: Option<&Value>) -> Option<String> {
     }
 }
 
+/// `source_type` names that nano-spool trusts as platform records. nano-spool refuses these on
+/// normal ingest; the replay lane is trusted, so this file has to hold the same line.
+/// `scripts/nano-ch-to-nanostore.py` has the same list; its test compares the two.
+pub(super) const PLATFORM_SOURCE_TYPES: &[&str] = &[
+    "audit",
+    "findings",
+    "signals",
+    "detection_finding",
+    "synthetics",
+    // Other names that search reads as nano's own findings.
+    "detection_findings",
+    "nanosiem_detection",
+];
+
+/// OCSF Detection Finding.
+const CLASS_DETECTION_FINDING: u64 = 2004;
+
+fn is_platform_source_type(source_type: &str) -> bool {
+    let name = source_type.trim().to_ascii_lowercase();
+    PLATFORM_SOURCE_TYPES.contains(&name.strip_suffix("_ocsf").unwrap_or(&name))
+        // Also covers a name that ingest starts to refuse later.
+        || nano_spool::ingest::registry::is_privileged_internal_source_type(&name)
+}
+
+/// Decide the `source_type` a stored ClickHouse row may keep in nanostore.
+///
+/// Only `audit` and `findings`, spelled exactly like that in the row's own `source_type` column,
+/// are real platform records: the audit emitter and the findings writer insert them, and the
+/// ClickHouse landing views rewrite the same names when a log sender uses them
+/// (`nanosiem_core::auth::reserved_source_types`). Any other platform name was chosen by a log
+/// sender (or comes from the event body), so the row is kept under the usual spoof marker.
+///
+/// Returns `(source_type, is_platform_record, claimed_name)`.
+fn guard_migrated_source_type(
+    column_value: Option<&str>,
+    mapped: String,
+) -> (String, bool, Option<String>) {
+    use nanosiem_core::auth::reserved_source_types::{ENFORCED, SPOOF_MARKER};
+    if !is_platform_source_type(&mapped) {
+        return (mapped, false, None);
+    }
+    if column_value == Some(mapped.as_str()) && ENFORCED.contains(&mapped.as_str()) {
+        return (mapped, true, None);
+    }
+    (SPOOF_MARKER.to_string(), false, Some(mapped))
+}
+
+fn is_detection_finding_class(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(n)) => n.as_f64() == Some(CLASS_DETECTION_FINDING as f64),
+        Some(Value::String(s)) => s.trim().parse::<u64>() == Ok(CLASS_DETECTION_FINDING),
+        _ => false,
+    }
+}
+
+/// Turn a Detection Finding that no real source stands behind into a Base Event, exactly as
+/// nano-spool does for untrusted ingest. Findings of a named vendor source are not touched.
+fn downgrade_unattributed_finding(event: &mut Map<String, Value>, source_type: &str) -> bool {
+    let unattributed = source_type.trim().is_empty()
+        || source_type.eq_ignore_ascii_case("unknown")
+        || source_type == nanosiem_core::auth::reserved_source_types::SPOOF_MARKER;
+    if !unattributed || !is_detection_finding_class(event.get("class_uid")) {
+        return false;
+    }
+    event.insert("class_uid".to_string(), json!(0));
+    event.insert("class_name".to_string(), json!("Base Event"));
+    event.insert("category_uid".to_string(), json!(0));
+    event.insert("category_name".to_string(), json!("Uncategorized"));
+    event.insert("type_uid".to_string(), json!(0));
+    true
+}
+
 /// Convert one ClickHouse `ocsf_logs` `JSONEachRow` object into a replay-safe OCSF event
 /// matching `scripts/nano-ch-to-nanostore.py::transform_ocsf_row`.
 pub fn transform_ocsf_row(
@@ -381,7 +453,15 @@ pub fn transform_ocsf_row(
         .get(&raw_st.to_ascii_lowercase())
         .cloned()
         .unwrap_or(raw_st);
+    let (mapped_st, platform_record, claimed_st) =
+        guard_migrated_source_type(row_obj.get("source_type").and_then(Value::as_str), mapped_st);
     event_obj.insert("source_type".to_string(), json!(mapped_st));
+    if !platform_record {
+        // `_nano_*` keys are engine annotations; from a log sender they are only claims.
+        event_obj.retain(|k, _| !k.starts_with("_nano_"));
+    }
+    let downgraded_finding =
+        !platform_record && downgrade_unattributed_finding(&mut event_obj, &mapped_st);
 
     let row_id = value_as_non_empty_string(row_obj.get("id")).unwrap_or_default();
     let metadata_entry = event_obj
@@ -391,6 +471,9 @@ pub fn transform_ocsf_row(
         *metadata_entry = Value::Object(Map::new());
     }
     if let Some(meta) = metadata_entry.as_object_mut() {
+        if !platform_record {
+            meta.retain(|k, _| !k.starts_with("_nano_"));
+        }
         // Default missing/empty `metadata.version` to `"1.10.0"` so already-OCSF rows
         // hit nanostore's direct-OCSF fast path (`is_direct_ocsf_json`).
         if value_as_non_empty_string(meta.get("version")).is_none() {
@@ -408,6 +491,18 @@ pub fn transform_ocsf_row(
     let row_unmapped = parse_json_object_field(row_obj.get("unmapped"));
     for (k, v) in row_unmapped {
         unmapped.insert(k, v);
+    }
+    if !platform_record {
+        unmapped.retain(|k, _| !k.starts_with("_nano_"));
+    }
+    if let Some(claimed) = claimed_st {
+        unmapped.insert("claimed_source_type".to_string(), json!(claimed));
+    }
+    if downgraded_finding {
+        unmapped.insert(
+            "_downgraded_class_uid".to_string(),
+            json!(CLASS_DETECTION_FINDING),
+        );
     }
     let fallback_seed = format!(
         "{iso_ts}|{mapped_st}|{}",
@@ -455,6 +550,8 @@ pub fn transform_legacy_log_row(
         .get(&raw_st.to_ascii_lowercase())
         .cloned()
         .unwrap_or(raw_st);
+    let (mapped_st, _platform_record, claimed_st) =
+        guard_migrated_source_type(row_obj.get("source_type").and_then(Value::as_str), mapped_st);
     let row_id = value_as_non_empty_string(row_obj.get("id")).unwrap_or_default();
 
     let message = match row_obj.get("message").and_then(Value::as_str) {
@@ -770,6 +867,10 @@ pub fn transform_legacy_log_row(
         "_nano_replay_source".to_string(),
         json!(format!("{database}.{table}")),
     );
+
+    if let Some(claimed) = claimed_st {
+        unmapped.insert("claimed_source_type".to_string(), json!(claimed));
+    }
 
     let mut candidates: BTreeMap<String, Value> = BTreeMap::new();
     for (k, v) in parse_json_object_field(row_obj.get("unmapped")) {

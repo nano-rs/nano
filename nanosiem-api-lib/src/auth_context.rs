@@ -137,6 +137,66 @@ impl AuthContext {
         nanosiem_core::auth::explicit_tenant_from_roles(&self.claims.roles)
     }
 
+    /// Whether the caller's tenant claim limits it to a part of this deployment.
+    /// The operator of a single-customer MSSP enclave (`tenant:<NANO_ENCLAVE_ID>`)
+    /// owns the whole deployment, so its claim is not a limit.
+    pub fn is_limited_to_one_tenant(&self) -> bool {
+        self.explicit_tenant_id()
+            .is_some_and(|tenant| !nanosiem_core::auth::is_local_enclave_tenant(&tenant))
+    }
+
+    /// Ids of the accounts this caller may read: `None` for every account,
+    /// otherwise those in its own tenant, itself included (NAN-6308).
+    pub async fn readable_accounts(
+        &self,
+        pool: &sqlx::PgPool,
+    ) -> Result<Option<Vec<Uuid>>, sqlx::Error> {
+        nanosiem_core::auth::readable_accounts(
+            pool,
+            self.user_id(),
+            self.explicit_tenant_id().as_deref(),
+        )
+        .await
+    }
+
+    /// Refuse a request that names a group the caller may not see (NAN-6308).
+    pub async fn ensure_groups_in_reach(
+        &self,
+        pool: &sqlx::PgPool,
+        groups: &[uuid::Uuid],
+    ) -> Result<(), crate::ApiError> {
+        let tenant = self.explicit_tenant_id();
+        if nanosiem_core::auth::groups_in_reach(pool, groups, tenant.as_deref()).await? {
+            Ok(())
+        } else {
+            Err(crate::ApiError::NotFound("Group not found".to_string()))
+        }
+    }
+
+    /// Whether a role with this name may be shown to the caller. A `tenant:<id>`
+    /// role names a tenant, so a limited caller sees only its own (NAN-6308).
+    pub fn may_see_role_name(&self, role_name: &str) -> bool {
+        !self.is_limited_to_one_tenant()
+            || crate::grant_authz::tenant_claim_of(role_name)
+                .is_none_or(|tenant| Some(tenant) == self.explicit_tenant_id())
+    }
+
+    /// Whether this is the role of the tenant a limited caller belongs to. Never
+    /// true for a malformed or conflicting claim.
+    pub fn is_own_tenant_role(&self, role_name: &str) -> bool {
+        self.is_limited_to_one_tenant()
+            && crate::grant_authz::tenant_claim_of(role_name).is_some_and(|tenant| {
+                tenant != nanosiem_core::auth::INVALID_TENANT_SENTINEL
+                    && Some(tenant) == self.explicit_tenant_id()
+            })
+    }
+
+    /// Which detection rules this caller may read: a tenant-scoped caller sees
+    /// only rules pinned to its own tenant (NAN-6308).
+    pub fn rule_read_scope(&self) -> nanosiem_core::auth::RuleReadScope {
+        nanosiem_core::auth::RuleReadScope::for_caller(self.explicit_tenant_id().as_deref())
+    }
+
     /// Resolve the authoritative effective tenant ID for this request (R4-01),
     /// shared across `/api/baselines/*` and Case Entity Graph baseline enrichment
     /// to match `middleware/auth.rs` (`with_gdpr_tenant`) in exact precedence:
@@ -245,6 +305,7 @@ impl AuthContext {
     /// key resolves against its own principal.
     pub fn viewer(&self) -> nanosiem_core::auth::ViewerScope {
         nanosiem_core::auth::ViewerScope::new(self.user_id(), self.effective_viewer_scope())
+            .with_cases_view(self.has_permission(nanosiem_core::auth::permissions::CASES_VIEW))
     }
 
     /// Check if the context has any of the specified permissions
@@ -493,6 +554,36 @@ mod tests {
             ensure_not_demo_user(&auth),
             Err(ApiError::Forbidden(_))
         ));
+    }
+
+    /// NAN-6308: every tenant claim, malformed ones included, limits the caller;
+    /// a role that merely mentions a tenant does not.
+    #[test]
+    fn a_tenant_claim_limits_the_caller_and_its_rule_reads() {
+        let caller = |roles: &[&str]| {
+            let mut auth = AuthContext::from_api_key(&ApiKeyInfo {
+                id: Uuid::now_v7(),
+                name: "k".to_string(),
+                permissions: vec![],
+                user_id: None,
+                agent_lane: false,
+            });
+            auth.claims.roles.extend(roles.iter().map(|r| r.to_string()));
+            auth
+        };
+        for roles in [&[][..], &["Admin"], &["tenant admins"]] {
+            assert!(!caller(roles).is_limited_to_one_tenant(), "{roles:?}");
+            assert!(caller(roles).rule_read_scope().is_unrestricted(), "{roles:?}");
+        }
+        for roles in [
+            &["Admin", "tenant:acme"][..],
+            &["tenant:default"],
+            &["tenant:acme", "tenant:globex"],
+            &["tenant:"],
+        ] {
+            assert!(caller(roles).is_limited_to_one_tenant(), "{roles:?}");
+            assert!(!caller(roles).rule_read_scope().is_unrestricted(), "{roles:?}");
+        }
     }
 
     #[test]

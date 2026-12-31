@@ -25,6 +25,7 @@ pub use circuit_breaker::{
 };
 #[cfg(test)]
 mod cooldown_tests;
+pub mod dataset_origins;
 mod execution;
 pub(crate) use execution::detection_error_from_search;
 mod per_event;
@@ -59,6 +60,10 @@ pub(crate) use alerts::ClaimedFinding;
 // Only the enterprise AI-tuning / DaC push paths call this.
 #[cfg_attr(not(feature = "enterprise"), allow(unused_imports))]
 pub(crate) use analysis::tuning_test_windows;
+pub use analysis::{
+    prevalence_backtest_warning_for_ast, prevalence_backtest_warning_for_query,
+    PREVALENCE_BACKTEST_WARNING_CLICKHOUSE, PREVALENCE_BACKTEST_WARNING_NANO_SPOOL,
+};
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -176,6 +181,10 @@ pub struct HistoricalAnalysisResult {
     /// `failed_windows > 0`.
     #[serde(default)]
     pub error_sample: Option<String>,
+    /// Optional non-fatal caveat warning for the backtest (e.g., `| prevalence`
+    /// snapshot anchoring semantics on nano/spool or ClickHouse, NAN-6428).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Daily match count for trend analysis

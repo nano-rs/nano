@@ -1902,7 +1902,7 @@ async fn collect_detection_metrics_on(conn: &mut PgConnection) -> DetectionMetri
 
     // NAN-5424: rules whose executions fail (e.g. matched events PostgreSQL
     // refuses) — the same predicate as the rule-health API.
-    let failing_rules_total = crate::detection::health::count_failing_rules(&mut *conn)
+    let failing_rules_total = crate::detection::health::count_failing_rules(&mut *conn, None)
         .await
         .unwrap_or_else(|e| {
             warn!("Failed to count failing detection rules: {}", e);

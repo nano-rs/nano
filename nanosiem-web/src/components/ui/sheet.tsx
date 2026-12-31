@@ -56,11 +56,11 @@ const sheetVariants = cva(
           'data-[state=closed]:slide-out-to-bottom data-[state=open]:slide-in-from-bottom',
         ].join(' '),
         left: [
-          'inset-y-0 left-0 h-full w-3/4 border-r sm:max-w-xl',
+          'inset-y-0 left-0 h-full w-3/4 max-w-full border-r sm:max-w-xl',
           'data-[state=closed]:slide-out-to-left data-[state=open]:slide-in-from-left',
         ].join(' '),
         right: [
-          'inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-xl',
+          'inset-y-0 right-0 h-full w-3/4 max-w-full border-l sm:max-w-xl',
           'data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right',
         ].join(' '),
       },
@@ -132,7 +132,7 @@ const SheetFooter = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      'flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2',
+      'flex flex-col-reverse gap-2 sm:flex-row sm:justify-end',
       className
     )}
     {...props}

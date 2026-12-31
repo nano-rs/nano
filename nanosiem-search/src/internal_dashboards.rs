@@ -46,7 +46,7 @@ use crate::error::SearchError;
 use crate::inflight::{names_denied_source_parsed, share_eligible_parsed, InFlight};
 use crate::internal_observability::{InternalScopePayload, INTERNAL_CONTROL_TOKEN_HEADER};
 use crate::nano_ocsf::agentlane::{
-    sql_references_detection_finding, AgentLaneCancelToken, AgentLaneError, AgentLaneExecutor,
+    AgentLaneCancelToken, AgentLaneError, AgentLaneExecutor,
     AgentLaneQuota, AgentLaneSqlRequest,
 };
 use crate::nano_ocsf::backend::InteractiveFastClass;
@@ -398,13 +398,20 @@ fn map_agentlane_error(err: AgentLaneError) -> InternalDashboardPanelError {
                 message,
             }
         }
-        AgentLaneError::RateLimited { .. } | AgentLaneError::PoolBusy { .. } => {
+        AgentLaneError::RateLimited { .. }
+        | AgentLaneError::PoolBusy { .. }
+        | AgentLaneError::SqlCheckerBusy => {
             InternalDashboardPanelError {
                 status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
                 code: "too_many_requests".to_string(),
                 message: err.to_string(),
             }
         }
+        AgentLaneError::PermissionDenied(message) => InternalDashboardPanelError {
+            status: StatusCode::FORBIDDEN.as_u16(),
+            code: "forbidden".to_string(),
+            message,
+        },
         AgentLaneError::QueryTimeout { timeout_secs } => InternalDashboardPanelError {
             status: StatusCode::REQUEST_TIMEOUT.as_u16(),
             code: "timeout".to_string(),
@@ -570,24 +577,14 @@ async fn execute_internal_panel(
                 message: "sql_query is required when is_sql=true".to_string(),
             });
         };
-        // Defense-in-depth RBAC checks mirroring `nanosiem-api` SQL panel rules:
-        // source-scoped principals fail closed on raw SQL, and callers without
-        // `detections:view` (`signals_denied`) cannot query `ocsf_detection_finding`.
+        // Source-scoped principals fail closed on raw SQL, as in `nanosiem-api`. The executor
+        // checks `detections:view` and `enrichments:view`.
         if !scope.artifact_deny_set().is_empty() {
             return Err(InternalDashboardPanelError {
                 status: StatusCode::BAD_REQUEST.as_u16(),
                 code: "sql_validation_error".to_string(),
                 message: "Raw SQL dashboard panels are disabled for source-scoped principals"
                     .to_string(),
-            });
-        }
-        if scope.signals_denied() && matches!(sql_references_detection_finding(&sql), Ok(true)) {
-            return Err(InternalDashboardPanelError {
-                status: StatusCode::FORBIDDEN.as_u16(),
-                code: "forbidden".to_string(),
-                message:
-                    "Permission 'detections:view' is required to query ocsf_detection_finding"
-                        .to_string(),
             });
         }
         let scoped_nano = nano
@@ -679,6 +676,21 @@ async fn execute_internal_panel(
     let parsed = parse_query(&search_request.query).map_err(|e| InternalDashboardPanelError {
         status: StatusCode::BAD_REQUEST.as_u16(),
         code: "parse_error".to_string(),
+        message: e.to_string(),
+    })?;
+    // The API checks this before it sends the panel here; this holds for any other sender too.
+    with_query_class(query_class, async {
+        nanosiem_core::search::ai_command_policy::enforce(
+            &search_request.query,
+            &parsed,
+            &[],
+            "dashboard_panel",
+        )
+    })
+    .await
+    .map_err(|e| InternalDashboardPanelError {
+        status: StatusCode::BAD_REQUEST.as_u16(),
+        code: "bad_request".to_string(),
         message: e.to_string(),
     })?;
     let has_time_mods = nanosiem_core::query::has_outer_time_modifiers(&search_request.query);
@@ -1274,5 +1286,82 @@ mod tests {
         let ast_probe = parse_query(probe).unwrap();
         assert!(!dashboard_panel_cache_eligible(&ast_probe, false, &hr_deny));
         assert!(!dashboard_panel_share_eligible(&ast_probe, false, &hr_deny));
+    }
+
+    /// NAN-6308: the API sends the viewer's scope, and it decides here too.
+    #[tokio::test]
+    async fn sql_panels_withhold_findings_from_users_of_one_tenant() {
+        use crate::findings_sql_fixture as fx;
+        if !fx::in_enclave_process(concat!(
+            module_path!(),
+            "::sql_panels_withhold_findings_from_users_of_one_tenant"
+        )) {
+            return;
+        }
+        let dir = fx::store();
+        let nano = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let app = router_with_token(Some(nano), None, None, Some("secret-tok".into()));
+        let now = Utc::now();
+        for (who, tenant, reads) in fx::CALLERS {
+            let scope = ScopeSet::unrestricted().with_watch_tenant(tenant.map(str::to_string));
+            let send = |sql: &str| {
+                let request = InternalDashboardPanelQueryRequest {
+                    is_sql: true,
+                    search_request: None,
+                    sql_query: Some(sql.to_string()),
+                    time_range: TimeRangeInput::new(
+                        now - Duration::hours(1),
+                        now + Duration::minutes(1),
+                    ),
+                    limit: 100,
+                    scope: InternalScopePayload::from(&scope),
+                    tenant_id: tenant.map(str::to_string),
+                    user_id: Uuid::now_v7(),
+                    principal: "test".to_string(),
+                    priority: QueryPriority::Interactive,
+                    query_class: "human".to_string(),
+                    allow_identity_enrichment: false,
+                    bypass_cache: true,
+                };
+                let request = HttpRequest::post("/internal/dashboards/panel/query")
+                    .header("content-type", "application/json")
+                    .header(INTERNAL_CONTROL_TOKEN_HEADER, "secret-tok")
+                    .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                    .unwrap();
+                let app = app.clone();
+                async move {
+                    let resp = app.oneshot(request).await.unwrap();
+                    let status = resp.status();
+                    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                    (status, String::from_utf8(bytes.to_vec()).unwrap())
+                }
+            };
+            let (status, body) = send(fx::NAMED).await;
+            assert_eq!(status == StatusCode::OK, reads, "{who}: {body}");
+            assert_eq!(body.contains(fx::TENANT_REFUSAL), !reads, "{who}: {body}");
+            for (sql, seen) in [(fx::UNNAMED[0], reads), (fx::UNNAMED[1], reads), (fx::LOGS, true)] {
+                let (status, body) = send(sql).await;
+                assert_eq!(status, StatusCode::OK, "{who} {sql}: {body}");
+                let parsed: InternalDashboardPanelQueryResponse =
+                    serde_json::from_str(&body).unwrap();
+                let count = parsed.response.results[0]["cnt"].as_i64().unwrap();
+                assert_eq!(count > 0, seen, "{who} {sql}: {body}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_user_of_one_tenant_shares_no_cached_panel_with_a_wider_user() {
+        let now = Utc::now();
+        let request: SearchRequest = serde_json::from_value(json!({
+            "query": "dataset=signals | stats count by finding_info.title",
+            "time_range": { "start": now - Duration::hours(1), "end": now },
+        }))
+        .unwrap();
+        let wide = ScopeSet::unrestricted();
+        let limited = ScopeSet::unrestricted().with_watch_tenant(Some("acme".into()));
+        let key = |scope| dashboard_panel_cache_key(&request, scope, Some("acme"), false);
+        assert_ne!(key(&wide), key(&limited));
     }
 }

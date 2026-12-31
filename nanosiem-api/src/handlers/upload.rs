@@ -24,6 +24,12 @@ use uuid::Uuid;
 /// at most 4 MiB prevents 105 MiB uploads from spiking API replica memory.
 const MAX_PREVIEW_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum compressed archive bytes buffered for `/api/upload/preview` (16 MiB).
+/// Large enough for real-world zipped lookup feeds (e.g. ~10 MiB Tranco ZIP)
+/// while keeping preview memory bounded; only the first `MAX_PREVIEW_UPLOAD_BYTES`
+/// (4 MiB) of the decompressed member is materialized.
+const MAX_PREVIEW_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Process-global concurrency gate limiting simultaneous `/api/upload/preview`
 /// requests so preview buffers + parser state stay bounded on 4 GiB containers.
 static UPLOAD_PREVIEW_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -38,20 +44,28 @@ fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
     }
 }
 
-/// Stream a multipart file field into a prefix buffer capped at `max_prefix_bytes`,
-/// then drain remaining chunks to compute `total_file_bytes` without materializing
-/// a 100 MiB upload into memory.
+/// Stream a multipart file field into a prefix buffer capped at `max_prefix_bytes`
+/// (or up to `max_archive_bytes` when ZIP/GZIP magic bytes are detected), then
+/// drain remaining chunks to compute `total_file_bytes` without materializing a
+/// 100 MiB upload into memory.
 ///
 /// Enforces `max_total_bytes` while draining so callers cannot stream unbounded
-/// bodies through `/api/upload/preview`. Returns `(prefix_bytes, total_file_bytes, was_truncated)`.
-async fn read_preview_file_field(
+/// bodies through `/api/upload/preview`. Raw binary archives skip UTF-8 tail
+/// trimming so compressed streams stay intact for bounded decompression.
+/// Returns `(prefix_bytes, total_file_bytes, was_truncated)`.
+async fn read_preview_file_field_with_archive_cap(
     field: &mut Field<'_>,
     max_prefix_bytes: usize,
+    max_archive_bytes: usize,
     max_total_bytes: usize,
 ) -> Result<(Vec<u8>, usize, bool), ApiError> {
     let mut buf = Vec::new();
     let mut total_bytes: usize = 0;
     let mut truncated = false;
+    let mut is_archive_upload = false;
+    let mut archive_checked = false;
+    let mut effective_cap = max_prefix_bytes;
+
     while let Some(chunk) = field.chunk().await.map_err(map_multipart_error)? {
         total_bytes = total_bytes.saturating_add(chunk.len());
         if total_bytes > max_total_bytes {
@@ -59,8 +73,24 @@ async fn read_preview_file_field(
                 "Upload exceeds maximum allowed size of {max_total_bytes} bytes"
             )));
         }
-        if buf.len() < max_prefix_bytes {
-            let remaining = max_prefix_bytes - buf.len();
+
+        // Detect ZIP / GZIP magic bytes once we have the first 4 bytes (or 2 for GZIP).
+        if !archive_checked && !chunk.is_empty() {
+            let mut probe = Vec::with_capacity(4);
+            probe.extend_from_slice(&buf[..buf.len().min(4)]);
+            let need = 4usize.saturating_sub(probe.len());
+            probe.extend_from_slice(&chunk[..chunk.len().min(need)]);
+            if nanosiem_core::upload::is_archive(&probe) {
+                is_archive_upload = true;
+                archive_checked = true;
+                effective_cap = max_archive_bytes.max(max_prefix_bytes).min(max_total_bytes);
+            } else if probe.len() >= 4 {
+                archive_checked = true;
+            }
+        }
+
+        if buf.len() < effective_cap {
+            let remaining = effective_cap - buf.len();
             let take = chunk.len().min(remaining);
             buf.extend_from_slice(&chunk[..take]);
             if take < chunk.len() {
@@ -70,10 +100,85 @@ async fn read_preview_file_field(
             truncated = true;
         }
     }
-    if truncated {
+
+    if truncated && !is_archive_upload {
         trim_incomplete_utf8_tail(&mut buf);
     }
     Ok((buf, total_bytes, truncated))
+}
+
+/// Convenience wrapper for plain preview reads (used by unit tests).
+#[cfg(test)]
+async fn read_preview_file_field(
+    field: &mut Field<'_>,
+    max_prefix_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<(Vec<u8>, usize, bool), ApiError> {
+    read_preview_file_field_with_archive_cap(
+        field,
+        max_prefix_bytes,
+        max_prefix_bytes,
+        max_total_bytes,
+    )
+    .await
+}
+
+/// Prepare a buffered preview payload, transparently extracting a bounded prefix
+/// (`<= max_decompressed_prefix_bytes`) when the upload is a `.zip` or `.gz` archive.
+fn prepare_preview_bytes(
+    raw_bytes: Vec<u8>,
+    total_file_bytes: usize,
+    was_truncated: bool,
+    explicit_format: Option<FileFormat>,
+    max_decompressed_prefix_bytes: usize,
+) -> Result<(Vec<u8>, usize, bool), ApiError> {
+    if !nanosiem_core::upload::is_archive(&raw_bytes) {
+        return Ok((raw_bytes, total_file_bytes, was_truncated));
+    }
+
+    if nanosiem_core::upload::is_zip(&raw_bytes) && was_truncated {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "Compressed ZIP archive exceeds maximum preview size of {} bytes; upload directly to ingest",
+            raw_bytes.len()
+        )));
+    }
+
+    let Some((decompressed, est_total, archive_truncated)) =
+        nanosiem_core::upload::decompress_preview_prefix(
+            &raw_bytes,
+            explicit_format,
+            max_decompressed_prefix_bytes,
+            was_truncated,
+        )
+        .map_err(|e| match e {
+            nanosiem_core::upload::ArchiveError::DecompressedTooLarge { limit } => {
+                ApiError::PayloadTooLarge(format!(
+                    "Decompressed archive exceeds maximum allowed size of {limit} bytes"
+                ))
+            }
+            other => ApiError::BadRequest(format!("Failed to decompress archive preview: {other}")),
+        })?
+    else {
+        return Ok((raw_bytes, total_file_bytes, was_truncated));
+    };
+    drop(raw_bytes);
+
+    if decompressed.is_empty() {
+        return Err(ApiError::BadRequest("Archive entry is empty".to_string()));
+    }
+    if nanosiem_core::upload::is_archive(&decompressed) {
+        return Err(ApiError::BadRequest(
+            "Nested compressed archives are not supported".to_string(),
+        ));
+    }
+
+    let effective_truncated = archive_truncated || was_truncated;
+    let effective_total = if was_truncated {
+        est_total.max(total_file_bytes)
+    } else {
+        est_total
+    };
+    Ok((decompressed, effective_total, effective_truncated))
 }
 
 use nanosiem_core::auth::permissions;
@@ -212,7 +317,10 @@ async fn preview_from_buffered_prefix(
 
 fn map_multipart_status_error(status: StatusCode, detail: impl std::fmt::Display) -> ApiError {
     if status == StatusCode::PAYLOAD_TOO_LARGE {
-        ApiError::PayloadTooLarge(format!("Upload exceeds maximum allowed size: {detail}"))
+        ApiError::PayloadTooLarge(format!(
+            "Upload exceeds maximum allowed size ({} MiB): {detail}",
+            crate::routes::MAX_UPLOAD_SIZE / (1024 * 1024)
+        ))
     } else {
         ApiError::BadRequest(format!("Invalid multipart upload: {detail}"))
     }
@@ -293,6 +401,7 @@ impl From<UploadResult> for UploadResponse {
         (status = 200, description = "Preview generated successfully", body = PreviewResult),
         (status = 400, description = "Bad request"),
         (status = 403, description = "Forbidden"),
+        (status = 413, description = "Upload exceeds maximum allowed size"),
     ),
     security(("api_key" = []))
 )]
@@ -332,8 +441,13 @@ pub async fn preview_upload(
         match field_name.as_str() {
             "file" => {
                 file_preview = Some(
-                    read_preview_file_field(&mut field, MAX_PREVIEW_UPLOAD_BYTES, MAX_FILE_SIZE)
-                        .await?,
+                    read_preview_file_field_with_archive_cap(
+                        &mut field,
+                        MAX_PREVIEW_UPLOAD_BYTES,
+                        MAX_PREVIEW_ARCHIVE_BYTES,
+                        MAX_FILE_SIZE,
+                    )
+                    .await?,
                 );
             }
             "config" => {
@@ -354,8 +468,26 @@ pub async fn preview_upload(
         }
     }
 
-    let (content, total_file_bytes, was_truncated) =
+    let (raw_content, raw_total_file_bytes, raw_was_truncated) =
         file_preview.ok_or_else(|| ApiError::BadRequest("No file provided".to_string()))?;
+
+    let explicit_format = match config.as_ref().and_then(|c| c.format.as_deref()) {
+        Some(fmt) => Some(
+            FileFormat::from_str(fmt)
+                .ok_or_else(|| ApiError::BadRequest(format!("Invalid format: {}", fmt)))?,
+        ),
+        None => None,
+    };
+
+    // For `.zip` / `.gz` uploads, stream-extract up to 4 MiB of the target member
+    // BEFORE format auto-detection and line trimming (P1-3).
+    let (content, total_file_bytes, was_truncated) = prepare_preview_bytes(
+        raw_content,
+        raw_total_file_bytes,
+        raw_was_truncated,
+        explicit_format,
+        MAX_PREVIEW_UPLOAD_BYTES,
+    )?;
 
     // Build parser config (config is optional for preview - we can auto-detect)
     let parser_config = if let Some(cfg) = config {
@@ -499,7 +631,15 @@ mod tests {
     #[test]
     fn map_multipart_status_error_preserves_413_and_400() {
         let too_large = map_multipart_status_error(StatusCode::PAYLOAD_TOO_LARGE, "body limit exceeded");
-        assert!(matches!(too_large, ApiError::PayloadTooLarge(_)));
+        match too_large {
+            ApiError::PayloadTooLarge(msg) => {
+                assert!(
+                    msg.contains("105 MiB"),
+                    "expected MiB limit in 413 message, got: {msg}"
+                );
+            }
+            other => panic!("expected PayloadTooLarge, got {other:?}"),
+        }
 
         let bad = map_multipart_status_error(StatusCode::BAD_REQUEST, "malformed boundary");
         assert!(matches!(bad, ApiError::BadRequest(_)));
@@ -754,5 +894,164 @@ mod tests {
             "cut-off partial CSV line must not produce parse errors: {:?}",
             csv_res.errors
         );
+    }
+
+    fn test_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Build a minimal RFC-compliant single-entry stored ZIP without extra dev-dependencies.
+    fn test_stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let crc = test_crc32(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        let mut out = Vec::new();
+        // Local File Header
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        // Central Directory File Header
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(b"PK\x01\x02");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+        let cd_size = (out.len() as u32) - cd_offset;
+        // End of Central Directory
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Build a minimal RFC 1952 GZIP stream with a stored DEFLATE block (data <= 65535 B).
+    fn test_stored_gzip(data: &[u8]) -> Vec<u8> {
+        assert!(data.len() <= u16::MAX as usize);
+        let len = data.len() as u16;
+        let nlen = !len;
+        let crc = test_crc32(data);
+        let mut out = Vec::with_capacity(10 + 5 + data.len() + 8);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn preview_supports_zip_and_gzip_archives_with_format_autodetection() {
+        use axum::body::Body;
+        use axum::extract::FromRequest;
+        use axum::http::Request;
+
+        let svc = lazy_upload_service();
+
+        // Build a zipped NDJSON payload (> 256 bytes uncompressed) and preview with a tight 256-byte
+        // decompressed prefix cap so truncation + format auto-detection are both exercised.
+        let mut ndjson = String::new();
+        for i in 1..=40 {
+            ndjson.push_str(&format!(r#"{{"rank":{i},"domain":"site-{i:02}.example"}}"#));
+            ndjson.push('\n');
+        }
+        let zip_bytes = test_stored_zip("domains.ndjson", ndjson.as_bytes());
+
+        // Stream through multipart reader with archive cap > plain cap (verifies binary ZIP is NOT UTF-8 trimmed!).
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            b"--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"domains.zip\"\r\n\r\n",
+        );
+        mp_body.extend_from_slice(&zip_bytes);
+        mp_body.extend_from_slice(b"\r\n--BOUND--\r\n");
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "multipart/form-data; boundary=BOUND")
+            .body(Body::from(mp_body))
+            .unwrap();
+        let mut multipart = Multipart::from_request(req, &()).await.unwrap();
+        let mut field = multipart.next_field().await.unwrap().unwrap();
+        let (raw, total, raw_trunc) = read_preview_file_field_with_archive_cap(
+            &mut field,
+            64,
+            1024 * 1024,
+            10 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert!(!raw_trunc, "ZIP under archive cap must not be truncated");
+        assert_eq!(total, zip_bytes.len());
+
+        let (decompressed, est_total, trunc) =
+            prepare_preview_bytes(raw, total, raw_trunc, None, 256).unwrap();
+        assert!(trunc);
+        assert_eq!(est_total, ndjson.len());
+        let detected = detect_preview_format(&decompressed, trunc);
+        assert_eq!(detected, FileFormat::Ndjson);
+
+        let cfg = UploadParserConfig {
+            format: detected,
+            ..Default::default()
+        };
+        let preview = preview_from_buffered_prefix(&svc, &decompressed, est_total, trunc, &cfg, Some(5))
+            .await
+            .expect("zipped NDJSON preview must succeed");
+        assert_eq!(preview.format, FileFormat::Ndjson);
+        assert_eq!(preview.rows.len(), 5);
+        assert_eq!(preview.rows[0].get("rank"), Some(&serde_json::json!(1)));
+
+        // Gzipped CSV preview also works end-to-end.
+        let gz_bytes = test_stored_gzip(b"rank,domain\n1,google.com\n2,microsoft.com\n");
+        let (gz_dec, gz_tot, gz_trunc) =
+            prepare_preview_bytes(gz_bytes.clone(), gz_bytes.len(), false, None, 4096).unwrap();
+        assert!(!gz_trunc);
+        let gz_cfg = UploadParserConfig {
+            format: detect_preview_format(&gz_dec, gz_trunc),
+            ..Default::default()
+        };
+        let gz_preview = preview_from_buffered_prefix(&svc, &gz_dec, gz_tot, gz_trunc, &gz_cfg, Some(10))
+            .await
+            .expect("gzipped CSV preview must succeed");
+        assert_eq!(gz_preview.rows.len(), 2);
+        assert_eq!(gz_preview.rows[0].get("domain"), Some(&serde_json::json!("google.com")));
     }
 }

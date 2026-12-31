@@ -130,35 +130,61 @@ pub(crate) fn apply_customizations_to_query(
     query
 }
 
-fn format_source_value(value: &str, quote: Option<char>) -> String {
-    if let Some(q) = quote {
-        let escaped = value.replace('\\', "\\\\").replace(q, &format!("\\{q}"));
-        return format!("{q}{escaped}{q}");
+/// `value` as an nPL literal, with `quote` when it can be used. `None` when no literal holds it:
+/// it has a line break or another control character, or both kinds of quote.
+fn format_source_value(value: &str, quote: Option<char>) -> Option<String> {
+    if value.chars().any(char::is_control) || (value.contains('"') && value.contains('\'')) {
+        return None;
     }
-    if !value.is_empty()
+    // A backslash does not escape a quote in nPL, so a value that holds `q` needs the other kind.
+    if let Some(q) = quote.filter(|q| !value.contains(*q)) {
+        let escaped = value.replace('\\', "\\\\");
+        return Some(format!("{q}{escaped}{q}"));
+    }
+    if reads_as_text_without_quotes(value) {
+        Some(value.to_string())
+    } else {
+        Some(nanosiem_core::query::npl_quoted_literal(value))
+    }
+}
+
+/// Without quotes, nPL reads `0123` as a number, `true` as a boolean and `10.0.0.1` as an address.
+fn reads_as_text_without_quotes(value: &str) -> bool {
+    use nanosiem_core::query::{parse_query, Query, SearchExpr, Value};
+    !value.is_empty()
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-    {
-        value.to_string()
-    } else {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
+        && matches!(
+            parse_query(&format!("metadata.log_source={value}")),
+            Ok(Query::Search(SearchExpr::FieldFilter { value: Value::String(read), .. })) if read == value
+        )
+}
+
+/// `field=value`. When no literal holds the value, the exact term that does; when nPL cannot
+/// write it at all, `original`, so the rule keeps the source it had.
+///
+/// `*` and `?` stay wildcards, unlike in `npl_exact_term`: the import API takes any text as a
+/// mapped source, so `corp*` can be meant as a pattern, and it has always worked as one. As an
+/// exact name, it would make such a rule stop matching with its next upstream update.
+fn source_equals(field: &str, value: &str, quote: Option<char>, original: &str) -> String {
+    match format_source_value(value, quote) {
+        Some(literal) => format!("{field}={literal}"),
+        None => nanosiem_core::query::npl_exact_term(field, value)
+            .unwrap_or_else(|| original.to_string()),
     }
 }
 
 /// Replace all `metadata.log_source` / `source_type` predicates (including `IN (...)`
 /// lists and `OR` chains) with a single source type while preserving the canonical field name.
 fn apply_merged_source_type(query: &str, merged_type: &str) -> String {
-    let formatted = format_source_value(merged_type, None);
-
     // 1. Match `metadata.log_source IN (...)` or `source_type IN (...)`
     let in_pattern = regex::Regex::new(
         r#"(?i)\(?\b(?P<field>metadata\.log_source|source_type)\s+IN\s*\([^)]*\)\)?"#,
     )
     .unwrap();
     let in_result = in_pattern.replace_all(query, |caps: &regex::Captures| {
-        format!("{}={}", &caps["field"], formatted)
+        source_equals(&caps["field"], merged_type, None, &caps[0])
     });
     if in_result != query {
         return in_result.to_string();
@@ -170,7 +196,7 @@ fn apply_merged_source_type(query: &str, merged_type: &str) -> String {
     )
     .unwrap();
     let chain_result = chain_pattern.replace_all(query, |caps: &regex::Captures| {
-        format!("{}={}", &caps["field"], formatted)
+        source_equals(&caps["field"], merged_type, None, &caps[0])
     });
     if chain_result != query {
         return chain_result.to_string();
@@ -183,7 +209,7 @@ fn apply_merged_source_type(query: &str, merged_type: &str) -> String {
     .unwrap();
     single_pattern
         .replace_all(query, |caps: &regex::Captures| {
-            format!("{}={}", &caps["field"], formatted)
+            source_equals(&caps["field"], merged_type, None, &caps[0])
         })
         .to_string()
 }
@@ -226,7 +252,11 @@ fn apply_single_source_type_mapping(query: &str, original: &str, replacement: &s
                         };
 
                     if inner.trim().to_ascii_lowercase() == orig_lower {
-                        format!("{lead}{}{trail}", format_source_value(replacement, quote))
+                        match format_source_value(replacement, quote) {
+                            Some(literal) => format!("{lead}{literal}{trail}"),
+                            // A list holds literals only: keep the source it had.
+                            None => raw_item.to_string(),
+                        }
                     } else {
                         raw_item.to_string()
                     }
@@ -243,10 +273,9 @@ fn apply_single_source_type_mapping(query: &str, original: &str, replacement: &s
         escaped
     ));
     if let Ok(re) = dq_re {
-        let formatted = format_source_value(replacement, Some('"'));
         result = re
             .replace_all(&result, |caps: &regex::Captures| {
-                format!("{}={formatted}", &caps["field"])
+                source_equals(&caps["field"], replacement, Some('"'), &caps[0])
             })
             .to_string();
     }
@@ -256,10 +285,9 @@ fn apply_single_source_type_mapping(query: &str, original: &str, replacement: &s
         escaped
     ));
     if let Ok(re) = sq_re {
-        let formatted = format_source_value(replacement, Some('\''));
         result = re
             .replace_all(&result, |caps: &regex::Captures| {
-                format!("{}={formatted}", &caps["field"])
+                source_equals(&caps["field"], replacement, Some('\''), &caps[0])
             })
             .to_string();
     }
@@ -271,10 +299,11 @@ fn apply_single_source_type_mapping(query: &str, original: &str, replacement: &s
         escaped
     ));
     if let Ok(re) = bare_re {
-        let formatted = format_source_value(replacement, None);
         result = re
             .replace_all(&result, |caps: &regex::Captures| {
-                format!("{}={}{}", &caps["field"], formatted, &caps["tail"])
+                let tail = &caps["tail"];
+                let original = &caps[0][..caps[0].len() - tail.len()];
+                source_equals(&caps["field"], replacement, None, original) + tail
             })
             .to_string();
     }
@@ -317,6 +346,91 @@ pub(crate) fn collect_rule_files(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// NAN-6312: `\"` does not escape a quote in nPL.
+    #[test]
+    fn a_source_name_with_a_quote_stays_one_value() {
+        for quote in [None, Some('"'), Some('\'')] {
+            for value in ["corp_sysmon", "my \"best\" source", "bob's source", "a\\b c"] {
+                let query = source_equals("metadata.log_source", value, quote, "");
+                let parsed = format!("{:?}", nanosiem_core::query::parse_query(&query).unwrap());
+                assert!(parsed.contains(&format!("String({value:?})")), "{query}: {parsed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_name_with_a_line_break_is_not_changed_into_another_name() {
+        for value in ["corp\nsysmon", "corp\rsysmon", "both \" and '"] {
+            let exact = nanosiem_core::query::npl_exact_term("metadata.log_source", value).unwrap();
+            for (query, want) in [
+                (r#"metadata.log_source="old" | head 5"#, format!("{exact} | head 5")),
+                ("metadata.log_source='old'", exact.clone()),
+                ("metadata.log_source=old | head 5", format!("{exact} | head 5")),
+                (
+                    r#"metadata.log_source IN ("old", "other")"#,
+                    r#"metadata.log_source IN ("old", "other")"#.to_string(),
+                ),
+            ] {
+                let got = apply_single_source_type_mapping(query, "old", value);
+                assert_eq!(got, want);
+                nanosiem_core::query::parse_query(&got).unwrap_or_else(|e| panic!("{got}: {e}"));
+            }
+            assert_eq!(
+                apply_merged_source_type(r#"metadata.log_source IN ("a", "b")"#, value),
+                exact
+            );
+        }
+    }
+
+    /// Every form in which a rule can name its source, mapped and merged.
+    #[test]
+    fn a_mapped_source_name_stays_text_and_keeps_its_wildcards() {
+        use nanosiem_core::query::{parse_query, Query, SearchExpr, Value};
+        for value in ["*", "corp*", "a?b", "0123", "1.0", "true", "FALSE", "null", "10.0.0.1", "::1", "corp_sysmon"] {
+            for query in [
+                "metadata.log_source=old",
+                r#"metadata.log_source="old""#,
+                "metadata.log_source='old'",
+            ] {
+                for got in [
+                    apply_single_source_type_mapping(query, "old", value),
+                    apply_merged_source_type(query, value),
+                ] {
+                    // `=` with a text value is what reads `*` and `?` as wildcards.
+                    match parse_query(&got) {
+                        Ok(Query::Search(SearchExpr::FieldFilter { field, value: Value::String(read), .. })) => {
+                            assert_eq!((field.as_str(), read.as_str()), ("metadata.log_source", value), "{got}");
+                        }
+                        other => panic!("{query} to {value}: {got}: {other:?}"),
+                    }
+                }
+            }
+            for query in [
+                r#"metadata.log_source IN ("a", "b")"#,
+                r#"(metadata.log_source="a" OR metadata.log_source="b")"#,
+            ] {
+                let got = apply_merged_source_type(query, value);
+                assert_eq!(got, apply_merged_source_type("metadata.log_source=a", value));
+            }
+            for query in [
+                "metadata.log_source IN (old, other)",
+                r#"metadata.log_source IN ("old", "other")"#,
+            ] {
+                let got = apply_single_source_type_mapping(query, "old", value);
+                let parsed = format!("{:?}", parse_query(&got).unwrap_or_else(|e| panic!("{got}: {e}")));
+                assert!(parsed.contains(&format!("String({value:?})")), "{got}: {parsed}");
+            }
+        }
+        assert_eq!(
+            apply_merged_source_type("metadata.log_source=a", "0123"),
+            r#"metadata.log_source="0123""#
+        );
+        assert_eq!(
+            apply_merged_source_type("metadata.log_source=a", "corp*"),
+            r#"metadata.log_source="corp*""#
+        );
+    }
 
     #[test]
     fn maps_and_merges_ocsf_metadata_log_source_and_legacy_source_type() {

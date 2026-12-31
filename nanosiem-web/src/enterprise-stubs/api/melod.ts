@@ -19,6 +19,10 @@ import type {
   FetchUrlForDetectionResponse,
   GenerateDetectionHintsRequest,
   AiAvailability,
+  DecisionAiSettings,
+  UpdateDecisionAiSettingsRequest,
+  TestDecisionAiRequest,
+  TestDecisionAiResponse,
   ProviderCredentials,
   UpdateProviderCredentialsRequest,
   DiscoverModelsRequest,
@@ -196,6 +200,21 @@ export class MelodApi {
     return ENTERPRISE_ONLY();
   }
   getModelCatalogStatus(): Promise<ModelCatalogStatus> {
+    return ENTERPRISE_ONLY();
+  }
+  getDecisionAiSettings(): Promise<DecisionAiSettings> {
+    return ENTERPRISE_ONLY();
+  }
+  updateDecisionAiSettings(
+    request: UpdateDecisionAiSettingsRequest,
+  ): Promise<DecisionAiSettings> {
+    void request;
+    return ENTERPRISE_ONLY();
+  }
+  testDecisionAiConnection(
+    request?: TestDecisionAiRequest,
+  ): Promise<TestDecisionAiResponse> {
+    void request;
     return ENTERPRISE_ONLY();
   }
 }

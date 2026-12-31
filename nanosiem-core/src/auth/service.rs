@@ -10,6 +10,7 @@
 //! - Token refresh with rotation
 //! - Password reset request and completion
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration, Utc};
 use sha2::{Digest, Sha256};
@@ -25,8 +26,8 @@ use super::login_throttle::{self, Claim, LoginThrottle};
 use super::token::{TokenError, TokenService};
 use crate::settings::local_auth::LocalAuthSettings;
 use super::types::{
-    config_defaults, AuthResponse, LandingPage, LoginResult, QueryMode, TimeRangePreset, TokenPair,
-    User, UserInfo,
+    config_defaults, AcceptedInviteUser, AuthResponse, InvitePreviewResponse, LandingPage,
+    LoginResult, QueryMode, TimeRangePreset, TokenPair, User, UserInfo,
 };
 
 /// SECURITY: Dummy bcrypt hash used for timing attack mitigation
@@ -159,6 +160,16 @@ pub enum AuthError {
     #[error("Password reset token has expired")]
     ResetTokenExpired,
 
+    /// NAN-6301: uniform error for unknown, malformed, expired, revoked, or
+    /// already-consumed invite tokens (zero token-state enumeration).
+    #[error("This invite link is invalid or has expired.")]
+    InvalidOrExpiredInvite,
+
+    /// NAN-6301: invalid client-supplied field (e.g., NUL/control bytes or
+    /// oversized display name on invite acceptance).
+    #[error("{0}")]
+    InvalidInput(String),
+
     #[error("User not found")]
     UserNotFound,
 
@@ -183,6 +194,11 @@ impl From<UserRepositoryError> for AuthError {
             }
             UserRepositoryError::InvalidResetToken => AuthError::InvalidResetToken,
             UserRepositoryError::ResetTokenExpired => AuthError::ResetTokenExpired,
+            UserRepositoryError::InvalidOrExpiredInvite => AuthError::InvalidOrExpiredInvite,
+            UserRepositoryError::InvalidDisplayName(msg) => AuthError::InvalidInput(msg),
+            UserRepositoryError::PasswordRequirementsNotMet(msg) => {
+                AuthError::PasswordRequirementsNotMet(msg)
+            }
             _ => AuthError::DatabaseError(err.to_string()),
         }
     }
@@ -470,6 +486,7 @@ impl AuthService {
                 id: user.id,
                 email: user.email,
                 name: user.name,
+                tenant_limited: crate::auth::RuleReadScope::for_roles(&roles).is_limited(),
                 roles,
                 permissions,
                 preferred_query_mode,
@@ -513,7 +530,7 @@ impl AuthService {
             return Err(AuthError::InvalidToken);
         }
         if let Some(valid_from) = self.user_repo.tokens_valid_from(user.id).await? {
-            if claims.iat < valid_from.timestamp() {
+            if claims.issued_at() <= valid_from {
                 return Err(AuthError::InvalidToken);
             }
         }
@@ -715,6 +732,7 @@ impl AuthService {
                     id: user.id,
                     email: user.email,
                     name: user.name,
+                    tenant_limited: crate::auth::RuleReadScope::for_roles(&roles).is_limited(),
                     roles,
                     permissions,
                     preferred_query_mode,
@@ -954,9 +972,13 @@ impl AuthService {
             Err(e) => return Err(e.into()),
         };
 
-        // System service / federated MSSP audit-principal accounts are never locally loginable;
-        // return a dummy reset token without persisting so account status cannot be enumerated.
-        if user.status == "system" {
+        // NAN-6301: Only active local accounts that already have a password
+        // (or SSO break-glass accounts with a local password) may request a
+        // password reset. Pending-invite (`status = 'disabled'`,
+        // `password_hash = NULL`), disabled, locked, system, and passwordless
+        // SSO accounts receive a dummy token without persisting so forgot-
+        // password can never bypass invite acceptance/expiry or enumerate status.
+        if !is_password_reset_eligible(&user) {
             return Ok(generate_reset_token());
         }
 
@@ -989,8 +1011,8 @@ impl AuthService {
 
         // Find user by reset token (this also validates expiration)
         let user = self.user_repo.get_user_by_reset_token(token).await?;
-        if user.status == "system" {
-            return Err(AuthError::AccountDisabled);
+        if !is_password_reset_eligible(&user) {
+            return Err(AuthError::InvalidResetToken);
         }
 
         // Update the password. `update_password` revokes every token and
@@ -1001,6 +1023,37 @@ impl AuthService {
             .await?;
 
         Ok(())
+    }
+
+    /// NAN-6301: preview minimal metadata for an active invite link without
+    /// consuming it. Rejects malformed, empty, oversized, unknown, expired,
+    /// revoked, or already-used tokens with the uniform
+    /// [`AuthError::InvalidOrExpiredInvite`].
+    pub async fn preview_invite(&self, token: &str) -> Result<InvitePreviewResponse, AuthError> {
+        let trimmed = normalize_invite_token(token)?;
+        let token_hash = hash_token(trimmed);
+        self.user_repo
+            .preview_invite(&token_hash)
+            .await
+            .map_err(AuthError::from)
+    }
+
+    /// NAN-6301: atomically accept a single-use invite link, validate and set
+    /// the recipient's chosen password, and activate their account. Does NOT
+    /// mint a session or JWT so the user must sign in via `/login` (enforcing
+    /// org/enclave MFA enrollment and auth policies).
+    pub async fn accept_invite(
+        &self,
+        token: &str,
+        password: &str,
+        name: Option<&str>,
+    ) -> Result<AcceptedInviteUser, AuthError> {
+        let trimmed = normalize_invite_token(token)?;
+        let token_hash = hash_token(trimmed);
+        self.user_repo
+            .accept_invite(&token_hash, password, name)
+            .await
+            .map_err(AuthError::from)
     }
 
     /// Change password for an authenticated user
@@ -1435,6 +1488,51 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(result)
 }
 
+/// NAN-6301: Only active accounts that already hold a local password (or an
+/// SSO account with explicit `local_login_break_glass` AND a local password)
+/// may request or complete a password reset. Pending-invite, disabled, locked,
+/// system, and passwordless SSO accounts are rejected so forgot-password can
+/// never bypass invite acceptance or expiry.
+pub(crate) fn is_password_reset_eligible(user: &User) -> bool {
+    user.status == "active"
+        && user.password_hash.is_some()
+        && (user.oidc_provider_id.is_none() || user.local_login_break_glass)
+}
+
+/// Normalize and bound an incoming invite token before hashing. Any empty,
+/// whitespace-only, or absurdly large value returns the uniform
+/// [`AuthError::InvalidOrExpiredInvite`] without leaking state.
+fn normalize_invite_token(token: &str) -> Result<&str, AuthError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(AuthError::InvalidOrExpiredInvite);
+    }
+    Ok(trimmed)
+}
+
+/// Generate a 256-bit cryptographically random single-use invite token
+/// directly from the OS CSPRNG (`OsRng`), encoded as base64url without padding
+/// (43 URL-safe ASCII characters).
+pub fn generate_invite_token() -> String {
+    use rand::TryRngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS CSPRNG unavailable for invite token generation");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Build the relative invite path (`{public_base_path}/invite#token={token}`)
+/// with no double slashes.
+pub fn build_invite_path(public_base_path: &str, invite_token: &str) -> String {
+    let base = public_base_path.trim().trim_end_matches('/');
+    if base.is_empty() {
+        format!("/invite#token={invite_token}")
+    } else {
+        format!("{base}/invite#token={invite_token}")
+    }
+}
+
 /// Generate a secure random reset token
 fn generate_reset_token() -> String {
     use rand::Rng;
@@ -1561,5 +1659,371 @@ mod tests {
         .expect("next step code valid");
         assert!(try_consume(&last_step, next_step));
         assert!(!try_consume(&last_step, next_step), "second use of next step rejected");
+    }
+
+    fn fixture_user() -> User {
+        let now = Utc::now();
+        User {
+            id: Uuid::new_v4(),
+            email: "invitee@example.com".to_string(),
+            name: "Invitee".to_string(),
+            password_hash: None,
+            status: "disabled".to_string(),
+            failed_login_attempts: 0,
+            locked_until: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            oidc_provider_id: None,
+            oidc_subject: None,
+            last_oidc_groups: None,
+            last_login_at: None,
+            preferred_query_mode: None,
+            default_time_range: None,
+            search_hub_style: None,
+            landing_page: None,
+            mfa_enabled: false,
+            totp_secret_encrypted: None,
+            totp_secret_nonce: None,
+            backup_codes_encrypted: None,
+            backup_codes_nonce: None,
+            mfa_setup_pending: false,
+            local_login_break_glass: false,
+            invite_token_hash: None,
+            invite_expires_at: None,
+            invite_accepted_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn invite_token_is_256_bit_url_safe_unique_and_hashed_to_sha256() {
+        let t1 = generate_invite_token();
+        let t2 = generate_invite_token();
+        assert_ne!(t1, t2);
+        // 32 raw bytes in base64url no-pad is always 43 characters.
+        assert_eq!(t1.len(), 43);
+        assert!(t1
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let decoded = URL_SAFE_NO_PAD.decode(&t1).expect("valid base64url");
+        assert_eq!(decoded.len(), 32);
+
+        let digest = hash_token(&t1);
+        assert_eq!(digest.len(), 64);
+        assert_ne!(digest, t1);
+        assert_eq!(digest, hash_token(&t1));
+    }
+
+    #[test]
+    fn invite_path_respects_public_base_path_without_double_slashes() {
+        assert_eq!(build_invite_path("", "tok123"), "/invite#token=tok123");
+        assert_eq!(build_invite_path("/", "tok123"), "/invite#token=tok123");
+        assert_eq!(
+            build_invite_path("/t/acme", "tok123"),
+            "/t/acme/invite#token=tok123"
+        );
+        assert_eq!(
+            build_invite_path("/t/acme/", "tok123"),
+            "/t/acme/invite#token=tok123"
+        );
+    }
+
+    #[test]
+    fn invite_expiry_defaults_to_48h_and_clamps_to_1_through_168() {
+        use super::super::types::{
+            resolve_invite_expiry_hours, DEFAULT_INVITE_EXPIRY_HOURS, MAX_INVITE_EXPIRY_HOURS,
+            MIN_INVITE_EXPIRY_HOURS,
+        };
+        assert_eq!(DEFAULT_INVITE_EXPIRY_HOURS, 48);
+        assert_eq!(resolve_invite_expiry_hours(None), 48);
+        assert_eq!(resolve_invite_expiry_hours(Some(0)), MIN_INVITE_EXPIRY_HOURS);
+        assert_eq!(resolve_invite_expiry_hours(Some(1)), 1);
+        assert_eq!(resolve_invite_expiry_hours(Some(72)), 72);
+        assert_eq!(resolve_invite_expiry_hours(Some(168)), 168);
+        assert_eq!(
+            resolve_invite_expiry_hours(Some(9_999)),
+            MAX_INVITE_EXPIRY_HOURS
+        );
+    }
+
+    #[test]
+    fn user_invite_pending_and_expired_states_and_never_serialize_hash() {
+        use super::super::types::UserWithGroups;
+
+        let now = Utc::now();
+        let mut pending = fixture_user();
+        pending.invite_token_hash = Some("deadbeef".repeat(8));
+        pending.invite_expires_at = Some(now + Duration::hours(48));
+
+        assert!(pending.is_invite_pending());
+        assert!(!pending.is_invite_expired(now));
+
+        let payload = serde_json::to_value(UserWithGroups::new_at(pending.clone(), vec![], now))
+            .expect("serialize UserWithGroups");
+        assert_eq!(payload["invite_pending"], true);
+        assert_eq!(payload["invite_expired"], false);
+        assert!(payload["invite_expires_at"].is_string());
+        assert!(
+            payload.get("invite_token_hash").is_none(),
+            "invite_token_hash must NEVER be serialized into JSON"
+        );
+        assert!(
+            payload.get("password_hash").is_none(),
+            "password_hash must NEVER be serialized into JSON"
+        );
+
+        // Expired pending invite
+        let mut expired = pending.clone();
+        expired.invite_expires_at = Some(now - Duration::minutes(1));
+        assert!(expired.is_invite_pending());
+        assert!(expired.is_invite_expired(now));
+        let exp_payload = serde_json::to_value(UserWithGroups::new_at(expired, vec![], now))
+            .expect("serialize expired UserWithGroups");
+        assert_eq!(exp_payload["invite_pending"], true);
+        assert_eq!(exp_payload["invite_expired"], true);
+
+        // Email-edited pending invite (`invite_token_hash = None, invite_expires_at = Some(now)`)
+        // transitions cleanly to `Invite expired` so the admin can 1-click regenerate a new link.
+        let mut email_edited = pending.clone();
+        email_edited.invite_token_hash = None;
+        email_edited.invite_expires_at = Some(now);
+        assert!(email_edited.is_invite_pending());
+        assert!(email_edited.is_invite_expired(now));
+        let edited_payload =
+            serde_json::to_value(UserWithGroups::new_at(email_edited, vec![], now))
+                .expect("serialize email-edited UserWithGroups");
+        assert_eq!(edited_payload["invite_pending"], true);
+        assert_eq!(edited_payload["invite_expired"], true);
+
+        // Detached OIDC account (no password, no provider, no invite columns) is NOT invite-pending.
+        let detached_oidc = fixture_user();
+        assert!(!detached_oidc.is_invite_pending());
+        assert!(!detached_oidc.is_invite_expired(now));
+
+        // Accepted / active user
+        let mut accepted = pending.clone();
+        accepted.status = "active".to_string();
+        accepted.password_hash = Some(DUMMY_BCRYPT_HASH.to_string());
+        accepted.invite_token_hash = None;
+        accepted.invite_expires_at = None;
+        accepted.invite_accepted_at = Some(now);
+        assert!(!accepted.is_invite_pending());
+        assert!(!accepted.is_invite_expired(now));
+
+        // OIDC user with no local password is never invite-pending
+        let mut sso = pending;
+        sso.oidc_provider_id = Some(Uuid::new_v4());
+        assert!(!sso.is_invite_pending());
+    }
+
+    #[test]
+    fn password_reset_rejects_pending_expired_disabled_locked_system_and_sso_accounts() {
+        let now = Utc::now();
+
+        // Pending invite (disabled + password_hash=None) -> MUST be rejected
+        let mut pending = fixture_user();
+        pending.invite_token_hash = Some("a".repeat(64));
+        pending.invite_expires_at = Some(now + Duration::hours(48));
+        assert!(!is_password_reset_eligible(&pending));
+
+        // Expired invite -> MUST be rejected
+        pending.invite_expires_at = Some(now - Duration::hours(1));
+        assert!(!is_password_reset_eligible(&pending));
+
+        // Active user with NULL password (edge case) -> MUST be rejected
+        let mut active_pwless = fixture_user();
+        active_pwless.status = "active".to_string();
+        assert!(!is_password_reset_eligible(&active_pwless));
+
+        // Disabled user with a password -> MUST be rejected
+        let mut disabled_local = fixture_user();
+        disabled_local.status = "disabled".to_string();
+        disabled_local.password_hash = Some(DUMMY_BCRYPT_HASH.to_string());
+        assert!(!is_password_reset_eligible(&disabled_local));
+
+        // Locked user -> MUST be rejected
+        let mut locked = disabled_local.clone();
+        locked.status = "locked".to_string();
+        assert!(!is_password_reset_eligible(&locked));
+
+        // System user -> MUST be rejected
+        let mut system = disabled_local.clone();
+        system.status = "system".to_string();
+        assert!(!is_password_reset_eligible(&system));
+
+        // Active SSO user without break-glass -> MUST be rejected
+        let mut sso = disabled_local.clone();
+        sso.status = "active".to_string();
+        sso.oidc_provider_id = Some(Uuid::new_v4());
+        sso.local_login_break_glass = false;
+        assert!(!is_password_reset_eligible(&sso));
+
+        // Active SSO user WITH break-glass and local password -> allowed
+        sso.local_login_break_glass = true;
+        assert!(is_password_reset_eligible(&sso));
+
+        // Normal active local user with password -> allowed
+        let mut active_local = disabled_local;
+        active_local.status = "active".to_string();
+        assert!(is_password_reset_eligible(&active_local));
+    }
+
+    #[test]
+    fn normalize_invite_token_rejects_empty_and_oversized_uniformly() {
+        assert!(matches!(
+            normalize_invite_token(""),
+            Err(AuthError::InvalidOrExpiredInvite)
+        ));
+        assert!(matches!(
+            normalize_invite_token("   \t\n  "),
+            Err(AuthError::InvalidOrExpiredInvite)
+        ));
+        assert!(matches!(
+            normalize_invite_token(&"a".repeat(513)),
+            Err(AuthError::InvalidOrExpiredInvite)
+        ));
+        assert_eq!(normalize_invite_token("  abc123  ").unwrap(), "abc123");
+    }
+
+    /// Behavioral test mirroring the atomic SQL invite lifecycle:
+    /// - expired token is rejected
+    /// - concurrent double-accept allows strictly ONE winner
+    /// - regenerating an invite immediately invalidates the old token
+    /// - active/accepted/OIDC accounts are rejected by the regenerate guard
+    #[tokio::test]
+    async fn invite_atomic_consume_expiry_rotation_and_anti_takeover_invariants() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Row {
+            status: String,
+            password_hash: Option<String>,
+            oidc_provider_id: Option<Uuid>,
+            invite_token_hash: Option<String>,
+            invite_expires_at: Option<chrono::DateTime<Utc>>,
+            invite_accepted_at: Option<chrono::DateTime<Utc>>,
+        }
+
+        let try_accept = |row: &Mutex<Row>, raw_token: &str, now: chrono::DateTime<Utc>| -> bool {
+            let digest = hash_token(raw_token);
+            let mut r = row.lock().unwrap();
+            let eligible = r.invite_token_hash.as_deref() == Some(digest.as_str())
+                && r.status == "disabled"
+                && r.password_hash.is_none()
+                && r.invite_accepted_at.is_none()
+                && r.oidc_provider_id.is_none()
+                && r.invite_expires_at.is_some_and(|exp| exp > now);
+            if !eligible {
+                return false;
+            }
+            r.password_hash = Some("hashed".to_string());
+            r.status = "active".to_string();
+            r.invite_token_hash = None;
+            r.invite_expires_at = None;
+            r.invite_accepted_at = Some(now);
+            true
+        };
+
+        let try_regenerate =
+            |row: &Mutex<Row>, new_token: &str, new_exp: chrono::DateTime<Utc>| -> bool {
+                let mut r = row.lock().unwrap();
+                let eligible = r.status == "disabled"
+                    && r.password_hash.is_none()
+                    && r.invite_accepted_at.is_none()
+                    && r.oidc_provider_id.is_none()
+                    && (r.invite_token_hash.is_some() || r.invite_expires_at.is_some());
+                if !eligible {
+                    return false;
+                }
+                r.invite_token_hash = Some(hash_token(new_token));
+                r.invite_expires_at = Some(new_exp);
+                true
+            };
+
+        let now = Utc::now();
+        let tok1 = generate_invite_token();
+        let store = Arc::new(Mutex::new(Row {
+            status: "disabled".to_string(),
+            password_hash: None,
+            oidc_provider_id: None,
+            invite_token_hash: Some(hash_token(&tok1)),
+            invite_expires_at: Some(now - Duration::seconds(1)),
+            invite_accepted_at: None,
+        }));
+
+        // 1. Expired token is rejected.
+        assert!(!try_accept(&store, &tok1, now));
+
+        // 2. Regenerating rotates the hash and invalidates tok1 immediately.
+        let tok2 = generate_invite_token();
+        assert!(try_regenerate(&store, &tok2, now + Duration::hours(48)));
+        assert!(!try_accept(&store, &tok1, now), "old rotated token must fail");
+
+        // 2b. Email-edit revocation (`invite_token_hash = None, invite_expires_at = Some(now)`)
+        // immediately invalidates tok2 while allowing regenerate to issue tok3 cleanly.
+        {
+            let mut r = store.lock().unwrap();
+            r.invite_token_hash = None;
+            r.invite_expires_at = Some(now);
+        }
+        assert!(!try_accept(&store, &tok2, now), "revoked token after email edit must fail");
+        let tok3 = generate_invite_token();
+        assert!(
+            try_regenerate(&store, &tok3, now + Duration::hours(48)),
+            "regenerate after email edit must succeed"
+        );
+
+        // 3. Concurrent double-accept on tok3: strictly ONE caller succeeds.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            let t = tok3.clone();
+            handles.push(tokio::spawn(async move { try_accept(&s, &t, now) }));
+        }
+        let mut wins = 0usize;
+        for h in handles {
+            if h.await.unwrap() {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "single-use invite must succeed at most once");
+
+        // 4. Subsequent replay and regeneration after acceptance MUST fail (anti-takeover).
+        assert!(!try_accept(&store, &tok3, now));
+        assert!(
+            !try_regenerate(&store, &generate_invite_token(), now + Duration::hours(48)),
+            "regenerating an accepted/active user MUST be refused"
+        );
+
+        // 4b. Detached OIDC / plain-disabled user (both invite columns NULL) MUST be refused.
+        let detached_row = Mutex::new(Row {
+            status: "disabled".to_string(),
+            password_hash: None,
+            oidc_provider_id: None,
+            invite_token_hash: None,
+            invite_expires_at: None,
+            invite_accepted_at: None,
+        });
+        assert!(!try_regenerate(
+            &detached_row,
+            &generate_invite_token(),
+            now + Duration::hours(48)
+        ));
+
+        // 5. OIDC user is also rejected by regenerate.
+        let sso_row = Mutex::new(Row {
+            status: "disabled".to_string(),
+            password_hash: None,
+            oidc_provider_id: Some(Uuid::new_v4()),
+            invite_token_hash: Some(hash_token("stale")),
+            invite_expires_at: Some(now + Duration::hours(48)),
+            invite_accepted_at: None,
+        });
+        assert!(!try_regenerate(
+            &sso_row,
+            &generate_invite_token(),
+            now + Duration::hours(48)
+        ));
     }
 }

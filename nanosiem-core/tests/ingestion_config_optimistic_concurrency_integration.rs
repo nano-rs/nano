@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Regression coverage for NAN-2150 optimistic concurrency.
 //!
-//! Source-config and log-source updates merge redacted secret placeholders
-//! against a freshly read stored document before writing. The final write must
-//! still be a compare-and-swap so a credential rotation that lands inside that
-//! read/merge/write window cannot be silently reverted.
+//! Source-config updates merge redacted secret placeholders against a freshly
+//! read stored document before writing. The final write must still be a
+//! compare-and-swap so a credential rotation that lands inside that
+//! read/merge/write window cannot be silently reverted. Log sources hold no
+//! secrets since migration 271, but two editors must not overwrite each other.
 
 mod common;
 
@@ -99,8 +100,8 @@ async fn log_source_expected_updated_at_allows_exactly_one_concurrent_writer() {
     let original_updated_at: DateTime<Utc> = sqlx::query_scalar(
         r#"
         INSERT INTO log_sources
-            (id, name, source_type, source_config, parser_vrl)
-        VALUES ($1, $2, 'syslog', '{"password":"original"}', '.')
+            (id, name, source_type, parser_vrl)
+        VALUES ($1, $2, 'syslog', '.')
         RETURNING updated_at
         "#,
     )

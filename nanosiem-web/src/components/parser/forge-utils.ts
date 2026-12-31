@@ -55,30 +55,32 @@ function scanJsonBraceDelta(line: string, inStringInit: boolean): { delta: numbe
   return { delta, inString };
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function extractXmlRootTag(trimmed: string): string | null {
   const m = /^<([A-Za-z_][\w:.-]*)(?=[\s/>]|$)/.exec(trimmed);
   return m ? m[1] : null;
 }
 
 function scanXmlTagDelta(line: string, tagName: string): number {
-  const escaped = escapeRegExp(tagName);
-  const re = new RegExp(`<(/?)(${escaped})(?=[\\s/>]|$)[^>]*?(/?)>`, 'g');
+  // One forward pass. A `<Tag[^>]*>` regex rescans the rest of the line for every
+  // unclosed `<Tag `, which is quadratic on a hostile sample (NAN-6321).
   let delta = 0;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(line)) !== null) {
-    const isClose = match[1] === '/';
-    const isSelfClosing = match[3] === '/';
-    if (isClose) {
-      delta -= 1;
-    } else if (!isSelfClosing) {
-      delta += 1;
+  let pos = 0;
+  for (;;) {
+    const lt = line.indexOf('<', pos);
+    if (lt === -1) return delta;
+    const isClose = line[lt + 1] === '/';
+    const nameStart = lt + (isClose ? 2 : 1);
+    const nameEnd = nameStart + tagName.length;
+    if (!line.startsWith(tagName, nameStart) || (nameEnd < line.length && !/[\s/>]/.test(line[nameEnd]))) {
+      pos = lt + 1;
+      continue;
     }
+    const gt = line.indexOf('>', nameEnd);
+    if (gt === -1) return delta;
+    if (isClose) delta -= 1;
+    else if (gt === nameEnd || line[gt - 1] !== '/') delta += 1;
+    pos = gt + 1;
   }
-  return delta;
 }
 
 function isStackContinuationLine(line: string, trimmed: string, baseIndent: number): boolean {
@@ -370,10 +372,10 @@ function extractSampleShapeKey(raw: string): string {
 
   // 2. XML (Windows EventLog / Sysmon `<EventID>` or root tag)
   if (s.startsWith('<') && !/^<\d{1,3}>/.test(s)) {
-    const eid = /<EventID(?:\s[^>]*)?>\s*(\d+)\s*<\/EventID>/i.exec(s);
+    const eid = /<EventID(?:\s[^<>]*)?>\s*(\d+)\s*<\/EventID>/i.exec(s);
     if (eid) {
-      const ch = /<Channel>\s*([^<]{1,48})\s*<\/Channel>/i.exec(s);
-      return `xml:${ch ? ch[1].trim() : ''}:${eid[1]}`;
+      const channel = /<Channel>([^<]*)<\/Channel>/i.exec(s)?.[1].trim() ?? '';
+      return `xml:${channel.length <= 48 ? channel : ''}:${eid[1]}`;
     }
     const root = /^<([A-Za-z_][\w:.-]*)/.exec(s);
     if (root) return `xml:root:${root[1]}`;
@@ -382,7 +384,7 @@ function extractSampleShapeKey(raw: string): string {
   // 3. CEF / LEEF header signature ID
   const cef = /CEF:\d+\|([^|]*)\|([^|]*)\|[^|]*\|([^|]*)\|/.exec(s);
   if (cef) return `cef:${cef[1]}|${cef[2]}|${cef[3]}`;
-  const leef = /LEEF:[^|]+\|([^|]*)\|([^|]*)\|[^|]*\|([^|]*)\|/.exec(s);
+  const leef = /LEEF:[^|]{1,32}\|([^|]*)\|([^|]*)\|[^|]*\|([^|]*)\|/.exec(s);
   if (leef) return `leef:${leef[1]}|${leef[2]}|${leef[3]}`;
 
   // 4. Structured syslog / KV discriminator (`product:"..."`, `type=...`, `subtype=...`, `%ASA-...`)

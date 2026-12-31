@@ -14,7 +14,7 @@
 
 // Explicit `.ts` extension (tsconfig `allowImportingTsExtensions`) so this
 // module resolves under the `node --test` runner as well as Vite/tsc.
-import { nplQuoted } from './npl-quote.ts';
+import { nplLiteral, nplQuoted } from './npl-quote.ts';
 
 /**
  * True when `prefix` ends with `.` glued to an `unmapped` field path
@@ -411,6 +411,34 @@ export function nplFilterFieldRef(field: string): string {
   return nplQuoted(field);
 }
 
+/** Words that join search terms: `not IN (…)` negates, and quoting them makes a fixed text. */
+const NPL_OPERATOR_FIELD = /^(?:and|or|not)$/i;
+/** Names with a meaning of their own at the start of a search term; quoted, they are fields. */
+const NPL_KEYWORD_FIELD = /^(?:ioc|earliest|latest)$/i;
+/** The tail of an `ext.` key that a quoted field name may hold. */
+const NPL_QUOTED_EXT_TAIL = /^(?!\s*$)(?!\.)(?!.*\.\.)(?!.*\.$)[A-Za-z0-9_.\-/:@$ ]+$/;
+
+/**
+ * {@link nplFilterFieldRef} for a SEARCH term, or `null` when nPL has no way to
+ * name the field there. A quoted name such as `"p95 latency"="v"` is not a field
+ * in a search term: it compares two fixed texts, so the filter would match every
+ * event or none (NAN-6321). Callers must skip the filter and show
+ * {@link unsearchableFieldMessage}. `| where` accepts any quoted name.
+ */
+export function nplSearchFieldRef(field: string): string | null {
+  if (NPL_OPERATOR_FIELD.test(field)) return null;
+  if (NPL_BARE_FIELD.test(field)) return NPL_KEYWORD_FIELD.test(field) ? nplQuoted(field) : field;
+  if (/^unmapped\../.test(field)) return nplFilterFieldRef(field);
+  if (field.startsWith('ext.') && NPL_QUOTED_EXT_TAIL.test(field.slice(4))) return nplQuoted(field);
+  return null;
+}
+
+/** Why a filter on `field` was not added, for the analyst. */
+export function unsearchableFieldMessage(field: string): string {
+  const why = NPL_OPERATOR_FIELD.test(field) ? 'it is a search operator' : 'it has spaces or symbols in it';
+  return `No filter was added. A search cannot use the field name “${field}” because ${why}.`;
+}
+
 /**
  * The one-click "group by this field" query (NAN-2209): keep the analyst's
  * existing filters, drop whatever pipeline followed them, and aggregate.
@@ -426,4 +454,95 @@ export function buildGroupByQuery(query: string | undefined, field: string): str
   const prefix = base && base !== '*' ? base : '*';
   const sep = endsWithLineComment(prefix) ? '\n' : ' ';
   return `${prefix}${sep}| stats count by ${nplFieldRef(field)} | sort -count | head ${GROUP_BY_ROW_LIMIT}`;
+}
+
+/**
+ * Span of the first top-level `| <name> …` stage: `start` is its `|`, `end` is
+ * the next top-level `|` (or the end of the query). `null` when there is none.
+ *
+ * Use this, never a `[^|]*` regex: that stops at a `|` INSIDE a
+ * quoted, log-derived argument (`| cloud principal="a | head 1"`) and leaves the
+ * rest of the value behind as live pipeline (NAN-6321).
+ */
+export function findStage(
+  q: string,
+  name: string
+): { start: number; end: number; args: string } | null {
+  const head = new RegExp(`^\\s*${name}\\b`, 'i');
+  let from = 0;
+  for (;;) {
+    const pipe = findFirstPipePosition(q.slice(from));
+    if (pipe === -1) return null;
+    const start = from + pipe;
+    const next = findFirstPipePosition(q.slice(start + 1));
+    const end = next === -1 ? q.length : start + 1 + next;
+    const body = q.slice(start + 1, end);
+    const match = head.exec(body);
+    if (match) return { start, end, args: body.slice(match[0].length).trim() };
+    if (next === -1) return null;
+    from = end;
+  }
+}
+
+/** `q` without its first `| <name> …` stage; every other stage is kept. */
+export function removeStage(q: string, name: string): string {
+  const stage = findStage(q, name);
+  if (!stage) return q.trim();
+  const head = q.slice(0, stage.start).trimEnd();
+  // A `//` comment runs to the end of its line: keep the line break that ends it.
+  return `${head}${endsWithLineComment(head) ? '\n' : ' '}${q.slice(stage.end)}`.trim();
+}
+
+/**
+ * Add an already-built filter clause to the SEARCH TERMS of `q`: before the
+ * first top-level pipe, with a top-level `OR` base wrapped in parentheses. A
+ * bare `*` base is dropped, since the filter replaces match-all.
+ */
+export function addSearchFilter(q: string, clause: string): string {
+  const base = getBaseSearch(q);
+  const pipeline = getPipeCommands(q);
+  const search = appendBaseSearchFilter(base === '*' ? '' : base, clause);
+  if (!pipeline) return search;
+  return `${search}${endsWithLineComment(search) ? '\n' : ' '}${pipeline}`;
+}
+
+/**
+ * Set `principal=` / `account=` on the query's `| cloud` stage and keep every
+ * other argument and stage as written. `null` when there is no `| cloud` stage.
+ * Principals and accounts come from log data, so they are always emitted as one
+ * nPL literal (or a plain token).
+ */
+export function setCloudArgs(
+  query: string | undefined,
+  args: { principal?: string; account?: string }
+): string | null {
+  if (!query) return null;
+  const stage = findStage(query, 'cloud');
+  if (!stage) return null;
+
+  const pending = new Map(
+    Object.entries(args).filter((entry): entry is [string, string] => entry[1] !== undefined)
+  );
+  const replaced = new Set(pending.keys());
+  const emit = (key: string): string[] => {
+    const value = pending.get(key);
+    pending.delete(key);
+    if (!value) return [];
+    return [`${key}=${/^[A-Za-z0-9_]+$/.test(value) ? value : nplLiteral(value).literal}`];
+  };
+
+  // nPL literals close at the first matching quote; a backslash never escapes it.
+  // Comments are dropped: the stage is written back on one line.
+  const tokens = stage.args.match(/\/\/[^\r\n]*|\w+\s*=\s*(?:"[^"]*"|'[^']*'|\S+)|"[^"]*"|'[^']*'|\S+/g) ?? [];
+  const parts = ['| cloud'];
+  for (const token of tokens) {
+    if (token.startsWith('//')) continue;
+    const key = /^(\w+)\s*=/.exec(token)?.[1].toLowerCase();
+    if (key && replaced.has(key)) parts.push(...emit(key));
+    else parts.push(token);
+  }
+  for (const key of [...pending.keys()]) parts.push(...emit(key));
+
+  const tail = query.slice(stage.end);
+  return `${query.slice(0, stage.start)}${parts.join(' ')}${tail ? ` ${tail}` : ''}`;
 }

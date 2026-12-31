@@ -258,7 +258,7 @@ function PulseStrip() {
       label: 'For you today',
       value: forYouCount,
       unit: forYouCount === 1 ? 'item' : 'items',
-      summary: `${openMyCases} open cases, ${health?.needs_tuning ?? 0} tuning`,
+      summary: `${openMyCases} open cases, ${health?.needs_tuning == null ? 'tuning not shown' : `${health.needs_tuning} tuning`}`,
       href: access.myCases ? INBOX_LINKS.mine : undefined,
     },
     {

@@ -103,7 +103,35 @@ impl CodexAdapter {
         }
     }
 
-    /// Build `codex` argv for one-shot mode.
+    /// Codex features that give a run a tool (NAN-6321). Codex aborts on a feature
+    /// name it does not know, so a CLI bump that renames one fails the request
+    /// instead of quietly keeping the tool.
+    pub const TOOL_FEATURES: &'static [&'static str] = &[
+        "shell_tool",
+        "unified_exec",
+        "code_mode_host",
+        "apps",
+        "plugins",
+        "remote_plugin",
+        "browser_use",
+        "browser_use_external",
+        "browser_use_full_cdp_access",
+        "computer_use",
+        "in_app_browser",
+        "image_generation",
+        "view_image",
+        "multi_agent",
+        "hooks",
+        "goals",
+        "tool_suggest",
+        "skill_mcp_dependency_install",
+        "sleep_tool",
+        "workspace_dependencies",
+        "shell_snapshot",
+    ];
+
+    /// Build `codex` argv for one-shot mode: text in, text out, no tools. The
+    /// read-only sandbox alone still offers a shell that can read every file.
     pub fn build_one_shot_args(
         model: Option<&str>,
         reasoning_effort: Option<&str>,
@@ -122,7 +150,18 @@ impl CodexAdapter {
             "allow_login_shell=false".to_string(),
             "-c".to_string(),
             "shell_environment_policy.inherit=none".to_string(),
+            "--strict-config".to_string(),
+            "--ignore-rules".to_string(),
+            "--ephemeral".to_string(),
+            "-c".to_string(),
+            "web_search=\"disabled\"".to_string(),
+            "-c".to_string(),
+            "agents.enabled=false".to_string(),
         ];
+        for feature in Self::TOOL_FEATURES {
+            args.push("--disable".to_string());
+            args.push(feature.to_string());
+        }
         if let Some(m) = sanitize_model_arg(model) {
             args.push("-m".to_string());
             args.push(m);

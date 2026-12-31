@@ -1,6 +1,6 @@
 name: limacharlie_ocsf
 display_name: LimaCharlie EDR (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses LimaCharlie EDR sensor telemetry (routing + event envelope) into
   complete OCSF 1.10.0 records, routed by routing.event_type:
@@ -307,10 +307,13 @@ parser_vrl: |
           answers = []
           addresses = []
           if is_array(ev.IP_ADDRESSES) { addresses = array(ev.IP_ADDRESSES) ?? [] }
-          for_each(addresses) -> |_i, addr| {
+          rows = map_values(addresses) -> |addr| {
+              row = null
               addr_str = downcase(to_string(addr) ?? "")
-              if addr_str != "" { answers = push(answers, { "rdata": addr_str }) }
+              if addr_str != "" { row = { "rdata": addr_str } }
+              row
           }
+          answers = filter(rows) -> |_ri, row| { row != null }
           if length(answers) == 0 {
               single_addr = downcase(to_string(ev.IP_ADDRESS) ?? "")
               if single_addr != "" { answers = push(answers, { "rdata": single_addr }) }

@@ -67,6 +67,8 @@ const PUBLIC_ENDPOINTS: &[&str] = &[
     "/api/auth/refresh",
     "/api/auth/password/reset-request",
     "/api/auth/password/reset",
+    "/api/auth/invite/preview",
+    "/api/auth/invite/accept",
     "/api/auth/oidc/providers",
     // NAN-2181: the login page reads this pre-auth to decide whether to render
     // a password field. Requiring auth would 401 the boot fetch and leave the
@@ -568,6 +570,10 @@ async fn resolve_source_scope(
     }
 }
 
+/// NAN-6308: the same check refuses a token whose login session was ended and
+/// replaces `claims.roles` (tenant claims included) with the roles the user
+/// holds now, so neither outlives the change until the token expires.
+///
 /// F-32 + CP-10: enforce that the JWT/cookie principal is still `active` and that
 /// the token was issued after any forced-revocation watermark, returning the
 /// freshly-fetched `users.authz_generation` so downstream `PermissionResolver`
@@ -586,30 +592,21 @@ async fn resolve_source_scope(
 /// with key validation, and it must not be skipped when this resolver is absent.
 async fn enforce_user_status(
     auth_state: &AuthState,
-    user_id: uuid::Uuid,
-    token_iat: i64,
+    claims: &mut nanosiem_core::auth::TokenClaims,
 ) -> Result<Option<i64>, Response> {
     let Some(ref resolver) = auth_state.user_status_resolver else {
         return Ok(None);
     };
-    match resolver.resolve(user_id).await {
-        Ok(snapshot) => {
-            if !snapshot.is_active() || snapshot.token_predates_revocation(token_iat) {
-                tracing::warn!(
-                    user_id = %user_id,
-                    status = %snapshot.status,
-                    "rejecting request: account not active or token revoked"
-                );
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(AuthErrorResponse::unauthorized(
-                        "Account is not active or the session has been revoked",
-                    )),
-                )
-                    .into_response());
-            }
-            Ok(snapshot.authz_generation)
-        }
+    let user_id = claims.sub;
+    match resolver.admit_token(claims).await {
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "Account is not active or the session has been revoked",
+            )),
+        )
+            .into_response()),
+        Ok(Some(snapshot)) => Ok(snapshot.authz_generation),
         Err(e) => {
             tracing::error!(
                 error = %e,
@@ -713,7 +710,7 @@ pub async fn auth_middleware(
                     // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
                     // tokens (fail-closed 503 on lookup error) and reuse the fetched
                     // `users.authz_generation` for downstream permission & source-scope checks.
-                    let gen = enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
+                    let gen = enforce_user_status(&auth_state, &mut claims).await?;
                     // Resolve permissions server-side (not stored in JWT)
                     if let Some(ref resolver) = auth_state.permission_resolver {
                         claims.permissions = resolver
@@ -735,12 +732,13 @@ pub async fn auth_middleware(
                 auth_context.denied_sources = scope;
                 let req_tenant =
                     resolve_request_gdpr_tenant(&auth_state, auth_context.explicit_tenant_id());
+                let rule_scope = auth_context.rule_read_scope();
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
                 return Ok(
                     nanosiem_core::search::external_executor::with_gdpr_tenant(
                         req_tenant,
-                        next.run(request),
+                        rule_scope.bind(next.run(request)),
                     )
                     .await,
                 );
@@ -802,12 +800,13 @@ pub async fn auth_middleware(
                     auth_context.denied_sources = scope;
                     let req_tenant =
                         resolve_request_gdpr_tenant(&auth_state, auth_context.explicit_tenant_id());
+                    let rule_scope = auth_context.rule_read_scope();
                     request.extensions_mut().insert(auth_context);
                     request.extensions_mut().insert(claims);
                     return Ok(
                         nanosiem_core::search::external_executor::with_gdpr_tenant(
                             req_tenant,
-                            next.run(request),
+                            rule_scope.bind(next.run(request)),
                         )
                         .await,
                     );
@@ -887,7 +886,7 @@ pub async fn auth_middleware(
                     // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
                     // tokens (fail-closed 503 on lookup error) and reuse the fetched
                     // `users.authz_generation` for downstream permission & source-scope checks.
-                    let gen = enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
+                    let gen = enforce_user_status(&auth_state, &mut claims).await?;
                     // Resolve permissions server-side (not stored in JWT)
                     if let Some(ref resolver) = auth_state.permission_resolver {
                         claims.permissions = resolver
@@ -909,12 +908,13 @@ pub async fn auth_middleware(
                 auth_context.denied_sources = scope;
                 let req_tenant =
                     resolve_request_gdpr_tenant(&auth_state, auth_context.explicit_tenant_id());
+                let rule_scope = auth_context.rule_read_scope();
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
                 return Ok(
                     nanosiem_core::search::external_executor::with_gdpr_tenant(
                         req_tenant,
-                        next.run(request),
+                        rule_scope.bind(next.run(request)),
                     )
                     .await,
                 );
@@ -978,10 +978,25 @@ pub async fn optional_auth_middleware(
                     request.extensions_mut().insert(claims);
                 }
                 Ok(false) => {
+                    // The same account, session and role check as the main
+                    // middleware: a refused token leaves the caller anonymous,
+                    // an unreadable status is 503.
+                    let generation = match enforce_user_status(&auth_state, &mut claims).await {
+                        Ok(generation) => generation,
+                        Err(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                            return resp;
+                        }
+                        Err(_) => return next.run(request).await,
+                    };
                     // Resolve permissions server-side (not stored in JWT)
                     if let Some(ref resolver) = auth_state.permission_resolver {
-                        claims.permissions =
-                            resolver.resolve_with_roles(claims.sub, &claims.roles).await;
+                        claims.permissions = resolver
+                            .resolve_with_roles_and_generation(
+                                claims.sub,
+                                &claims.roles,
+                                generation,
+                            )
+                            .await;
                     }
                     let auth_context = AuthContext::from_jwt(claims.clone());
                     request.extensions_mut().insert(auth_context);
@@ -1033,8 +1048,13 @@ pub async fn optional_auth_middleware(
         .extensions()
         .get::<AuthContext>()
         .and_then(|ctx| ctx.explicit_tenant_id());
-    let req_tenant = resolve_request_gdpr_tenant(&auth_state, explicit_tenant);
-    nanosiem_core::search::external_executor::with_gdpr_tenant(req_tenant, next.run(request)).await
+    let req_tenant = resolve_request_gdpr_tenant(&auth_state, explicit_tenant.clone());
+    let rule_scope = nanosiem_core::auth::RuleReadScope::for_caller(explicit_tenant.as_deref());
+    nanosiem_core::search::external_executor::with_gdpr_tenant(
+        req_tenant,
+        rule_scope.bind(next.run(request)),
+    )
+    .await
 }
 
 // Authorization denials are audited centrally by the `audit_authz_failures`
@@ -1091,6 +1111,8 @@ mod tests {
         assert!(is_public_endpoint("/livez"));
         assert!(is_public_endpoint("/api/auth/login"));
         assert!(is_public_endpoint("/api/auth/refresh"));
+        assert!(is_public_endpoint("/api/auth/invite/preview"));
+        assert!(is_public_endpoint("/api/auth/invite/accept"));
         assert!(is_public_endpoint("/api/auth/oidc/providers"));
         assert!(is_public_endpoint("/api/setup/status"));
 
@@ -1131,6 +1153,9 @@ mod tests {
         assert!(!is_public_endpoint("/api/search"));
         assert!(!is_public_endpoint("/api/rules"));
         assert!(!is_public_endpoint("/api/users"));
+        assert!(!is_public_endpoint("/api/users/invite"));
+        assert!(!is_public_endpoint("/api/users/user_01test/invite"));
+        assert!(!is_public_endpoint("/api/auth/invite"));
         assert!(!is_public_endpoint("/swagger-ui/"));
         assert!(!is_public_endpoint("/api-docs/openapi.json"));
     }

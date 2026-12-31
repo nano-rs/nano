@@ -22,7 +22,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, RwLock, watch};
 use url::Url;
 
-use crate::cloud_pull::aws_sigv4::{build_validated_http_client, validate_aws_endpoint};
+use nanosiem_core::credentials::gcp_credentials::{check_oauth_token_uri, check_pubsub_endpoint};
+
+use crate::cloud_pull::aws_sigv4::{build_validated_http_client, is_loopback_url};
 use crate::cloud_pull::router::{CloudPullHecEmitter, CloudPullRouter, EmitError, PulledEvent};
 use crate::cloud_pull::{
     AbortOnDrop, BatchProgressRecorder, POINT_FORWARD_GRACE_MS, backoff_with_jitter,
@@ -86,6 +88,9 @@ pub enum GcpError {
     Config(String),
     #[error("endpoint failed SSRF safety check: {0}")]
     SsrfBlocked(String),
+    /// The configured endpoint or token address is not Google's.
+    #[error("endpoint disallowed: {0}")]
+    EndpointRefused(String),
     #[error("GCP private key or JWT signing failed: {0}")]
     Signing(String),
     #[error("GCP OAuth2 token exchange failed (HTTP {status}): {detail}")]
@@ -451,14 +456,12 @@ impl GcpTokenProvider {
                 match cred_type {
                     None | Some("service_account") => {
                         let sa = GcpServiceAccount::from_json_str(raw)?;
-                        validate_aws_endpoint(sa.token_uri(), allow_loopback_for_tests)
-                            .map_err(|e| GcpError::SsrfBlocked(e.to_string()))?;
+                        validate_token_uri(sa.token_uri(), allow_loopback_for_tests)?;
                         GcpAuthMode::ServiceAccount(Arc::new(sa))
                     }
                     Some("authorized_user") => {
                         let au = GcpAuthorizedUser::from_json_str(raw)?;
-                        validate_aws_endpoint(au.token_uri(), allow_loopback_for_tests)
-                            .map_err(|e| GcpError::SsrfBlocked(e.to_string()))?;
+                        validate_token_uri(au.token_uri(), allow_loopback_for_tests)?;
                         GcpAuthMode::AuthorizedUser(Arc::new(au))
                     }
                     Some("external_account") => {
@@ -865,6 +868,25 @@ struct PubSubMessage {
     publish_time: Option<String>,
 }
 
+/// [`check_pubsub_endpoint`], or loopback in tests.
+pub(super) fn validate_pubsub_endpoint(endpoint: &str, allow_loopback: bool) -> Result<Url, GcpError> {
+    if allow_loopback {
+        if let Some(url) = Url::parse(endpoint.trim()).ok().filter(is_loopback_url) {
+            return Ok(url);
+        }
+    }
+    check_pubsub_endpoint(endpoint).map_err(GcpError::EndpointRefused)
+}
+
+/// [`check_oauth_token_uri`], or loopback in tests.
+fn validate_token_uri(token_uri: &str, allow_loopback: bool) -> Result<(), GcpError> {
+    if allow_loopback && Url::parse(token_uri).is_ok_and(|url| is_loopback_url(&url)) {
+        return Ok(());
+    }
+    check_oauth_token_uri(token_uri)
+        .map_err(|e| GcpError::EndpointRefused(format!("the Google credentials' {e}")))
+}
+
 /// Native pull driver for `config_type = "gcp_pubsub"`.
 pub struct GcpPubSubDriver {
     cfg: GcpPubSubConfig,
@@ -889,8 +911,7 @@ impl GcpPubSubDriver {
         router: CloudPullRouter,
         emitter: CloudPullHecEmitter,
     ) -> Result<Self, GcpError> {
-        let base = validate_aws_endpoint(&cfg.endpoint, cfg.allow_loopback_for_tests)
-            .map_err(|e| GcpError::SsrfBlocked(e.to_string()))?;
+        let base = validate_pubsub_endpoint(&cfg.endpoint, cfg.allow_loopback_for_tests)?;
 
         let project = cfg.project.trim();
         let sub = normalize_pubsub_subscription(&cfg.subscription);
@@ -1606,8 +1627,7 @@ pub(crate) async fn peek_pubsub_messages(
     token_provider: &GcpTokenProvider,
     max_samples: usize,
 ) -> Result<PubSubPeekResult, GcpError> {
-    let base = validate_aws_endpoint(&cfg.endpoint, cfg.allow_loopback_for_tests)
-        .map_err(|e| GcpError::SsrfBlocked(e.to_string()))?;
+    let base = validate_pubsub_endpoint(&cfg.endpoint, cfg.allow_loopback_for_tests)?;
 
     let project = cfg.project.trim();
     let sub = normalize_pubsub_subscription(&cfg.subscription);
@@ -2092,5 +2112,49 @@ mod tests {
         assert!(state.messages.lock().unwrap().is_empty());
 
         srv.abort();
+    }
+
+    /// The rule itself is tested in `nanosiem_core`; here, that the driver, the
+    /// preview and the token exchange all use it.
+    #[tokio::test]
+    async fn pubsub_endpoint_and_token_uri_must_belong_to_google() {
+        let refused = |e: &GcpError| matches!(e, GcpError::EndpointRefused(_));
+        for bad in [
+            "https://attacker.example",
+            // A Google host that is not Pub/Sub must not get the token either.
+            "https://storage.googleapis.com",
+            "https://pubsub.googleapis.com/proxy",
+            "https://pubsub.googleapis.com?to=x",
+            "http://127.0.0.1:8085",
+        ] {
+            assert!(refused(&validate_pubsub_endpoint(bad, false).unwrap_err()), "{bad}");
+            let conn = json!({"project": "demo", "subscription": "sub", "endpoint": bad});
+            let cfg = GcpPubSubConfig::from_connection_config("t", &conn, None).unwrap();
+            let tp = GcpTokenProvider::for_tests(None, None).unwrap();
+            assert!(refused(&peek_pubsub_messages(&cfg, &tp, 1).await.unwrap_err()), "{bad}");
+        }
+        // Tests may use a loopback emulator, and nothing else.
+        assert!(validate_pubsub_endpoint("http://127.0.0.1:8085", true).is_ok());
+        assert!(validate_pubsub_endpoint("https://attacker.example", true).is_err());
+
+        for (uri, ok) in [
+            ("https://oauth2.googleapis.com/token", true),
+            ("https://attacker.example/token", false),
+            ("https://storage.googleapis.com/upload", false),
+            ("https://oauth2.googleapis.com/token?x=1", false),
+            ("https://oauth2.googleapis.com:8443/token", false),
+        ] {
+            let creds = json!({
+                "type": "authorized_user",
+                "client_id": "c",
+                "client_secret": "s",
+                "refresh_token": "r",
+                "token_uri": uri
+            })
+            .to_string();
+            let built = GcpTokenProvider::from_credentials_json(Some(&creds));
+            assert_eq!(built.is_ok(), ok, "{uri}");
+            assert!(built.err().is_none_or(|e| refused(&e)), "{uri}");
+        }
     }
 }

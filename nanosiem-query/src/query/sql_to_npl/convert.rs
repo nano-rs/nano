@@ -19,8 +19,8 @@ use sqlparser::parser::Parser;
 use crate::query::Dataset;
 
 use super::{
-    ConvertContext, TimeBound, Unsupported, EVENTS_TABLE_PLACEHOLDER, MAX_SQL_BYTES, SIGNALS_TABLE_PLACEHOLDER,
-    WINDOW_END_PARAM, WINDOW_START_PARAM,
+    ConvertContext, TimeBound, Unsupported, EVENTS_TABLE_PLACEHOLDER, MAX_SQL_BYTES, OCSF_CLASS_VIEWS,
+    OCSF_EVENTS_ALIASES, SIGNALS_TABLE_PLACEHOLDER, WINDOW_END_PARAM, WINDOW_START_PARAM,
 };
 
 /// Same-shape identifiers the placeholders are swapped for before parsing,
@@ -172,6 +172,10 @@ pub(super) fn parse_one(sql: &str) -> Result<Box<Query>, Unsupported> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TableKind {
     Events,
+    /// A per-class `nano/spool` OCSF view (e.g. `ocsf_authentication` →
+    /// `class_uid = 3002`), equivalent to reading the OCSF events table with
+    /// an implicit `class_uid = <uid>` filter (NAN-6289).
+    OcsfClassView(u32),
     /// The playbook's `{signals}` placeholder: every detection that fired
     /// (real-time signals plus scheduled findings), exactly what
     /// `dataset=signals` reads.
@@ -182,35 +186,106 @@ pub(super) enum TableKind {
     Other(String),
 }
 
-/// The last identifier of a table name, without the `_distributed` /
-/// `_local` twin suffix.
+/// ClickHouse physical table names (and their `_distributed` / `_local` twins)
+/// that live in ClickHouse's `default` database.
+fn is_clickhouse_physical_table(ident: &str) -> bool {
+    let base = ident
+        .strip_suffix("_distributed")
+        .or_else(|| ident.strip_suffix("_local"))
+        .unwrap_or(ident);
+    matches!(base, "logs" | "ocsf_logs" | "signals")
+}
+
+/// The bare identifier of a table name, normalizing ClickHouse's 2-part
+/// `default.<physical_table>` qualifier and `_distributed` twin suffix.
 pub(super) fn table_base(name: &ObjectName) -> String {
     let parts: Vec<&str> = name.0.iter().filter_map(ObjectNamePart::as_ident).map(|i| i.value.as_str()).collect();
-    if parts.len() > 1 && !parts[0].eq_ignore_ascii_case("default") {
-        // Another database's table, whatever its name.
-        return name.to_string();
-    }
-    let last = name
-        .0
-        .last()
-        .and_then(ObjectNamePart::as_ident)
-        .map(|i| i.value.clone())
-        .unwrap_or_default();
+    let ident = match parts.as_slice() {
+        [single] if name.0.len() == 1 => (*single).to_string(),
+        [db, table]
+            if name.0.len() == 2
+                && db.eq_ignore_ascii_case("default")
+                && is_clickhouse_physical_table(table) =>
+        {
+            (*table).to_string()
+        }
+        _ => return name.to_string(),
+    };
     // The cluster-wide twin reads the same rows; a shard-local `_local`
-    // table does not.
-    last.strip_suffix("_distributed").map(str::to_string).unwrap_or(last)
+    // table does not. Only ClickHouse physical tables (`logs`, `ocsf_logs`,
+    // `signals`) have `_distributed` twins.
+    match ident.strip_suffix("_distributed") {
+        Some(base @ ("logs" | "ocsf_logs" | "signals")) => base.to_string(),
+        _ => ident,
+    }
 }
 
 pub(super) fn table_kind(base: &str, ctx: &ConvertContext) -> TableKind {
     if base == EVENTS_SENTINEL || base == ctx.events_table() {
-        TableKind::Events
-    } else if base == SIGNALS_SENTINEL {
+        return TableKind::Events;
+    }
+    if ctx.profile.id() == crate::schema::SchemaId::Ocsf {
+        if OCSF_EVENTS_ALIASES.iter().any(|a| base.eq_ignore_ascii_case(a)) {
+            return TableKind::Events;
+        }
+        if let Some((_, class_uid)) = OCSF_CLASS_VIEWS
+            .iter()
+            .find(|(name, _)| base.eq_ignore_ascii_case(name))
+        {
+            return TableKind::OcsfClassView(*class_uid);
+        }
+    }
+    if base == SIGNALS_SENTINEL {
         TableKind::Signals
     } else if base == "signals" {
         TableKind::SignalsTable
     } else {
         TableKind::Other(base.to_string())
     }
+}
+
+/// Whether any top-level AND conjunct in `exprs` already filters
+/// `class_uid = uid` on the base table's `class_uid` column, so a per-class
+/// OCSF view need not emit a duplicate `class_uid=<uid>` term (NAN-6289).
+fn has_explicit_class_uid(scope: &Scope, exprs: &[&Expr], uid: u32) -> bool {
+    if scope.shadowed.iter().any(|s| s == "class_uid") {
+        return false;
+    }
+    let is_class_uid = |e: &Expr| scope.field(e).as_deref() == Some("class_uid");
+    let is_uid_num = |mut e: &Expr| {
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        matches!(
+            e,
+            Expr::Value(v)
+                if matches!(&v.value, Value::Number(n, _) if n.parse::<u32>().ok() == Some(uid))
+        )
+    };
+    let mut stack: Vec<&Expr> = exprs.to_vec();
+    while let Some(mut expr) = stack.pop() {
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        match expr {
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::BinaryOp { left, op: BinaryOperator::Eq, right }
+                if (is_class_uid(left) && is_uid_num(right)) || (is_class_uid(right) && is_uid_num(left)) =>
+            {
+                return true;
+            }
+            Expr::In { expr: inner, target: InTarget::List(list), negated: false, .. }
+                if is_class_uid(inner) && !list.is_empty() && list.iter().all(|v| is_uid_num(v)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Is `name` an aggregate function the converter or comparator knows?
@@ -386,6 +461,9 @@ impl Scope<'_> {
     fn plain(qualifiers: Vec<String>) -> Scope<'static> {
         Scope { qualifiers, shadowed: Vec::new(), sub: None }
     }
+    fn is_qualifier(&self, ident: &str) -> bool {
+        self.qualifiers.iter().any(|q| q.eq_ignore_ascii_case(ident))
+    }
     /// The column a reference names, as nPL spells it.
     fn field(&self, expr: &Expr) -> Option<String> {
         match expr {
@@ -398,7 +476,7 @@ impl Scope<'_> {
             }
             Expr::CompoundIdentifier(parts) => {
                 let names: Vec<&str> = parts.iter().map(|p| p.value.as_str()).collect();
-                let names = if names.len() > 1 && self.qualifiers.iter().any(|q| q == names[0]) {
+                let names = if names.len() > 1 && self.is_qualifier(names[0]) {
                     &names[1..]
                 } else {
                     &names[..]
@@ -409,6 +487,42 @@ impl Scope<'_> {
             _ => None,
         }
     }
+}
+
+/// SELECT aliases that rename an expression (so ClickHouse resolves that name
+/// in WHERE to the aliased expression rather than the base column).
+fn shadowed_aliases(select: &Select, qualifiers: &[String]) -> Vec<String> {
+    let scope = Scope::plain(qualifiers.to_vec());
+    select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let source = scope.field(expr);
+                (source.as_deref() != Some(alias.value.as_str())).then(|| alias.value.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Render top-level search terms joined by implicit AND (` `). When more than
+/// one term is present, a top-level `Filter::Or` is parenthesized via
+/// `render_operand` so the grouping is unambiguous to SQL-minded analysts and
+/// safe if copied into `| where`.
+fn render_search_terms(filters: &[Filter]) -> String {
+    if filters.is_empty() {
+        return "*".into();
+    }
+    let multi = filters.len() > 1;
+    filters
+        .iter()
+        .map(|f| match f {
+            Filter::Or(_) if multi => f.render_operand(),
+            _ => f.render(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn npl_field(name: &str, span: sqlparser::tokenizer::Span) -> Result<String, Unsupported> {
@@ -776,9 +890,10 @@ fn subsearch_filter(
         _ => return Err(refuse("the subquery reads a derived table or a table function")),
     };
     let base = table_base(name);
-    let sub_dataset = match table_kind(&base, sub.ctx) {
-        TableKind::Events => Dataset::Logs,
-        TableKind::Signals | TableKind::SignalsTable => Dataset::Signals,
+    let (sub_dataset, implicit_class_uid) = match table_kind(&base, sub.ctx) {
+        TableKind::Events => (Dataset::Logs, None),
+        TableKind::OcsfClassView(uid) => (Dataset::Logs, Some(uid)),
+        TableKind::Signals | TableKind::SignalsTable => (Dataset::Signals, None),
         TableKind::Other(t) => {
             return Err(Unsupported::at(format!("the subquery reads `{t}`, which Search has no dataset for"), from.relation.span())
                 .no_dataset())
@@ -822,26 +937,29 @@ fn subsearch_filter(
             span,
         ));
     }
+    let shadowed = shadowed_aliases(select, &qualifiers);
     let inner = Scope {
         qualifiers,
-        shadowed: Vec::new(),
+        shadowed,
         sub: Some(SubContext { ctx: sub.ctx, dataset: sub_dataset, earliest: window.earliest, latest: window.latest }),
     };
-    let mut terms = Vec::new();
+    let mut sub_filters = Vec::new();
+    if let Some(uid) = implicit_class_uid {
+        if !has_explicit_class_uid(&inner, &rest, uid) {
+            sub_filters.push(atom(format!("class_uid={uid}")));
+        }
+    }
     for c in rest {
         if let Some(f) = translate_filter(&inner, c)? {
             if f.where_only() {
                 return Err(refuse(&format!("the subquery filter `{c}` needs `| where`")));
             }
-            terms.push(f.render());
+            sub_filters.push(f);
         }
-    }
-    if terms.is_empty() {
-        terms.push("*".into());
     }
     let token = if sub_dataset != sub.dataset { format!("dataset={} ", sub_dataset.selector()) } else { String::new() };
     let not = if negated { "NOT " } else { "" };
-    Ok(atom(format!("{field} {not}IN [{token}{} | return {ret}]", terms.join(" "))))
+    Ok(atom(format!("{field} {not}IN [{token}{} | return {ret}]", render_search_terms(&sub_filters))))
 }
 
 /// Split a WHERE into its top-level conjuncts.
@@ -1240,10 +1358,11 @@ fn convert_query(query: &Query, cap: Option<u64>, ctx: &ConvertContext) -> Resul
         TableFactor::Derived { .. } => return Err(Unsupported::at("a subquery in FROM", from.relation.span())),
         other => return Err(Unsupported::at("this FROM target (a table function or sample)", other.span())),
     };
-    let dataset = match table_kind(&base, ctx) {
-        TableKind::Events => Dataset::Logs,
+    let (dataset, implicit_class_uid) = match table_kind(&base, ctx) {
+        TableKind::Events => (Dataset::Logs, None),
+        TableKind::OcsfClassView(uid) => (Dataset::Logs, Some(uid)),
         // NAN-5612: the detections convert to the Search signals dataset.
-        TableKind::Signals | TableKind::SignalsTable => Dataset::Signals,
+        TableKind::Signals | TableKind::SignalsTable => (Dataset::Signals, None),
         TableKind::Other(t) if t == "signals_local" => {
             return Err(Unsupported::at(SIGNALS_LOCAL_REASON, from.relation.span()).no_dataset())
         }
@@ -1262,17 +1381,7 @@ fn convert_query(query: &Query, cap: Option<u64>, ctx: &ConvertContext) -> Resul
     if let Some(a) = alias {
         qualifiers.push(a.name.value.clone());
     }
-    let shadowed: Vec<String> = select
-        .projection
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::ExprWithAlias { expr, alias } => {
-                let source = Scope::plain(qualifiers.clone()).field(expr);
-                (source.as_deref() != Some(alias.value.as_str())).then(|| alias.value.clone())
-            }
-            _ => None,
-        })
-        .collect();
+    let shadowed = shadowed_aliases(select, &qualifiers);
     // WHERE (and any explicit PREWHERE): time bounds out, the rest to nPL.
     // The window is read first: an `IN (SELECT …)` filter must run over it.
     let mut window = Window::default();
@@ -1388,6 +1497,11 @@ fn convert_query(query: &Query, cap: Option<u64>, ctx: &ConvertContext) -> Resul
     // or one that only an eval expression can say (`length(x) > 1000`), runs
     // as `| where` after the evals.
     let mut head: Vec<Filter> = Vec::new();
+    if let Some(uid) = implicit_class_uid {
+        if !has_explicit_class_uid(&scope, &rest, uid) {
+            head.push(atom(format!("class_uid={uid}")));
+        }
+    }
     let mut wheres: Vec<Filter> = Vec::new();
     let mut late_wheres: Vec<String> = Vec::new();
     for c in rest {
@@ -1426,11 +1540,7 @@ fn convert_query(query: &Query, cap: Option<u64>, ctx: &ConvertContext) -> Resul
     let grouped = !aggs.is_empty() || !post_items.is_empty() || !group_exprs.is_empty();
 
     let mut npl = String::new();
-    let mut search: Vec<String> = head.iter().map(Filter::render).collect();
-    if search.is_empty() {
-        search.push("*".into());
-    }
-    npl.push_str(&search.join(" "));
+    npl.push_str(&render_search_terms(&head));
     if !wheres.is_empty() {
         npl.push_str(" | where ");
         npl.push_str(&wheres.iter().map(Filter::render_operand).collect::<Vec<_>>().join(" AND "));
@@ -2062,7 +2172,7 @@ impl<'a> Ev<'a> {
     fn field(&self, e: &Expr) -> Result<String, Unsupported> {
         let f = self.scope.field(e).ok_or_else(|| Self::refuse(e, "this reference"))?;
         let qualified =
-            matches!(e, Expr::CompoundIdentifier(p) if p.len() > 1 && self.scope.qualifiers.iter().any(|q| *q == p[0].value));
+            matches!(e, Expr::CompoundIdentifier(p) if p.len() > 1 && self.scope.is_qualifier(&p[0].value));
         if qualified && self.names.contains_key(&f) {
             // `t.col` is the table's column, but a SELECT alias of that
             // name is what nPL's field holds by then.

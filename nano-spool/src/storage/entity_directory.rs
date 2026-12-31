@@ -3827,6 +3827,91 @@ pub struct EntityDirectoryBuilder {
     dirty: bool,
 }
 
+fn opt_len(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, String::len)
+}
+
+fn sid_row_bytes(sid: &str, rec: &MutableSidBinding) -> usize {
+    64 + sid.len()
+        + rec.username.len()
+        + opt_len(&rec.upn)
+        + opt_len(&rec.email)
+        + opt_len(&rec.display_name)
+        + opt_len(&rec.department)
+        + opt_len(&rec.title)
+}
+
+fn profile_row_bytes(p: &MutableDirectoryProfile) -> usize {
+    160 + 2 * (p.username.len() + opt_len(&p.external_id) + opt_len(&p.upn) + opt_len(&p.email))
+        + opt_len(&p.display_name)
+        + opt_len(&p.department)
+        + opt_len(&p.title)
+}
+
+fn sensor_row_bytes(sensor_id: &str, rec: &MutableSensorBinding) -> usize {
+    56 + sensor_id.len() + rec.hostname.len() + opt_len(&rec.fqdn) + opt_len(&rec.os_name)
+}
+
+fn ip_row_bytes(bucket: &MutableIpBucket) -> usize {
+    160 + bucket
+        .intervals
+        .iter()
+        .map(|iv| 48 + 2 * (opt_len(&iv.hostname) + opt_len(&iv.user)))
+        .sum::<usize>()
+}
+
+/// The largest limit `L` for which `sum(min(size, L)) <= budget` (max-min fairness). Sizes at or
+/// below `L` are untouched; `usize::MAX` if everything fits.
+fn fair_share_limit(mut sizes: Vec<usize>, budget: usize) -> usize {
+    sizes.sort_unstable();
+    let mut left = budget;
+    for (i, &size) in sizes.iter().enumerate() {
+        let share = left / (sizes.len() - i);
+        if size > share {
+            return share;
+        }
+        left -= size;
+    }
+    usize::MAX
+}
+
+/// Remove `tenant`'s coldest entries until `excess` bytes are gone. `describe` returns
+/// `(keep_longer, last_seen_ms, bytes)` of an entry. Returns the number of removed entries.
+fn evict_coldest_bytes<K: Clone + Eq + std::hash::Hash + Ord, V>(
+    table: &mut HashMap<String, HashMap<K, V>>,
+    tenant: &str,
+    excess: usize,
+    describe: impl Fn(&K, &V) -> (bool, i64, usize),
+) -> usize {
+    if excess == 0 {
+        return 0;
+    }
+    let Some(rows) = table.get_mut(tenant) else {
+        return 0;
+    };
+    let mut order: Vec<(bool, i64, K, usize)> = rows
+        .iter()
+        .map(|(k, v)| {
+            let (keep_longer, last_seen, bytes) = describe(k, v);
+            (keep_longer, last_seen, k.clone(), bytes)
+        })
+        .collect();
+    order.sort_unstable();
+    let (mut freed, mut removed) = (0usize, 0usize);
+    for (_, _, key, bytes) in order {
+        if freed >= excess {
+            break;
+        }
+        rows.remove(&key);
+        freed += bytes;
+        removed += 1;
+    }
+    if rows.is_empty() {
+        table.remove(tenant);
+    }
+    removed
+}
+
 impl EntityDirectoryBuilder {
     /// Construct a fresh builder honoring `nano_budget::RuntimeResourceBudget` and env overrides.
     pub fn new(retention_days: u16) -> Self {
@@ -4087,69 +4172,37 @@ impl EntityDirectoryBuilder {
     }
 
     fn estimated_sid_bytes(&self) -> usize {
-        let mut bytes = 0usize;
-        for (tenant, inner) in &self.sid_to_user {
-            bytes = bytes.saturating_add(24 + tenant.len());
-            for (sid, rec) in inner {
-                bytes = bytes
-                    .saturating_add(64 + sid.len() + rec.username.len())
-                    .saturating_add(rec.upn.as_ref().map_or(0, String::len))
-                    .saturating_add(rec.email.as_ref().map_or(0, String::len))
-                    .saturating_add(rec.display_name.as_ref().map_or(0, String::len))
-                    .saturating_add(rec.department.as_ref().map_or(0, String::len))
-                    .saturating_add(rec.title.as_ref().map_or(0, String::len));
-            }
-        }
-        bytes
+        self.sid_to_user
+            .iter()
+            .map(|(tenant, rows)| {
+                24 + tenant.len() + rows.iter().map(|(k, r)| sid_row_bytes(k, r)).sum::<usize>()
+            })
+            .sum()
     }
 
     fn estimated_directory_profile_bytes(&self) -> usize {
-        let mut bytes = 0usize;
-        for (tenant, profiles) in &self.directory_profiles {
-            bytes = bytes.saturating_add(24 + tenant.len());
-            for p in profiles {
-                bytes = bytes
-                    .saturating_add(160 + p.username.len() * 2)
-                    .saturating_add(p.external_id.as_ref().map_or(0, |s| s.len() * 2))
-                    .saturating_add(p.upn.as_ref().map_or(0, |s| s.len() * 2))
-                    .saturating_add(p.email.as_ref().map_or(0, |s| s.len() * 2))
-                    .saturating_add(p.display_name.as_ref().map_or(0, String::len))
-                    .saturating_add(p.department.as_ref().map_or(0, String::len))
-                    .saturating_add(p.title.as_ref().map_or(0, String::len));
-            }
-        }
-        bytes
+        self.directory_profiles
+            .iter()
+            .map(|(tenant, rows)| {
+                24 + tenant.len() + rows.iter().map(profile_row_bytes).sum::<usize>()
+            })
+            .sum()
     }
 
     fn estimated_sensor_bytes(&self) -> usize {
-        let mut bytes = 0usize;
-        for (tenant, inner) in &self.sensor_to_host {
-            bytes = bytes.saturating_add(24 + tenant.len());
-            for (sensor_id, rec) in inner {
-                bytes = bytes
-                    .saturating_add(56 + sensor_id.len() + rec.hostname.len())
-                    .saturating_add(rec.fqdn.as_ref().map_or(0, String::len))
-                    .saturating_add(rec.os_name.as_ref().map_or(0, String::len));
-            }
-        }
-        bytes
+        self.sensor_to_host
+            .iter()
+            .map(|(tenant, rows)| {
+                24 + tenant.len() + rows.iter().map(|(k, r)| sensor_row_bytes(k, r)).sum::<usize>()
+            })
+            .sum()
     }
 
     fn estimated_ip_bytes(&self) -> usize {
-        let mut bytes = 0usize;
-        for (tenant, inner) in &self.ip_timelines {
-            bytes = bytes.saturating_add(32 + tenant.len());
-            for bucket in inner.values() {
-                bytes = bytes.saturating_add(160);
-                for iv in &bucket.intervals {
-                    bytes = bytes
-                        .saturating_add(48)
-                        .saturating_add(iv.hostname.as_ref().map_or(0, |s| s.len() * 2))
-                        .saturating_add(iv.user.as_ref().map_or(0, |s| s.len() * 2));
-                }
-            }
-        }
-        bytes
+        self.ip_timelines
+            .iter()
+            .map(|(tenant, rows)| 32 + tenant.len() + rows.values().map(ip_row_bytes).sum::<usize>())
+            .sum()
     }
 
     /// Conservative estimate of uncompressed serialized `OCSFEDS1` snapshot bytes.
@@ -4167,87 +4220,93 @@ impl EntityDirectoryBuilder {
             .saturating_add(self.estimated_ip_bytes())
     }
 
-    /// Evict entries fair-share until `estimated_serialized_bytes() <= max_estimated_bytes`,
-    /// ensuring `build_snapshot` + `encode_entity_directory_snapshot_bytes` stays safely below
-    /// the configured byte cap. Also updates incremental byte tracking state so small folds
-    /// avoid O(N) full scans while below budget.
+    /// Evict entries until `estimated_serialized_bytes() <= max_estimated_bytes`, ensuring
+    /// `build_snapshot` + `encode_entity_directory_snapshot_bytes` stays safely below the
+    /// configured byte cap. Also updates incremental byte tracking state so small folds avoid O(N)
+    /// full scans while below budget.
     pub fn enforce_byte_budget(&mut self) {
-        let mut evicted_any = false;
         let mut current = self.estimated_serialized_bytes();
-        while current > self.max_estimated_bytes {
-            let ip_bytes = self.estimated_ip_bytes();
-            let sid_bytes = self.estimated_sid_bytes();
-            let sensor_bytes = self.estimated_sensor_bytes();
-            let dir_bytes = self.estimated_directory_profile_bytes();
-            let max_cat = ip_bytes.max(sid_bytes).max(sensor_bytes).max(dir_bytes);
-            if max_cat == 0 {
-                break;
-            }
-            if ip_bytes == max_cat && self.total_ips() > 0 {
-                let batch = (self.total_ips() / 10).max(1);
-                self.evict_coldest_ips(batch);
-                evicted_any = true;
-            } else if sid_bytes == max_cat && self.total_sids() > 0 {
-                let batch = (self.total_sids() / 10).max(1);
-                self.evict_coldest_sids(batch);
-                evicted_any = true;
-            } else if sensor_bytes == max_cat && self.total_sensors() > 0 {
-                let batch = (self.total_sensors() / 10).max(1);
-                self.evict_coldest_sensors(batch);
-                evicted_any = true;
-            } else if dir_bytes == max_cat && self.total_directory_profiles() > 0 {
-                let batch = (self.total_directory_profiles() / 10).max(1);
-                self.evict_directory_profiles_fair_share(batch);
-                evicted_any = true;
-            } else {
-                break;
+        if current > self.max_estimated_bytes {
+            // Stop 10% below the cap so the next small fold does not have to evict again.
+            let evicted = self.evict_to_bytes(self.max_estimated_bytes / 10 * 9);
+            if evicted > 0 {
+                self.dirty = true;
             }
             current = self.estimated_serialized_bytes();
         }
         self.last_estimated_bytes = current;
         self.approx_added_bytes_since_budget_check = 0;
-        if evicted_any {
-            self.dirty = true;
-        }
     }
 
-    fn evict_directory_profiles_fair_share(&mut self, target_remove: usize) {
-        if target_remove == 0 || self.directory_profiles.is_empty() {
-            return;
+    /// Shrink the directory to about `target` bytes and return the number of evicted entries.
+    ///
+    /// Bytes are shared fairly between tenants: a tenant below its share keeps everything, so a
+    /// tenant that floods the directory only loses its own entries (f288). Within a tenant the
+    /// share is split the same way over the four tables, and the coldest entries go first.
+    fn evict_to_bytes(&mut self, target: usize) -> usize {
+        let mut usage: BTreeMap<String, [usize; 4]> = BTreeMap::new();
+        for (t, rows) in &self.ip_timelines {
+            usage.entry(t.clone()).or_default()[0] =
+                32 + t.len() + rows.values().map(ip_row_bytes).sum::<usize>();
         }
-        let mut remaining = target_remove;
+        for (t, rows) in &self.sid_to_user {
+            usage.entry(t.clone()).or_default()[1] =
+                24 + t.len() + rows.iter().map(|(k, r)| sid_row_bytes(k, r)).sum::<usize>();
+        }
+        for (t, rows) in &self.sensor_to_host {
+            usage.entry(t.clone()).or_default()[2] =
+                24 + t.len() + rows.iter().map(|(k, r)| sensor_row_bytes(k, r)).sum::<usize>();
+        }
+        for (t, rows) in &self.directory_profiles {
+            usage.entry(t.clone()).or_default()[3] =
+                24 + t.len() + rows.iter().map(profile_row_bytes).sum::<usize>();
+        }
+        let evictable: usize = usage.values().flatten().sum();
+        let fixed = self.estimated_serialized_bytes().saturating_sub(evictable);
+        let tenant_share = fair_share_limit(
+            usage.values().map(|u| u.iter().sum()).collect(),
+            target.saturating_sub(fixed),
+        );
+
         let mut evicted = 0usize;
-        while remaining > 0 && !self.directory_profiles.is_empty() {
-            let Some(largest_tenant) = self
-                .directory_profiles
-                .iter()
-                .max_by(|(t1, v1), (t2, v2)| v1.len().cmp(&v2.len()).then_with(|| t1.cmp(t2)))
-                .map(|(t, _)| t.clone())
-            else {
-                break;
-            };
-            if let Some(v) = self.directory_profiles.get_mut(&largest_tenant) {
-                let drop_n = remaining.min((v.len() / 5).max(1)).min(v.len());
-                v.truncate(v.len().saturating_sub(drop_n));
-                remaining = remaining.saturating_sub(drop_n);
-                evicted += drop_n;
-                if v.is_empty() {
-                    self.directory_profiles.remove(&largest_tenant);
+        for (tenant, used) in &usage {
+            if used.iter().sum::<usize>() <= tenant_share {
+                continue;
+            }
+            let table_share = fair_share_limit(used.to_vec(), tenant_share);
+            let excess = used.map(|bytes| bytes.saturating_sub(table_share));
+            evicted += evict_coldest_bytes(&mut self.ip_timelines, tenant, excess[0], |_, b| {
+                (false, b.max_activity_ms(), ip_row_bytes(b))
+            });
+            evicted += evict_coldest_bytes(&mut self.sid_to_user, tenant, excess[1], |k, r| {
+                (r.from_directory, r.observed_at_ms, sid_row_bytes(k, r))
+            });
+            evicted += evict_coldest_bytes(&mut self.sensor_to_host, tenant, excess[2], |k, r| {
+                (false, r.observed_at_ms, sensor_row_bytes(k, r))
+            });
+            if let Some(profiles) = self.directory_profiles.get_mut(tenant) {
+                let mut left = excess[3];
+                while left > 0 {
+                    let Some(p) = profiles.pop() else { break };
+                    left = left.saturating_sub(profile_row_bytes(&p));
+                    evicted += 1;
+                }
+                if profiles.is_empty() {
+                    self.directory_profiles.remove(tenant);
                 }
             }
         }
         if evicted > 0 {
-            let total = ENTITY_DIR_EVICTIONS_TOTAL
-                .fetch_add(evicted as u64, Ordering::Relaxed)
+            let total = ENTITY_DIR_EVICTIONS_TOTAL.fetch_add(evicted as u64, Ordering::Relaxed)
                 + evicted as u64;
             tracing::warn!(
-                table = "directory_profiles",
                 evicted,
                 total_evictions = total,
                 max_estimated_bytes = self.max_estimated_bytes,
-                "entity directory evicted directory profiles to stay within budget"
+                "entity directory evicted the coldest entries of the largest tenants to stay within its byte budget"
             );
         }
+        evicted
     }
 
     fn evict_coldest_sids(&mut self, target_remove: usize) {
@@ -8044,5 +8103,69 @@ mod tests {
                 .is_none(),
             "foreign tenant must remain isolated"
         );
+    }
+
+    /// f288: with the byte budget exceeded, only the tenant that uses more than its share loses
+    /// entries, also when the other tenants are older and spread over all tables.
+    #[test]
+    fn f288_byte_budget_eviction_spares_quiet_tenants() {
+        let base = 1_760_000_000_000i64;
+        let sidecar = |tenant: &str, from: u32, n: u32, at: i64, pad: usize| SegmentIdentitySidecar {
+            segment_id: format!("s-{tenant}-{from}"),
+            tenant_id: tenant.into(),
+            min_event_time_ms: at,
+            max_event_time_ms: at + 1_000,
+            source_type_names: BTreeMap::from([(10u16, "dhcp".into())]),
+            sid_bindings: (from..from + n)
+                .map(|i| IdentitySidObservation {
+                    sid: format!("S-1-5-21-{i}"),
+                    username: format!("{tenant}-user-{i}"),
+                    upn: None,
+                    email: None,
+                    source_type_id: 10,
+                    observed_at_ms: at + i as i64,
+                })
+                .collect(),
+            sensor_bindings: (from..from + n)
+                .map(|i| IdentitySensorObservation {
+                    sensor_id: format!("sensor-{i}"),
+                    hostname: format!("{tenant}-host-{i}-{}", "x".repeat(pad)),
+                    fqdn: None,
+                    os_name: None,
+                    source_type_id: 10,
+                    observed_at_ms: at + i as i64,
+                })
+                .collect(),
+            ip_intervals: (from..from + n)
+                .map(|i| IdentityIpIntervalObservation {
+                    ip: IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + i)),
+                    hostname: Some(format!("{tenant}-host-{i}")),
+                    user: None,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    source_type_id: 10,
+                    valid_from_ms: at + i as i64,
+                    valid_to_ms: at + i as i64 + 1_000,
+                })
+                .collect(),
+        };
+        let budget = 256 * 1024;
+        let mut b = EntityDirectoryBuilder::new(30).with_max_estimated_bytes(budget);
+        for tenant in ["quiet-1", "quiet-2"] {
+            b.fold_sidecar(&sidecar(tenant, 1, 40, base, 0));
+        }
+        for round in 0..20u32 {
+            let at = base + 3_600_000 + i64::from(round) * 10_000;
+            b.fold_sidecar(&sidecar("noisy", 1 + round * 200, 200, at, 100));
+        }
+        assert!(b.estimated_serialized_bytes() <= budget);
+        for tenant in ["quiet-1", "quiet-2"] {
+            assert_eq!(b.sid_to_user[tenant].len(), 40, "{tenant}");
+            assert_eq!(b.sensor_to_host[tenant].len(), 40, "{tenant}");
+            assert_eq!(b.ip_timelines[tenant].len(), 40, "{tenant}");
+        }
+        // The noisy tenant keeps its newest entries, and the budget is used, not just emptied.
+        assert!(b.sid_to_user["noisy"].contains_key("S-1-5-21-4000"));
+        assert!(!b.sid_to_user["noisy"].contains_key("S-1-5-21-1"));
+        assert!(b.estimated_serialized_bytes() > budget / 2);
     }
 }

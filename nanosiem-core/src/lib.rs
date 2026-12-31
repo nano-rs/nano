@@ -42,6 +42,7 @@ pub mod credentials;
 pub mod crypto;
 pub mod csv_safe;
 pub mod db;
+pub mod decision_ai;
 pub mod demo;
 pub mod deployment_posture;
 pub mod detection;
@@ -194,6 +195,9 @@ pub use audit::{
     USER_DISABLED,
     USER_ENABLED,
     USER_GROUPS_UPDATED,
+    USER_INVITED,
+    USER_INVITE_ACCEPTED,
+    USER_INVITE_REGENERATED,
     USER_LOCKED,
     USER_UNLOCKED,
     USER_UPDATED,
@@ -206,13 +210,16 @@ pub use auth::{
         SessionRepository, SessionRepositoryError, UserRepository, UserRepositoryError,
     },
     types::{
-        builtin_groups, builtin_roles, config_defaults, config_keys, ApiKey, ApiKeyCreated,
-        AuthResponse, CreateApiKeyRequest, CreateGroupRequest, CreateOidcProviderRequest,
-        CreateRoleRequest, CreateUserRequest, Group, GroupSummary, GroupWithDetails, LoginRequest,
+        builtin_groups, builtin_roles, config_defaults, config_keys, AcceptInviteRequest,
+        AcceptInviteResponse, AcceptedInviteUser, ApiKey, ApiKeyCreated, AuthResponse,
+        CreateApiKeyRequest, CreateGroupRequest, CreateOidcProviderRequest, CreateRoleRequest,
+        CreateUserRequest, Group, GroupSummary, GroupWithDetails, InvitePreviewRequest,
+        InvitePreviewResponse, InviteUserRequest, InviteUserResponse, LoginRequest,
         OidcGroupMapping, OidcProvider, PasswordResetCompletion, PasswordResetRequest, Permission,
-        RefreshTokenRequest, Role, RoleSummary, RoleWithPermissions, Session, SessionResponse,
-        SystemConfig, TokenClaims, TokenPair, UpdateGroupRequest, UpdateOidcProviderRequest,
-        UpdateRoleRequest, UpdateUserRequest, User, UserInfo, UserStatus, UserWithGroups,
+        RefreshTokenRequest, RegenerateInviteRequest, Role, RoleSummary, RoleWithPermissions,
+        Session, SessionResponse, SystemConfig, TokenClaims, TokenPair, UpdateGroupRequest,
+        UpdateOidcProviderRequest, UpdateRoleRequest, UpdateUserRequest, User, UserInfo,
+        UserStatus, UserWithGroups,
     },
 };
 pub use crypto::{CryptoError, EncryptedData, EncryptionService};
@@ -220,6 +227,9 @@ pub use db::{
     ArtifactRepository, ArtifactRepositoryError, DashboardRepository, DashboardRepositoryError,
     Database, DatabaseConfig, DualPool, DualPoolConfig, DualPoolError, HealthStatus,
     TableNames,
+};
+pub use decision_ai::{
+    DecisionAiProbabilities, DecisionAiProviderKind, DecisionAiProvenance, DecisionAiVerdict,
 };
 pub use entity_extraction::{EntityExtractor, ExtractedEntity};
 pub use node_identity::generate_node_id;

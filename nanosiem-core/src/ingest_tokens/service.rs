@@ -12,6 +12,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::known_public_secrets::{is_known_public, SecretKind};
+use crate::system_health::{
+    HealthCategory, HealthSeverity, PublishHealthEvent, SystemHealthError, SystemHealthRepository,
+};
 
 use super::{
     generate_token, normalize_name, otlp_identity_assertion, parse_credential_request_counts,
@@ -222,7 +225,7 @@ impl IngestTokenService {
                 && settings.install_token_mode == InstallTokenMode::Strict
             {
                 if let Some(source) = self.install_token_source(&settings).await? {
-                    if source.enabled {
+                    if source.may_receive {
                         return Ok(Some(BindableSourceCredential {
                             id: INSTALL_CREDENTIAL_ID,
                             route: source.route_key,
@@ -551,6 +554,32 @@ impl IngestTokenService {
         Ok(entries)
     }
 
+    /// What nanostore must do with the install token. It has to be told, because an in-place
+    /// install also hands it `VECTOR_AUTH_TOKEN` as a static key. Reads on `conn`, so the answer
+    /// matches the `entries` read there.
+    pub async fn install_token_on_nanostore_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        entries: &[TokenFileEntry],
+    ) -> Result<InstallTokenOnNanostore, IngestTokenServiceError> {
+        let settings = self.repo.settings_on_conn(&mut *conn).await?;
+        let source = match settings.install_token_source_id {
+            Some(id) => self.repo.bindable_source_on_conn(&mut *conn, id).await?,
+            None => None,
+        };
+        let nano_ingest = crate::enrichment::nano_feeds::resolve_nano_ingest_token();
+        let platform = [self.platform_token.as_deref(), nano_ingest.as_deref()];
+        let install = self.install_token.as_deref();
+        let decision = install_token_on_nanostore(install, &platform, entries, &settings, source.as_ref());
+        if decision == InstallTokenOnNanostore::SharedWithPlatform {
+            tracing::warn!(
+                "the install token is refused for senders, but nano's own services use the same \
+                 secret, so nanostore still accepts it; set a separate NANO_INGEST_TOKEN"
+            );
+        }
+        Ok(decision)
+    }
+
     /// Renders the file content plus what `publish` logs about it.
     async fn render_state(
         &self,
@@ -764,6 +793,112 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// What nanostore does with the install token (NAN-6309, f031).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallTokenOnNanostore {
+    /// No install token, or it is accepted.
+    Accepted,
+    /// Refused; the SHA-256 tells nanostore which key.
+    Refused(String),
+    /// Refusing it would lock out nano's own services.
+    SharedWithPlatform,
+    /// A new installation refuses it. This one is older and keeps accepting it for now.
+    KeptAfterUpgrade(InstallTokenProblem),
+}
+
+/// Why a later release will refuse the install token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallTokenProblem {
+    PubliclyKnown,
+    Unbound,
+}
+
+/// `dedup_key` of the system health warning about a kept install token.
+pub const INSTALL_TOKEN_HEALTH_KEY: &str = "ingest:install_token_kept_after_upgrade";
+
+impl InstallTokenProblem {
+    /// The system health warning. It never holds the token or its hash.
+    pub fn health_event(self) -> PublishHealthEvent {
+        let (severity, why, fix) = match self {
+            Self::PubliclyKnown => (
+                HealthSeverity::High,
+                "is a value that was published with nano, so anyone can send events with it",
+                "Set VECTOR_AUTH_TOKEN to a new random value, restart nano, and put the new value \
+                 in your senders. Better: give each sender its own token on Log Sources > Credentials.",
+            ),
+            Self::Unbound => (
+                HealthSeverity::Medium,
+                "is not tied to a log source, so whoever has it can send events as any source",
+                "Bind the install token to a log source on Log Sources > Credentials. If you have \
+                 several sources, give each sender its own token there and switch the install token off.",
+            ),
+        };
+        let mut event = PublishHealthEvent::new(
+            INSTALL_TOKEN_HEALTH_KEY,
+            HealthCategory::Credential,
+            severity,
+            "A later release will refuse your install token",
+            format!(
+                "The install token (VECTOR_AUTH_TOKEN) {why}. New installations refuse such a token. \
+                 This installation was upgraded, so senders that use it today keep working for now. \
+                 A later release will refuse it."
+            ),
+            "ingest_token",
+            "ingest_tokens",
+        );
+        event.resource_name = Some("Install token".to_string());
+        event.remediation = Some(fix.to_string());
+        event
+    }
+}
+
+pub(super) fn install_token_on_nanostore(
+    install_token: Option<&str>,
+    platform_tokens: &[Option<&str>],
+    entries: &[TokenFileEntry],
+    settings: &IngestTokenSettings,
+    install_source: Option<&BindableSource>,
+) -> InstallTokenOnNanostore {
+    let Some(token) = install_token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return InstallTokenOnNanostore::Accepted;
+    };
+    if entries.iter().any(|e| e.id == INSTALL_CREDENTIAL_ID) {
+        return InstallTokenOnNanostore::Accepted;
+    }
+    // Switched off by an admin, itself or its source: refused at once, also after an upgrade.
+    let switched_off =
+        !settings.install_token_enabled || install_source.is_some_and(|source| !source.may_receive);
+    if settings.install_token_upgrade_grace && !switched_off {
+        return InstallTokenOnNanostore::KeptAfterUpgrade(
+            if is_known_public(SecretKind::VectorInstallToken, token) {
+                InstallTokenProblem::PubliclyKnown
+            } else {
+                InstallTokenProblem::Unbound
+            },
+        );
+    }
+    if platform_tokens.iter().flatten().any(|p| p.trim() == token) {
+        return InstallTokenOnNanostore::SharedWithPlatform;
+    }
+    InstallTokenOnNanostore::Refused(sha256_hex(token))
+}
+
+/// Raises or clears the system health warning about a kept install token.
+pub async fn report_kept_install_token(
+    health: &SystemHealthRepository,
+    decision: &InstallTokenOnNanostore,
+) -> Result<(), SystemHealthError> {
+    match decision {
+        InstallTokenOnNanostore::KeptAfterUpgrade(problem) => {
+            health.publish(&problem.health_event()).await?;
+        }
+        _ => {
+            health.resolve_by_dedup_key(INSTALL_TOKEN_HEALTH_KEY).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The entries nano adds beside the named tokens:
 /// * the install token while enabled, routed on its bound source in strict
 ///   mode, or listed as a multiplex credential in legacy multiplex mode. A
@@ -786,8 +921,12 @@ pub fn file_extra_entries(
     if let (Some(install_token), true) = (listable_install, settings.install_token_enabled) {
         let route = match (settings.install_token_mode, install_source) {
             (InstallTokenMode::LegacyMultiplex, _) => Some(MULTIPLEX_ROUTE.to_string()),
-            (InstallTokenMode::Strict, Some(source)) => Some(source.route_key.clone()),
-            (InstallTokenMode::Strict, None) => None,
+            // A source that is switched off or undeployed receives nothing, as
+            // for the named tokens; a draft source does.
+            (InstallTokenMode::Strict, Some(source)) if source.may_receive => {
+                Some(source.route_key.clone())
+            }
+            (InstallTokenMode::Strict, _) => None,
         };
         if let Some(route) = route {
             entries.push(TokenFileEntry {

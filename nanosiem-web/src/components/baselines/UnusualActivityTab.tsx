@@ -16,6 +16,7 @@ import { api } from '@/lib/api';
 import type { BaselineEpisodeSummary } from '@/lib/api/baselines';
 import type { BaselinesUnusualSnapshot } from '@/pages/baselines/baselinesPivt';
 import { Button } from '@/components/ui/button';
+import { DecisionAiBadge } from '@/components/ui/decision-ai-badge';
 import {
   InspectorCard,
   InspectorFactGrid,
@@ -224,6 +225,18 @@ function EpisodeSummaryCard({
             ) : (
               statusLabel
             )
+          }
+        />
+        <InspectorField
+          hidden={!episode.decisionAiProvenance}
+          label="Decision AI"
+          valueTestId="episode-inspector-decision-ai"
+          value={
+            <DecisionAiBadge
+              provenance={episode.decisionAiProvenance}
+              compact
+              testId="episode-inspector-decision-ai-badge"
+            />
           }
         />
         <InspectorField

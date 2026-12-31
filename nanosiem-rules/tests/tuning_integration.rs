@@ -585,6 +585,7 @@ async fn test_end_to_end_tuning_pipeline() {
         change_reason: "initial_creation".to_string(),
         tuning_proposal_id: None,
         reverted_from_version: None,
+        metadata_snapshot: None,
     };
 
     let version_id = version_manager
@@ -612,6 +613,7 @@ async fn test_end_to_end_tuning_pipeline() {
         change_reason: "auto_tuning".to_string(),
         tuning_proposal_id: Some(Uuid::now_v7()),
         reverted_from_version: None,
+        metadata_snapshot: None,
     };
 
     let tuned_version_id = version_manager.create_version(tuned_version).await.unwrap();
@@ -839,6 +841,7 @@ async fn test_version_management_edge_cases() {
             change_reason: "test".to_string(),
             tuning_proposal_id: None,
             reverted_from_version: None,
+            metadata_snapshot: None,
         };
 
         version_manager.create_version(version).await.unwrap();
@@ -929,6 +932,7 @@ async fn test_end_to_end_revert_workflow() {
         change_reason: "initial_creation".to_string(),
         tuning_proposal_id: None,
         reverted_from_version: None,
+        metadata_snapshot: None,
     };
 
     let initial_version_id = version_manager
@@ -956,6 +960,7 @@ async fn test_end_to_end_revert_workflow() {
         change_reason: "auto_tuning".to_string(),
         tuning_proposal_id: Some(Uuid::now_v7()),
         reverted_from_version: None,
+        metadata_snapshot: None,
     };
 
     let tuned_version_id = version_manager.create_version(tuned_version).await.unwrap();
@@ -1204,6 +1209,7 @@ async fn test_concurrent_tuning_operations() {
                 change_reason: "initial_creation".to_string(),
                 tuning_proposal_id: None,
                 reverted_from_version: None,
+                metadata_snapshot: None,
             };
 
             let version_id = manager.create_version(initial_version).await.unwrap();
@@ -1224,6 +1230,7 @@ async fn test_concurrent_tuning_operations() {
                 change_reason: "auto_tuning".to_string(),
                 tuning_proposal_id: Some(Uuid::now_v7()),
                 reverted_from_version: None,
+                metadata_snapshot: None,
             };
 
             let tuned_version_id = manager.create_version(tuned_version).await.unwrap();

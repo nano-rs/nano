@@ -51,3 +51,19 @@ fn fanout_is_rejected_quickly_and_plain_yaml_passes() {
     assert_eq!(super::check("not: [valid"), Ok(()));
     assert!(super::from_str::<serde_yaml::Value>("not: [valid").is_err());
 }
+
+/// A value of an unusual scalar type in front of the aliases must not stop
+/// the count early.
+#[test]
+fn wide_integers_do_not_switch_the_budget_off() {
+    for prefix in [
+        "big: 36893488147419103232\n",
+        "big: -36893488147419103232\n",
+        "36893488147419103232: x\n",
+        "big: [1.5, .nan, ~, true, 340282366920938463463374607431768211455]\n",
+    ] {
+        let doc = alias_fanout(prefix, "boom");
+        assert_eq!(super::check(&doc), Err(super::ExpansionExceeded), "{prefix}");
+    }
+    assert_eq!(super::check("big: 36893488147419103232\n"), Ok(()));
+}

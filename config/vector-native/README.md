@@ -4,7 +4,8 @@ Mounted read-only into Vector at `/etc/nano/vector-native`. The Vector-native
 listener (port 6000) is mutual TLS only; `install.sh` and `scripts/nano upgrade`
 write these files here:
 
-- `server.crt`, `server.key` (0600): the listener certificate (single host; a
+- `server.crt`, `server.key` (0600; 0640 with group 999 on the spool engine, so
+  nano-spool, uid 999, can read it): the listener certificate (single host; a
   role-split ingest host uses the cluster's private TLS certificate instead)
 - `client-ca.crt`: the bundle of per-sender anchors a sender certificate must
   chain to (one anchor per sender, so revoking one sender removes only its anchor)

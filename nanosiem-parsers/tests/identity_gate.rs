@@ -30,17 +30,17 @@ fn okta_user(id: &str) -> serde_json::Value {
     })
 }
 
-fn builtin_gate(source: &str) -> IdentityRecordGate {
+async fn builtin_gate(source: &str) -> IdentityRecordGate {
     let b = builtin_identity_normalizer(source).unwrap();
     let compiler = VrlIdentityNormalizerCompiler;
-    IdentityRecordGate::new(source, NormalizerOrigin::Builtin, b.normalize_vrl, &compiler).unwrap()
+    IdentityRecordGate::new(source, NormalizerOrigin::Builtin, b.normalize_vrl, &compiler).await.unwrap()
 }
 
-#[test]
-fn every_builtin_compiles_into_a_gate() {
+#[tokio::test]
+async fn every_builtin_compiles_into_a_gate() {
     let compiler = VrlIdentityNormalizerCompiler;
     for b in BUILTIN_IDENTITY_NORMALIZERS {
-        IdentityRecordGate::new(b.source, NormalizerOrigin::Builtin, b.normalize_vrl, &compiler)
+        IdentityRecordGate::new(b.source, NormalizerOrigin::Builtin, b.normalize_vrl, &compiler).await
             .unwrap_or_else(|e| panic!("{}: {e}", b.source));
     }
 }
@@ -56,15 +56,15 @@ fn every_builtin_passes_the_user_registry_contract() {
     }
 }
 
-#[test]
-fn okta_records_pass_the_okta_normalizer() {
-    let gate = builtin_gate("okta");
+#[tokio::test]
+async fn okta_records_pass_the_okta_normalizer() {
+    let gate = builtin_gate("okta").await;
     let mut tally = SyncTally::default();
     let records = vec![
         tagged(okta_user("00u1"), "okta"),
         tagged(okta_user("00u2"), "okta"),
     ];
-    gate.tally(&records, &mut tally);
+    gate.tally(&records, &mut tally).await.unwrap();
     assert_eq!(
         tally,
         SyncTally {
@@ -78,14 +78,14 @@ fn okta_records_pass_the_okta_normalizer() {
 
 /// The CT106 failure: Okta records through the AD normalizer. Every one
 /// is rejected, and the verdict is `failed` with the VRL's own reason.
-#[test]
-fn okta_records_through_the_ad_normalizer_all_dead_letter() {
-    let gate = builtin_gate("ad");
+#[tokio::test]
+async fn okta_records_through_the_ad_normalizer_all_dead_letter() {
+    let gate = builtin_gate("ad").await;
     let mut tally = SyncTally::default();
     let records: Vec<_> = (0..3)
         .map(|i| tagged(okta_user(&format!("00u{i}")), "okta"))
         .collect();
-    gate.tally(&records, &mut tally);
+    gate.tally(&records, &mut tally).await.unwrap();
     assert_eq!(tally.total, 3);
     assert_eq!(tally.dead_lettered, 3);
     let reason = tally.first_reason.clone().unwrap();
@@ -100,16 +100,16 @@ fn okta_records_through_the_ad_normalizer_all_dead_letter() {
     }
 }
 
-#[test]
-fn some_dead_lettered_is_partial_with_counts() {
-    let gate = builtin_gate("okta");
+#[tokio::test]
+async fn some_dead_lettered_is_partial_with_counts() {
+    let gate = builtin_gate("okta").await;
     let mut tally = SyncTally::default();
     let records = vec![
         tagged(okta_user("00u1"), "okta"),
         tagged(json!({"status": "ACTIVE", "profile": {}}), "okta"),
         tagged(okta_user("00u3"), "okta"),
     ];
-    gate.tally(&records, &mut tally);
+    gate.tally(&records, &mut tally).await.unwrap();
     assert_eq!(tally.synced(), 2);
     let v = verdict(&tally, &gate);
     assert_eq!(v.status(), "partial");
@@ -135,17 +135,18 @@ fn okta_suspended_maps_to_suspended() {
     assert_eq!(program.run(&user).unwrap()["account_status"], "disabled");
 }
 
-#[test]
-fn empty_directory_is_completed() {
-    let gate = builtin_gate("okta");
+#[tokio::test]
+async fn empty_directory_is_completed() {
+    let gate = builtin_gate("okta").await;
     assert_eq!(
         verdict(&SyncTally::default(), &gate),
         SyncVerdict::Completed
     );
 }
 
-#[test]
-fn a_normalizer_that_does_not_compile_fails_loudly() {
+#[tokio::test]
+async fn a_normalizer_that_does_not_compile_fails_loudly() {
+    nanosiem_parsers::parsers::test_sandbox::permit_in_process_for_test_harness();
     let compiler = VrlIdentityNormalizerCompiler;
     let err = IdentityRecordGate::new(
         "okta",
@@ -153,10 +154,49 @@ fn a_normalizer_that_does_not_compile_fails_loudly() {
         "this is not vrl (",
         &compiler,
     )
+    .await
     .unwrap_err();
     assert!(err.contains("source 'okta'"), "{err}");
     assert!(err.contains("imported parser okta_identity"), "{err}");
 }
+
+/// NAN-6314: an imported program is somebody's text. It gives the same verdict as a built-in one
+/// over more records than one job takes, and one that never ends fails the sync with a reason.
+#[tokio::test]
+async fn an_imported_normalizer_gives_the_same_verdict_and_is_bounded() {
+    nanosiem_parsers::parsers::test_sandbox::permit_in_process_for_test_harness();
+    let imported = |vrl: String| async move {
+        IdentityRecordGate::new(
+            "okta",
+            NormalizerOrigin::Imported("custom".into()),
+            &vrl,
+            &VrlIdentityNormalizerCompiler,
+        )
+        .await
+        .unwrap()
+    };
+    let records: Vec<_> = (0..2_300)
+        .map(|i| match i % 100 {
+            7 => tagged(json!({"status": "ACTIVE", "profile": {}}), "okta"),
+            _ => tagged(okta_user(&format!("00u{i}")), "okta"),
+        })
+        .collect();
+    let builtin_vrl = builtin_identity_normalizer("okta").unwrap().normalize_vrl;
+    let (mut from_imported, mut from_builtin) = (SyncTally::default(), SyncTally::default());
+    let gate = imported(builtin_vrl.to_string()).await;
+    gate.tally(&records, &mut from_imported).await.unwrap();
+    builtin_gate("okta").await.tally(&records, &mut from_builtin).await.unwrap();
+    assert_eq!(from_imported, from_builtin);
+    assert_eq!((from_imported.total, from_imported.dead_lettered), (2_300, 23));
+
+    let endless = imported(ENDLESS.to_string()).await;
+    let error = endless.tally(&records[..1], &mut SyncTally::default()).await.unwrap_err();
+    assert!(error.contains("enrichment_normalize_okta (imported parser custom)"), "{error}");
+    assert!(error.contains("time budget"), "{error}");
+}
+
+/// 10^10 steps.
+const ENDLESS: &str = "n = 0\nxs = range!(0, 100000)\nfor_each(xs) -> |_i, _a| { for_each(xs) -> |_j, _b| { n = n + 1 } }\n.n = n\n";
 
 /// NAN-5789 round 2: parser vocabulary parity with `ingest_transport`.
 #[test]

@@ -1596,6 +1596,23 @@ class ApiClient {
     return this._melod.discoverProviderModels(provider, request);
   }
 
+  // Tier-1 Decision AI settings (NAN-6284)
+  async getDecisionAiSettings(): Promise<import('./types').DecisionAiSettings> {
+    return this._melod.getDecisionAiSettings();
+  }
+
+  async updateDecisionAiSettings(
+    request: import('./types').UpdateDecisionAiSettingsRequest,
+  ): Promise<import('./types').DecisionAiSettings> {
+    return this._melod.updateDecisionAiSettings(request);
+  }
+
+  async testDecisionAiConnection(
+    request?: import('./types').TestDecisionAiRequest,
+  ): Promise<import('./types').TestDecisionAiResponse> {
+    return this._melod.testDecisionAiConnection(request);
+  }
+
   // Agent Model Configuration
   async listAgentModelConfigs(): Promise<import('./types').AgentModelConfig[]> {
     return this._melod.listAgentModelConfigs();
@@ -2410,6 +2427,17 @@ class ApiClient {
 
   async createUser(request: import('./types').CreateUserRequest): Promise<import('./types').UserDetail> {
     return this._accessControl.createUser(request);
+  }
+
+  async inviteUser(request: import('./types').InviteUserRequest): Promise<import('./types').InviteUserResponse> {
+    return this._accessControl.inviteUser(request);
+  }
+
+  async regenerateUserInvite(
+    id: string,
+    expiresInHours?: number,
+  ): Promise<import('./types').InviteUserResponse> {
+    return this._accessControl.regenerateUserInvite(id, expiresInHours);
   }
 
   async updateUser(id: string, request: import('./types').UpdateUserRequest): Promise<import('./types').UserDetail> {

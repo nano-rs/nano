@@ -137,3 +137,35 @@ async fn the_validator_executes_through_the_registered_worker() {
         .unwrap();
     assert_eq!(chain.output.unwrap()["b"], 2);
 }
+
+/// NAN-6314 (f085): the deploy check of an enrichment program and the identity
+/// sync's record check run in the worker too, with its bounds.
+#[tokio::test]
+async fn enrichment_programs_run_in_the_worker_under_its_bounds() {
+    use nanosiem_core::identity::gate::NormalizerCheck;
+    let _serial = SERIAL.lock().await;
+    let run = |work: Work| async move {
+        let job = ParserTestJob { registry: VrlRegistry::Enrichment, work };
+        run_with_executable(&job, worker(), &[WORKER_ARGUMENT]).await.unwrap()
+    };
+    let contract = |code: &str| Work::EnrichmentContract { kind: "other".into(), code: code.into() };
+    let normalize = |code: &str| Work::NormalizeCheck {
+        code: code.into(),
+        inputs: vec![json!({"id": "1"}), json!({"name": "no id"}), json!({"id": "3"})],
+    };
+    let good = "if !exists(.id) { log(\"record without id\", level: \"warn\")\n abort }\n. = {\"external_id\": .id}";
+    assert_eq!(run(contract(good)).await, Outcome::EnrichmentContract(Ok(())));
+    assert_eq!(
+        run(normalize(good)).await,
+        Outcome::NormalizeCheck(Ok(NormalizerCheck {
+            rejected: 1,
+            first_reason: Some("record without id".into()),
+        }))
+    );
+
+    let endless = "xs = range!(0, 100000)\nn = 0\nfor_each(xs) -> |_i, _a| { for_each(xs) -> |_j, _b| { n = n + 1 } }\n.n = n";
+    let Outcome::EnrichmentContract(Err(error)) = run(contract(endless)).await else { panic!() };
+    assert!(error.contains("time budget"), "{error}");
+    let Outcome::NormalizeCheck(Err(error)) = run(normalize(endless)).await else { panic!() };
+    assert!(error.contains("time budget"), "{error}");
+}

@@ -66,6 +66,31 @@ pub const WINDOW_END_PARAM: &str = "{latest:DateTime64(6, 'UTC')}";
 pub const EVENTS_TABLE_PLACEHOLDER: &str = "{events}";
 pub const SIGNALS_TABLE_PLACEHOLDER: &str = "{signals}";
 
+/// Unified OCSF events view/table aliases used by `nano/spool` (`nanostore`)
+/// deployments when Agent Lane / Hunt SQL queries OCSF events. Equivalent 1:1
+/// to `ocsf_logs` when `SchemaId::Ocsf` is active (NAN-6289).
+pub const OCSF_EVENTS_ALIASES: &[&str] = &["ocsf_events", "nanostore_ocsf"];
+
+/// Per-class `nano/spool` OCSF 1.10.0 DuckDB views and their implicit
+/// `class_uid` filter (`CREATE VIEW <name> AS SELECT * FROM ocsf_events WHERE
+/// class_uid = <uid>`). Kept in parity with the `nano/spool` DuckDB view
+/// catalog (`nanosiem-search`'s `OCSF_VIEWS`) and the Agent Lane view
+/// allowlist (NAN-6289).
+pub const OCSF_CLASS_VIEWS: &[(&str, u32)] = &[
+    ("ocsf_file_activity", 1001),
+    ("ocsf_module_activity", 1005),
+    ("ocsf_process_activity", 1007),
+    ("ocsf_detection_finding", 2004),
+    ("ocsf_authentication", 3002),
+    ("ocsf_authorize_session", 3003),
+    ("ocsf_network_activity", 4001),
+    ("ocsf_http_activity", 4002),
+    ("ocsf_dns_activity", 4003),
+    ("ocsf_api_activity", 6003),
+    ("ocsf_registry_key_activity", 201001),
+    ("ocsf_registry_value_activity", 201002),
+];
+
 /// Longest SQL the converter reads (the guard's own cap).
 pub const MAX_SQL_BYTES: usize = 16 * 1024;
 

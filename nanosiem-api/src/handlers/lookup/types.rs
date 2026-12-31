@@ -25,6 +25,9 @@ pub struct CreateLookupTableConfig {
     pub csv_has_headers: Option<bool>,
     /// Explicit first-row header choice; omitted values are detected from content.
     pub has_header: Option<bool>,
+    /// Optional custom column headers (overrides first row or names headerless CSV columns)
+    #[serde(default)]
+    pub custom_headers: Option<Vec<String>>,
     /// Update mode: "replace" or "append" (default: replace)
     pub mode: Option<String>,
     /// Column type overrides

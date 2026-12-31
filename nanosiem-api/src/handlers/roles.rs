@@ -117,10 +117,11 @@ pub async fn list_roles(
     check_permission(&auth, perm_constants::ROLES_VIEW)
         .map_err(|(s, j)| (s, Json(RoleApiError::new(&j.error, &j.message))))?;
 
-    let roles = state.role_repo.list_roles().await.map_err(|e| {
+    let mut roles = state.role_repo.list_roles().await.map_err(|e| {
         let (status, err) = RoleApiError::from_repo_error(&e);
         (status, Json(err))
     })?;
+    roles.retain(|r| auth.may_see_role_name(&r.name));
 
     let total = roles.len() as i64;
 
@@ -173,10 +174,21 @@ pub async fn get_role(
     check_permission(&auth, perm_constants::ROLES_VIEW)
         .map_err(|(s, j)| (s, Json(RoleApiError::new(&j.error, &j.message))))?;
 
-    let role = state.role_repo.get_role(*id).await.map_err(|e| {
-        let (status, err) = RoleApiError::from_repo_error(&e);
-        (status, Json(err))
-    })?;
+    let role = state
+        .role_repo
+        .get_role(*id)
+        .await
+        .and_then(|role| {
+            if auth.may_see_role_name(&role.name) {
+                Ok(role)
+            } else {
+                Err(nanosiem_core::auth::RoleRepositoryError::NotFound(*id))
+            }
+        })
+        .map_err(|e| {
+            let (status, err) = RoleApiError::from_repo_error(&e);
+            (status, Json(err))
+        })?;
 
     let permissions = state
         .role_repo

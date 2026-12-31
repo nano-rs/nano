@@ -675,3 +675,34 @@ it('NAN-6118: the Review gate names the real step, and its link opens Sample & p
   expect(await screen.findByTestId('parse-panes')).toBeTruthy();
   await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('stage=parse'));
 });
+
+// NAN-6321: "Start over" offered to delete a live source as "never published".
+it.each([
+  ['published', { lifecycle_status: 'published', deployed: true }],
+  ['of unknown state', { lifecycle_status: undefined }],
+])('Start over never offers to delete a source that is %s', async (_label, state) => {
+  mocks.getLogSource.mockResolvedValue({ ...LATE_SOURCE, ...state });
+  renderAddFeed('/ingestion/log-sources/new?source_id=lsrc_new&stage=parse');
+  fireEvent.click(await screen.findByTestId('add-feed-start-over'));
+  const dialog = await screen.findByRole('alertdialog');
+  expect(within(dialog).queryByRole('checkbox')).toBeNull();
+  expect(dialog.textContent).not.toContain('never published');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Start over' }));
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(mocks.deleteLogSource).not.toHaveBeenCalled();
+});
+
+it('Start over keeps a draft that was published while the dialog was open', async () => {
+  seedDraftSession();
+  renderAddFeed(RESUME_URL);
+  await screen.findByTestId('parse-panes');
+  fireEvent.click(screen.getByTestId('add-feed-start-over'));
+  const dialog = await screen.findByRole('alertdialog');
+  fireEvent.click(within(dialog).getByRole('checkbox'));
+  mocks.getStatus.mockResolvedValue({ source_id: 'lsrc_new', route_key: 'vercel', state: 'receiving', deployed: true,
+    lifecycle_status: 'published', push_capable: true, events_24h: 5, active_tokens: 1, tokens: [] });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Start over' }));
+  await waitFor(() => expect(mocks.discard).toHaveBeenCalledWith('s-draft'));
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(mocks.deleteLogSource).not.toHaveBeenCalled();
+});

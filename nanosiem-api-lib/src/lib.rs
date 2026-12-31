@@ -36,6 +36,7 @@ pub mod panic_isolation;
 pub mod request_id;
 pub mod source_inventory;
 pub mod sse;
+pub mod tenant_routes;
 
 pub use api_error::{
     error_chain, ApiError, ErrorDetail, ErrorResponse, ExpectedServerError, AI_NOT_CONFIGURED,
@@ -51,7 +52,8 @@ pub use auth_context::{
 // `nano_session` presence cookie; the bare builders stay crate-private.
 pub use cookies::{
     append_clear_refresh_token_cookies, append_refresh_token_cookies, build_access_token_cookie,
-    clear_access_token_cookie, extract_refresh_token_cookie, SESSION_PRESENCE_COOKIE,
+    clear_access_token_cookie, extract_refresh_token_cookie, public_base_path,
+    SESSION_PRESENCE_COOKIE,
 };
 pub use headers::{
     extract_client_ip, extract_client_ip_origin, extract_user_agent, ClientIp, ClientIpHeader,

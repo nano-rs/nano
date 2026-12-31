@@ -64,6 +64,10 @@ wrangler deploy
 
 Container image updates are rolled out centrally via `wrangler deploy` (`CloudflareEnclaveDriver` rejects per-enclave runtime image pull RPCs honestly so outdated containers are never falsely reported as upgraded).
 
+The Worker and the containers do not switch at the same moment, and either may be rolled back. The container uses a client address only when the Worker proves that it measured it (`x-nano-client-ip-proof`). Without proof it behaves as before: it ignores the address and does not enforce the enclave's own IP allowlist.
+
+**Customer locked out by their own IP allowlist** (`/api/settings/ip-allowlist`, not the console access list of section 4): set `ip_allowlist_disabled` on the enclave's policy route. Steps: [`docs/administration/ip-allowlist.md`](../../docs/administration/ip-allowlist.md), "Getting back in".
+
 ---
 
 ## 3. Hosted-SaaS Billing Integration (`nano-main` → `nano-mssp-control-plane`)

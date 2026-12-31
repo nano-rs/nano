@@ -1619,7 +1619,7 @@ async fn apply_surface_query_mutation(
                     }
                 };
 
-                repo.update_hunt(item.object_id, &req)
+                repo.update_hunt(item.object_id, &req, actor_id)
                     .await
                     .map_err(|e| SurfaceMutationError::Failed {
                         sanitized: "failed updating hunt".to_string(),
@@ -2773,6 +2773,25 @@ pub(crate) async fn rollback_claimed_proposal_and_items(
             // interrupted or errored mid-apply gets rolled back cleanly.
             if !item_needs_rollback(&item.apply_status) {
                 next_items.push(item.clone());
+                continue;
+            }
+            // NAN-6318: leave the hunt to a caller who may change it. Counting
+            // it as failed keeps the proposal open for their retry.
+            if rule_scope_auth.is_some_and(|a| super::handlers::leaves_hunt_unchanged(a, item)) {
+                failed_items += 1;
+                next_items.push(
+                    repo::cas_update_impact_item_apply_status(
+                        &state.pool,
+                        &proposal.tenant_id,
+                        item.id,
+                        &["applied", "applying", "rollback_failed"],
+                        "rollback_failed",
+                        Some(super::handlers::HUNT_ROLLBACK_NEEDS_FULL_SOURCE_ACCESS),
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|_| item.clone()),
+                );
                 continue;
             }
 

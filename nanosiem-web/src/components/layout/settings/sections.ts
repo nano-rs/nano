@@ -47,6 +47,7 @@ import {
   Crosshair,
   ScrollText,
   Flag,
+  Image as ImageIcon,
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
@@ -302,6 +303,15 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
 
   // ------- Workspace -------
   {
+    id: 'branding',
+    label: 'Branding & Logo',
+    group: 'workspace',
+    icon: ImageIcon,
+    desc: 'Organization name and custom logo for the SIEM header and exported reports.',
+    href: '/settings/branding',
+    permissions: 'settings:system',
+  },
+  {
     id: 'case-mgmt',
     label: 'Case Management',
     group: 'workspace',
@@ -414,7 +424,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
         label: 'Models',
         href: '/settings/ai?tab=models',
         icon: Boxes,
-        permissions: ['settings:agent_models', 'settings:ai'],
+        permissions: ['settings:agent_models'],
       },
       {
         id: 'ai-agents',

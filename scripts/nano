@@ -59,6 +59,11 @@ case "${1:-}" in
         exec python3 -I "$SCRIPT_DIR/nano-upgrade-readiness.py" \
             --install-dir "$(cd "$SCRIPT_DIR/.." && pwd -P)" "$@"
         ;;
+    upgrade-check)
+        # NAN-6339: what the new version changes for this installation (read-only).
+        shift
+        exec bash "$SCRIPT_DIR/lib/pre-upgrade-check.sh" "$@"
+        ;;
     health|cluster-health)
         shift
         exec python3 -I "$SCRIPT_DIR/nano-cluster-health" \
@@ -233,6 +238,17 @@ LEGACY_RESTORE_CONTEXT=0
 
 log() { printf '==> %s\n' "$*" >&2; }
 
+# NAN-6340: with the spool engine, nano-spool (uid 999) serves port 6000. The
+# one-shot spool-key-access lets it read a new listener key. Run it now: `up`
+# starts it only together with nano-spool, which a restore leaves running. A
+# running nano-spool loads the new files itself within a minute. An in-place
+# nanostore has no port 6000 listener.
+grant_spool_key_access() {
+    [[ "$STORAGE_INPLACE" != 1 ]] || return 0
+    dc run --rm --no-deps --pull never -T spool-key-access </dev/null >&2 \
+        || log "warning: nano-spool may not be able to read the port 6000 listener key (see above); re-run install.sh"
+}
+
 # NAN-5515: put the backed-up Vector-native PKI back (the current one is kept
 # aside), then rebuild a single host's listener files from it.
 restore_vector_native_pki() {
@@ -251,6 +267,10 @@ restore_vector_native_pki() {
             bash "$SCRIPT_DIR/lib/vector-native-pki.sh" ensure --pki-dir "$INSTALL_DIR/.nano-pki/vector-native" \
             --tls-dir "$INSTALL_DIR/config/vector-native" --base-url "$(env_value "$INSTALL_DIR/.env" BASE_URL)" \
             </dev/null >/dev/null || log "warning: re-run install.sh to rebuild the Vector-native listener files"
+        if [[ "$STORAGE_ENGINE" == nanostore ]]; then
+            grant_spool_key_access
+            return 0
+        fi
         # NAN-5566: the restore quiesced Vector already (it loads the restored
         # PKI when the writers resume). A running Vector is closed, drained,
         # restarted with more time than its 60 s graceful limit, and reopened.
@@ -324,6 +344,8 @@ Usage:
                                | --list | --probe | --fetch NAME|latest --to DIR]
   scripts/nano support-bundle [--since 24h] [--max-log-mb 20] [--out-dir DIR]
                               [--inventory FILE] [--local-only] [--engine auto|clickhouse|nanostore|spool]
+  scripts/nano upgrade-check [--json] [--details] [--container NAME]
+      Show what the new version changes for this installation (reads only)
   scripts/nano upgrade-readiness [report|export] [--output DIR] [--include-lookup-rows] [--encrypt]
                                                  (read only; writes one file)
   scripts/nano cluster-health                    (ClickHouse role-split and nano/spool hosts)
@@ -3186,7 +3208,7 @@ sizing=block_keys(cl)|block_keys(bl)|{k for k in set(b)|set(c) if re.fullmatch(r
 changed=sorted(k for k in sizing if k in b and b.get(k)!=c.get(k))
 protected={"NANO_PG_REPLICATION_PASSWORD","NANO_PATRONI_API_PASSWORD","NANO_VERSION","NANO_IMAGE_PREFIX","NANO_EDITION","NANO_DEPLOYMENT_IDENTITY_SHA256","NANO_SCHEMA_PROFILE","BASE_URL","NANOSIEM_DEV_MODE","COMPOSE_PROJECT_NAME","COMPOSE_PROFILES","POSTGRES_USER","POSTGRES_DB","CLICKHOUSE_MEM_LIMIT","NANO_VECTOR_NATIVE_BIND_ADDRESS","NANO_VECTOR_NATIVE_SANS","NANO_OTLP_BIND_ADDRESS","NANO_FLUENT_BIND_ADDRESS","NANO_TENZIR_BIND_ADDRESS"}|sizing
 if target_ns:
- protected|={"NANO_STORAGE_ENGINE","NANO_STORAGE_INPLACE","NANO_COMPOSE_OVERLAYS","COMPOSE_FILE","NANO_OCSF_DATA_DIR","NANO_INTERNAL_CONTROL_TOKEN","NANO_INGEST_TOKEN","NANO_INTERNAL_ADMIN_TOKEN"}
+ protected|={"NANO_STORAGE_ENGINE","NANO_STORAGE_INPLACE","NANO_COMPOSE_OVERLAYS","COMPOSE_FILE","NANO_OCSF_DATA_DIR","NANO_INTERNAL_CONTROL_TOKEN","NANO_INGEST_TOKEN","NANO_FDR_LOOKUPS_TOKEN","NANO_INTERNAL_ADMIN_TOKEN"}
 for k in protected:
  if k in c:b[k]=c[k]
  else:b.pop(k,None)
@@ -4227,6 +4249,14 @@ restart_command() {
         IFS=$'\t' read -r m_service m_running m_wanted <<< "${mismatch%%$'\n'*}"
         die "$m_service runs $m_running, but .env now asks for $m_wanted. Changing the nano version is an upgrade: use scripts/nano upgrade. Nothing was restarted."
     fi
+    # NAN-6347: a restart is what makes this setting count.
+    local allowlist_notice="could not check if NANO_IP_ALLOWLIST_DISABLED switches the IP allowlist off: scripts/lib/allowlist-switch.sh is missing"
+    if [[ -r "$SCRIPT_DIR/lib/allowlist-switch.sh" ]]; then
+        # shellcheck source=scripts/lib/allowlist-switch.sh
+        . "$SCRIPT_DIR/lib/allowlist-switch.sh"
+        allowlist_notice=$(nano_ip_allowlist_notice "$INSTALL_DIR/.env")
+    fi
+    if [[ -n "$allowlist_notice" ]]; then warn "$allowlist_notice"; fi
     if ((dry_run)); then
         printf '%s up -d --no-deps --force-recreate %s\n' "$(compose_command_text)" "${targets[*]}"
         return 0

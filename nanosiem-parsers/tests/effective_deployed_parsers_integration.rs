@@ -55,6 +55,14 @@ CREATE TABLE log_source_versions (
     extension_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     CONSTRAINT uq_log_source_version UNIQUE (log_source_id, version_number)
 );
+CREATE TABLE log_source_activation_holds (
+    log_source_id UUID PRIMARY KEY REFERENCES log_sources(id) ON DELETE CASCADE,
+    purpose TEXT NOT NULL
+);
+CREATE TABLE vector_config_renderer_epochs (
+    identity TEXT PRIMARY KEY, epoch BIGINT NOT NULL UNIQUE, renderer_version TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE source_configurations (
     id UUID PRIMARY KEY,
     name TEXT, config_type TEXT, connection_config JSONB, credential_id UUID,

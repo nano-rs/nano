@@ -76,6 +76,29 @@ export function eventWindow(events: readonly Record<string, unknown>[]): EventWi
   return { first: new Date(min), last: new Date(max), durationMs: max - min };
 }
 
+/** One sentence for an alert raised by the late event check: when its oldest event happened and
+ *  when that event reached nano. Null for every other alert. The same text as the notification
+ *  (`nanosiem-core/src/detection/late_event.rs`). */
+export function lateEventNote(events: readonly Record<string, unknown>[]): string | null {
+  let oldest: { eventMs: number; event: Record<string, unknown> } | null = null;
+  for (const event of events) {
+    const eventMs = event._nano_late_event_ms;
+    if (typeof eventMs === 'number' && (!oldest || eventMs < oldest.eventMs)) {
+      oldest = { eventMs, event };
+    }
+  }
+  if (!oldest) return null;
+  const { _nano_late_arrived_ms: at, _nano_late_arrived_after_ms: after } = oldest.event;
+  const arrived =
+    typeof at === 'number'
+      ? `at ${fmtUtc(new Date(at))}`
+      : typeof after === 'number'
+        ? `after ${fmtUtc(new Date(after))}`
+        : null;
+  if (!arrived) return null;
+  return `Late event: its time stamp is ${fmtUtc(new Date(oldest.eventMs))}. It reached nano ${arrived}, and nano checked it later.`;
+}
+
 export interface TopEntity extends MatchEntity {
   count: number;
 }

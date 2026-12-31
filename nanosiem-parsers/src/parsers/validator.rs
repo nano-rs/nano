@@ -25,6 +25,7 @@ use std::time::Instant;
 use thiserror::Error;
 
 use super::types::{ParserTestResult, VrlValidationResult};
+use nanosiem_core::identity::gate::{IdentityNormalizer, NormalizerCheck, NormalizerOrigin};
 
 #[path = "validator_exec_bounds.rs"]
 pub mod exec_bounds;
@@ -213,8 +214,49 @@ pub(crate) fn safety_rules_fingerprint(digest: &mut sha2::Sha256) {
             digest.update([0u8]);
         }
     }
+    digest.update(b"null byte escape allowed in regex literals");
     digest.update((MAX_VRL_SIZE as u64).to_be_bytes());
     digest.update(MAX_NESTING_DEPTH.to_be_bytes());
+}
+
+/// `vrl` with every `\x00` that stands inside a regex literal (`r'...'`) blanked out. There it is
+/// a pattern that matches a NUL byte, which is how a parser removes one: the shipped `linux_auditd`
+/// parser splits a hex-encoded command line on it. In a string it would write one (NAN-6314).
+fn without_regex_null_escapes(vrl: &str) -> std::borrow::Cow<'_, str> {
+    const ESCAPE: &str = "\\x00";
+    if !vrl.contains(ESCAPE) {
+        return vrl.into();
+    }
+    let bytes = vrl.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@');
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            quote @ (b'"' | b'\'') => {
+                let regex = quote == b'\''
+                    && i >= 1
+                    && bytes[i - 1] == b'r'
+                    && !(i >= 2 && word(bytes[i - 2]));
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if regex && bytes[i..].starts_with(ESCAPE.as_bytes()) {
+                        out[i..i + ESCAPE.len()].fill(b' ');
+                    }
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    // Only whole ASCII sequences were replaced, so this is still UTF-8.
+    String::from_utf8(out).map_or_else(|_| vrl.into(), Into::into)
 }
 
 /// VRL Validator for syntax checking and security validation
@@ -420,6 +462,26 @@ impl VrlValidator {
         match self.bounded_route(super::test_sandbox::current_executor()) {
             Some(bounded) => until_admitted(|| bounded.validate_vrl_isolated(vrl_code)).await,
             None => self.validate_vrl(vrl_code).await,
+        }
+    }
+
+    /// Whether these programs may be compiled in a service process (NAN-6314): each compiles, and
+    /// that takes at most [`super::test_sandbox::MAX_INSTALL_BYTES`]. Runs in the worker, with the
+    /// waiting of [`Self::validate_vrl_bounded`] but not its fallback: a process without a worker
+    /// refuses, because what follows a pass is a compile in that process.
+    pub async fn check_compiles(
+        &self,
+        checks: Vec<super::test_sandbox::CompileCheck>,
+    ) -> Result<Result<(), super::test_sandbox::CompileRefusal>, VrlValidatorError> {
+        use super::test_sandbox::{CompileRefusal, Outcome, Work};
+        let validator = self.clone().for_deploy_gate();
+        match until_admitted(|| validator.execute_job(Work::Compiles(checks.clone()))).await? {
+            Ok(Outcome::Compiles(verdict)) => Ok(verdict),
+            Ok(_) => Err(VrlValidatorError::ExecutionError("Invalid parser test worker response".into())),
+            Err(bound) => Ok(Err(CompileRefusal {
+                index: None,
+                reason: format!("VRL validation stopped: {bound}"),
+            })),
         }
     }
 
@@ -852,7 +914,16 @@ impl VrlValidator {
             warnings.push(message);
         }
         for segment in segments {
-            let program = match segment.program() {
+            // Compiles each advanced step on its own, for the clearer refusal.
+            let checked = match compile {
+                Compile::InThisProcess => segment
+                    .steps
+                    .iter()
+                    .filter(|step| step.enabled)
+                    .try_for_each(|step| crate::parsers::pipe::compile_step(step).map(|_| ())),
+                Compile::InTestWorker => Ok(()),
+            };
+            let program = match checked.and_then(|()| segment.program()) {
                 Ok(program) => program,
                 Err(message) => {
                     return Ok(VrlValidationResult {
@@ -1010,8 +1081,9 @@ impl VrlValidator {
     /// Check for dangerous security patterns
     fn check_security_patterns(&self, vrl_code: &str) -> Result<(), VrlValidatorError> {
         // Check simple dangerous patterns (like triple quotes)
+        let checked = without_regex_null_escapes(vrl_code);
         for (pattern, description) in DANGEROUS_PATTERNS {
-            if vrl_code.contains(pattern) {
+            if checked.contains(pattern) {
                 return Err(VrlValidatorError::SecurityViolation(format!(
                     "VRL contains forbidden pattern '{}': {}",
                     pattern, description
@@ -1118,59 +1190,11 @@ impl VrlValidator {
             );
         }
 
-        // Check for E651 violations - unnecessary error coalescing after to_string()
-        // to_string() cannot fail, so using ?? after it triggers E651 in Vector's strict mode
-        warnings.extend(self.check_e651_patterns(vrl_code));
-
-        warnings
-    }
-
-    /// Check for E651 (unnecessary error coalescing) patterns
-    ///
-    /// Vector's strict mode rejects `??` after functions that cannot fail.
-    /// This catches common violations before deployment.
-    fn check_e651_patterns(&self, vrl_code: &str) -> Vec<String> {
-        let mut warnings = Vec::new();
-
-        // Patterns that will cause E651 errors
-        // to_string() cannot fail, so `to_string(x) ?? ""` is unnecessary
-        let e651_patterns = [
-            (
-                r"to_string\s*\([^)]+\)\s*\?\?",
-                "to_string() cannot fail - remove the ?? operator",
-            ),
-            (
-                r"downcase\s*\([^)]+\)\s*\?\?",
-                "downcase() cannot fail - remove the ?? operator",
-            ),
-            (
-                r"upcase\s*\([^)]+\)\s*\?\?",
-                "upcase() cannot fail - remove the ?? operator",
-            ),
-            (
-                r"split\s*\([^)]+\)\s*\?\?",
-                "split() cannot fail - remove the ?? operator",
-            ),
-            (
-                r"length\s*\([^)]+\)\s*\?\?",
-                "length() cannot fail - remove the ?? operator",
-            ),
-            (
-                r"string!\s*\([^)]+\)\s*\?\?",
-                "string!() already aborts on error - remove the ?? operator",
-            ),
-        ];
-
-        for (pattern, message) in e651_patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if re.is_match(vrl_code) {
-                    warnings.push(format!(
-                        "E651 WARNING: {} This will cause Vector to reject the config.",
-                        message
-                    ));
-                }
-            }
-        }
+        // Note: E651 (unnecessary error coalescing) is enforced authoritatively by the
+        // VRL 0.38 type-checked compiler in `compile_vrl_as()` (Step 9) rather than a
+        // regex heuristic — functions like `to_string(any)` and `downcase(any)` ARE
+        // fallible on dynamic `any` values and require `??`, so regex checks produce
+        // false-positive warnings on valid parsers (NAN-6432).
 
         warnings
     }
@@ -1516,17 +1540,85 @@ impl VrlValidator {
 /// Runs the parser's `normalize_vrl` against representative records and returns
 /// `Err(reason)` if it would emit a row that violates the contract, so a
 /// malformed parser is rejected BEFORE Vector reloads (the NAN-1120 halt class).
+///
+/// This runs the program in the calling process, for at most
+/// [`exec_bounds::TEST_EXECUTION_BUDGET`]. Service code uses
+/// [`check_enrichment_encoding_contract`], which runs it in a worker process
+/// (NAN-6314).
 pub fn validate_enrichment_encoding_contract(
     enrich_kind: &str,
     normalize_vrl: &str,
 ) -> Result<(), String> {
-    match enrich_kind {
-        "identity" => validate_identity_contract(normalize_vrl),
-        "ip_context" => validate_ip_context_contract(normalize_vrl),
+    validate_enrichment_contract_phased(enrich_kind, normalize_vrl, || {})
+}
+
+/// [`validate_enrichment_encoding_contract`] in a resource-limited worker
+/// process under the deploy gate budget (NAN-6314, f085).
+pub async fn check_enrichment_encoding_contract(
+    enrich_kind: &str,
+    normalize_vrl: &str,
+) -> Result<(), String> {
+    use super::test_sandbox::{Outcome, Work};
+    let work = Work::EnrichmentContract {
+        kind: enrich_kind.to_string(),
+        code: normalize_vrl.to_string(),
+    };
+    match VrlValidator::for_enrichment().for_deploy_gate().execute_job(work).await {
+        Ok(Ok(Outcome::EnrichmentContract(verdict))) => verdict,
+        Ok(Ok(_)) => Err("Invalid parser test worker response".to_string()),
+        Ok(Err(bound)) => Err(bound),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The contract check, calling `on_compiled` between compiling and running.
+pub(super) fn validate_enrichment_contract_phased(
+    enrich_kind: &str,
+    normalize_vrl: &str,
+    on_compiled: impl FnOnce(),
+) -> Result<(), String> {
+    let compiled = CompiledNormalizer::compile(normalize_vrl);
+    on_compiled();
+    let mut program = ContractProgram {
+        compiled,
+        budget: exec_bounds::ExecutionBudget::new(exec_bounds::TEST_EXECUTION_BUDGET),
+    };
+    let verdict = match enrich_kind {
+        "identity" => validate_identity_contract(&mut program),
+        "ip_context" => validate_ip_context_contract(&mut program),
         // A kind we don't yet have a target schema for: can't assert fields we
         // don't know, but the VRL must still compile + run on a record without
         // erroring (catches syntax / runtime breakage at deploy).
-        _ => validate_compiles_and_runs(normalize_vrl),
+        _ => validate_compiles_and_runs(&mut program),
+    };
+    // A program stopped by the budget did not abort on the record, so it must
+    // not pass the checks that expect an abort.
+    if program.budget.is_exhausted() {
+        return Err(program.budget.exhausted_message());
+    }
+    verdict
+}
+
+/// A normalize program and the one time budget all its contract records share.
+struct ContractProgram {
+    compiled: Result<CompiledNormalizer, String>,
+    budget: exec_bounds::ExecutionBudget,
+}
+
+impl ContractProgram {
+    /// The transformed record, or an error string, which includes the `abort`
+    /// path and a compile error.
+    ///
+    /// NAN-1163: the negative-path samples trip the program's
+    /// `log("... dead-lettering", level: "warn")` guard before it aborts, which
+    /// is the PASSING outcome, so its log output is dropped here.
+    fn run(&mut self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let compiled = self.compiled.as_ref().map_err(Clone::clone)?;
+        compiled.resolve(
+            input,
+            tracing::subscriber::NoSubscriber::default(),
+            &mut self.budget,
+        )
     }
 }
 
@@ -1535,7 +1627,7 @@ pub fn validate_enrichment_encoding_contract(
 /// integer-ms, `last_synced_at` formatted `%Y-%m-%d %H:%M:%S%.3f`,
 /// `account_status ∈ {active,disabled,deleted,anonymized}`, `groups` an Array —
 /// verified on a valid AND a type-corrupt record (the VRL must sanitise).
-fn validate_identity_contract(normalize_vrl: &str) -> Result<(), String> {
+fn validate_identity_contract(program: &mut ContractProgram) -> Result<(), String> {
     // A generic identity-shaped record carrying every common external_id source
     // key (`.external_id` AD, `.id` Graph/Okta/Google, `.Worker_ID` Workday) so
     // any provider parser extracts an id and runs its full envelope.
@@ -1545,7 +1637,7 @@ fn validate_identity_contract(normalize_vrl: &str) -> Result<(), String> {
         "profile": { "login": "u@example.com" },
         "account_enabled": true, "status": "ACTIVE", "Active_Status": "Active"
     });
-    let out = run_normalize_for_contract(normalize_vrl, &valid)
+    let out = program.run(&valid)
         .map_err(|e| format!("normalize VRL failed on a valid record: {e}"))?;
     assert_user_registry_contract(&out, "valid record")?;
 
@@ -1555,14 +1647,14 @@ fn validate_identity_contract(normalize_vrl: &str) -> Result<(), String> {
     corrupt["groups"] = serde_json::json!("not-an-array");
     corrupt["account_status"] = serde_json::json!("DEFINITELY_NOT_VALID");
     corrupt["account_enabled"] = serde_json::json!("maybe");
-    let out = run_normalize_for_contract(normalize_vrl, &corrupt).map_err(|e| {
+    let out = program.run(&corrupt).map_err(|e| {
         format!("normalize VRL errored on a type-corrupt record (it must sanitise, not fail): {e}")
     })?;
     assert_user_registry_contract(&out, "type-corrupt record")?;
 
     // Missing external_id: the parser MUST reject (abort), not emit an empty id.
     let missing = serde_json::json!({ "username": "no-id", "account_enabled": true });
-    match run_normalize_for_contract(normalize_vrl, &missing) {
+    match program.run(&missing) {
         Err(_) => Ok(()), // aborted — correct (record dead-letters)
         Ok(out) => {
             let ext = out.get("external_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1586,12 +1678,12 @@ fn validate_identity_contract(normalize_vrl: &str) -> Result<(), String> {
 /// %H:%M:%S%.3f` and NOT far-future (it's the ReplacingMergeTree version AND
 /// the dict argMax key — a far-future value permanently wins, NAN-1137),
 /// `deleted ∈ {0,1}`. Verified on a valid AND a type-corrupt record.
-fn validate_ip_context_contract(normalize_vrl: &str) -> Result<(), String> {
+fn validate_ip_context_contract(program: &mut ContractProgram) -> Result<(), String> {
     let valid = serde_json::json!({
         "network": "203.0.113.0/24", "source_id": "greynoise",
         "country": "US", "asn": "AS64496", "as_name": "Example", "deleted": 0
     });
-    let out = run_normalize_for_contract(normalize_vrl, &valid)
+    let out = program.run(&valid)
         .map_err(|e| format!("normalize VRL failed on a valid ip_context record: {e}"))?;
     assert_ip_context_contract(&out, "valid record")?;
 
@@ -1599,7 +1691,7 @@ fn validate_ip_context_contract(normalize_vrl: &str) -> Result<(), String> {
     let mut corrupt = valid.clone();
     corrupt["updated_at"] = serde_json::json!("garbage-not-a-timestamp");
     corrupt["deleted"] = serde_json::json!("maybe");
-    let out = run_normalize_for_contract(normalize_vrl, &corrupt).map_err(|e| {
+    let out = program.run(&corrupt).map_err(|e| {
         format!("normalize VRL errored on a type-corrupt ip_context record (must sanitise): {e}")
     })?;
     assert_ip_context_contract(&out, "type-corrupt record")?;
@@ -1607,7 +1699,7 @@ fn validate_ip_context_contract(normalize_vrl: &str) -> Result<(), String> {
     // Missing/invalid network: the parser MUST reject (abort), not emit a row
     // with an empty or garbage CIDR (a bad CIDR poisons the IP_TRIE dict).
     for bad in [serde_json::json!({ "source_id": "x" }), serde_json::json!({ "network": "not-a-cidr", "source_id": "x" })] {
-        match run_normalize_for_contract(normalize_vrl, &bad) {
+        match program.run(&bad) {
             Err(_) => {} // aborted — correct
             Ok(out) => {
                 let net = out.get("network").and_then(|v| v.as_str()).unwrap_or("");
@@ -1667,11 +1759,11 @@ fn is_cidr(s: &str) -> bool {
 
 /// Fallback for kinds without a known target schema: the VRL must compile and
 /// run on a representative record without erroring, and emit a JSON object.
-fn validate_compiles_and_runs(normalize_vrl: &str) -> Result<(), String> {
+fn validate_compiles_and_runs(program: &mut ContractProgram) -> Result<(), String> {
     let sample = serde_json::json!({
         "external_id": "X", "id": "X", "network": "203.0.113.0/24", "source_id": "x"
     });
-    let out = run_normalize_for_contract(normalize_vrl, &sample)
+    let out = program.run(&sample)
         .map_err(|e| format!("normalize VRL failed to compile/run: {e}"))?;
     if !out.is_object() {
         return Err("normalize VRL output is not a JSON object".to_string());
@@ -1745,50 +1837,14 @@ fn last_synced_at_well_formed(s: &str) -> bool {
         && digit(20) && digit(21) && digit(22)
 }
 
-/// Compile + run a normalize VRL against one JSON record, returning the
-/// transformed JSON (or an error string, which includes the `abort` path).
-fn run_normalize_for_contract(
-    vrl_code: &str,
-    input: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    use vrl::compiler::TargetValue;
-    use vrl::value::{Secrets, Value};
-
-    let fns = VrlRegistry::Enrichment.functions();
-    let result =
-        super::vrl_guard::compile_formatted(vrl_code, &fns).map_err(|errors| errors.join("\n"))?;
-
-    let mut target = TargetValue {
-        value: json_to_vrl_value(input),
-        metadata: Value::Object(BTreeMap::new()),
-        secrets: Secrets::default(),
-    };
-    let timezone = vrl::compiler::TimeZone::Local;
-    let mut runtime = vrl::compiler::runtime::Runtime::default();
-    // NAN-1163: the negative-path contract samples (missing external_id, bad
-    // CIDR) trip the normalize VRL's `log("… dead-lettering", level: "warn")`
-    // guard *before* it `abort`s — which is the PASSING outcome we assert below.
-    // That guard is correct in the live Vector lane, but here the VRL `log()`
-    // (vrl stdlib -> `tracing::warn!`) would surface on the api's subscriber and
-    // make a green deploy look broken. Swallow VRL log output for this
-    // validation resolve only via a thread-local no-op subscriber; the real lane
-    // keeps its WARNs. (`execute_vrl`, the parser-test path, is left untouched so
-    // users testing a parser still see its log output.)
-    let resolved = tracing::subscriber::with_default(
-        tracing::subscriber::NoSubscriber::default(),
-        || runtime.resolve(&mut target, &result.program, &timezone),
-    );
-    match resolved {
-        Ok(_) => Ok(vrl_value_to_json(&target.value)),
-        Err(e) => Err(format!("VRL runtime error/abort: {e}")),
-    }
-}
-
-/// NAN-3483: an enrichment normalize program compiled once and run in-process
-/// over every record an identity pull is about to emit. The sync uses it to
-/// count, before emission, the records the lane's `enrichment_normalize_<source>`
-/// transform would dead-letter, so a sync can no longer report `completed`
-/// while Vector silently drops every record.
+/// NAN-3483: an enrichment normalize program compiled once and run over every
+/// record an identity pull is about to emit. The sync uses it to count, before
+/// emission, the records the lane's `enrichment_normalize_<source>` transform
+/// would dead-letter, so a sync can no longer report `completed` while Vector
+/// silently drops every record.
+///
+/// It runs in the calling process: only for the built-in programs, and inside a
+/// worker. An imported program goes through [`IsolatedNormalizer`].
 pub struct CompiledNormalizer {
     program: vrl::compiler::Program,
 }
@@ -1810,43 +1866,64 @@ impl CompiledNormalizer {
         })
     }
 
-    /// Whether the program maps `input` (no abort, no runtime error). The
-    /// cheap check; [`Self::run`] also explains a rejection.
-    pub fn accepts(&self, input: &serde_json::Value) -> bool {
-        self.resolve(input, tracing::subscriber::NoSubscriber::default())
-            .is_ok()
-    }
-
     /// Run the program on one record. `Err` is the dead-letter reason: the
     /// message the VRL logged before it aborted (e.g. "nano_enrich okta
     /// identity record missing id; dead-lettering") when it logged one, else
     /// the runtime error.
     pub fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
-        // Fast path: no subscriber, so the lane's `log(... dead-lettering)`
-        // guard doesn't flood the api log once per bad record.
-        match self.resolve(input, tracing::subscriber::NoSubscriber::default()) {
-            Ok(out) => Ok(out),
-            Err(error) => {
-                // Slow path, failures only: re-run with a subscriber that keeps
-                // the first message the VRL logged, to name the reason.
-                use tracing_subscriber::layer::SubscriberExt;
-                let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-                let subscriber =
-                    tracing_subscriber::registry().with(FirstLoggedMessage(captured.clone()));
-                let _ = self.resolve(input, subscriber);
-                let message = captured.lock().ok().and_then(|mut slot| slot.take());
-                Err(match message {
-                    Some(message) => message,
-                    None => error,
-                })
+        let mut budget = exec_bounds::ExecutionBudget::new(exec_bounds::TEST_EXECUTION_BUDGET);
+        // No subscriber, so the lane's `log(... dead-lettering)` guard doesn't
+        // flood the api log.
+        self.resolve(input, tracing::subscriber::NoSubscriber::default(), &mut budget)
+            .map_err(|error| self.explain(input, error, &mut budget))
+    }
+
+    /// Why `input` was rejected: re-run it with a subscriber that keeps the
+    /// first message the VRL logged.
+    fn explain(
+        &self,
+        input: &serde_json::Value,
+        error: String,
+        budget: &mut exec_bounds::ExecutionBudget,
+    ) -> String {
+        use tracing_subscriber::layer::SubscriberExt;
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let subscriber = tracing_subscriber::registry().with(FirstLoggedMessage(captured.clone()));
+        let _ = self.resolve(input, subscriber, budget);
+        let message = captured.lock().ok().and_then(|mut slot| slot.take());
+        message.unwrap_or(error)
+    }
+
+    /// Count the records the program aborts on, with the first reason. `Err`
+    /// when the whole page does not fit into one execution budget.
+    pub(super) fn check_page(
+        &self,
+        records: &[serde_json::Value],
+    ) -> Result<NormalizerCheck, String> {
+        let mut budget = exec_bounds::ExecutionBudget::new(exec_bounds::TEST_EXECUTION_BUDGET);
+        let mut check = NormalizerCheck::default();
+        for record in records {
+            let resolved =
+                self.resolve(record, tracing::subscriber::NoSubscriber::default(), &mut budget);
+            if let Err(error) = resolved {
+                check.rejected += 1;
+                // Only the first rejection pays for the explained re-run.
+                if check.first_reason.is_none() {
+                    check.first_reason = Some(self.explain(record, error, &mut budget));
+                }
+            }
+            if budget.is_exhausted() {
+                return Err(budget.exhausted_message());
             }
         }
+        Ok(check)
     }
 
     fn resolve<S>(
         &self,
         input: &serde_json::Value,
         subscriber: S,
+        budget: &mut exec_bounds::ExecutionBudget,
     ) -> Result<serde_json::Value, String>
     where
         S: tracing::Subscriber + Send + Sync + 'static,
@@ -1861,7 +1938,7 @@ impl CompiledNormalizer {
         let timezone = vrl::compiler::TimeZone::Local;
         let mut runtime = vrl::compiler::runtime::Runtime::default();
         let resolved = tracing::subscriber::with_default(subscriber, || {
-            runtime.resolve(&mut target, &self.program, &timezone)
+            runtime.resolve_with_control(&mut target, &self.program, &timezone, budget)
         });
         match resolved {
             Ok(_) => Ok(vrl_value_to_json(&target.value)),
@@ -1870,13 +1947,61 @@ impl CompiledNormalizer {
     }
 }
 
-impl nanosiem_core::identity::gate::IdentityNormalizer for CompiledNormalizer {
-    fn accepts(&self, input: &serde_json::Value) -> bool {
-        CompiledNormalizer::accepts(self, input)
+#[async_trait::async_trait]
+impl IdentityNormalizer for CompiledNormalizer {
+    async fn check(&self, records: &[serde_json::Value]) -> Result<NormalizerCheck, String> {
+        self.check_page(records)
     }
+}
 
-    fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
-        CompiledNormalizer::run(self, input)
+/// An imported normalize program. Every page compiles and runs in a
+/// resource-limited worker process, never in the API process (NAN-6314).
+#[derive(Debug)]
+struct IsolatedNormalizer {
+    code: String,
+}
+
+/// Text of the records in one worker job.
+const NORMALIZE_JOB_BYTES: usize = 4 * 1024 * 1024;
+
+impl IsolatedNormalizer {
+    async fn run_job(&self, inputs: Vec<serde_json::Value>) -> Result<NormalizerCheck, String> {
+        use super::test_sandbox::{Outcome, Work};
+        let work = Work::NormalizeCheck {
+            code: self.code.clone(),
+            inputs,
+        };
+        match VrlValidator::for_enrichment().for_deploy_gate().execute_job(work).await {
+            Ok(Ok(Outcome::NormalizeCheck(check))) => check,
+            Ok(Ok(_)) => Err("Invalid parser test worker response".to_string()),
+            Ok(Err(bound)) => Err(bound),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl IdentityNormalizer for IsolatedNormalizer {
+    async fn check(&self, records: &[serde_json::Value]) -> Result<NormalizerCheck, String> {
+        let mut total = NormalizerCheck::default();
+        let mut rest = records;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fits = rest
+                .iter()
+                .take(super::test_sandbox::MAX_NORMALIZE_RECORDS)
+                .take_while(|record| {
+                    bytes += record.to_string().len();
+                    bytes <= NORMALIZE_JOB_BYTES
+                })
+                .count();
+            let (page, after) = rest.split_at(fits.max(1));
+            let check = self.run_job(page.to_vec()).await?;
+            total.rejected += check.rejected;
+            total.first_reason = total.first_reason.or(check.first_reason);
+            rest = after;
+        }
+        Ok(total)
     }
 }
 
@@ -1885,14 +2010,24 @@ impl nanosiem_core::identity::gate::IdentityNormalizer for CompiledNormalizer {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VrlIdentityNormalizerCompiler;
 
+#[async_trait::async_trait]
 impl nanosiem_core::identity::gate::IdentityNormalizerCompiler for VrlIdentityNormalizerCompiler {
-    fn compile(
+    async fn compile(
         &self,
         normalize_vrl: &str,
-    ) -> Result<Box<dyn nanosiem_core::identity::gate::IdentityNormalizer>, String> {
-        CompiledNormalizer::compile(normalize_vrl).map(|compiled| {
-            Box::new(compiled) as Box<dyn nanosiem_core::identity::gate::IdentityNormalizer>
-        })
+        origin: &NormalizerOrigin,
+    ) -> Result<Box<dyn IdentityNormalizer>, String> {
+        match origin {
+            NormalizerOrigin::Builtin => Ok(Box::new(CompiledNormalizer::compile(normalize_vrl)?)),
+            NormalizerOrigin::Imported(_) => {
+                let program = IsolatedNormalizer {
+                    code: normalize_vrl.to_string(),
+                };
+                // No records: only says whether it compiles.
+                program.run_job(Vec::new()).await?;
+                Ok(Box::new(program))
+            }
+        }
     }
 }
 
@@ -2078,6 +2213,25 @@ fn vrl_value_to_json(value: &vrl::value::Value) -> serde_json::Value {
 mod enrichment_contract_tests {
     use super::validate_enrichment_encoding_contract;
 
+    /// NAN-6314 (f085): the program runs under one time budget, and one that is
+    /// stopped only where the contract expects an abort does not pass for it.
+    #[test]
+    fn an_endless_normalize_program_is_stopped_and_rejected() {
+        let endless = "n = 0\nxs = range!(0, 100000)\n\
+            for_each(xs) -> |_i, _a| { for_each(xs) -> |_j, _b| { n = n + 1 } }\n";
+        let started = std::time::Instant::now();
+        for (kind, vrl) in [
+            ("identity", endless.to_string()),
+            ("identity", format!("if !exists(.external_id) {{\n{endless}}}\n{GOOD}")),
+            ("ip_context", format!("if !exists(.network) {{\n{endless}}}\n{GOOD_IP}")),
+            ("some_future_kind", endless.to_string()),
+        ] {
+            let error = validate_enrichment_encoding_contract(kind, &vrl).unwrap_err();
+            assert!(error.contains("time budget"), "{kind}: {error}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(40));
+    }
+
     // identity-kind shorthand for the existing cases.
     fn check(vrl: &str) -> Result<(), String> {
         validate_enrichment_encoding_contract("identity", vrl)
@@ -2262,7 +2416,7 @@ if !is_array(groups) { groups = [] }
 
         let count = Arc::new(AtomicUsize::new(0));
         // The validator feeds a missing-external_id sample → the VRL above logs a
-        // WARN then aborts (the passing path). `run_normalize_for_contract` must
+        // WARN then aborts (the passing path). `ContractProgram::run` must
         // swallow that log, so our subscriber sees zero events.
         let result = tracing::subscriber::with_default(CountingSubscriber(count.clone()), || {
             validate_enrichment_encoding_contract("identity", LOGS_THEN_ABORTS)
@@ -2753,6 +2907,38 @@ mod tests {
         );
     }
 
+    /// NAN-6314: the shipped `linux_auditd` parser could not be saved or deployed.
+    #[tokio::test]
+    async fn a_null_byte_escape_is_allowed_only_in_a_regex_literal() {
+        let v = validator();
+        let shipped = r#".a = replace(string!(.message), r'\x00', " ")"#;
+        let result = v.validate_vrl(shipped).await.unwrap();
+        assert!(result.valid, "{:?}", result.error);
+        let ran = v.test_vrl(shipped, "{\"message\":\"ls\\u0000-l\"}").await.unwrap();
+        assert_eq!(ran.output.unwrap()["a"], "ls -l");
+        assert!(v.validate_vrl(r#".a = replace(string!(.message), r'[\'\x00é]+', "")"#).await.unwrap().valid);
+
+        for refused in [
+            r#".a = "\x00""#,
+            r#".a = '\x00'"#,
+            r#".a = s'\x00'"#,
+            r#".a = "r'\x00'""#,
+            r#".a = "it's r" + "'\x00'""#,
+            "# r'\n.a = \"\\x00\"",
+            r#".a = replace(string!(.message), r'\\x00', "")"#,
+            r#".a = replace(string!(.message), r'\0', "")"#,
+            r#".a = r'\x00'; .b = "\x00""#,
+            r#".a = "\0""#,
+        ] {
+            let result = v.validate_vrl(refused).await;
+            let refused_for_it = match &result {
+                Ok(result) => !result.valid && format!("{result:?}").contains("Null byte"),
+                Err(error) => error.to_string().contains("Null byte"),
+            };
+            assert!(refused_for_it, "{refused}: {result:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_size_limit() {
         let v = validator();
@@ -2855,40 +3041,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_e651_to_string_warning() {
+    async fn test_e651_to_string_type_checked_by_compiler() {
         let v = validator();
-        let vrl = r#"
-            pair_str = to_string(pair) ?? ""
+        // Statically infallible string literal + `??` IS a real E651 error caught by VRL 0.38.
+        let infallible = r#"
+            .x = to_string("literal") ?? ""
             .timestamp = now()
         "#;
-        let result = v.validate_vrl(vrl).await.unwrap();
-        // Note: This may fail compilation due to undefined 'pair' variable
-        // The E651 check happens before compilation
+        let rejected = v.validate_vrl(infallible).await.unwrap();
+        assert!(!rejected.valid, "statically infallible to_string() ?? must fail with E651");
         assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| w.contains("E651") && w.contains("to_string")),
-            "Should warn about E651 for to_string(): {:?}",
-            result.warnings
+            rejected.error.as_deref().unwrap_or("").contains("E651"),
+            "expected compiler E651 error, got: {:?}",
+            rejected.error
+        );
+
+        // Dynamic `any` input to `to_string(.message) ?? ""` IS fallible and valid with ZERO E651 warnings.
+        let fallible = r#"
+            .x = to_string(.message) ?? ""
+            .timestamp = now()
+        "#;
+        let accepted = v.validate_vrl(fallible).await.unwrap();
+        assert!(accepted.valid, "fallible to_string(.message) ?? must compile: {:?}", accepted.error);
+        assert!(
+            !accepted.warnings.iter().any(|w| w.contains("E651")),
+            "fallible to_string(.message) ?? must not emit false-positive E651 warning: {:?}",
+            accepted.warnings
         );
     }
 
     #[tokio::test]
-    async fn test_e651_downcase_warning() {
+    async fn test_e651_downcase_type_checked_by_compiler() {
         let v = validator();
-        let vrl = r#"
-            lower = downcase(value) ?? ""
+        // Statically infallible string literal + `??` IS a real E651 error caught by VRL 0.38.
+        let infallible = r#"
+            .x = downcase("ABC") ?? ""
             .timestamp = now()
         "#;
-        let result = v.validate_vrl(vrl).await.unwrap();
+        let rejected = v.validate_vrl(infallible).await.unwrap();
+        assert!(!rejected.valid, "statically infallible downcase() ?? must fail with E651");
         assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| w.contains("E651") && w.contains("downcase")),
-            "Should warn about E651 for downcase(): {:?}",
-            result.warnings
+            rejected.error.as_deref().unwrap_or("").contains("E651"),
+            "expected compiler E651 error, got: {:?}",
+            rejected.error
+        );
+
+        // Dynamic `any` input to `downcase(.message) ?? ""` IS fallible and valid with ZERO E651 warnings.
+        let fallible = r#"
+            .x = downcase(.message) ?? ""
+            .timestamp = now()
+        "#;
+        let accepted = v.validate_vrl(fallible).await.unwrap();
+        assert!(accepted.valid, "fallible downcase(.message) ?? must compile: {:?}", accepted.error);
+        assert!(
+            !accepted.warnings.iter().any(|w| w.contains("E651")),
+            "fallible downcase(.message) ?? must not emit false-positive E651 warning: {:?}",
+            accepted.warnings
         );
     }
 
@@ -2995,6 +3203,174 @@ mod tests {
             err.contains("get_env_var") || err.contains("not allowed") || err.contains("blocked"),
             "error should mention the blocked function: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn nan6432_all_bundled_ocsf_parsers_validate_with_zero_e651_and_linux_journald_samples_pass() {
+        let parsers_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../deploy/parsers-ocsf");
+        let mut entries: Vec<_> = std::fs::read_dir(&parsers_dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", parsers_dir.display()))
+            .flatten()
+            .map(|entry| entry.path().join("parser.yaml"))
+            .filter(|path| path.is_file())
+            .collect();
+        entries.sort();
+        assert!(
+            !entries.is_empty(),
+            "expected bundled parsers under {}",
+            parsers_dir.display()
+        );
+
+        let v = validator();
+        for path in &entries {
+            let content = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let parsed = crate::parser_repository::parse_parser_yaml(&content)
+                .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+            let Some(vrl) = parsed.parser_vrl.as_deref() else {
+                continue;
+            };
+            let validation = v.validate_vrl(vrl).await.expect("validate_vrl");
+            assert!(
+                validation.valid,
+                "bundled parser {} ({}) must compile cleanly: error={:?} warnings={:?}",
+                parsed.name,
+                path.display(),
+                validation.error,
+                validation.warnings
+            );
+            assert!(
+                !validation.warnings.iter().any(|w| w.contains("E651")),
+                "bundled parser {} must have ZERO E651 warnings, got: {:?}",
+                parsed.name,
+                validation.warnings
+            );
+        }
+
+        // Deep verification of `linux_journald/parser.yaml`: zero warnings, every bundled
+        // sample matches its `expect:` assertions + passes OCSF 1.10.0 validation, AND
+        // edge-case inputs (object/null/int `.message`, integer/missing/byte-array fields).
+        let journald_path = parsers_dir.join("linux_journald/parser.yaml");
+        let content = std::fs::read_to_string(&journald_path).unwrap();
+        let parsed = crate::parser_repository::parse_parser_yaml(&content).unwrap();
+        let vrl = parsed.parser_vrl.as_deref().unwrap();
+        let validation = v.validate_vrl(vrl).await.unwrap();
+        assert!(validation.valid);
+        assert!(
+            validation.warnings.is_empty(),
+            "linux_journald_ocsf must have ZERO warnings, got: {:?}",
+            validation.warnings
+        );
+
+        let raw_yaml: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
+        let yaml_samples = raw_yaml["samples"].as_sequence().expect("yaml samples");
+
+        crate::parsers::test_sandbox::permit_in_process_for_test_harness();
+        let samples = parsed.samples.expect("bundled samples");
+        assert_eq!(samples.len(), yaml_samples.len());
+        let inputs: Vec<String> = samples
+            .iter()
+            .map(|s| serde_json::json!({ "message": s.raw }).to_string())
+            .collect();
+        let results = v.test_vrl_batch(vrl, &inputs).await.expect("test_vrl_batch");
+        for (idx, res) in results.into_iter().enumerate() {
+            assert!(
+                res.success,
+                "linux_journald sample {} failed VRL: {:?}",
+                idx + 1,
+                res.error
+            );
+            let output = res.output.expect("sample output");
+            let report = crate::parsers::validate_ocsf_event(&output);
+            assert!(
+                report.valid,
+                "linux_journald sample {} failed OCSF validation: {:?}",
+                idx + 1,
+                report.errors
+            );
+            if let Some(expect_map) = yaml_samples[idx].get("expect").and_then(|e| e.as_mapping()) {
+                for (k, exp_yaml) in expect_map {
+                    let dotted = k.as_str().expect("expect key string");
+                    let pointer = format!("/{}", dotted.replace('.', "/"));
+                    let got = output.pointer(&pointer);
+                    let exp_json = serde_json::to_value(exp_yaml).unwrap();
+                    assert_eq!(
+                        got,
+                        Some(&exp_json),
+                        "linux_journald sample {} expect mismatch at {dotted}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        // Edge cases: non-string `.message` (object, null, int) and integer/missing/byte-array/numeric journald fields.
+        let edge_inputs = vec![
+            // Object `.message` with integer fields & numeric MESSAGE / _HOSTNAME
+            serde_json::json!({
+                "message": {
+                    "__REALTIME_TIMESTAMP": 1785931500000000i64,
+                    "PRIORITY": 0,
+                    "SYSLOG_IDENTIFIER": "sshd",
+                    "_HOSTNAME": 404,
+                    "_PID": 4321,
+                    "_UID": 0,
+                    "_AUDIT_SESSION": 99,
+                    "MESSAGE": 12345
+                }
+            })
+            .to_string(),
+            // Integer PRIORITY: 3 -> High (severity_id == 4)
+            serde_json::json!({
+                "message": serde_json::json!({
+                    "PRIORITY": 3,
+                    "SYSLOG_IDENTIFIER": "app",
+                    "MESSAGE": "disk error"
+                }).to_string()
+            })
+            .to_string(),
+            // Missing PRIORITY -> default 6 -> Informational (severity_id == 1), byte-array MESSAGE
+            serde_json::json!({
+                "message": serde_json::json!({
+                    "SYSLOG_IDENTIFIER": "app",
+                    "MESSAGE": [72, 101, 108, 108, 111]
+                }).to_string()
+            })
+            .to_string(),
+            // Null `.message` and integer `.message`
+            serde_json::json!({ "message": null }).to_string(),
+            serde_json::json!({ "message": 98765 }).to_string(),
+        ];
+        let edge_results = v
+            .test_vrl_batch(vrl, &edge_inputs)
+            .await
+            .expect("edge batch");
+        for (i, r) in edge_results.iter().enumerate() {
+            assert!(r.success, "edge case {i} failed: {:?}", r.error);
+            let out = r.output.as_ref().unwrap();
+            let rep = crate::parsers::validate_ocsf_event(out);
+            assert!(rep.valid, "edge case {i} OCSF invalid: {:?}", rep.errors);
+        }
+        let out0 = edge_results[0].output.as_ref().unwrap();
+        assert_eq!(out0["severity_id"], serde_json::json!(5)); // PRIORITY 0 -> Critical
+        assert_eq!(out0["time"], serde_json::json!(1785931500000i64));
+        assert_eq!(out0["message"], serde_json::json!("12345"));
+        assert_eq!(out0["unmapped"]["hostname"], serde_json::json!("404"));
+        assert_eq!(out0["unmapped"]["uid"], serde_json::json!("0"));
+        assert_eq!(out0["unmapped"]["audit_session"], serde_json::json!("99"));
+        assert_eq!(out0["actor"]["process"]["pid"], serde_json::json!(4321));
+
+        let out1 = edge_results[1].output.as_ref().unwrap();
+        assert_eq!(out1["severity_id"], serde_json::json!(4)); // PRIORITY 3 -> High
+
+        let out2 = edge_results[2].output.as_ref().unwrap();
+        assert_eq!(out2["severity_id"], serde_json::json!(1)); // missing PRIORITY -> default 6 -> Informational
+
+        let out3 = edge_results[3].output.as_ref().unwrap();
+        assert_eq!(out3["class_uid"], serde_json::json!(0));
+        let out4 = edge_results[4].output.as_ref().unwrap();
+        assert_eq!(out4["message"], serde_json::json!("98765"));
     }
 }
 

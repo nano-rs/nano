@@ -261,6 +261,7 @@ async fn ensure_report_dashboard_access(
     let dashboard_id = definition.source_dashboard_id.ok_or_else(|| {
         ApiError::Forbidden("the report no longer identifies a dashboard".to_string())
     })?;
+    crate::handlers::dashboards::ensure_dashboard_in_reach(state, auth, dashboard_id).await?;
     let sql_dialect = if state.nano_ocsf.is_some() {
         nanosiem_core::reports::service::SqlDialect::DuckDb
     } else {
@@ -412,6 +413,7 @@ pub async fn create_report(
                     "dashboard report requires source_dashboard_id".to_string(),
                 )
             })?;
+            crate::handlers::dashboards::ensure_dashboard_in_reach(&state, &auth, dashboard_id).await?;
             let sql_dialect = if state.nano_ocsf.is_some() {
                 nanosiem_core::reports::service::SqlDialect::DuckDb
             } else {

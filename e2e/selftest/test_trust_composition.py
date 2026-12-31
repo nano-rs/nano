@@ -390,12 +390,58 @@ def test_check_reuse_trust_skips_stopped_processes(tmp_path: Path) -> None:
     assert r.returncode == 0, r.stderr
 
 
-def test_reuse_path_runs_the_checks() -> None:
-    runner = RUNNER.read_text()
-    reuse = runner[runner.index("        resolve_run\n        if content_acceptance_selected"):]
-    reuse = reuse[: reuse.index("    venv_ensure\n")]
-    assert "check_reuse_trust" in reuse and "verify_stack_trust" in reuse
-    assert 'if [[ "$svc" == api ]]; then verify_stack_trust; fi' in runner
+# Runs the real `cmd_run` for `run base --run t`. Only what touches a stack is
+# replaced: each replacement writes its name down, and pytest is never reached.
+_REUSE = """
+RUN_DIR="{run_dir}"
+note() {{ echo "$*" >> "{calls}"; }}
+sentry_resolve() {{ :; }}
+leak_guard_begin() {{ :; }}
+leak_guard_finish() {{ return "$1"; }}
+leak_guard_stop_tracked_pids() {{ :; }}
+resolve_run() {{ note resolve_run; }}
+cmd_up() {{ note cmd_up; }}
+native_start() {{ note "start $1"; }}
+native_health_url() {{ echo "http://127.0.0.1:9/$1"; }}
+wait_http() {{ note "healthy $2"; }}
+venv_ensure() {{ note venv_ensure; CMD_RUN_FINISHED=1; exit 0; }}
+{stubs}
+cmd_run
+"""
+
+
+def _reuse(tmp_path: Path, trust: str | None, stubs: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    run_dir, calls = _run_dir(tmp_path, trust, E2E_BACKEND="spool"), tmp_path / "calls"
+    calls.touch()
+    r = _source(["run", "base", "--run", "t", *NATIVE_ENT], _REUSE.format(run_dir=run_dir, calls=calls, stubs=stubs))
+    return r, calls.read_text().splitlines()
+
+
+def test_reuse_path_runs_the_checks(tmp_path: Path) -> None:
+    r, calls = _reuse(tmp_path, PROD, "check_reuse_trust() { note check_reuse_trust; }; verify_stack_trust() { note verify_stack_trust; }")
+    assert r.returncode == 0, r.stderr
+    assert "cmd_up" not in calls, calls
+    # The first check comes before anything starts, the second asks the API that then runs, and both before pytest.
+    assert calls[:2] == ["resolve_run", "check_reuse_trust"], calls
+    assert calls[-2:] == ["verify_stack_trust", "venv_ensure"], calls
+    assert {"start spool", "start api"} <= set(calls[2:-2]), calls
+    assert 'if [[ "$svc" == api ]]; then verify_stack_trust; fi' in RUNNER.read_text()
+
+
+def test_reuse_path_stops_when_a_check_fails(tmp_path: Path) -> None:
+    # The real first check: a stack that records no trust is refused before anything starts.
+    r, calls = _reuse(tmp_path, None, "")
+    assert r.returncode != 0 and "records no E2E_TRUST" in r.stderr, r.stderr
+    assert calls == ["resolve_run"], calls
+
+
+def test_reuse_path_stops_when_the_api_reports_another_trust(tmp_path: Path) -> None:
+    # The real second check, with an admin key and an API that answers with a mismatch.
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "admin.env").write_text("NANOSIEM_API_KEY=x\n")
+    r, calls = _reuse(tmp_path, PROD, "trust_py() { note trust_py; return 1; }")
+    assert r.returncode != 0 and "trust check failed" in r.stderr, r.stderr
+    assert calls[-1] == "trust_py" and "venv_ensure" not in calls, calls
 
 
 # ------------------------------------------------------------ API trust

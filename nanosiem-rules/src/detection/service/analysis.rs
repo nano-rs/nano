@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use nanosiem_core::models::DetectionRule;
 use nanosiem_core::query::{
-    has_outer_time_modifiers, is_stateless_single_event_query, parse_query,
-    pre_aggregation_subquery, preserves_event_timestamp, PrettyPrint,
+    contains_prevalence_command, has_outer_time_modifiers, is_stateless_single_event_query,
+    parse_query, pre_aggregation_subquery, preserves_event_timestamp, PrettyPrint, Query,
 };
 use nanosiem_core::search::{SearchRequest, TimeRangeInput};
 
@@ -33,6 +33,39 @@ use super::{
 /// against historical data" cap. Anything longer should use a saved search
 /// rather than the interactive tester.
 pub const MAX_TEST_RANGE_DAYS: i64 = 14;
+
+/// Backtest caveat surfaced in [`HistoricalAnalysisResult::warning`] when a
+/// query contains a `| prevalence` stage and runs against `nano/spool` (NAN-6428).
+pub const PREVALENCE_BACKTEST_WARNING_NANO_SPOOL: &str = "Query uses | prevalence: inline *_first_seen conditions are anchored to each backtest window's end time against the current rolling prevalence snapshot, while host/event counts, rarity flags, and downstream where/eval now() expressions reflect current snapshot state (including post-window sightings and rolling-window evictions) rather than point-in-time history.";
+
+/// Backtest caveat surfaced in [`HistoricalAnalysisResult::warning`] when a
+/// query contains a `| prevalence` stage and runs against ClickHouse (NAN-6428).
+pub const PREVALENCE_BACKTEST_WARNING_CLICKHOUSE: &str = "Query uses | prevalence: backtest results evaluate prevalence against current prevalence state as of now, which may under-report past novelty.";
+
+/// Return the backend-appropriate prevalence backtest caveat warning for an
+/// already-parsed nPL AST (NAN-6428).
+pub fn prevalence_backtest_warning_for_ast(query: &Query, is_nano_spool: bool) -> Option<String> {
+    if contains_prevalence_command(query) {
+        Some(if is_nano_spool {
+            PREVALENCE_BACKTEST_WARNING_NANO_SPOOL.to_string()
+        } else {
+            PREVALENCE_BACKTEST_WARNING_CLICKHOUSE.to_string()
+        })
+    } else {
+        None
+    }
+}
+
+/// Detect whether an nPL query string contains a `| prevalence` stage using the
+/// real nPL parser/AST (ignoring comments and string literals) and return the
+/// backend-appropriate backtest caveat warning (NAN-6428).
+pub fn prevalence_backtest_warning_for_query(query: &str, is_nano_spool: bool) -> Option<String> {
+    let candidate = nanosiem_core::search::query_processing::resolve_dataset_selector(query, None)
+        .map(|(q, _)| q)
+        .unwrap_or_else(|_| query.to_string());
+    let parsed = parse_query(&candidate).ok()?;
+    prevalence_backtest_warning_for_ast(&parsed, is_nano_spool)
+}
 
 /// Concurrency cap for stepped per-window evaluation against ClickHouse. Caps
 /// the in-flight load a single test click can put on the database, regardless
@@ -218,6 +251,7 @@ impl DetectionService {
             // silent per-window swallowing to report (audit D3b).
             failed_windows: 0,
             error_sample: None,
+            warning: prevalence_backtest_warning_for_query(&rule.query, false),
         })
     }
 
@@ -506,6 +540,7 @@ impl DetectionService {
             execution_time_ms,
             failed_windows,
             error_sample,
+            warning: prevalence_backtest_warning_for_query(query, false),
         }
     }
 
@@ -624,6 +659,7 @@ impl DetectionService {
             execution_time_ms,
             failed_windows: 0,
             error_sample: None,
+            warning: prevalence_backtest_warning_for_ast(&parsed, false),
         })
     }
 
@@ -888,6 +924,7 @@ impl DetectionService {
             // silent per-window swallowing to report (audit D3b).
             failed_windows: 0,
             error_sample: None,
+            warning: prevalence_backtest_warning_for_query(query, false),
         })
     }
 
@@ -2119,5 +2156,88 @@ mod tests {
         resp.truncated = true;
         resp.results = vec![serde_json::json!({ "id": "e1" })];
         assert!(ch_single_pass_response_is_incomplete(&resp, 10_000));
+    }
+
+    #[test]
+    fn prevalence_backtest_warning_uses_ast_and_distinguishes_backends() {
+        let prev_query = "class_uid=4003 | prevalence registered_domain_first_seen > now()-65m";
+        assert_eq!(
+            prevalence_backtest_warning_for_query(prev_query, true).as_deref(),
+            Some(PREVALENCE_BACKTEST_WARNING_NANO_SPOOL)
+        );
+        assert_eq!(
+            prevalence_backtest_warning_for_query(prev_query, false).as_deref(),
+            Some(PREVALENCE_BACKTEST_WARNING_CLICKHOUSE)
+        );
+
+        // Dataset prefix + prevalence enrich / positional / bare / host-count forms all trigger.
+        for q in [
+            "dataset=logs class_uid=4003 | prevalence hash_prevalence < 5 window=24h",
+            "class_uid=4003 | prevalence enrich=true",
+            "class_uid=4003 | prevalence src_endpoint.ip",
+            "class_uid=4003 | prevalence",
+            "class_uid=4003 | prevalence | where is_rare=true",
+            "src_endpoint.ip IN [class_uid=4003 | prevalence domain_first_seen > now()-24h | table src_endpoint.ip]",
+            "class_uid=1007 | join device.hostname [class_uid=4003 | prevalence registered_domain_prevalence < 3]",
+        ] {
+            assert_eq!(
+                prevalence_backtest_warning_for_query(q, true).as_deref(),
+                Some(PREVALENCE_BACKTEST_WARNING_NANO_SPOOL),
+                "expected nano/spool prevalence warning for: {q}"
+            );
+            assert_eq!(
+                prevalence_backtest_warning_for_query(q, false).as_deref(),
+                Some(PREVALENCE_BACKTEST_WARNING_CLICKHOUSE),
+                "expected ClickHouse prevalence warning for: {q}"
+            );
+        }
+
+        // Comments, string literals, and field names containing "prevalence" MUST NOT false-positive.
+        for non_prev in [
+            "class_uid=4003 | where query.hostname=\"prevalence.example.com\"",
+            "class_uid=4003 | where message=\"| prevalence hash_prevalence < 5\"",
+            "// | prevalence registered_domain_first_seen > now()-65m\nclass_uid=4003",
+            "/* | prevalence hash_prevalence < 5 */ class_uid=4003 | stats count by device.hostname",
+            "class_uid=1007 | eval note=\"prevalence check\" | table device.hostname, note",
+        ] {
+            assert_eq!(
+                prevalence_backtest_warning_for_query(non_prev, true),
+                None,
+                "must NOT warn for non-prevalence query (nano/spool): {non_prev}"
+            );
+            assert_eq!(
+                prevalence_backtest_warning_for_query(non_prev, false),
+                None,
+                "must NOT warn for non-prevalence query (ClickHouse): {non_prev}"
+            );
+        }
+
+        // Backward-compatible serde: `warning: None` is omitted; legacy JSON without `warning` deserializes.
+        let now = Utc::now();
+        let mut res = HistoricalAnalysisResult {
+            rule_id: Uuid::nil(),
+            rule_name: "Test".to_string(),
+            time_range: TimeRangeInput::new(now - Duration::hours(1), now),
+            total_matches: 0,
+            sample_events: vec![],
+            matches_by_day: vec![],
+            matches_by_bucket: vec![],
+            bucket_size_seconds: 300,
+            execution_time_ms: 1,
+            failed_windows: 0,
+            error_sample: None,
+            warning: None,
+        };
+        let serialized_none = serde_json::to_value(&res).unwrap();
+        assert!(serialized_none.get("warning").is_none());
+        let roundtrip: HistoricalAnalysisResult = serde_json::from_value(serialized_none).unwrap();
+        assert_eq!(roundtrip.warning, None);
+
+        res.warning = Some(PREVALENCE_BACKTEST_WARNING_NANO_SPOOL.to_string());
+        let serialized_some = serde_json::to_value(&res).unwrap();
+        assert_eq!(
+            serialized_some.get("warning").and_then(|v| v.as_str()),
+            Some(PREVALENCE_BACKTEST_WARNING_NANO_SPOOL)
+        );
     }
 }

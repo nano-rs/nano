@@ -1,6 +1,6 @@
 name: windows_event_text_ocsf
 display_name: Windows Event Log (Rendered Text, OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses Windows Event Logs in RENDERED TEXT form - as sent by Splunk
   Universal Forwarder, wevtutil and syslog agents - into complete OCSF 1.10.0
@@ -74,32 +74,33 @@ parser_vrl: |
 
   is_syslog_wrapped = false
 
-  if contains(working, "MSWinEventLog") {
+  # The tag must open the record: at the start of the line, or after a syslog
+  # header on that same first line. Text in any later field (an account name, a
+  # command line) that spells the tag is data and never reroutes the event.
+  mswin_match, mswin_err = parse_regex(working, r'(?s)^(?:(?:[^\n=]*?|1\s[^\n]*?\])\s)??MSWinEventLog\t(?P<rest>.*)')
+  if mswin_err == null {
       # ---- single-line tab-delimited MSWinEventLog ---------------------
       # MSWinEventLog \t sev \t channel \t recnum \t date \t eventid \t source
       #               \t user \t sidtype \t eventtype \t host \t category \t message...
       is_syslog_wrapped = true
-      mswin_match, mswin_err = parse_regex(working, r'(?s)MSWinEventLog\t(?P<rest>.*)')
-      if mswin_err == null {
-          tab_fields = split(string(mswin_match.rest) ?? "", "\t")
-          if length(tab_fields) > 9 {
-              channel = to_string(get(tab_fields, [1]) ?? "") ?? ""
-              record_number = to_string(get(tab_fields, [2]) ?? "") ?? ""
-              event_id = to_int(get(tab_fields, [4]) ?? "0") ?? 0
-              provider_name = to_string(get(tab_fields, [5]) ?? "") ?? ""
-              computer_name = to_string(get(tab_fields, [9]) ?? "") ?? ""
-              task_category = to_string(get(tab_fields, [10]) ?? "") ?? ""
-              keywords_str = to_string(get(tab_fields, [8]) ?? "") ?? ""
+      tab_fields = split(string(mswin_match.rest) ?? "", "\t")
+      if length(tab_fields) > 9 {
+          channel = to_string(get(tab_fields, [1]) ?? "") ?? ""
+          record_number = to_string(get(tab_fields, [2]) ?? "") ?? ""
+          event_id = to_int(get(tab_fields, [4]) ?? "0") ?? 0
+          provider_name = to_string(get(tab_fields, [5]) ?? "") ?? ""
+          computer_name = to_string(get(tab_fields, [9]) ?? "") ?? ""
+          task_category = to_string(get(tab_fields, [10]) ?? "") ?? ""
+          keywords_str = to_string(get(tab_fields, [8]) ?? "") ?? ""
 
-              date_str = to_string(get(tab_fields, [3]) ?? "") ?? ""
-              if date_str != "" {
-                  ts, ts_err = parse_timestamp(date_str, "%a %b %d %H:%M:%S %Y")
-                  if ts_err == null { time_ms = to_unix_timestamp(ts, unit: "milliseconds") }
-              }
-              if length(tab_fields) > 11 {
-                  remaining = slice(tab_fields, 11) ?? []
-                  message_summary = join(remaining, "\t")
-              }
+          date_str = to_string(get(tab_fields, [3]) ?? "") ?? ""
+          if date_str != "" {
+              ts, ts_err = parse_timestamp(date_str, "%a %b %d %H:%M:%S %Y")
+              if ts_err == null { time_ms = to_unix_timestamp(ts, unit: "milliseconds") }
+          }
+          if length(tab_fields) > 11 {
+              remaining = slice(tab_fields, 11) ?? []
+              message_summary = join(remaining, "\t")
           }
       }
   } else {
@@ -147,12 +148,22 @@ parser_vrl: |
       }
 
       # ---- section-aware body: "Section.Key" -> value -------------------
+      # Every body line becomes one text piece, and the pieces are joined and split
+      # once. Growing the object line by line copies all of it for every line, so
+      # one event with many lines could hold an ingest worker for minutes. The
+      # separators carry a random id, so no line can contain them.
       current_section = "General"
       last_key = ""
+      last_has_value = false
       if message_start_idx >= 0 {
-          body_lines = slice(lines, message_start_idx + 1) ?? []
-          for_each(body_lines) -> |_idx, bline| {
+          nonce = uuid_v4()
+          rec_sep = "\n" + nonce + "r"
+          val_sep = "\n" + nonce + "v"
+          pieces = map_values(slice(lines, message_start_idx + 1) ?? []) -> |bline| {
               bline_str = to_string(bline)
+              piece = ""
+              new_key = ""
+              new_val = ""
               section_match, section_err = parse_regex(bline_str, r'^(?P<section>[A-Za-z][A-Za-z0-9 ()]+):\s*$')
               if section_err == null {
                   current_section = strip_whitespace(string(section_match.section) ?? "")
@@ -160,41 +171,39 @@ parser_vrl: |
               } else {
                   kv_body_match, kv_body_err = parse_regex(bline_str, r'^\t(?P<key>[^\t:]+):\t+(?P<val>.*)$')
                   if kv_body_err == null {
-                      k = strip_whitespace(string(kv_body_match.key) ?? "")
-                      v = strip_whitespace(string(kv_body_match.val) ?? "")
-                      full_key = current_section + "." + k
-                      body_fields = set!(body_fields, [full_key], v)
-                      last_key = full_key
+                      new_key = current_section + "." + strip_whitespace(string(kv_body_match.key) ?? "")
+                      new_val = strip_whitespace(string(kv_body_match.val) ?? "")
                   } else {
                       kv_flat_match, kv_flat_err = parse_regex(bline_str, r'^(?P<key>[A-Za-z][^\t:]+):\t+(?P<val>.*)$')
                       if kv_flat_err == null {
-                          k = strip_whitespace(string(kv_flat_match.key) ?? "")
-                          v = strip_whitespace(string(kv_flat_match.val) ?? "")
-                          full_key = current_section + "." + k
-                          body_fields = set!(body_fields, [full_key], v)
-                          last_key = full_key
+                          new_key = current_section + "." + strip_whitespace(string(kv_flat_match.key) ?? "")
+                          new_val = strip_whitespace(string(kv_flat_match.val) ?? "")
                       } else {
                           kv_space_match, kv_space_err = parse_regex(bline_str, r'^(?P<key>[A-Za-z][^:]+):\s{2,}(?P<val>.+)$')
                           if kv_space_err == null {
-                              k = strip_whitespace(string(kv_space_match.key) ?? "")
-                              v = strip_whitespace(string(kv_space_match.val) ?? "")
-                              full_key = current_section + "." + k
-                              body_fields = set!(body_fields, [full_key], v)
-                              last_key = full_key
+                              new_key = current_section + "." + strip_whitespace(string(kv_space_match.key) ?? "")
+                              new_val = strip_whitespace(string(kv_space_match.val) ?? "")
                           } else {
                               cont_match, cont_err = parse_regex(bline_str, r'^\t+(?P<val>\S.*)$')
-                              if cont_err == null && last_key != "" {
-                                  existing = to_string(get(body_fields, [last_key]) ?? "") ?? ""
-                                  cont_val = strip_whitespace(string(cont_match.val) ?? "")
-                                  if existing != "" {
-                                      body_fields = set!(body_fields, [last_key], existing + "\n" + cont_val)
-                                  }
+                              if cont_err == null && last_key != "" && last_has_value {
+                                  piece = "\n" + strip_whitespace(string(cont_match.val) ?? "")
                               }
                           }
                       }
                   }
               }
+              if new_key != "" {
+                  last_key = new_key
+                  last_has_value = new_val != ""
+                  piece = rec_sep + new_key + val_sep + new_val
+              }
+              piece
           }
+          records = map_values(split(join(pieces), rec_sep)) -> |record| {
+              kv_parts = split(record, val_sep, limit: 2)
+              if length(kv_parts) == 2 { kv_parts } else { [null, null] }
+          }
+          body_fields = object_from_array(records)
       }
   }
 
@@ -1059,3 +1068,9 @@ samples:
       "class_uid": 1008
       "activity_id": 99
       "metadata.version": "1.10.0"
+  # NAN-6313: text the sender chose must not decide the outcome, name or address.
+  - raw: "10/15/2023 02:23:45 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4625\nComputerName=DC-01\nKeywords=Audit Failure\nMessage=An account failed to log on.\nAccount For Which Logon Failed:\n\tAccount Name:\t\tMSWinEventLog\t1\n"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2

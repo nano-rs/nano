@@ -5,6 +5,7 @@
  * Handles user authentication, password management, and OIDC flows
  */
 
+import { pathSegment } from './path-segment';
 import type {
   AuthResponse,
   TokenPairResponse,
@@ -15,6 +16,9 @@ import type {
   MfaSetupResponse,
   MfaSetupCompleteResponse,
   MfaStatusResponse,
+  InvitePreviewResponse,
+  AcceptInviteRequest,
+  AcceptInviteResponse,
 } from './types';
 
 export class AuthApi {
@@ -58,6 +62,20 @@ export class AuthApi {
     return this.request('/api/auth/password/reset', {
       method: 'POST',
       body: JSON.stringify({ token, new_password: newPassword }),
+    });
+  }
+
+  async previewInvite(token: string): Promise<InvitePreviewResponse> {
+    return this.request('/api/auth/invite/preview', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async acceptInvite(request: AcceptInviteRequest): Promise<AcceptInviteResponse> {
+    return this.request('/api/auth/invite/accept', {
+      method: 'POST',
+      body: JSON.stringify(request),
     });
   }
 
@@ -125,7 +143,7 @@ export class AuthApi {
   }
 
   async adminResetMfa(userId: string): Promise<void> {
-    return this.request(`/api/admin/users/${userId}/mfa`, { method: 'DELETE' });
+    return this.request(`/api/admin/users/${pathSegment(userId)}/mfa`, { method: 'DELETE' });
   }
 
   // OIDC endpoints
@@ -134,7 +152,7 @@ export class AuthApi {
   }
 
   async getOidcAuthUrl(providerSlug: string, redirectUri: string): Promise<OidcAuthUrlResponse> {
-    return this.request(`/api/auth/oidc/${providerSlug}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`);
+    return this.request(`/api/auth/oidc/${pathSegment(providerSlug)}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`);
   }
 
   async handleOidcCallback(
@@ -143,7 +161,7 @@ export class AuthApi {
     state: string,
     redirectUri: string,
   ): Promise<OidcCallbackResponse> {
-    return this.request(`/api/auth/oidc/${providerSlug}/callback`, {
+    return this.request(`/api/auth/oidc/${pathSegment(providerSlug)}/callback`, {
       method: 'POST',
       body: JSON.stringify({
         code,

@@ -149,7 +149,7 @@ export function SystemHealthEventsPanel() {
   const items = events.data?.events ?? [];
   return (
     <section className="mt-5">
-      <div className="flex items-center justify-between gap-3 pb-1">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
         <div className="flex items-center gap-2">
           <h2 className="text-[12.5px] font-semibold text-foreground"><Term id="health-event">System health events</Term></h2>
         </div>
@@ -187,7 +187,11 @@ export function SystemHealthEventsPanel() {
           {status === 'active' ? 'No active system degradation.' : 'No resolved health events yet.'}
         </div>
       ) : (
-        <div>{items.map(event => <EventRow key={event.id} event={event} canManage={canManage} />)}</div>
+        <div className="overflow-x-auto">
+          <div className="min-w-[600px]">
+            {items.map(event => <EventRow key={event.id} event={event} canManage={canManage} />)}
+          </div>
+        </div>
       )}
     </section>
   );

@@ -39,6 +39,8 @@ mod service;
 #[cfg(test)]
 mod delete_archive_live_tests;
 #[cfg(test)]
+mod tenant_import_live_tests;
+#[cfg(test)]
 mod import_drift_live_tests;
 #[cfg(test)]
 mod list_summary_live_tests;

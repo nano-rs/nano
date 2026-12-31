@@ -10,7 +10,7 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, tag_no_case, take_while1},
     character::complete::{char, multispace0, multispace1},
-    combinator::{map, value},
+    combinator::{map, value, verify},
     multi::separated_list0,
     sequence::{delimited, pair},
     Parser,
@@ -394,6 +394,11 @@ fn eval_function_call_unguarded(input: &str) -> ParseResult<'_, EvalExpression> 
     .parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = char(')').parse(input)?;
+    // Elsewhere `not(a, b)` reads as the unary NOT and is refused, so it could
+    // not be printed back (NAN-6307).
+    if args.len() != 1 && name.eq_ignore_ascii_case(NOT_FUNCTION) {
+        return Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Verify)));
+    }
 
     Ok((
         input,
@@ -447,8 +452,14 @@ fn eval_quoted_string_literal(input: &str) -> ParseResult<'_, EvalExpression> {
 
 /// Parse field reference in eval expression
 /// Only unquoted field names — quoted strings are always string literals in eval context
+///
+/// `AND`, `OR` and `NOT` are operators here, never fields. `(a* AND in(b)=1)`
+/// is the word `a*` and a filter, not `a` times a field called `AND`
+/// (NAN-6307).
 fn eval_field(input: &str) -> ParseResult<'_, EvalExpression> {
-    map(field_name, EvalExpression::Field).parse(input)
+    let is_operator = |name: &str| ["AND", "OR", "NOT"].iter().any(|op| name.eq_ignore_ascii_case(op));
+    map(verify(field_name, move |name: &String| !is_operator(name)), EvalExpression::Field)
+        .parse(input)
 }
 
 /// Parse eval command: eval field1=expr1, field2=expr2, ...

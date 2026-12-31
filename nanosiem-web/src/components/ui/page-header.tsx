@@ -127,7 +127,7 @@ export function PageHeader({
       {actions !== null && actions !== undefined && actions !== false && (
         <div
           data-slot="actions"
-          className="flex shrink-0 flex-wrap items-center gap-1.5"
+          className="flex min-w-0 max-w-full w-full sm:w-auto sm:shrink-0 flex-wrap items-center gap-1.5"
         >
           {actions}
         </div>

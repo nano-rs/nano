@@ -66,8 +66,6 @@ mod non_wasm {
 #[allow(clippy::wildcard_imports)]
 #[cfg(not(target_arch = "wasm32"))]
 use non_wasm::*;
-#[cfg(not(target_arch = "wasm32"))]
-use std::{fs::File, io::BufReader, path::Path};
 
 static DEFAULT_ALIASES: Value = Value::Object(std::collections::BTreeMap::new());
 static DEFAULT_ALIAS_SOURCES: Value = Value::Array(vec![]);
@@ -89,7 +87,7 @@ const PARAMETERS: &[Parameter] = &[
     Parameter::optional(
         "alias_sources",
         kind::ARRAY,
-        "Path to the file containing aliases in a JSON format.",
+        "Disabled in nano: a program cannot read files from the host. Use `aliases`.",
     )
     .with_element_kind(kind::BYTES)
     .default(&DEFAULT_ALIAS_SOURCES),
@@ -116,7 +114,7 @@ impl Function for ParseGroks {
             "`value` fails to parse using the provided `pattern`.",
             "`patterns` is not an array.",
             "`aliases` is not an object.",
-            "`alias_sources` is not a string array or doesn't point to a valid file.",
+            "`alias_sources` is not empty (reading alias files is disabled).",
         ]
     }
 
@@ -163,22 +161,6 @@ impl Function for ParseGroks {
                     }
                 "#}),
             },
-            example! {
-                title: "Parse using aliases from file",
-                source: indoc! {r#"
-                    parse_groks!(
-                      "username=foo",
-                      patterns: [ "%{PATTERN_A}" ],
-                      alias_sources: [ "tests/data/grok/aliases.json" ]
-                    )
-                    # aliases.json contents:
-                    # {
-                    #   "PATTERN_A": "%{PATTERN_B}",
-                    #   "PATTERN_B": "username=%{USERNAME:username}"
-                    # }
-                "#},
-                result: Ok(r#"{"username": "foo"}"#),
-            },
         ]
     }
 
@@ -215,7 +197,7 @@ impl Function for ParseGroks {
             })
             .collect::<std::result::Result<Vec<String>, function::Error>>()?;
 
-        let mut aliases = arguments
+        let aliases = arguments
             .optional_object("aliases")?
             .unwrap_or_default()
             .into_iter()
@@ -242,55 +224,19 @@ impl Function for ParseGroks {
             .optional_array("alias_sources")?
             .unwrap_or_default();
 
-        // With enable_system_functions feature disabled, alias_sources is not allowed
-        // to be used because it uses file operations.
-        #[cfg(not(feature = "enable_system_functions"))]
+        // nano (NAN-6314): `alias_sources` opens files on the host at compile
+        // time, and compile errors plus the resulting aliases can carry their
+        // contents to whoever wrote the program. Upstream refuses it only when
+        // `enable_system_functions` is off, but the `stdlib` feature turns that
+        // on. nano never needs it, so it is refused in every build. Write the
+        // aliases inline with `aliases`.
         if !alias_sources.is_empty() {
             return Err(function::Error::InvalidArgument {
                 keyword: "alias_sources",
                 value: "alias_sources".into(),
-                error: "alias_sources is disabled when enable_system_functions feature is disabled",
+                error: "alias_sources is disabled: a program cannot read files from the host",
             }
             .into());
-        }
-
-        let alias_sources = alias_sources
-            .into_iter()
-            .map(|expr| {
-                let path = expr
-                    .clone()
-                    .resolve_constant(state)
-                    .ok_or(function::Error::ExpectedStaticExpression {
-                        keyword: "alias_sources",
-                        expr: Box::new(expr.clone()),
-                    })?
-                    .try_bytes_utf8_lossy()
-                    .map_err(|_| function::Error::InvalidArgument {
-                        keyword: "alias_sources",
-                        value: format!("{expr:?}").into(),
-                        error: "alias source should be a string",
-                    })?
-                    .into_owned();
-                Ok(path)
-            })
-            .collect::<std::result::Result<Vec<String>, function::Error>>()?;
-
-        for src in alias_sources {
-            let path = Path::new(&src);
-            let file = File::open(path).map_err(|_| function::Error::InvalidArgument {
-                keyword: "alias_sources",
-                value: format!("{}", path.display()).into(),
-                error: "Unable to open alias source file",
-            })?;
-            let reader = BufReader::new(file);
-            let mut src_aliases =
-                serde_json::from_reader(reader).map_err(|_| function::Error::InvalidArgument {
-                    keyword: "alias_sources",
-                    value: format!("{}", path.display()).into(),
-                    error: "Unable to read alias source",
-                })?;
-
-            aliases.append(&mut src_aliases);
         }
 
         // we use a datadog library here because it is a superset of grok
@@ -498,10 +444,10 @@ mod test {
         }
     ];
 
-    // Test that alias_sources errors when enable_system_functions is NOT enabled
-    #[cfg(not(feature = "enable_system_functions"))]
+    // nano (NAN-6314): alias_sources is refused in every build, also with
+    // enable_system_functions on.
     #[test]
-    fn alias_sources_errors_without_enable_flag() {
+    fn alias_sources_is_always_refused() {
         use crate::compiler::{CompileConfig, TypeState, compile_with_state};
         use crate::diagnostic::Formatter;
 
@@ -519,7 +465,7 @@ mod test {
         let result = compile_with_state(src, &fns, &state, config);
         assert!(
             result.is_err(),
-            "Expected compilation to fail when alias_sources is used without enable_system_functions"
+            "Expected compilation to fail when alias_sources is used"
         );
 
         let diagnostics = result.err().unwrap();

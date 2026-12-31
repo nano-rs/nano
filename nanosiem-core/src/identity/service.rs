@@ -319,6 +319,10 @@ impl IdentitySyncService {
         }
     }
 
+    fn is_nano_ocsf(&self) -> bool {
+        self.lane_client.is_nano_ocsf() || crate::enrichment::nano_feeds::is_nano_ocsf_mode()
+    }
+
     /// NAN-3483: the gate for a provider type's lane source: the imported,
     /// enabled enrichment parser for the source when there is one (what the
     /// generated lane deploys), else the built-in normalizer. A provider type
@@ -332,7 +336,14 @@ impl IdentitySyncService {
                 "provider type '{provider_type}' has no enrichment-lane source"
             ))
         })?;
-        let (origin, vrl) = match self.repo.deployed_identity_normalizer(source).await? {
+        // NAN-6314 (f084): NanoStore ingest maps identity records itself and cannot deploy an
+        // enrichment parser, so a saved one was approved by nobody and decides nothing there.
+        let imported = if self.is_nano_ocsf() {
+            None
+        } else {
+            self.repo.deployed_identity_normalizer(source).await?
+        };
+        let (origin, vrl) = match imported {
             Some((name, vrl)) => (NormalizerOrigin::Imported(name), vrl),
             None => {
                 let builtin = super::normalizers::builtin_identity_normalizer(source)
@@ -345,6 +356,7 @@ impl IdentitySyncService {
             }
         };
         IdentityRecordGate::new(source, origin, &vrl, self.normalizer_compiler.as_ref())
+            .await
             .map_err(IdentityServiceError::NoNormalizer)
     }
 
@@ -398,7 +410,7 @@ impl IdentitySyncService {
                     .into_iter()
                     .map(|u| Self::tag_enrich_value(u, source, provider_id))
                     .collect();
-                let users_synced = Self::tally(gate, tally, &records);
+                let users_synced = Self::tally(gate, tally, &records).await?;
                 self.lane_client.push_records(&records).await.map_err(|e| {
                     IdentityServiceError::Sync(SyncError::StorageError(e.to_string()))
                 })?;
@@ -442,7 +454,7 @@ impl IdentitySyncService {
                         .into_iter()
                         .map(|u| IdentitySyncService::tag_enrich_value(u, &src, &pid))
                         .collect();
-                    let count = IdentitySyncService::tally(&gate, &tally, &records);
+                    let count = IdentitySyncService::tally(&gate, &tally, &records).await?;
                     lane.push_records(&records)
                         .await
                         .map_err(|e| SyncError::StorageError(format!("Lane push failed: {}", e)))?;
@@ -468,13 +480,15 @@ impl IdentitySyncService {
     /// Count, in `tally`, the records the lane will dead-letter (they are
     /// still all emitted: Vector is the ingest path). Returns how many the
     /// normalizer will map.
-    fn tally(
+    async fn tally(
         gate: &IdentityRecordGate,
         tally: &Mutex<SyncTally>,
         records: &[serde_json::Value],
-    ) -> u64 {
+    ) -> Result<u64, SyncError> {
         let mut page = SyncTally::default();
-        gate.tally(records, &mut page);
+        gate.tally(records, &mut page)
+            .await
+            .map_err(SyncError::Normalizer)?;
         if let Ok(mut tally) = tally.lock() {
             tally.total += page.total;
             tally.dead_lettered += page.dead_lettered;
@@ -482,7 +496,7 @@ impl IdentitySyncService {
                 tally.first_reason = page.first_reason.clone();
             }
         }
-        page.synced()
+        Ok(page.synced())
     }
 
     fn sync_result(
@@ -563,7 +577,7 @@ impl IdentitySyncService {
         provider_id: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, IdentityServiceError> {
-        if self.lane_client.is_nano_ocsf() || crate::enrichment::nano_feeds::is_nano_ocsf_mode() {
+        if self.is_nano_ocsf() {
             return Ok(0);
         }
         let disabled = self
@@ -668,8 +682,35 @@ impl IdentitySyncService {
 mod nanostore_identity_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn identity_service_in_nanostore_mode_skips_clickhouse_reconcile_without_vector_token() {
+    #[derive(Debug)]
+    struct AcceptAll;
+    #[async_trait::async_trait]
+    impl crate::identity::gate::IdentityNormalizer for AcceptAll {
+        async fn check(
+            &self,
+            _records: &[serde_json::Value],
+        ) -> Result<crate::identity::gate::NormalizerCheck, String> {
+            Ok(Default::default())
+        }
+    }
+
+    /// Stands for the VRL worker; the tests here compile only built-in normalizers.
+    struct BuiltinOnly;
+    #[async_trait::async_trait]
+    impl IdentityNormalizerCompiler for BuiltinOnly {
+        async fn compile(
+            &self,
+            normalize_vrl: &str,
+            _origin: &NormalizerOrigin,
+        ) -> Result<Box<dyn crate::identity::gate::IdentityNormalizer>, String> {
+            let builtin = crate::identity::normalizers::BUILTIN_IDENTITY_NORMALIZERS
+                .iter()
+                .any(|n| n.normalize_vrl == normalize_vrl);
+            builtin.then(|| Box::new(AcceptAll) as _).ok_or_else(|| "not built in".to_string())
+        }
+    }
+
+    fn nanostore_service() -> IdentitySyncService {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool");
@@ -687,18 +728,23 @@ mod nanostore_identity_tests {
         assert!(lane.is_nano_ocsf());
         assert_eq!(lane.ingest_url(), "http://127.0.0.1:18080/ingest");
 
-        struct UnreachableCompiler;
-        impl IdentityNormalizerCompiler for UnreachableCompiler {
-            fn compile(
-                &self,
-                _normalize_vrl: &str,
-            ) -> Result<Box<dyn crate::identity::gate::IdentityNormalizer>, String> {
-                Err("unused in reconcile test".into())
-            }
-        }
+        IdentitySyncService::new(repo, lane, Arc::new(BuiltinOnly))
+    }
 
-        let svc = IdentitySyncService::new(repo, lane, Arc::new(UnreachableCompiler));
-        let disabled = svc
+    /// NAN-6314 (f084): the database (unreachable here) holds enrichment parsers that anybody with
+    /// `log_sources:edit` can save and enable; a sync does not even read them.
+    #[tokio::test]
+    async fn a_saved_enrichment_parser_does_not_change_a_nanostore_sync() {
+        let service = nanostore_service();
+        for provider in ["entra_id", "google_workspace", "okta", "workday"] {
+            let gate = service.identity_gate(provider).await.expect(provider);
+            assert_eq!(*gate.origin(), NormalizerOrigin::Builtin);
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_service_in_nanostore_mode_skips_clickhouse_reconcile_without_vector_token() {
+        let disabled = nanostore_service()
             .reconcile_stale_users("okta-main", chrono::Utc::now())
             .await
             .expect("nanostore reconcile must not hit ClickHouse");

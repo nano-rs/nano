@@ -29,7 +29,7 @@ use crate::cloud_pull::aws_sigv4::{
     AwsAuthConfig, AwsAuthError, AwsCredentialsProvider, ambient_iam_env_opt_in,
 };
 use crate::cloud_pull::gcp_pubsub::{
-    GcpError, GcpPubSubConfig, GcpTokenProvider, peek_pubsub_messages,
+    GcpError, GcpPubSubConfig, GcpTokenProvider, peek_pubsub_messages, validate_pubsub_endpoint,
 };
 use crate::cloud_pull::router::open_s3_line_chunk_reader;
 use crate::cloud_pull::supervisor::sanitize_supervisor_error;
@@ -104,33 +104,6 @@ pub fn is_official_aws_sqs_url(raw_url: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && matches!(suffix, "amazonaws.com" | "amazonaws.com.cn")
-}
-
-/// Returns `true` only for Google's official Pub/Sub API host (`https://pubsub.googleapis.com`).
-pub fn is_official_gcp_pubsub_endpoint(raw_url: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("pubsub.googleapis.com"))
-}
-
-/// Returns `true` only for Google's official OAuth2 token endpoint.
-pub fn is_official_gcp_token_uri(raw_url: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("oauth2.googleapis.com")
-                || h.eq_ignore_ascii_case("www.googleapis.com")
-        })
 }
 
 fn validate_no_url_userinfo(raw_url: &str, field: &str) -> Result<(), (String, Option<String>)> {
@@ -730,6 +703,10 @@ async fn peek_crowdstrike_fdr(req: &CloudPullPeekRequest, max_samples: usize) ->
 fn gcp_error_with_hint(err: GcpError) -> (String, Option<String>) {
     let msg = err.to_string();
     let hint = match &err {
+        GcpError::EndpointRefused(_) => Some(
+            "Leave the Pub/Sub endpoint empty and use an unmodified Google Cloud credentials file."
+                .to_string(),
+        ),
         GcpError::SsrfBlocked(_) => Some(
             "Endpoint blocked by egress security policy (loopback, private IPs, and cloud metadata endpoints are disallowed)."
                 .to_string(),
@@ -765,13 +742,9 @@ async fn peek_gcp_pubsub(req: &CloudPullPeekRequest, max_samples: usize) -> Peek
             .map_err(gcp_error_with_hint)?;
     if req.allow_loopback_for_tests {
         cfg = cfg.with_loopback_for_tests();
-    } else if !is_official_gcp_pubsub_endpoint(&cfg.endpoint) {
-        return Err((
-            "Custom GCP Pub/Sub endpoints are disallowed; only https://pubsub.googleapis.com is permitted"
-                .to_string(),
-            Some("Leave the Pub/Sub endpoint at Google Cloud's official https://pubsub.googleapis.com.".to_string()),
-        ));
     }
+    // Before the credentials are looked at, as the clearer error of the two.
+    validate_pubsub_endpoint(&cfg.endpoint, req.allow_loopback_for_tests).map_err(gcp_error_with_hint)?;
 
     let creds_json_str: Option<String> = req.credentials.as_ref().and_then(|c| {
         c.get("credentials_json")
@@ -791,23 +764,6 @@ async fn peek_gcp_pubsub(req: &CloudPullPeekRequest, max_samples: usize) -> Peek
                 }
             })
     });
-
-    // Prevent SSRF / token-exchange redirection via a crafted `token_uri` inside service account JSON.
-    if !req.allow_loopback_for_tests {
-        if let Some(ref raw_sa) = creds_json_str {
-            if let Ok(parsed) = serde_json::from_str::<Value>(raw_sa) {
-                if let Some(uri) = parsed.get("token_uri").and_then(Value::as_str) {
-                    if !is_official_gcp_token_uri(uri) {
-                        return Err((
-                            "GCP credentials JSON contains a non-Google token_uri (blocked by security policy)"
-                                .to_string(),
-                            Some("Use an unmodified Google Cloud service account key with token_uri = https://oauth2.googleapis.com/token.".to_string()),
-                        ));
-                    }
-                }
-            }
-        }
-    }
 
     let token_provider = if req.allow_loopback_for_tests {
         GcpTokenProvider::for_tests(creds_json_str.as_deref(), None).map_err(gcp_error_with_hint)?

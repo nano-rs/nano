@@ -119,6 +119,7 @@ pub async fn get_rule_predicates(
 ) -> Result<Json<RulePredicatesResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
 
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
     let rule = state.detection_service.get_rule(*id).await?;
 
     // Try to parse. If parsing fails, return the raw query with a parse_error

@@ -131,7 +131,7 @@ pub async fn list_notifications(
     let unread_only = query.unread_only.unwrap_or(false);
 
     let notifications = repo
-        .list_for_user(auth.user_id(), limit, unread_only)
+        .list_for_user(auth.user_id(), limit, unread_only, &auth.rule_read_scope())
         .await
         .map_err(|e| {
             let (status, err) = NotificationApiError::from_repo_error(&e);
@@ -165,7 +165,7 @@ pub async fn get_unread_count(
     require_notifications_view(&auth)?;
     let repo = NotificationRepository::new(state.pool.clone());
 
-    let count = repo.get_unread_count(auth.user_id()).await.map_err(|e| {
+    let count = repo.get_unread_count(auth.user_id(), &auth.rule_read_scope()).await.map_err(|e| {
         let (status, err) = NotificationApiError::from_repo_error(&e);
         (status, Json(err))
     })?;
@@ -217,7 +217,7 @@ pub async fn mark_notification_read(
         ));
     }
 
-    let notification = repo.mark_read(*id).await.map_err(|e| {
+    let notification = repo.mark_read(*id, &auth.rule_read_scope()).await.map_err(|e| {
         let (status, err) = NotificationApiError::from_repo_error(&e);
         (status, Json(err))
     })?;
@@ -249,7 +249,7 @@ pub async fn mark_all_notifications_read(
     require_notifications_view(&auth)?;
     let repo = NotificationRepository::new(state.pool.clone());
 
-    let marked_count = repo.mark_all_read(auth.user_id()).await.map_err(|e| {
+    let marked_count = repo.mark_all_read(auth.user_id(), &auth.rule_read_scope()).await.map_err(|e| {
         let (status, err) = NotificationApiError::from_repo_error(&e);
         (status, Json(err))
     })?;

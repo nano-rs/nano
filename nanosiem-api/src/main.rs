@@ -72,6 +72,8 @@ fn main() -> Result<()> {
     }
     // Parser tests in this process run in workers of this executable.
     nanosiem_parsers::parsers::test_sandbox::register_current_executable();
+    // NAN-6314: the same for submitted parser.yaml VRL that Parser Forge verifies.
+    ocsf_forge::vrl_sandbox::run_worker_if_requested();
     // NAN-4919: the Vector tap relay sidecar (the only client of Vector's
     // loopback API). No database, no server state.
     if std::env::args().nth(1).as_deref() == Some(nanosiem_api::pipe_tap_relay::RELAY_ARGUMENT) {
@@ -207,6 +209,7 @@ mod edition_argument_tests {
 
 async fn async_main() -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-api");
+    nanosiem_api_lib::headers::start_trusted_proxy_host_resolver();
     nano_budget::RuntimeResourceBudget::detect().log_resolved("nanosiem-api");
 
     tracing::info!("Starting NanoSIEM API server");

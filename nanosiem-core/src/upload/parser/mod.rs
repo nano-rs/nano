@@ -10,6 +10,7 @@
 mod csv_parser;
 mod encoding;
 mod json_parser;
+mod limits;
 mod ndjson_parser;
 mod serialization;
 mod types;
@@ -196,7 +197,7 @@ impl FileParser {
 
         // Check for JSON array
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
                 return Some(FileFormat::Json);
             }
         }
@@ -204,7 +205,7 @@ impl FileParser {
         // Check for NDJSON (multiple JSON objects on separate lines)
         let first_line = trimmed.lines().next()?;
         if first_line.trim().starts_with('{') {
-            if serde_json::from_str::<serde_json::Value>(first_line.trim()).is_ok() {
+            if serde_json::from_str::<serde::de::IgnoredAny>(first_line.trim()).is_ok() {
                 return Some(FileFormat::Ndjson);
             }
         }

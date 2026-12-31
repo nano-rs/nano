@@ -7,7 +7,7 @@
 //! (`cloud_pull_checkpoints`) ONLY after downstream `BatchSink::emit_batch`
 //! confirms WAL durability (`Ok(())`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -19,14 +19,22 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use nanosiem_core::system_health::{
+    HealthCategory, HealthSeverity, PoisonPillTracker, PoisonVerdict, PublishHealthEvent,
+    SystemHealthRepository,
+};
+
 use super::checkpoint::{CheckpointStore, sanitize_error_message};
 use super::sasl::{
     AzureEntraTokenProvider, SaslConfig, SaslError, SaslMechanism, StaticBearerTokenProvider,
 };
+use crate::cloud_pull::aws::cloud_pull_poison_max_attempts;
+use crate::cloud_pull::router::{ExpandedRecords, expand_json_records};
+
 use super::wire::{
-    DEFAULT_IO_TIMEOUT, ERR_NONE, ERR_NOT_LEADER_OR_FOLLOWER, ERR_OFFSET_OUT_OF_RANGE,
-    ERR_UNKNOWN_TOPIC_OR_PARTITION, FetchPartitionRequest, KafkaBrokerClient, KafkaRecord,
-    OFFSET_EARLIEST, OFFSET_LATEST, WireError, build_tls_config,
+    DEFAULT_IO_TIMEOUT, DecodeFailure, DecodeFailureKind, ERR_NONE, ERR_NOT_LEADER_OR_FOLLOWER, ERR_OFFSET_OUT_OF_RANGE,
+    ERR_UNKNOWN_TOPIC_OR_PARTITION, FetchPartitionRequest, FetchPartitionResponse, KafkaBrokerClient, KafkaRecord,
+    MAX_FRAME_SIZE, OFFSET_EARLIEST, OFFSET_LATEST, WireError, build_tls_config,
 };
 
 /// Maximum records one Azure Event Hubs message fans out into (matches
@@ -788,8 +796,10 @@ fn parse_and_validate_eh_connection_string(
                 "Event Hubs connection string has a malformed segment".into(),
             ));
         };
-        if k.trim().eq_ignore_ascii_case("endpoint") {
-            endpoint_val = Some(v.trim());
+        if k.trim().eq_ignore_ascii_case("endpoint") && endpoint_val.replace(v.trim()).is_some() {
+            return Err(KafkaPullError::InvalidConfig(
+                "Event Hubs connection string has more than one Endpoint".into(),
+            ));
         }
     }
     let endpoint = endpoint_val.ok_or_else(|| {
@@ -848,34 +858,14 @@ fn parse_and_validate_eh_connection_string(
 /// - Single JSON object without a `records` array, JSON scalar, or non-JSON text -> 1 event verbatim.
 /// - Returns `(events, was_batch, was_truncated)`.
 pub fn split_azure_records_batch_detailed(raw: &str) -> (Vec<String>, bool, bool) {
-    let parsed: Result<Value, _> = serde_json::from_str(raw);
-    let maybe_records = match parsed {
-        Ok(Value::Array(arr)) => Some(arr),
-        Ok(Value::Object(mut map)) => match map.remove("records") {
-            Some(Value::Array(arr)) => Some(arr),
-            _ => None,
-        },
-        _ => None,
-    };
-
-    let Some(records) = maybe_records else {
+    let Some(ExpandedRecords {
+        events: mut out,
+        total,
+    }) = expand_json_records(raw, "records", true, AZURE_RECORDS_CAP)
+    else {
         return (vec![raw.to_string()], false, false);
     };
-
-    let total = records.len();
     let truncated = total > AZURE_RECORDS_CAP;
-    let keep = total.min(AZURE_RECORDS_CAP);
-    let mut out = Vec::with_capacity(keep + usize::from(truncated));
-
-    for rec in records.into_iter().take(keep) {
-        match rec {
-            Value::String(s) => out.push(s),
-            other => {
-                // `serde_json::to_string` on `Value` is infallible.
-                out.push(serde_json::to_string(&other).unwrap_or_default());
-            }
-        }
-    }
 
     if truncated {
         let marker = serde_json::json!({
@@ -907,6 +897,68 @@ struct PartitionState {
     next_offset: i64,
 }
 
+/// A batch at the head of a partition that could not be decoded. The partition
+/// waits for it, longer after every try, while the other partitions go on.
+#[derive(Debug, Clone)]
+struct StuckBatch {
+    offset: i64,
+    attempts: u32,
+    retry_at: Instant,
+    /// The batch was cut off or does not fit in a response: fetch the partition
+    /// in a request of its own, asking for this many bytes. The first partition
+    /// of a request always gets at least one whole batch (KIP-74), and when that
+    /// request fails, no other partition is in it.
+    fetch_bytes: Option<i32>,
+    /// A request of its own failed for this batch before.
+    failed_alone: bool,
+}
+
+/// A broker that stopped answering during a request for a single partition.
+#[derive(Debug, Clone, Copy)]
+struct LoneOutage {
+    /// Outages since that broker last answered such a request.
+    in_a_row: u32,
+    /// No such request to this broker before this time.
+    until: Instant,
+}
+
+/// First wait before an undecodable batch is fetched again; doubles every time.
+/// With the default of five tries a damaged batch is skipped after about 4 minutes.
+const POISON_RETRY_DELAY: Duration = Duration::from_secs(15);
+const POISON_RETRY_DELAY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// The largest fetch for a batch that was cut off. The rest of the frame is for
+/// the response's own fields.
+const MAX_CUT_OFF_FETCH_BYTES: usize = MAX_FRAME_SIZE - 1024 * 1024;
+
+/// How long the first request for a single waiting partition may take. Doubles
+/// with every try, up to the I/O timeout: the other partitions wait meanwhile.
+const LONE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// After a failed request of that kind, no batch that failed on its own before is
+/// asked for again for this many times as long as the request took.
+const LONE_FETCH_PAUSE_FACTOR: u32 = 10;
+/// The same for batches that never failed on their own; only a failed first try
+/// starts this wait. So first tries that fail take at most 1/7 of the time and
+/// repeated tries at most 1/11, however many partitions stall: more than three
+/// quarters are left for the normal requests.
+const FIRST_LONE_FETCH_PAUSE_FACTOR: u32 = 6;
+
+/// How much to ask for after `failure`, or `None` when more room cannot help.
+fn larger_fetch(previous: i32, kind: DecodeFailureKind) -> Option<i32> {
+    let DecodeFailureKind::CutOff { needed } = kind else {
+        return None;
+    };
+    if needed.is_some_and(|n| n > MAX_CUT_OFF_FETCH_BYTES) {
+        return None;
+    }
+    let bytes = usize::try_from(previous)
+        .unwrap_or(0)
+        .saturating_mul(2)
+        .max(needed.unwrap_or(0))
+        .min(MAX_CUT_OFF_FETCH_BYTES);
+    i32::try_from(bytes).ok()
+}
+
 /// Summary of a single [`KafkaPullDriver::poll_once`] cycle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollOutcome {
@@ -916,6 +968,11 @@ pub struct PollOutcome {
     pub transient_error: Option<String>,
     pub metadata_refresh_needed: bool,
     pub partition_decode_errors: usize,
+    /// Damaged or oversized batches given up on after repeated tries. Their
+    /// events are lost; the partition moved on past them.
+    pub poison_batches_skipped: usize,
+    /// Brokers that answered a Fetch. Zero when every partition is waiting.
+    pub leaders_fetched: usize,
     /// Non-`None` when one or more partitions returned a Kafka authorization/ACL
     /// error code (`29` TOPIC_AUTHORIZATION_FAILED, `30` GROUP_AUTHORIZATION_FAILED,
     /// `31` CLUSTER_AUTHORIZATION_FAILED, `58` SASL_AUTHENTICATION_FAILED).
@@ -994,6 +1051,14 @@ fn kafka_auth_status(err: &KafkaPullError) -> Option<u16> {
     }
 }
 
+const POISON_QUEUE: &str = "cloud_pull:kafka";
+
+/// Where to continue after giving up on the batch at `current`: past the batch,
+/// never backwards, and never past the end of the partition.
+fn offset_after_poison_batch(current: i64, skip_to: i64, high_watermark: i64) -> i64 {
+    skip_to.min(high_watermark).max(current.saturating_add(1))
+}
+
 /// Production pure-Rust Kafka & Azure Event Hubs pull consumer driver.
 pub struct KafkaPullDriver<C: CheckpointStore, S: BatchSink> {
     config: KafkaPullConfig,
@@ -1010,6 +1075,32 @@ pub struct KafkaPullDriver<C: CheckpointStore, S: BatchSink> {
     credential_fingerprint: Option<String>,
     hec_credential_fingerprint: Option<String>,
     health_pool: Option<sqlx::PgPool>,
+    poison_tracker: PoisonPillTracker,
+    poison_retry_delay: Duration,
+    /// Undecodable batches by partition key.
+    stuck: HashMap<String, StuckBatch>,
+    /// Partitions without an open "waiting" health event, by partition key.
+    health_clean: HashSet<String>,
+    /// Counts the polls; `first_in_fetch` holds the poll in which a partition
+    /// (by key) last came first in its broker's Fetch.
+    poll_count: u64,
+    first_in_fetch: HashMap<String, u64>,
+    /// No request before this time for a single waiting partition whose batch
+    /// never failed on its own, and for one whose batch did.
+    first_lone_fetch_after: Option<Instant>,
+    lone_retry_after: Option<Instant>,
+    /// By broker node.
+    lone_outages: HashMap<i32, LoneOutage>,
+}
+
+/// What a request for a single waiting partition came to.
+enum LoneFetch {
+    Answered(Vec<FetchPartitionResponse>),
+    /// The request failed, but the broker answers other requests.
+    BatchFailed(KafkaPullError),
+    /// The broker does not answer at all.
+    BrokerDown(KafkaPullError),
+    Cancelled,
 }
 
 impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
@@ -1038,6 +1129,18 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
             credential_fingerprint: None,
             hec_credential_fingerprint: None,
             health_pool: None,
+            poison_tracker: PoisonPillTracker::new(
+                POISON_QUEUE,
+                cloud_pull_poison_max_attempts(),
+            ),
+            poison_retry_delay: POISON_RETRY_DELAY,
+            stuck: HashMap::new(),
+            health_clean: HashSet::new(),
+            poll_count: 0,
+            first_in_fetch: HashMap::new(),
+            first_lone_fetch_after: None,
+            lone_retry_after: None,
+            lone_outages: HashMap::new(),
         })
     }
 
@@ -1053,6 +1156,315 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
         self.credential_fingerprint = Some(credential_fingerprint);
         self.health_pool = Some(health_pool);
         self
+    }
+
+    /// Override how often a damaged batch is tried before it is skipped
+    /// (default 5, `NANO_CLOUD_PULL_POISON_MAX_ATTEMPTS`).
+    pub fn with_poison_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.poison_tracker = PoisonPillTracker::new(POISON_QUEUE, max_attempts);
+        self
+    }
+
+    /// Override the first wait before an undecodable batch is fetched again.
+    pub fn with_poison_retry_delay(mut self, delay: Duration) -> Self {
+        self.poison_retry_delay = delay;
+        self
+    }
+
+    /// What is known about the undecodable batch `p` is waiting for, if any.
+    fn stuck_batch(&self, p: &PartitionState) -> Option<&StuckBatch> {
+        self.stuck
+            .get(&Self::partition_key(&p.topic, p.partition))
+            .filter(|s| s.offset == p.next_offset)
+    }
+
+    fn health_event_key(&self, partition_key: &str) -> String {
+        format!("kafka_pull:{}:{partition_key}", self.config.source_id)
+    }
+
+    fn health_event(
+        &self,
+        dedup_key: String,
+        title: &str,
+        summary: String,
+        remediation: &str,
+        context: Value,
+    ) -> PublishHealthEvent {
+        let mut event = PublishHealthEvent::new(
+            dedup_key,
+            HealthCategory::Ingestion,
+            HealthSeverity::High,
+            title,
+            summary,
+            "source_config",
+            "cloud_pull_kafka",
+        );
+        event.resource_id = Some(self.config.source_id.to_string());
+        event.diagnostic_context = context;
+        event.remediation = Some(remediation.to_string());
+        event
+    }
+
+    /// Store a health event for the admin. `false` when that failed.
+    async fn publish_health(&self, event: PublishHealthEvent) -> bool {
+        let Some(pool) = self
+            .health_pool
+            .clone()
+            .or_else(nanosiem_core::system_health::global_health_pool)
+        else {
+            return true;
+        };
+        match SystemHealthRepository::new(pool).publish(&event).await {
+            Ok(_) => true,
+            Err(e) => {
+                error!(
+                    source_id = %self.config.source_id,
+                    error = %sanitize_error_message(&e.to_string()),
+                    "could not store the Kafka health event"
+                );
+                false
+            }
+        }
+    }
+
+    /// The partition delivers again: close its "waiting" health event, also one
+    /// that an earlier run of this source opened.
+    async fn clear_stuck(&mut self, partition_key: &str) {
+        self.stuck.remove(partition_key);
+        if !self.health_clean.insert(partition_key.to_string()) {
+            return;
+        }
+        let Some(pool) = self
+            .health_pool
+            .clone()
+            .or_else(nanosiem_core::system_health::global_health_pool)
+        else {
+            return;
+        };
+        let dedup_key = format!("{}:waiting", self.health_event_key(partition_key));
+        if let Err(e) = SystemHealthRepository::new(pool).resolve_by_dedup_key(&dedup_key).await {
+            self.health_clean.remove(partition_key);
+            debug!(error = %e, "could not close the Kafka health event");
+        }
+    }
+
+    /// Count a try for the batch at the head of partition `p_idx` and keep the
+    /// partition waiting. Returns the number of tries.
+    fn wait_for_batch(
+        &mut self,
+        p_idx: usize,
+        reason: &str,
+        fetch_bytes: Option<i32>,
+        first_retry_now: bool,
+    ) -> u32 {
+        let p = &self.partitions[p_idx];
+        let key = Self::partition_key(&p.topic, p.partition);
+        let offset = p.next_offset;
+        let before = self.stuck_batch(p);
+        let attempts = before.map_or(0, |s| s.attempts).saturating_add(1);
+        let failed_alone = before.is_some_and(|s| s.failed_alone);
+        // The first retry of a cut-off batch asks for more, so it need not wait.
+        let delay = if attempts == 1 && first_retry_now {
+            Duration::ZERO
+        } else {
+            self.poison_retry_delay
+                .saturating_mul(1u32 << (attempts - 1).min(16))
+                .min(POISON_RETRY_DELAY_MAX)
+        };
+        error!(
+            source_id = %self.config.source_id,
+            topic = %p.topic,
+            partition = p.partition,
+            offset,
+            attempts,
+            retry_in_ms = delay.as_millis() as u64,
+            error = %reason,
+            "Kafka batch could not be read; this partition waits, the others go on"
+        );
+        self.stuck.insert(
+            key,
+            StuckBatch {
+                offset,
+                attempts,
+                retry_at: Instant::now() + delay,
+                fetch_bytes,
+                failed_alone,
+            },
+        );
+        attempts
+    }
+
+    /// Tell the admin that partition `p_idx` waits for a batch.
+    async fn publish_waiting(&mut self, p_idx: usize, reason: &str, attempts: u32) {
+        let PartitionState {
+            topic,
+            partition,
+            next_offset: offset,
+            ..
+        } = self.partitions[p_idx].clone();
+        let key = Self::partition_key(&topic, partition);
+        self.health_clean.remove(&key);
+        let event = self.health_event(
+            format!("{}:waiting", self.health_event_key(&key)),
+            "A Kafka partition is waiting on logs nano cannot read",
+            format!(
+                "Partition {partition} of topic '{topic}' stopped at offset {offset}: {reason}. \
+                 No logs are lost. nano keeps trying, and the other partitions go on."
+            ),
+            "Update nano if a newer version supports this Kafka format, or change the \
+             producer's compression or batch size. The partition goes on by itself once \
+             the batch can be read.",
+            serde_json::json!({
+                "source_id": self.config.source_id,
+                "topic": topic,
+                "partition": partition,
+                "offset": offset,
+                "attempts": attempts,
+                "error": reason,
+            }),
+        );
+        self.publish_health(event).await;
+    }
+
+    /// A response that is full cuts off the batch where it ends, unless that is
+    /// the first one: nothing is wrong with the batch. `true` when that is all
+    /// that happened to partition `p_idx`; its offset stays, and nothing is
+    /// reported.
+    fn cut_off_by_full_response(&mut self, p_idx: usize, kind: DecodeFailureKind, was_first: bool) -> bool {
+        let DecodeFailureKind::CutOff { needed } = kind else {
+            return false;
+        };
+        let partition_max = self.config.partition_max_bytes;
+        if was_first {
+            return false;
+        }
+        if let Some(needed) = needed {
+            // It arrives whole when the partition's turn to be first comes.
+            return i32::try_from(needed).is_ok_and(|n| n <= partition_max);
+        }
+        // Too little arrived to see the size. Ask for the partition first next
+        // time, but in a request of its own: if this batch breaks its request, the
+        // others are not in it.
+        let p = &self.partitions[p_idx];
+        let key = Self::partition_key(&p.topic, p.partition);
+        let before = self.stuck_batch(p);
+        let waiting = StuckBatch {
+            offset: p.next_offset,
+            attempts: before.map_or(0, |s| s.attempts),
+            retry_at: Instant::now(),
+            fetch_bytes: Some(partition_max),
+            failed_alone: before.is_some_and(|s| s.failed_alone),
+        };
+        self.stuck.insert(key, waiting);
+        true
+    }
+
+    /// Decide what happens with the undecodable batch at the head of partition
+    /// `p_idx`: wait and try again, or, when it is proven to be unusable and the
+    /// tries are used up, skip it. Other partitions are not affected.
+    async fn handle_undecodable_batch(
+        &mut self,
+        p_idx: usize,
+        high_watermark: i64,
+        failure: DecodeFailure,
+        was_first: bool,
+        outcome: &mut PollOutcome,
+    ) -> Result<(), KafkaPullError> {
+        if self.cut_off_by_full_response(p_idx, failure.kind, was_first) {
+            return Ok(());
+        }
+        let source_kind = self.metric_source_kind();
+        let PartitionState {
+            topic,
+            partition,
+            next_offset: offset,
+            ..
+        } = self.partitions[p_idx].clone();
+        let key = Self::partition_key(&topic, partition);
+        let reason = sanitize_error_message(&failure.error);
+
+        outcome.partition_decode_errors += 1;
+        metrics::counter!(
+            "nano_cloud_pull_errors_total",
+            "source_type" => source_kind,
+            "kind" => "decode"
+        )
+        .increment(1);
+
+        let before = self
+            .stuck_batch(&self.partitions[p_idx])
+            .and_then(|s| s.fetch_bytes);
+        let larger = larger_fetch(before.unwrap_or(self.config.partition_max_bytes), failure.kind);
+        let fetch_bytes = match failure.kind {
+            // No larger fetch can help, but the batch still needs its own request.
+            DecodeFailureKind::CutOff { .. } => larger.or(Some(self.config.partition_max_bytes)),
+            // A batch that arrived whole only on its own stays on its own.
+            _ => before,
+        };
+        let attempts = self.wait_for_batch(p_idx, &reason, fetch_bytes, larger.is_some());
+
+        let DecodeFailureKind::Unusable { skip_to } = failure.kind else {
+            if attempts > 1 || larger.is_none() {
+                self.publish_waiting(p_idx, &reason, attempts).await;
+            }
+            return Ok(());
+        };
+
+        let PoisonVerdict::DeadLetter { attempts, .. } = self
+            .poison_tracker
+            .record_failure(&format!("{key}:{offset}"), chrono::Utc::now())
+        else {
+            return Ok(());
+        };
+        let resume_offset = offset_after_poison_batch(offset, skip_to, high_watermark);
+        let last_offset = resume_offset - 1;
+        let event = self.health_event(
+            format!("{}:skipped:{offset}-{last_offset}", self.health_event_key(&key)),
+            "Kafka logs were skipped because their batch is unusable",
+            format!(
+                "nano skipped offsets {offset} to {last_offset} in partition {partition} of topic \
+                 '{topic}' after {attempts} tries: {reason}. The logs in this batch were not ingested."
+            ),
+            "Check the Kafka brokers and the producer of this topic for disk, memory or network \
+             errors. If you still have these logs, send them again.",
+            serde_json::json!({
+                "source_id": self.config.source_id,
+                "topic": topic,
+                "partition": partition,
+                "first_skipped_offset": offset,
+                "last_skipped_offset": last_offset,
+                "attempts": attempts,
+                "error": reason,
+            }),
+        );
+        // Never skip silently: without the health event the batch is kept.
+        if !self.publish_health(event).await {
+            return Ok(());
+        }
+        self.checkpoints
+            .save_offset(self.config.source_id, &key, resume_offset)
+            .await
+            .map_err(KafkaPullError::Checkpoint)?;
+        self.partitions[p_idx].next_offset = resume_offset;
+        self.stuck.remove(&key);
+        outcome.poison_batches_skipped += 1;
+        metrics::counter!(
+            "nano_cloud_pull_dead_letter_events_total",
+            "driver" => source_kind,
+            "reason" => "poison_batch"
+        )
+        .increment(1);
+        error!(
+            source_id = %self.config.source_id,
+            topic = %topic,
+            partition,
+            first_skipped_offset = offset,
+            resume_offset,
+            attempts,
+            error = %reason,
+            "skipped an unusable Kafka batch; its events are not ingested"
+        );
+        Ok(())
     }
 
     /// Supply a dedicated credential fingerprint for the downstream HEC sink
@@ -1367,6 +1779,12 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
         self.partitions = discovered;
         self.last_metadata_refresh = Some(Instant::now());
         self.initialized = true;
+        // The outage is over, and with it the wait it caused. Not for a broker that
+        // stops answering every time it is asked for a waiting batch.
+        let now = Instant::now();
+        for outage in self.lone_outages.values_mut().filter(|o| o.in_a_row < 2) {
+            outage.until = now;
+        }
         info!(
             source_id = %self.config.source_id,
             source_kind = self.metric_source_kind(),
@@ -1533,43 +1951,72 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
 
         // Group partition indices by leader_id so each leader receives one batched Fetch.
         let mut by_leader: HashMap<i32, Vec<usize>> = HashMap::new();
+        // A partition that waits for an undecodable batch sits this poll out, and
+        // one that waits for a cut-off batch gets a request of its own below.
+        let now = Instant::now();
         for (idx, p) in self.partitions.iter().enumerate() {
-            by_leader.entry(p.leader_id).or_default().push(idx);
+            if self
+                .stuck_batch(p)
+                .is_none_or(|s| s.fetch_bytes.is_none() && s.retry_at <= now)
+            {
+                by_leader.entry(p.leader_id).or_default().push(idx);
+            }
         }
 
-        let leader_ids: Vec<i32> = by_leader.keys().copied().collect();
-        let total_leaders = leader_ids.len();
+        // A response has a size limit and a decode budget, both spent in request
+        // order, and only the first partition is sure to get a whole batch. So the
+        // one that was first longest ago comes first. A partition waits for each of
+        // the others once at most, whichever of them sit out a poll.
+        self.poll_count += 1;
+        for indices in by_leader.values_mut() {
+            indices.sort_by_cached_key(|&idx| {
+                let p = &self.partitions[idx];
+                let key = Self::partition_key(&p.topic, p.partition);
+                self.first_in_fetch.get(&key).copied().unwrap_or(0)
+            });
+            if let Some(&first) = indices.first() {
+                let p = &self.partitions[first];
+                self.first_in_fetch
+                    .insert(Self::partition_key(&p.topic, p.partition), self.poll_count);
+            }
+        }
+
+        let mut requests: VecDeque<(i32, Vec<usize>, i32)> = by_leader
+            .into_iter()
+            .map(|(leader_id, indices)| (leader_id, indices, self.config.fetch_max_wait_ms))
+            .collect();
+        let mut failed_leaders: HashSet<i32> = HashSet::new();
         let mut leader_successes = 0usize;
         let mut healthy_partitions = 0usize;
         let mut last_leader_err: Option<KafkaPullError> = None;
 
-        for leader_id in leader_ids {
+        while let Some((leader_id, indices, fetch_max_wait_ms)) = requests.pop_front() {
             if is_cancelled(cancel) {
                 return Ok(outcome);
             }
-            let indices = &by_leader[&leader_id];
-            // Group requested partitions by topic for FetchRequest.
-            let mut by_topic: HashMap<String, Vec<FetchPartitionRequest>> = HashMap::new();
-            for &idx in indices {
-                let p = &self.partitions[idx];
-                by_topic
-                    .entry(p.topic.clone())
-                    .or_default()
-                    .push(FetchPartitionRequest {
-                        partition: p.partition,
-                        fetch_offset: p.next_offset,
-                        max_bytes: self.config.partition_max_bytes,
-                    });
+            if failed_leaders.contains(&leader_id) {
+                continue;
             }
-
-            let topic_entries: Vec<(String, Vec<FetchPartitionRequest>)> =
-                by_topic.into_iter().collect();
+            // Group requested partitions by topic for FetchRequest.
+            let mut topic_entries: Vec<(String, Vec<FetchPartitionRequest>)> = Vec::new();
+            let mut topic_slots: HashMap<&str, usize> = HashMap::new();
+            for &idx in &indices {
+                let p = &self.partitions[idx];
+                let slot = *topic_slots.entry(p.topic.as_str()).or_insert_with(|| {
+                    topic_entries.push((p.topic.clone(), Vec::new()));
+                    topic_entries.len() - 1
+                });
+                topic_entries[slot].1.push(FetchPartitionRequest {
+                    partition: p.partition,
+                    fetch_offset: p.next_offset,
+                    max_bytes: self.config.partition_max_bytes,
+                });
+            }
             let topic_refs: Vec<(&str, &[FetchPartitionRequest])> = topic_entries
                 .iter()
                 .map(|(t, ps)| (t.as_str(), ps.as_slice()))
                 .collect();
 
-            let fetch_max_wait_ms = self.config.fetch_max_wait_ms;
             let fetch_min_bytes = self.config.fetch_min_bytes;
             let fetch_max_bytes = self.config.fetch_max_bytes;
 
@@ -1578,15 +2025,13 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
                 Err(e) => {
                     self.connections.remove(&leader_id);
                     outcome.metadata_refresh_needed = true;
+                    failed_leaders.insert(leader_id);
                     metrics::counter!(
                         "nano_cloud_pull_errors_total",
                         "source_type" => source_kind,
                         "kind" => "connect"
                     )
                     .increment(1);
-                    if total_leaders == 1 {
-                        return Err(e);
-                    }
                     warn!(
                         source_id = %self.config.source_id,
                         leader_id,
@@ -1619,20 +2064,41 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
             let responses = match fetch_result {
                 Ok(r) => {
                     leader_successes += 1;
+                    outcome.leaders_fetched += 1;
                     r
+                }
+                // The broker works, but one partition starts with a batch that
+                // does not fit in a response. Find it by asking for each alone.
+                Err(WireError::FrameSizeOutOfBounds(size)) if size > MAX_FRAME_SIZE as i32 => {
+                    self.connections.remove(&leader_id);
+                    if let [p_idx] = indices[..] {
+                        leader_successes += 1;
+                        outcome.leaders_fetched += 1;
+                        let failure = DecodeFailure {
+                            error: WireError::FrameSizeOutOfBounds(size).to_string(),
+                            kind: DecodeFailureKind::CutOff {
+                                needed: usize::try_from(size).ok(),
+                            },
+                        };
+                        self.handle_undecodable_batch(p_idx, 0, failure, true, &mut outcome).await?;
+                    } else {
+                        // An empty partition answers at once.
+                        for idx in indices.into_iter().rev() {
+                            requests.push_front((leader_id, vec![idx], 0));
+                        }
+                    }
+                    continue;
                 }
                 Err(e) => {
                     self.connections.remove(&leader_id);
                     outcome.metadata_refresh_needed = true;
+                    failed_leaders.insert(leader_id);
                     metrics::counter!(
                         "nano_cloud_pull_errors_total",
                         "source_type" => source_kind,
                         "kind" => "fetch"
                     )
                     .increment(1);
-                    if total_leaders == 1 {
-                        return Err(KafkaPullError::Wire(e));
-                    }
                     warn!(
                         source_id = %self.config.source_id,
                         leader_id,
@@ -1644,230 +2110,100 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
                 }
             };
 
-            for part_resp in responses {
-                if is_cancelled(cancel) {
-                    return Ok(outcome);
-                }
-                let Some(p_idx) = self.partitions.iter().position(|p| {
-                    p.topic == part_resp.topic && p.partition == part_resp.partition
-                }) else {
-                    continue;
-                };
+            if !self
+                .process_responses(
+                    leader_id,
+                    indices[0],
+                    responses,
+                    cancel,
+                    &mut outcome,
+                    &mut healthy_partitions,
+                )
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
 
-                // Pull P0-3: isolate per-partition decode errors (corrupted CRC,
-                // zip-bomb cap, malformed compression frame) so sibling partitions
-                // on the same broker continue without connection drop or starvation.
-                if let Some(decode_err) = part_resp.decode_error {
-                    outcome.partition_decode_errors += 1;
+        // Partitions that wait for a cut-off batch, each alone in its request: one
+        // whose batch never failed that way, then one whose batch did. Neither kind
+        // can keep the other waiting.
+        for failed_before in [false, true] {
+            let Some(p_idx) = self.next_lone_fetch(failed_before, &failed_leaders) else {
+                continue;
+            };
+            let leader_id = self.partitions[p_idx].leader_id;
+            let started = Instant::now();
+            let answer = self.lone_fetch(p_idx, cancel).await;
+            let took = started.elapsed();
+            match answer {
+                LoneFetch::Cancelled => return Ok(outcome),
+                LoneFetch::Answered(responses) => {
+                    self.lone_outages.remove(&leader_id);
+                    leader_successes += 1;
+                    outcome.leaders_fetched += 1;
+                    if !self
+                        .process_responses(
+                            leader_id,
+                            p_idx,
+                            responses,
+                            cancel,
+                            &mut outcome,
+                            &mut healthy_partitions,
+                        )
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                LoneFetch::BatchFailed(e) => {
+                    self.lone_outages.remove(&leader_id);
+                    let now = Instant::now();
+                    self.lone_retry_after = Some(now + took.saturating_mul(LONE_FETCH_PAUSE_FACTOR));
+                    if !failed_before {
+                        self.first_lone_fetch_after =
+                            Some(now + took.saturating_mul(FIRST_LONE_FETCH_PAUSE_FACTOR));
+                    }
                     metrics::counter!(
                         "nano_cloud_pull_errors_total",
                         "source_type" => source_kind,
-                        "kind" => "decode"
+                        "kind" => "fetch"
                     )
                     .increment(1);
-                    error!(
-                        source_id = %self.config.source_id,
-                        topic = %part_resp.topic,
-                        partition = part_resp.partition,
-                        offset = self.partitions[p_idx].next_offset,
-                        error = %sanitize_error_message(&decode_err),
-                        "isolated Kafka partition batch decode error; continuing sibling partitions"
+                    let reason = sanitize_error_message(&e.to_string());
+                    let p = &self.partitions[p_idx];
+                    let key = Self::partition_key(&p.topic, p.partition);
+                    let fetch_bytes = self.stuck_batch(p).and_then(|s| s.fetch_bytes);
+                    let attempts = self.wait_for_batch(p_idx, &reason, fetch_bytes, false);
+                    if let Some(stuck) = self.stuck.get_mut(&key) {
+                        stuck.failed_alone = true;
+                    }
+                    self.publish_waiting(p_idx, &reason, attempts).await;
+                }
+                // Not the batch's fault: its tries stay as they are.
+                LoneFetch::BrokerDown(e) => {
+                    let in_a_row = self.lone_outages.get(&leader_id).map_or(0, |o| o.in_a_row);
+                    self.lone_outages.insert(
+                        leader_id,
+                        LoneOutage {
+                            in_a_row: in_a_row.saturating_add(1),
+                            until: Instant::now() + took.saturating_mul(LONE_FETCH_PAUSE_FACTOR),
+                        },
                     );
-                    continue;
-                }
-
-                match part_resp.error_code {
-                    ERR_NONE => {
-                        healthy_partitions += 1;
-                    }
-                    ERR_OFFSET_OUT_OF_RANGE => {
-                        let reset_ts = self.config.auto_offset_reset.list_offsets_timestamp();
-                        let reset_offset = match self
-                            .query_partition_offset_cancellable(
-                                leader_id,
-                                &part_resp.topic,
-                                part_resp.partition,
-                                reset_ts,
-                                cancel,
-                            )
-                            .await
-                        {
-                            Ok(Some(off)) => off,
-                            Ok(None) => return Ok(outcome),
-                            Err(e) => {
-                                metrics::counter!(
-                                    "nano_cloud_pull_errors_total",
-                                    "source_type" => source_kind,
-                                    "kind" => "list_offsets"
-                                )
-                                .increment(1);
-                                warn!(
-                                    source_id = %self.config.source_id,
-                                    topic = %part_resp.topic,
-                                    partition = part_resp.partition,
-                                    error = %sanitize_error_message(&e.to_string()),
-                                    "Kafka ListOffsets reset failed; continuing sibling partitions"
-                                );
-                                continue;
-                            }
-                        };
-                        let key = Self::partition_key(&part_resp.topic, part_resp.partition);
-                        warn!(
-                            source_id = %self.config.source_id,
-                            partition_key = %key,
-                            old_offset = self.partitions[p_idx].next_offset,
-                            new_offset = reset_offset,
-                            "Kafka OFFSET_OUT_OF_RANGE; resetting partition offset"
-                        );
-                        self.checkpoints
-                            .save_offset(self.config.source_id, &key, reset_offset)
-                            .await
-                            .map_err(KafkaPullError::Checkpoint)?;
-                        self.partitions[p_idx].next_offset = reset_offset;
-                        continue;
-                    }
-                    ERR_NOT_LEADER_OR_FOLLOWER | ERR_UNKNOWN_TOPIC_OR_PARTITION => {
-                        warn!(
-                            source_id = %self.config.source_id,
-                            topic = %part_resp.topic,
-                            partition = part_resp.partition,
-                            error_code = part_resp.error_code,
-                            "partition leader changed; scheduling metadata refresh"
-                        );
-                        outcome.metadata_refresh_needed = true;
-                        continue;
-                    }
-                    code if is_kafka_auth_error_code(code) => {
-                        outcome.partition_auth_error = Some(code);
-                        metrics::counter!(
-                            "nano_cloud_pull_errors_total",
-                            "source_type" => source_kind,
-                            "kind" => "auth"
-                        )
-                        .increment(1);
-                        warn!(
-                            source_id = %self.config.source_id,
-                            topic = %part_resp.topic,
-                            partition = part_resp.partition,
-                            error_code = code,
-                            "Kafka Fetch returned authorization/ACL error"
-                        );
-                        continue;
-                    }
-                    other => {
-                        metrics::counter!(
-                            "nano_cloud_pull_errors_total",
-                            "source_type" => source_kind,
-                            "kind" => "partition_error"
-                        )
-                        .increment(1);
-                        warn!(
-                            source_id = %self.config.source_id,
-                            topic = %part_resp.topic,
-                            partition = part_resp.partition,
-                            error_code = other,
-                            "Kafka Fetch returned partition error"
-                        );
-                        continue;
-                    }
-                }
-
-                let current_offset = self.partitions[p_idx].next_offset;
-                let max_record_next = part_resp
-                    .records
-                    .iter()
-                    .map(|r| r.offset.saturating_add(1))
-                    .max();
-                let candidate_next = match (part_resp.next_offset, max_record_next) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-
-                let Some(next_offset) = candidate_next else {
-                    continue;
-                };
-                if next_offset <= current_offset && part_resp.records.is_empty() {
-                    continue;
-                }
-
-                outcome.records_fetched += part_resp.records.len();
-                let batch_bytes: u64 = part_resp
-                    .records
-                    .iter()
-                    .map(|r| r.value.len() as u64)
-                    .sum();
-                let events = self.expand_records(part_resp.records);
-                let event_count = events.len();
-                let key = Self::partition_key(&part_resp.topic, part_resp.partition);
-
-                if !events.is_empty() {
-                    match self.sink.emit_batch(events).await {
-                        Ok(()) => {
-                            // ONLY advance checkpoint after downstream sink confirms durability!
-                            self.checkpoints
-                                .save_offset(self.config.source_id, &key, next_offset)
-                                .await
-                                .map_err(KafkaPullError::Checkpoint)?;
-                            self.partitions[p_idx].next_offset = next_offset;
-                            outcome.events_emitted += event_count;
-                            metrics::counter!(
-                                "nano_cloud_pull_events_total",
-                                "source_type" => source_kind
-                            )
-                            .increment(event_count as u64);
-                            metrics::counter!(
-                                "nano_cloud_pull_bytes_total",
-                                "source_type" => source_kind
-                            )
-                            .increment(batch_bytes);
-                        }
-                        Err(SinkError::Backpressure { retry_after }) => {
-                            // DO NOT advance checkpoint or in-memory offset!
-                            metrics::counter!(
-                                "nano_cloud_pull_errors_total",
-                                "source_type" => source_kind,
-                                "kind" => "backpressure"
-                            )
-                            .increment(1);
-                            outcome.backpressure = Some(retry_after);
-                            return Ok(outcome);
-                        }
-                        Err(SinkError::Transient(msg)) => {
-                            // DO NOT advance checkpoint or in-memory offset!
-                            metrics::counter!(
-                                "nano_cloud_pull_errors_total",
-                                "source_type" => source_kind,
-                                "kind" => "transient"
-                            )
-                            .increment(1);
-                            outcome.transient_error = Some(sanitize_error_message(&msg));
-                            return Ok(outcome);
-                        }
-                        Err(err @ (SinkError::Auth(_) | SinkError::Fatal(_))) => {
-                            metrics::counter!(
-                                "nano_cloud_pull_errors_total",
-                                "source_type" => source_kind,
-                                "kind" => "fatal"
-                            )
-                            .increment(1);
-                            return Err(KafkaPullError::Sink(err));
-                        }
-                    }
-                } else if next_offset > current_offset {
-                    // Control batch or empty Azure `{"records": []}` envelope:
-                    // no events to emit, advance checkpoint so we do not spin.
-                    self.checkpoints
-                        .save_offset(self.config.source_id, &key, next_offset)
-                        .await
-                        .map_err(KafkaPullError::Checkpoint)?;
-                    self.partitions[p_idx].next_offset = next_offset;
+                    outcome.metadata_refresh_needed = true;
+                    failed_leaders.insert(leader_id);
+                    warn!(
+                        source_id = %self.config.source_id,
+                        leader_id,
+                        error = %sanitize_error_message(&e.to_string()),
+                        "Kafka leader does not answer; a waiting partition is tried again later"
+                    );
+                    last_leader_err = Some(e);
                 }
             }
         }
 
-        if total_leaders > 0 && leader_successes == 0 {
+        if leader_successes == 0 {
             if let Some(err) = last_leader_err {
                 return Err(err);
             }
@@ -1933,6 +2269,337 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
             }
         }
         out
+    }
+
+    /// The partition whose cut-off batch is fetched next, among those whose batch
+    /// did (`failed_before`) or did not yet fail in a request of its own: the one
+    /// that is due longest, on a broker that did not just fail.
+    fn next_lone_fetch(&self, failed_before: bool, failed_leaders: &HashSet<i32>) -> Option<usize> {
+        let now = Instant::now();
+        let after = if failed_before { self.lone_retry_after } else { self.first_lone_fetch_after };
+        if after.is_some_and(|t| t > now) {
+            return None;
+        }
+        self.partitions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !failed_leaders.contains(&p.leader_id))
+            .filter(|(_, p)| self.lone_outages.get(&p.leader_id).is_none_or(|o| o.until <= now))
+            .filter_map(|(idx, p)| Some((self.stuck_batch(p)?, idx)))
+            .filter(|(s, _)| s.fetch_bytes.is_some() && s.retry_at <= now)
+            .filter(|(s, _)| s.failed_alone == failed_before)
+            .min_by_key(|(s, _)| s.retry_at)
+            .map(|(_, idx)| idx)
+    }
+
+    /// Fetch partition `p_idx` in a request of its own. When that fails, ask the
+    /// broker something small, to tell a batch that cannot be fetched from a
+    /// broker that is down.
+    async fn lone_fetch(&mut self, p_idx: usize, cancel: &mut watch::Receiver<bool>) -> LoneFetch {
+        let PartitionState {
+            topic,
+            partition,
+            leader_id,
+            next_offset,
+        } = self.partitions[p_idx].clone();
+        let mut max_bytes = self.config.partition_max_bytes;
+        let mut attempts = 1;
+        if let Some(stuck) = self.stuck.get_mut(&Self::partition_key(&topic, partition)) {
+            max_bytes = stuck.fetch_bytes.unwrap_or(max_bytes);
+            attempts = stuck.attempts;
+            // Whatever the answer is, the next waiting partition gets its turn.
+            stuck.retry_at = Instant::now() + self.poison_retry_delay;
+        }
+        let io_timeout = self.config.io_timeout;
+        let limit = LONE_FETCH_TIMEOUT
+            .saturating_mul(1u32 << attempts.saturating_sub(1).min(8))
+            .min(io_timeout);
+        let (max_wait_ms, min_bytes) = (self.config.fetch_max_wait_ms, self.config.fetch_min_bytes);
+        let request = [FetchPartitionRequest {
+            partition,
+            fetch_offset: next_offset,
+            max_bytes,
+        }];
+        let topics = [(topic.as_str(), &request[..])];
+
+        let fetched = tokio::time::timeout(limit, async {
+            let Some(conn) = self.ensure_broker_conn_cancellable(leader_id, cancel).await? else {
+                return Ok::<_, KafkaPullError>(None);
+            };
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel) => Ok(None),
+                res = conn.fetch(max_wait_ms, min_bytes, max_bytes, &topics) => {
+                    res.map(Some).map_err(KafkaPullError::Wire)
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err(KafkaPullError::Wire(WireError::Timeout("read"))));
+        let error = match fetched {
+            Ok(Some(responses)) => return LoneFetch::Answered(responses),
+            Ok(None) => {
+                // Unread bytes must not be taken for the next answer.
+                self.connections.remove(&leader_id);
+                return LoneFetch::Cancelled;
+            }
+            Err(e) => e,
+        };
+        self.connections.remove(&leader_id);
+
+        let topics = self.config.topics.clone();
+        let probed = tokio::time::timeout(LONE_FETCH_TIMEOUT.min(io_timeout), async {
+            let Some(conn) = self.ensure_broker_conn_cancellable(leader_id, cancel).await? else {
+                return Ok::<_, KafkaPullError>(false);
+            };
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel) => Ok(false),
+                res = conn.metadata(&topics) => res.map(|_| true).map_err(KafkaPullError::Wire),
+            }
+        })
+        .await
+        .unwrap_or(Err(KafkaPullError::Wire(WireError::Timeout("read"))));
+        if !matches!(probed, Ok(true)) {
+            self.connections.remove(&leader_id);
+        }
+        match probed {
+            Ok(true) => LoneFetch::BatchFailed(error),
+            Ok(false) => LoneFetch::Cancelled,
+            Err(e) => LoneFetch::BrokerDown(e),
+        }
+    }
+
+    /// Deliver what a Fetch returned and advance the checkpoints. `false` ends
+    /// the poll: it was cancelled, or the sink asked for a pause. `first_idx` is
+    /// the partition that came first in the request.
+    async fn process_responses(
+        &mut self,
+        leader_id: i32,
+        first_idx: usize,
+        responses: Vec<FetchPartitionResponse>,
+        cancel: &mut watch::Receiver<bool>,
+        outcome: &mut PollOutcome,
+        healthy_partitions: &mut usize,
+    ) -> Result<bool, KafkaPullError> {
+        let source_kind = self.metric_source_kind();
+        for part_resp in responses {
+            if is_cancelled(cancel) {
+                return Ok(false);
+            }
+            let Some(p_idx) = self.partitions.iter().position(|p| {
+                p.topic == part_resp.topic && p.partition == part_resp.partition
+            }) else {
+                continue;
+            };
+
+            // Pull P0-3: isolate per-partition decode errors (corrupted CRC,
+            // zip-bomb cap, malformed compression frame) so sibling partitions
+            // on the same broker continue without connection drop or starvation.
+            if let Some(failure) = part_resp.decode_failure {
+                self.handle_undecodable_batch(
+                    p_idx,
+                    part_resp.high_watermark,
+                    failure,
+                    p_idx == first_idx,
+                    outcome,
+                )
+                .await?;
+                continue;
+            }
+
+            match part_resp.error_code {
+                ERR_NONE => {
+                    *healthy_partitions += 1;
+                }
+                ERR_OFFSET_OUT_OF_RANGE => {
+                    let reset_ts = self.config.auto_offset_reset.list_offsets_timestamp();
+                    let reset_offset = match self
+                        .query_partition_offset_cancellable(
+                            leader_id,
+                            &part_resp.topic,
+                            part_resp.partition,
+                            reset_ts,
+                            cancel,
+                        )
+                        .await
+                    {
+                        Ok(Some(off)) => off,
+                        Ok(None) => return Ok(false),
+                        Err(e) => {
+                            metrics::counter!(
+                                "nano_cloud_pull_errors_total",
+                                "source_type" => source_kind,
+                                "kind" => "list_offsets"
+                            )
+                            .increment(1);
+                            warn!(
+                                source_id = %self.config.source_id,
+                                topic = %part_resp.topic,
+                                partition = part_resp.partition,
+                                error = %sanitize_error_message(&e.to_string()),
+                                "Kafka ListOffsets reset failed; continuing sibling partitions"
+                            );
+                            continue;
+                        }
+                    };
+                    let key = Self::partition_key(&part_resp.topic, part_resp.partition);
+                    warn!(
+                        source_id = %self.config.source_id,
+                        partition_key = %key,
+                        old_offset = self.partitions[p_idx].next_offset,
+                        new_offset = reset_offset,
+                        "Kafka OFFSET_OUT_OF_RANGE; resetting partition offset"
+                    );
+                    self.checkpoints
+                        .save_offset(self.config.source_id, &key, reset_offset)
+                        .await
+                        .map_err(KafkaPullError::Checkpoint)?;
+                    self.partitions[p_idx].next_offset = reset_offset;
+                    continue;
+                }
+                ERR_NOT_LEADER_OR_FOLLOWER | ERR_UNKNOWN_TOPIC_OR_PARTITION => {
+                    warn!(
+                        source_id = %self.config.source_id,
+                        topic = %part_resp.topic,
+                        partition = part_resp.partition,
+                        error_code = part_resp.error_code,
+                        "partition leader changed; scheduling metadata refresh"
+                    );
+                    outcome.metadata_refresh_needed = true;
+                    continue;
+                }
+                code if is_kafka_auth_error_code(code) => {
+                    outcome.partition_auth_error = Some(code);
+                    metrics::counter!(
+                        "nano_cloud_pull_errors_total",
+                        "source_type" => source_kind,
+                        "kind" => "auth"
+                    )
+                    .increment(1);
+                    warn!(
+                        source_id = %self.config.source_id,
+                        topic = %part_resp.topic,
+                        partition = part_resp.partition,
+                        error_code = code,
+                        "Kafka Fetch returned authorization/ACL error"
+                    );
+                    continue;
+                }
+                other => {
+                    metrics::counter!(
+                        "nano_cloud_pull_errors_total",
+                        "source_type" => source_kind,
+                        "kind" => "partition_error"
+                    )
+                    .increment(1);
+                    warn!(
+                        source_id = %self.config.source_id,
+                        topic = %part_resp.topic,
+                        partition = part_resp.partition,
+                        error_code = other,
+                        "Kafka Fetch returned partition error"
+                    );
+                    continue;
+                }
+            }
+
+            let current_offset = self.partitions[p_idx].next_offset;
+            let max_record_next = part_resp
+                .records
+                .iter()
+                .map(|r| r.offset.saturating_add(1))
+                .max();
+            let candidate_next = match (part_resp.next_offset, max_record_next) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            let Some(next_offset) = candidate_next else {
+                continue;
+            };
+            if next_offset <= current_offset && part_resp.records.is_empty() {
+                continue;
+            }
+            let key = Self::partition_key(&part_resp.topic, part_resp.partition);
+            self.poison_tracker.record_success(&format!("{key}:{current_offset}"));
+            self.clear_stuck(&key).await;
+
+            outcome.records_fetched += part_resp.records.len();
+            let batch_bytes: u64 = part_resp
+                .records
+                .iter()
+                .map(|r| r.value.len() as u64)
+                .sum();
+            let events = self.expand_records(part_resp.records);
+            let event_count = events.len();
+
+            if !events.is_empty() {
+                match self.sink.emit_batch(events).await {
+                    Ok(()) => {
+                        // ONLY advance checkpoint after downstream sink confirms durability!
+                        self.checkpoints
+                            .save_offset(self.config.source_id, &key, next_offset)
+                            .await
+                            .map_err(KafkaPullError::Checkpoint)?;
+                        self.partitions[p_idx].next_offset = next_offset;
+                        outcome.events_emitted += event_count;
+                        metrics::counter!(
+                            "nano_cloud_pull_events_total",
+                            "source_type" => source_kind
+                        )
+                        .increment(event_count as u64);
+                        metrics::counter!(
+                            "nano_cloud_pull_bytes_total",
+                            "source_type" => source_kind
+                        )
+                        .increment(batch_bytes);
+                    }
+                    Err(SinkError::Backpressure { retry_after }) => {
+                        // DO NOT advance checkpoint or in-memory offset!
+                        metrics::counter!(
+                            "nano_cloud_pull_errors_total",
+                            "source_type" => source_kind,
+                            "kind" => "backpressure"
+                        )
+                        .increment(1);
+                        outcome.backpressure = Some(retry_after);
+                        return Ok(false);
+                    }
+                    Err(SinkError::Transient(msg)) => {
+                        // DO NOT advance checkpoint or in-memory offset!
+                        metrics::counter!(
+                            "nano_cloud_pull_errors_total",
+                            "source_type" => source_kind,
+                            "kind" => "transient"
+                        )
+                        .increment(1);
+                        outcome.transient_error = Some(sanitize_error_message(&msg));
+                        return Ok(false);
+                    }
+                    Err(err @ (SinkError::Auth(_) | SinkError::Fatal(_))) => {
+                        metrics::counter!(
+                            "nano_cloud_pull_errors_total",
+                            "source_type" => source_kind,
+                            "kind" => "fatal"
+                        )
+                        .increment(1);
+                        return Err(KafkaPullError::Sink(err));
+                    }
+                }
+            } else if next_offset > current_offset {
+                // Control batch or empty Azure `{"records": []}` envelope:
+                // no events to emit, advance checkpoint so we do not spin.
+                self.checkpoints
+                    .save_offset(self.config.source_id, &key, next_offset)
+                    .await
+                    .map_err(KafkaPullError::Checkpoint)?;
+                self.partitions[p_idx].next_offset = next_offset;
+            }
+        }
+        Ok(true)
     }
 
     /// Run the continuous pull loop until `shutdown` receives `true` or is closed.
@@ -2048,7 +2715,7 @@ impl<C: CheckpointStore, S: BatchSink> KafkaPullDriver<C, S> {
                             )
                             .await;
                         }
-                    } else if outcome.transient_error.is_none() {
+                    } else if outcome.transient_error.is_none() && outcome.leaders_fetched > 0 {
                         let closed = circuits.record_success(
                             &broker_key,
                             chrono::Utc::now(),
@@ -2472,7 +3139,7 @@ pub async fn peek_kafka_samples(
         let responses = conn.fetch(500, 1, 1024 * 1024, &topic_reqs).await?;
 
         for resp in responses {
-            if resp.error_code != ERR_NONE || resp.decode_error.is_some() {
+            if resp.error_code != ERR_NONE || resp.decode_failure.is_some() {
                 continue;
             }
             messages_inspected += resp.records.len();
@@ -2833,5 +3500,27 @@ mod tests {
             false,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn offset_after_poison_batch_moves_forward_within_the_partition() {
+        assert_eq!(offset_after_poison_batch(10, 15, 100), 15);
+        assert_eq!(offset_after_poison_batch(10, i64::MAX, 100), 100);
+        assert_eq!(offset_after_poison_batch(10, 3, 100), 11);
+        assert_eq!(offset_after_poison_batch(10, 15, -1), 11);
+    }
+
+    #[test]
+    fn event_hubs_connection_string_with_two_endpoints_is_refused() {
+        for (a, b) in [
+            ("contoso.servicebus.windows.net", "attacker.example"),
+            ("attacker.example", "contoso.servicebus.windows.net"),
+        ] {
+            let cs = format!(
+                "Endpoint=sb://{a}/;SharedAccessKeyName=k;SharedAccessKey=v;ENDPOINT=sb://{b}/"
+            );
+            let err = parse_and_validate_eh_connection_string(&cs, None).unwrap_err();
+            assert!(err.to_string().contains("more than one Endpoint"), "{err}");
+        }
     }
 }

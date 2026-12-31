@@ -848,7 +848,7 @@ impl ReportService {
                 Err(e) => Err(e),
                 Ok(scope) => match self.owner_tenant(def).await {
                     Err(e) => Err(e),
-                    Ok(tenant_id) => match self.owner_allows_enrichment_views(def).await {
+                    Ok((tenant_id, limited_to)) => match self.owner_allows_enrichment_views(def).await {
                         Err(e) => Err(e),
                         Ok(owner_allows_enrichment_views) => {
                             let allow_enrichment_views = effective_report_enrichment_views_access(
@@ -864,7 +864,10 @@ impl ReportService {
                             } else {
                                 // NAN-5612: an owner without detections:view cannot run a
                                 // dataset=signals report (the search service refuses it).
-                                let scope = scope.with_signals_denied(authorization.signals_denied());
+                                // The owner's own tenant decides which rule names the run reads.
+                                let scope = scope
+                                    .with_signals_denied(authorization.signals_denied())
+                                    .with_watch_tenant(limited_to);
                                 // NAN-3222: the run executes as its owner, so an owner
                                 // query naming a hidden source is audited like a member
                                 // search (rate limited; the run is unchanged).
@@ -1028,7 +1031,13 @@ impl ReportService {
     /// (failing closed on DB error, conflicting/malformed tenant claims, or when the owner
     /// has moved out of the tenant captured in `def.tenant_id` at creation time so scheduled
     /// reports never continue executing against a former tenant's data).
-    async fn owner_tenant(&self, def: &ReportDefinition) -> Result<String, ReportError> {
+    ///
+    /// Also returns the owner's explicit tenant: `None` for an owner without one, whose
+    /// run uses the default tenant's data but is not limited to one tenant's rules.
+    async fn owner_tenant(
+        &self,
+        def: &ReportDefinition,
+    ) -> Result<(String, Option<String>), ReportError> {
         let roles = sqlx::query_scalar::<_, String>(
             r#"
             SELECT DISTINCT r.name
@@ -1050,7 +1059,7 @@ impl ReportService {
         })?;
         let default_tenant =
             crate::search::external_executor::resolve_default_gdpr_tenant_id();
-        resolve_authorized_report_tenant(def.tenant_id.as_deref(), &roles, &default_tenant)
+        owner_run_tenants(def.tenant_id.as_deref(), &roles, &default_tenant)
     }
 
     /// Resolve whether the report owner (and last non-owner query editor, if any) currently holds
@@ -2120,6 +2129,16 @@ pub(crate) fn resolve_single_tenant_from_roles(roles: &[String]) -> Option<Strin
     crate::auth::explicit_tenant_from_roles(roles)
 }
 
+/// The tenant whose data a report run reads, and the owner's explicit tenant.
+pub(crate) fn owner_run_tenants(
+    captured_tenant: Option<&str>,
+    owner_roles: &[String],
+    default_tenant: &str,
+) -> Result<(String, Option<String>), ReportError> {
+    let tenant = resolve_authorized_report_tenant(captured_tenant, owner_roles, default_tenant)?;
+    Ok((tenant, resolve_single_tenant_from_roles(owner_roles)))
+}
+
 /// Fail-closed authorization of a report's execution tenant against the owner's current
 /// PostgreSQL `tenant:<id>` role claims.
 ///
@@ -2235,43 +2254,20 @@ fn row_log_source(event: &Value) -> Option<&str> {
         .or_else(|| event.get("source_type").and_then(|v| v.as_str()))
 }
 
-/// F-31: DISTINCT normalized `metadata.log_source` / `source_type` values across a slice of event rows,
-/// reading both the per-event log source column and the aggregate
-/// `_nano_source_types` stamp — the same two forms as
-/// [`crate::db::repository::alerts::distinct_source_types`], but over a `&[Value]`
-/// so a 50k-row search result is not deep-cloned into a `Value::Array` just to
-/// read its source types. Trim + lowercase (OCSF `source_type` is not
-/// ingest-lowercased), sorted-unique via `BTreeSet`.
+/// F-31: DISTINCT normalized `metadata.log_source` / `source_type` values across a slice of report
+/// rows. Trim + lowercase (OCSF `source_type` is not ingest-lowercased), sorted-unique.
+///
+/// NAN-6320 f056: a `_nano_source_types` list on a row is never read. nano writes that list on
+/// alerts, not on search results, so on a report row it always came from the sender, also when
+/// the query dropped the row's own source. Reserved markers in the source column are skipped for
+/// the same reason (NAN-2155): either one could lock a report for its own owner.
 fn distinct_source_types_over(rows: &[Value]) -> BTreeSet<String> {
-    fn insert_normalized(raw: &str, set: &mut BTreeSet<String>) {
-        let norm = raw.trim().to_lowercase();
-        if !norm.is_empty() {
-            set.insert(norm);
-        }
-    }
-    let mut set = BTreeSet::new();
-    for event in rows {
-        // NAN-2155 (codex round 5): the per-event log source is
-        // ingest-controlled. Letting a forged reserved marker into a report's
-        // manifest would make `report_artifact_download_allowed` deny EVERY
-        // source-restricted requester — including the report's own owner — so a
-        // single crafted event could take a scheduled report offline. Only the
-        // engine's `_nano_source_types` stamp below may carry the sentinel,
-        // where it legitimately means "provenance unresolved".
-        if let Some(st) =
-            row_log_source(event).filter(|st| !crate::auth::is_reserved_source_type(st))
-        {
-            insert_normalized(st, &mut set);
-        }
-        if let Some(arr) = event.get("_nano_source_types").and_then(|v| v.as_array()) {
-            for v in arr {
-                if let Some(st) = v.as_str() {
-                    insert_normalized(st, &mut set);
-                }
-            }
-        }
-    }
-    set
+    rows.iter()
+        .filter_map(row_log_source)
+        .filter(|st| !crate::auth::is_reserved_source_type(st))
+        .map(|st| st.trim().to_lowercase())
+        .filter(|st| !st.is_empty())
+        .collect()
 }
 
 /// NAN-2155: what a report companion result set proved about the window's
@@ -3303,9 +3299,59 @@ fn quoted_inner(lit: &str) -> &str {
     }
 }
 
-fn find_matching_close(src: &str, open_idx: usize, open_b: u8, close_b: u8) -> Option<usize> {
+/// The matching close bracket of every open bracket in one text, for one kind of bracket.
+///
+/// Looking for the close of each bracket on its own reads the rest of the text once per
+/// unclosed bracket, so 128 KiB of `[` kept a worker busy for minutes (NAN-6312). This reads
+/// the text once and answers every later question from the result.
+struct BracketPairs {
+    open_b: u8,
+    close_b: u8,
+    close_of: Option<HashMap<usize, Option<usize>>>,
+}
+
+impl BracketPairs {
+    fn new(open_b: u8, close_b: u8) -> Self {
+        Self {
+            open_b,
+            close_b,
+            close_of: None,
+        }
+    }
+
+    /// The close bracket for the open bracket at `open_idx` of `src`. Pass the same `src` every
+    /// time.
+    fn close_of(
+        &mut self,
+        src: &str,
+        open_idx: usize,
+        budget: &mut OutputBudget,
+    ) -> Result<Option<usize>, &'static str> {
+        if let Some(pairs) = &self.close_of {
+            if let Some(&close) = pairs.get(&open_idx) {
+                return Ok(close);
+            }
+            // The scan took this bracket for part of a string or comment. Read again from here.
+        }
+        // Every scan is paid for, the first one too: each nested bracket starts a new scan.
+        budget.charge_work(src.len() - open_idx)?;
+        let pairs = scan_bracket_pairs(src, open_idx, self.open_b, self.close_b);
+        let close = pairs.get(&open_idx).copied().flatten();
+        self.close_of = Some(pairs);
+        Ok(close)
+    }
+}
+
+/// Match every `open_b` from `open_idx` on, skipping strings, comments and regexes.
+fn scan_bracket_pairs(
+    src: &str,
+    open_idx: usize,
+    open_b: u8,
+    close_b: u8,
+) -> HashMap<usize, Option<usize>> {
     let bytes = src.as_bytes();
-    let mut depth = 0usize;
+    let mut pairs: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut open: Vec<usize> = Vec::new();
     let mut in_quote: Option<u8> = None;
     let mut in_regex = false;
     let mut i = open_idx;
@@ -3359,16 +3405,16 @@ fn find_matching_close(src: &str, open_idx: usize, open_b: u8, close_b: u8) -> O
             continue;
         }
         if b == open_b {
-            depth += 1;
+            pairs.insert(i, None);
+            open.push(i);
         } else if b == close_b {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
+            if let Some(start) = open.pop() {
+                pairs.insert(start, Some(i));
             }
         }
         i += next_char_len(src, i);
     }
-    None
+    pairs
 }
 
 fn exact_quoted_var_name(quoted: &str) -> Option<&str> {
@@ -3702,6 +3748,7 @@ fn substitute_non_filter_stage(
     let bytes = stage.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n.min(budget.remaining_out));
+    let mut square = BracketPairs::new(b'[', b']');
     let mut i = 0;
 
     while i < n {
@@ -3721,7 +3768,7 @@ fn substitute_non_filter_stage(
         }
 
         if b == b'[' {
-            if let Some(close_idx) = find_matching_close(stage, i, b'[', b']') {
+            if let Some(close_idx) = square.close_of(stage, i, budget)? {
                 let inner = &stage[i + 1..close_idx];
                 let replaced = if let Some((kw, rest)) = split_leading_keyword(inner, "search") {
                     budget.charge_out(kw.len() + 3)?;
@@ -4217,6 +4264,8 @@ fn lex_filter_expr(
     let bytes = expr.as_bytes();
     let n = bytes.len();
     let mut tokens = Vec::new();
+    let mut round = BracketPairs::new(b'(', b')');
+    let mut square = BracketPairs::new(b'[', b']');
     let mut i = 0;
 
     while i < n {
@@ -4251,7 +4300,7 @@ fn lex_filter_expr(
 
         // Parenthesized group `(...)`
         if b == b'(' {
-            let Some(close_idx) = find_matching_close(expr, i, b'(', b')') else {
+            let Some(close_idx) = round.close_of(expr, i, budget)? else {
                 budget.charge_out(2)?;
                 push_filter_token(&mut tokens, ExprToken::Atom("(".to_string()), budget)?;
                 i += 1;
@@ -4603,7 +4652,7 @@ fn lex_filter_expr(
 
             // Function call `func(...)`
             if ident_end < n && bytes[ident_end] == b'(' {
-                if let Some(close_idx) = find_matching_close(expr, ident_end, b'(', b')') {
+                if let Some(close_idx) = round.close_of(expr, ident_end, budget)? {
                     let args = &expr[ident_end + 1..close_idx];
                     let sub_args = substitute_non_filter_stage(
                         args,
@@ -4673,8 +4722,8 @@ fn lex_filter_expr(
 
             // `field [NOT] IN (...)` / `field [NOT] IN [...]`
             if let Some((in_prefix, delim_idx, open_b)) = match_in_prefix(expr, ident_end) {
-                let close_b = if open_b == b'(' { b')' } else { b']' };
-                if let Some(close_idx) = find_matching_close(expr, delim_idx, open_b, close_b) {
+                let pairs = if open_b == b'(' { &mut round } else { &mut square };
+                if let Some(close_idx) = pairs.close_of(expr, delim_idx, budget)? {
                     let inner = &expr[delim_idx + 1..close_idx];
                     if open_b == b'(' {
                         let raw_items = split_top_level_commas(inner);
@@ -5308,6 +5357,26 @@ fn substitute_npl_query(
 #[cfg(test)]
 #[path = "manifest_plan_tests.rs"]
 mod manifest_plan_tests;
+
+#[cfg(test)]
+mod row_source_tests {
+    use super::distinct_source_types_over;
+    use serde_json::json;
+
+    /// NAN-6320 f056: a list the sender put on an event never counts, also when the report drops
+    /// the event's own source.
+    #[test]
+    fn f056_a_source_list_sent_inside_an_event_never_counts() {
+        let marker = crate::auth::UNRESOLVED_SOURCE_SENTINEL;
+        let rows = [
+            json!({ "user.name": "a", "_nano_source_types": [marker] }),
+            json!({ "user.name": "b", "_nano_source_types": ["hr_payroll"] }),
+            json!({ "metadata.log_source": marker, "_nano_source_types": [marker] }),
+            json!({ "source_type": " Okta ", "_nano_source_types": ["hr_payroll"] }),
+        ];
+        assert_eq!(distinct_source_types_over(&rows).into_iter().collect::<Vec<_>>(), ["okta"]);
+    }
+}
 
 #[cfg(test)]
 mod memory_scaling_tests {
@@ -6409,5 +6478,166 @@ mod memory_scaling_tests {
         )
         .unwrap();
         assert_eq!(res_paren_consec, "*");
+    }
+}
+
+#[cfg(test)]
+mod bracket_pairs_tests {
+    use super::*;
+
+    /// The search this file used before [`BracketPairs`]: one scan per bracket.
+    fn close_by_rescan(src: &str, open_idx: usize, open_b: u8, close_b: u8) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let mut depth = 0usize;
+        let mut in_quote: Option<u8> = None;
+        let mut in_regex = false;
+        let mut i = open_idx;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_regex {
+                if b == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        i += next_char_len(src, i);
+                    }
+                    continue;
+                }
+                if b == b'/' {
+                    in_regex = false;
+                }
+                i += next_char_len(src, i);
+                continue;
+            }
+            if let Some(q) = in_quote {
+                if b == q {
+                    in_quote = None;
+                }
+                i += next_char_len(src, i);
+                continue;
+            }
+            if b == b'/'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'/'
+                && is_npl_comment_boundary(src, i)
+            {
+                i = read_npl_line_comment_end(src, i);
+                continue;
+            }
+            if b == b'/'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'*'
+                && is_npl_comment_boundary(src, i)
+            {
+                i = read_npl_block_comment_end(src, i);
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b == b'/' && is_regex_start(src, i) {
+                in_regex = true;
+                i += 1;
+                continue;
+            }
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            i += next_char_len(src, i);
+        }
+        None
+    }
+
+    #[test]
+    fn one_pass_finds_the_same_pairs_as_a_scan_per_bracket() {
+        let parts = [
+            "[", "]", "(", ")", "\"", "'", " ", "// ", "/* ", "*/", "\n", "=/", "/ ", "\\", "a", "é",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..14 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push_str(parts[(seed % parts.len() as u64) as usize]);
+            }
+            for (open_b, close_b) in [(b'[', b']'), (b'(', b')')] {
+                let Some(first) = text.bytes().position(|b| b == open_b) else {
+                    continue;
+                };
+                for (open, close) in scan_bracket_pairs(&text, first, open_b, close_b) {
+                    assert_eq!(close, close_by_rescan(&text, open, open_b, close_b), "{text:?} at {open}");
+                }
+            }
+        }
+    }
+
+    /// A quadratic scan of these inputs takes minutes.
+    /// Each nesting level starts a new scan, so the first scan has to count too.
+    #[test]
+    fn every_bracket_scan_uses_the_work_budget() {
+        let src = "[a, [b]]";
+        let mut budget = OutputBudget::new();
+        let mut pairs = BracketPairs::new(b'[', b']');
+        assert_eq!(pairs.close_of(src, 0, &mut budget), Ok(Some(7)));
+        assert_eq!(budget.remaining_work, MAX_SUBST_WORK_BYTES - src.len());
+        assert_eq!(pairs.close_of(src, 4, &mut budget), Ok(Some(6)));
+        assert_eq!(budget.remaining_work, MAX_SUBST_WORK_BYTES - src.len());
+
+        let variables = HashMap::from([("host".to_string(), "web-1".to_string())]);
+        let run = |query: &str| {
+            substitute_dashboard_variables(query, &variables, false, SqlDialect::DuckDb, true)
+        };
+        let deep = format!("* | eval x={}$host{}", "[".repeat(60_000), "]".repeat(60_000));
+        assert!(run(&deep).is_err());
+        // A dashboard far bigger than a person writes still works.
+        let stage = " | where (a=\"$host\" OR (b IN (\"$host\", \"x\") AND (c=1 OR (d=2))))";
+        let big = format!("*{}", stage.repeat(100));
+        assert!(run(&big).is_ok_and(|q| q.contains("web-1")));
+    }
+
+    #[test]
+    fn unclosed_brackets_do_not_make_substitution_quadratic() {
+        let variables = HashMap::from([("host".to_string(), "web-1".to_string())]);
+        let size = MAX_EXPANDED_DASHBOARD_QUERY_BYTES - 1024;
+        for prefix in ["* | table ", "", "* | where ", "* | eval x="] {
+            for (unit, close) in [
+                ("[", ""),
+                ("(", ""),
+                ("f(", ""),
+                ("a IN (", ""),
+                ("a IN [", ""),
+                ("[ ( ", ""),
+                ("[\"]", ""),
+                ("(\"\"", ""),
+                ("[][", ""),
+                ("[", "]"),
+                ("(", ")"),
+                ("f(", ")"),
+                ("a=1 OR (", ")"),
+                ("a IN [", "]"),
+            ] {
+                let count = size / (unit.len() + close.len());
+                let query = format!("{prefix}{} $host {}", unit.repeat(count), close.repeat(count));
+                let start = std::time::Instant::now();
+                let _ = substitute_dashboard_variables(
+                    &query,
+                    &variables,
+                    false,
+                    SqlDialect::DuckDb,
+                    true,
+                );
+                let took = start.elapsed();
+                eprintln!("{prefix:?} {unit:?} {close:?}: {took:?}");
+                assert!(took.as_secs() < 20, "{prefix:?} {unit:?} took {took:?}");
+            }
+        }
     }
 }

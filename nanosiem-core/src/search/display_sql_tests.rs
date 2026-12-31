@@ -55,3 +55,57 @@ fn serializes_as_a_plain_string() {
     let shown = DisplaySql::user_authored("SELECT 1");
     assert_eq!(serde_json::to_string(&shown).unwrap(), "\"SELECT 1\"");
 }
+
+/// NAN-6312: a name the user chose can hold an apostrophe or end in a backslash.
+#[test]
+fn an_apostrophe_or_backslash_elsewhere_does_not_hide_a_denied_name() {
+    let gate = "lower(source_type) NOT IN ('audit', 'hr_payroll', 'legal_hold')";
+    for before in [
+        "SELECT count() AS \"it's\" FROM t WHERE ",
+        "SELECT count() AS `it's` FROM t WHERE ",
+        "SELECT count() AS \"it''s 'two\" FROM t WHERE ",
+        "SELECT * FROM t WHERE path = 'C:\\' AND ",
+        "SELECT * FROM t WHERE path = 'C:\\\\' AND ",
+        "SELECT * FROM t WHERE name = 'O\\'Brien' AND ",
+        "SELECT * FROM t WHERE name = 'O''Brien' AND ",
+        "-- the user's note\n",
+    ] {
+        for query in [
+            format!("{before}{gate}"),
+            format!("{before}source_type != 'HR_Payroll' AND x NOT IN ('web1', 'legal_hold')"),
+        ] {
+            let shown = DisplaySql::for_scope(query.clone(), &analyst());
+            let lower = shown.as_str().to_lowercase();
+            assert!(!lower.contains("hr_payroll") && !lower.contains("legal_hold"), "{shown}");
+            assert!(shown.as_str().starts_with(before), "{shown}");
+        }
+        let shown = DisplaySql::for_scope(format!("{before}{gate} AND a = 'b'"), &analyst());
+        assert_eq!(
+            shown.as_str(),
+            format!("{before}lower(source_type) NOT IN (/* source scope */) AND a = 'b'")
+        );
+    }
+}
+
+#[test]
+fn denied_names_with_special_characters_and_long_deny_sets_are_redacted() {
+    let deny = BTreeSet::from(["o'neil (hr).*".to_string(), "back\\slash".to_string()]);
+    let scope = ScopeSet::from_denied(deny);
+    for sql in [
+        "a != 'o''neil (hr).*'",
+        "a != 'o\\'neil (hr).*'",
+        "a != 'back\\slash'",
+        "a != 'back\\\\slash'",
+    ] {
+        assert_eq!(DisplaySql::for_scope(sql, &scope).as_str(), "a != '<restricted source>'");
+    }
+    assert_eq!(DisplaySql::for_scope("a != 'oneil hr'", &scope).as_str(), "a != 'oneil hr'");
+
+    let names: BTreeSet<String> = (0..1_000).map(|i| format!("restricted_source_{i}")).collect();
+    let list = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+    let shown = DisplaySql::for_scope(
+        format!("WHERE a = 1 AND source_type NOT IN ({list}) AND b = 2"),
+        &ScopeSet::from_denied(names),
+    );
+    assert_eq!(shown.as_str(), "WHERE a = 1 AND source_type NOT IN (/* source scope */) AND b = 2");
+}

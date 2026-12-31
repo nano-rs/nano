@@ -212,6 +212,34 @@ tester.run('no-raw-button', plugin.rules['no-raw-button'], {
   ],
 });
 
+tester.run('no-raw-table', plugin.rules['no-raw-table'], {
+  valid: [
+    { code: 'const A = () => <Table density="compact"><TableBody /></Table>;' },
+    { code: 'const A = () => <div>{/* deslop-allow: raw-table - spreadsheet cell grid */}\n<table className="w-full" /></div>;' },
+    {
+      code: 'const A = () => <div><table /></div>;',
+      filename: 'src/pages/Legacy.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 1 } }],
+    },
+  ],
+  invalid: [
+    { code: 'const A = () => <table className="w-full" />;', errors: [{ messageId: 'noRawTable' }] },
+    {
+      code: 'const A = () => <div><table /><table /></div>;',
+      filename: '/repo/nanosiem-web/src/pages/Legacy.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 1 } }],
+      errors: [{ messageId: 'noRawTable', data: { count: '2', max: '1' } }],
+    },
+    {
+      // A cap belongs to one file; it does not leak to others.
+      code: 'const A = () => <table />;',
+      filename: 'src/pages/New.tsx',
+      options: [{ maxPerFile: { 'src/pages/Legacy.tsx': 1 } }],
+      errors: [{ messageId: 'noRawTable' }],
+    },
+  ],
+});
+
 tester.run('no-fixed-palette-color', plugin.rules['no-fixed-palette-color'], {
   valid: [
     { code: 'const A = () => <span className="text-success bg-warning/10 border-border" />;' },

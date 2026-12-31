@@ -92,6 +92,9 @@ pub enum SyncError {
     ParseError(String),
     #[error("Storage error: {0}")]
     StorageError(String),
+    /// The source's enrichment normalizer hit its limits (NAN-6314).
+    #[error("Identity normalizer: {0}")]
+    Normalizer(String),
 }
 
 // =============================================================================

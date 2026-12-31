@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { assertSafeApiPath } from './api/path-segment.ts';
 import { getAccessToken, isCookieOnlySession } from './auth-token.ts';
 import { sessionCredentials } from './session-credentials.ts';
 
@@ -7,7 +8,7 @@ import { sessionCredentials } from './session-credentials.ts';
  * (`/api/auth/me`, `/api/auth/password`, `/api/auth/mfa/status`, ...). */
 export function allowsAnonymousRequest(endpoint: string): boolean {
   const path = endpoint.split('?')[0];
-  return /^\/api\/auth\/(login|refresh|logout|methods|password\/reset-request|password\/reset|mfa\/(verify|setup|verify-setup|challenge))$/.test(path)
+  return /^\/api\/auth\/(login|refresh|logout|methods|password\/reset-request|password\/reset|invite\/(preview|accept)|mfa\/(verify|setup|verify-setup|challenge))$/.test(path)
     || /^\/api\/auth\/oidc\/(providers|[^/]+\/(authorize|callback))$/.test(path)
     || /^\/api\/(capabilities|setup(?:\/.*)?|demo\/session(?:\/[^/]+\/claim)?)$/.test(path)
     || /^\/api\/search\/shared\/[^/]+$/.test(path);
@@ -24,6 +25,7 @@ export async function authenticatedFetch(
   options: RequestInit = {},
   assertCurrent: () => void = () => {},
 ): Promise<Response> {
+  assertSafeApiPath(endpoint);
   const anonymous = allowsAnonymousRequest(endpoint);
   // Carbon-38 P1-4: PUT /api/auth/password returns 401 when the current password is wrong;
   // never treat that as an expired session (which double-submits and logs the user out).

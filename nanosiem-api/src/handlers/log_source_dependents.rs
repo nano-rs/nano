@@ -446,7 +446,7 @@ async fn scan_dependents(
 
         let rows = sqlx::query(
             r#"
-            SELECT id, name, query, mode, severity
+            SELECT id, name, query, mode, severity, COALESCE(tags, '{}'::text[]) AS tags
             FROM detection_rules
             WHERE archived = false
               AND COALESCE(dataset, 'logs') = 'logs'
@@ -468,10 +468,11 @@ async fn scan_dependents(
             );
         }
 
+        let read_scope = auth.rule_read_scope();
         let mut matched = Vec::new();
         for row in rows {
             let id: Uuid = row.get("id");
-            if demo_exclude.contains(&id) {
+            if demo_exclude.contains(&id) || !read_scope.allows(&row.get::<Vec<String>, _>("tags")) {
                 continue;
             }
             let name: String = row.get("name");
@@ -499,8 +500,8 @@ async fn scan_dependents(
 
     // 2. Saved searches — ONLY scanned and returned when caller holds `search:view`,
     //    strictly respecting per-record ownership & group visibility via
-    //    `SavedSearchRepository::list_for_user(auth.claims.sub)` (NAN-2145: API keys
-    //    use their key principal, never inheriting the key creator's private searches!).
+    //    `SavedSearchRepository::list_for_principal` (NAN-2145 + NAN-6425: API keys
+    //    use their key principal, never inheriting the key creator's UI/group searches!).
     let saved_searches = if auth.has_permission(permissions::SEARCH_VIEW) {
         let demo_exclude: HashSet<Uuid> = if is_demo {
             state
@@ -516,13 +517,25 @@ async fn scan_dependents(
         };
 
         let repo = SavedSearchRepository::new(state.pool.clone());
-        let visible = repo.list_for_user(auth.claims.sub).await.map_err(|e| {
+        let principal = nanosiem_core::db::repository::SavedSearchPrincipal::from_parts(
+            auth.claims.sub,
+            auth.is_api_key,
+            auth.api_key_id,
+        );
+        let visible = repo.list_for_principal(principal).await.map_err(|e| {
             tracing::error!(error = %e, "failed listing saved_searches dependents");
             ApiError::DatabaseError("Failed to scan saved search dependents".to_string())
         })?;
 
+        // NAN-6308: one shared with everyone is still another tenant's.
+        let accounts = auth.readable_accounts(&state.pool).await?;
         let mut matched = Vec::new();
         for ss in visible {
+            if accounts.as_ref().is_some_and(|accounts| {
+                !ss.is_owner && !ss.user_id.is_some_and(|owner| accounts.contains(&owner))
+            }) {
+                continue;
+            }
             if demo_exclude.contains(&ss.id) {
                 continue;
             }

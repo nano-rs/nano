@@ -30,8 +30,16 @@ use crate::{SearchState, error::SearchError};
 /// bytes `search:execute` protects on the ordinary routes (NAN-2032) — so both
 /// capabilities are required (`AllOf`). Without this, a settings-only key that
 /// is forbidden from listing its OWN jobs could enumerate everyone else's.
+///
+/// NAN-6308: those jobs may be any tenant's, so an administrator limited to one
+/// tenant is refused.
 pub(super) fn require_search_admin(auth: &crate::AuthContext) -> Result<(), SearchError> {
     require_permission(auth, permissions::SETTINGS_SYSTEM)?;
+    if !auth.administers_every_tenant() {
+        return Err(SearchError::Forbidden(
+            "Only an administrator of the whole deployment can manage search jobs".to_string(),
+        ));
+    }
     super::require_search_execute(auth)
 }
 
@@ -120,7 +128,7 @@ pub async fn get_search_job(
         return Ok(Json(job.status_response(inline)));
     }
 
-    let is_admin = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
+    let is_admin = auth.administers_every_tenant();
     let job = state
         .search
         .job_store()
@@ -259,7 +267,7 @@ pub async fn cancel_search_job(
         return Ok(Json(CancelJobResponse { cancelled }));
     }
 
-    let is_admin = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
+    let is_admin = auth.administers_every_tenant();
     let job = match state.search.job_store().get(&job_id).await {
         Some(job) => job,
         None => return Ok(Json(CancelJobResponse { cancelled: false })),

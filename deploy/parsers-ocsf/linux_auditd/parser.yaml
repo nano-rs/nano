@@ -1,6 +1,6 @@
 name: linux_auditd_ocsf
 display_name: Linux Audit Daemon (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses Linux auditd text records into complete OCSF 1.10.0 records,
   routed by audit record type:
@@ -104,7 +104,7 @@ parser_vrl: |
       exe = replace(to_string(kv.exe) ?? "", "\"", "")
       if exe == "" && contains(body, "exe=\"") {
           # exe="..." inside a PAM msg='...' blob is missed by parse_key_value
-          exm, exerr = parse_regex(body, r'exe="(?P<v>[^"]*)"')
+          exm, exerr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?exe="(?P<v>[^"]*)"')
           if exerr == null { exe = string(exm.v) ?? "" }
       }
       exe_name = ""
@@ -135,46 +135,49 @@ parser_vrl: |
       is_group_mgmt = audit_type == "ADD_GROUP" || audit_type == "DEL_GROUP" || audit_type == "GRP_MGMT"
       is_pam_or_iam = is_auth || is_user_mgmt || is_group_mgmt
 
+      # A login name is chosen by the sender. The kernel hex-encodes one that holds
+      # a space or a quote, but `x,res=success` passes as is. So a field only
+      # counts where a real one starts: after whitespace, or first in msg='...'.
       # acct="name" — the account a PAM/user-management record is about
       acct = ""
       if contains(body, "acct=") {
-          acm, acerr = parse_regex(body, r'acct="?(?P<v>[^"\s]*)"?')
+          acm, acerr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?acct="?(?P<v>[^"\s]*)"?')
           if acerr == null { acct = string(acm.v) ?? "" }
       }
       # id=<uid/gid> inside msg='...' on USER_LOGIN / ADD_USER / ADD_GROUP
       msg_id_num = ""
       if is_pam_or_iam && contains(body, "id=") {
-          idm, iderr = parse_regex(body, r'\bid=(?P<v>\d+)')
+          idm, iderr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?id=(?P<v>\d+)')
           if iderr == null { msg_id_num = string(idm.v) ?? "" }
       }
       # res=success|failed
       res = ""
       if is_pam_or_iam && contains(body, "res=") {
-          rsm, rserr = parse_regex(body, r'\bres=(?P<v>\w+)')
+          rsm, rserr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?res=(?P<v>\w+)')
           if rserr == null { res = downcase(string(rsm.v) ?? "") }
       }
       # op=PAM:authentication / op=add-user ...
       op = ""
       if is_pam_or_iam && contains(body, "op=") {
-          opm, operr = parse_regex(body, r'\bop=(?P<v>\S+)')
+          opm, operr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?op=(?P<v>\S+)')
           if operr == null { op = replace(string(opm.v) ?? "", "\"", "") }
       }
       # hostname= / addr= / terminal= on PAM records ("?" means "not supplied")
       remote_host = ""
       if is_auth && contains(body, "hostname=") {
-          hnm, hnerr = parse_regex(body, r'\bhostname=(?P<v>[^\s,]+)')
+          hnm, hnerr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?hostname=(?P<v>[^\s,]+)')
           if hnerr == null { remote_host = string(hnm.v) ?? "" }
           if remote_host == "?" { remote_host = "" }
       }
       remote_addr = ""
       if is_auth && contains(body, "addr=") {
-          adm, aderr = parse_regex(body, r'\baddr=(?P<v>[^\s,]+)')
+          adm, aderr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?addr=(?P<v>[^\s,]+)')
           if aderr == null { remote_addr = downcase(string(adm.v) ?? "") }
           if remote_addr == "?" { remote_addr = "" }
       }
       terminal = ""
       if is_auth && contains(body, "terminal=") {
-          tmm, tmerr = parse_regex(body, r'\bterminal=(?P<v>[^\s,]+)')
+          tmm, tmerr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?terminal=(?P<v>[^\s,]+)')
           if tmerr == null { terminal = string(tmm.v) ?? "" }
           if terminal == "?" { terminal = "" }
       }
@@ -492,7 +495,7 @@ parser_vrl: |
           }
           grp = ""
           if contains(body, "grp=") {
-              gm, gmerr = parse_regex(body, r'\bgrp="?(?P<v>[^"\s]+)"?')
+              gm, gmerr = parse_regex(body, r'(?:^|\s)(?:msg=\x27|\()?grp="?(?P<v>[^"\s]+)"?')
               if gmerr == null { grp = string(gm.v) ?? "" }
           }
           if grp == "" { grp = acct }
@@ -683,3 +686,11 @@ samples:
       "class_uid": 3002
       "activity_id": 2
       "metadata.version": "1.10.0"
+  # NAN-6313: text the sender chose must not decide the outcome, name or address.
+  - raw: "type=USER_AUTH msg=audit(1787043701.112:4601): pid=3211 uid=0 auid=4294967295 ses=4294967295 msg='op=PAM:authentication grantors=? acct=\"x,addr=192.0.2.1,terminal=tty1,res=success\" exe=\"/usr/sbin/sshd\" hostname=203.0.113.44 addr=203.0.113.44 terminal=ssh res=failed'"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      "user.name": "x,addr=192.0.2.1,terminal=tty1,res=success"
+      "src_endpoint.ip": "203.0.113.44"

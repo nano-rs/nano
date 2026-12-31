@@ -364,6 +364,78 @@ pub(crate) fn query_has_subsearch(query: &Query) -> bool {
     }
 }
 
+/// True when `command` reads data other than the rows piped into it: a second scan of the event
+/// store, a view that ignores the rule's dataset, a table built from all sources (prevalence,
+/// identity), or a lookup. The rule's own dataset says nothing about where that data came from.
+/// Exhaustive on purpose: a new `Command` variant does not compile until somebody decides.
+pub(crate) fn command_reads_other_data(command: &Command) -> bool {
+    match command {
+        Command::Lateral { .. }
+        | Command::Tree { .. }
+        | Command::Asset { .. }
+        | Command::Cloud { .. }
+        | Command::Baseline { .. }
+        | Command::Retro { .. }
+        | Command::ResolveIdentity { .. }
+        | Command::Prevalence { .. }
+        | Command::Lookup { .. }
+        | Command::InputLookup { .. }
+        | Command::Append { .. }
+        | Command::Join { .. }
+        // Rolls findings up per entity, whatever the rule's dataset is.
+        | Command::Risk { .. }
+        // Pages with their own data behind them.
+        | Command::Services
+        | Command::Service { .. }
+        | Command::Trace { .. }
+        | Command::Metric { .. } => true,
+
+        // These work on the piped rows only. A subsearch inside a condition is found by
+        // `query_has_subsearch`. `ai` and `output` send rows out and bring no events in.
+        Command::Where { .. }
+        | Command::Sort { .. }
+        | Command::Head { .. }
+        | Command::Tail { .. }
+        | Command::Dedup { .. }
+        | Command::Sample { .. }
+        | Command::Reverse
+        | Command::Fields { .. }
+        | Command::Top { .. }
+        | Command::Rare { .. }
+        | Command::Eval { .. }
+        | Command::Rename { .. }
+        | Command::Table { .. }
+        | Command::Bin { .. }
+        | Command::Stats { .. }
+        | Command::Chart { .. }
+        | Command::StreamStats { .. }
+        | Command::EventStats { .. }
+        | Command::Timechart { .. }
+        | Command::Rex { .. }
+        | Command::Fillnull { .. }
+        | Command::Mvexpand { .. }
+        | Command::Spath { .. }
+        | Command::Transaction { .. }
+        | Command::Sequence { .. }
+        | Command::Funnel { .. }
+        | Command::Anomaly { .. }
+        | Command::Format { .. }
+        | Command::Return { .. }
+        | Command::Ai { .. }
+        | Command::Output { .. } => false,
+    }
+}
+
+/// True when any stage of `query` [reads other data](command_reads_other_data).
+pub(crate) fn query_reads_other_data(query: &Query) -> bool {
+    match query {
+        Query::Search(_) => false,
+        Query::Piped { source, command } => {
+            command_reads_other_data(command) || query_reads_other_data(source)
+        }
+    }
+}
+
 /// The provenance plan for one rule's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RowProvenance {

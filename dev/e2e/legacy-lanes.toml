@@ -139,6 +139,23 @@ enterprise = false
 timeout_min = 90
 
 [[lane]]
+name = "spool-install-linux"
+issue = "NAN-6340"
+# Release candidate check (docs-internal/releases/RELEASE-GATES.md), not a PR
+# gate: a real install.sh --engine spool on a Linux file system in an isolated
+# DinD, by a normal user in the docker group, first with v2.7.6 (it fails on the
+# unreadable port 6000 key), then with this checkout. Then rerun, renewal, sender
+# changes, new CA, backup and restore. The root and clickhouse cases are run by
+# hand: scripts/e2e/lanes/spool-install-linux.sh --case root | clickhouse.
+kind = "script"
+cmd = ["scripts/e2e/lanes/spool-install-linux.sh", "--case", "operator", "--before-ref", "v2.7.6"]
+stack = false
+needs = ["docker"]
+platforms = ["linux"]
+enterprise = false
+timeout_min = 60
+
+[[lane]]
 name = "backup-restore"
 issue = "NAN-4989"
 # Customer disaster-recovery drill: for open and enterprise, seeds events,

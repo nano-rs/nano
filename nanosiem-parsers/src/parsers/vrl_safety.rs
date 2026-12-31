@@ -30,9 +30,10 @@
 
 
 
+use super::test_sandbox::CompileCheck;
 use super::types::Parser;
 use super::vrl_functions::VrlRegistry;
-use super::VrlValidator;
+use super::{VrlValidator, VrlValidatorError};
 
 /// Largest accepted sampling exclude condition. A predicate does not need the
 /// 1 MiB a parser may use.
@@ -99,7 +100,39 @@ pub fn check_condition(field: &str, src: &str) -> Result<(), String> {
     condition_verdict(src).map_err(|e| format!("{field}: {e}"))
 }
 
-fn condition_verdict(src: &str) -> Result<(), String> {
+/// [`check_condition`] for a request: the condition is compiled in the parser-test worker, not in
+/// this process (NAN-6314). The outer error means it was not checked.
+pub async fn check_condition_isolated(field: &str, src: &str) -> Result<Result<(), String>, VrlValidatorError> {
+    if let Err(refused) = nanosiem_core::vector_env::reject_vrl_interpolation(field, src.trim()) {
+        return Ok(Err(refused));
+    }
+    isolated("condition", field, src, CompileCheck::Condition).await
+}
+
+/// [`check_program`] for a request, see [`check_condition_isolated`].
+pub async fn check_program_isolated(field: &str, src: &str) -> Result<Result<(), String>, VrlValidatorError> {
+    isolated("program", field, src, CompileCheck::Program).await
+}
+
+/// The worker's verdict is the one the render needs, so a pass is recorded for it.
+async fn isolated(
+    kind: &str,
+    field: &str,
+    src: &str,
+    check: fn(String) -> CompileCheck,
+) -> Result<Result<(), String>, VrlValidatorError> {
+    let memo_kind = format!("safety-{kind}");
+    if super::vrl_verdict_memo::passed(&memo_kind, src) {
+        return Ok(Ok(()));
+    }
+    let verdict = VrlValidator::new().check_compiles(vec![check(src.to_string())]).await?;
+    if verdict.is_ok() {
+        super::vrl_verdict_memo::record_pass(&memo_kind, src);
+    }
+    Ok(verdict.map_err(|refusal| format!("{field}: {}", refusal.reason)))
+}
+
+pub(crate) fn condition_verdict(src: &str) -> Result<(), String> {
     let src = src.trim();
     if src.contains("SECRET[") {
         return Err("`SECRET[` is Vector secret-backend syntax and is not allowed".into());
@@ -160,7 +193,7 @@ pub fn as_rendered(src: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn program_verdict(src: &str) -> Result<(), String> {
+pub(crate) fn program_verdict(src: &str) -> Result<(), String> {
     if src.contains("SECRET[") {
         return Err("`SECRET[` is Vector secret-backend syntax and is not allowed".into());
     }

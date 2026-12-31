@@ -2,6 +2,7 @@
 
 import type { ReactNode } from 'react';
 import type { LateralBand, LateralMethodGroup, LateralNodeType } from './types';
+import { removeStage } from '@/lib/npl-pipeline';
 import { nplQuotedBody } from '@/lib/npl-quote';
 import type { SchemaFieldMap, SemanticField } from '@/lib/schema-fields';
 
@@ -137,7 +138,7 @@ export function quoteValue(value: string): string {
 // surface and explore the dimension as raw events. Mirrors the cloud-dossier
 // regex (NAN-395 invariant 3).
 export function stripLateralCommand(query: string): string {
-  return query.replace(/\s*\|\s*lateral\b[^|]*/i, '').trim();
+  return removeStage(query, 'lateral');
 }
 
 /** Concept a lateral node kind pivots on (NAN-4903: resolved per profile). */

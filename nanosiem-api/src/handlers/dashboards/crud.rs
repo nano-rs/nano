@@ -21,16 +21,18 @@ use super::export::{
     normalize_dashboard_description, validate_dashboard_name, validate_layout, validate_panels,
 };
 use super::types::{
-    CreateDashboardRequest, DashboardSummary, ListDashboardsQuery, UpdateDashboardRequest,
+    CreateDashboardRequest, DashboardSummary, ListDashboardsQuery, ReassignDashboardRequest,
+    UpdateDashboardRequest,
 };
 use super::AuditExt;
-use crate::middleware::{check_permission, ensure_permission, AuthContext};
+use crate::middleware::{ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
 
 /// List dashboards
 ///
 /// Query params:
-/// - filter: "my" (default) for user's own dashboards, "all" for all accessible dashboards
+/// - filter: "my" (default) for user's own dashboards, "all" for all accessible dashboards,
+///   "orphaned" (administrators only) for unshared dashboards whose owner was deleted
 /// - limit: page size, 1..=1000 (default 1000); offset: rows to skip (default 0)
 #[utoipa::path(
     get,
@@ -59,12 +61,19 @@ pub async fn list_dashboards(
         query.offset,
     );
     let dashboards = match query.filter.as_str() {
+        "orphaned" => {
+            acts_on_any_dashboard(&auth)?;
+            repo.list_orphaned(limit, offset).await?
+        }
         "all" => repo.list_for_user(auth.user_id(), limit, offset).await?,
         _ => repo.list_owned_by_user(auth.user_id(), limit, offset).await?, // "my" or default
     };
 
     let mut summaries: Vec<DashboardSummary> =
         dashboards.into_iter().map(DashboardSummary::from).collect();
+    if let Some(accounts) = auth.readable_accounts(&state.pool).await? {
+        summaries.retain(|d| d.owner_id.is_some_and(|owner| accounts.contains(&owner)));
+    }
 
     // Demo isolation (fail-closed): hide dashboards created by other demo users.
     // Fails closed with 500 if demo ownership cannot be verified (matching calibration.rs).
@@ -181,7 +190,7 @@ pub async fn get_dashboard(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<DashboardWithContext>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_VIEW)?;
-    ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
+    ensure_dashboard_in_reach(&state, &auth, *id).await?;
 
     let repo = DashboardRepository::new(state.pool.clone());
     let dashboard = repo.find_by_id_for_user(*id, auth.user_id()).await?;
@@ -213,7 +222,7 @@ pub async fn update_dashboard(
     Json(mut request): Json<UpdateDashboardRequest>,
 ) -> Result<Json<Dashboard>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_EDIT)?;
-    ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
+    ensure_dashboard_in_reach(&state, &auth, *id).await?;
 
     // DSH14 / NAN-6253: enforce the same field limits and description
     // normalization as import/create, only for the fields actually being
@@ -235,7 +244,7 @@ pub async fn update_dashboard(
     // the explicit admin path (mirrors share/share_as_admin). DSH9: forward the
     // client's last-seen `updated_at` so a concurrent edit yields 409 Conflict
     // instead of a silent clobber.
-    let is_admin = check_permission(&auth, permissions::SETTINGS_SYSTEM).is_ok();
+    let is_admin = acts_on_any_dashboard(&auth).is_ok();
     let dashboard = if is_admin {
         repo.update_as_admin(*id, &update, request.expected_updated_at)
             .await?
@@ -287,7 +296,7 @@ pub async fn share_dashboard(
     Json(request): Json<ShareDashboardRequest>,
 ) -> Result<Json<DashboardShareResult>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_EDIT)?;
-    ensure_not_excluded_demo_dashboard(&state, &auth, *dashboard_id).await?;
+    ensure_dashboard_in_reach(&state, &auth, *dashboard_id).await?;
 
     // Validate visibility
     let visibility = request.visibility.as_str();
@@ -308,10 +317,13 @@ pub async fn share_dashboard(
         }
     }
 
+    let groups = request.group_ids.as_deref().unwrap_or_default();
+    auth.ensure_groups_in_reach(&state.pool, groups).await?;
+
     let repo = DashboardRepository::new(state.pool.clone());
 
     // Check if user is admin (for share_as_admin)
-    let is_admin = check_permission(&auth, permissions::SETTINGS_SYSTEM).is_ok();
+    let is_admin = acts_on_any_dashboard(&auth).is_ok();
 
     // Security: Defense-in-depth ownership check at handler level
     // Non-admins must own the dashboard to change its sharing settings
@@ -326,7 +338,7 @@ pub async fn share_dashboard(
         }
     }
 
-    let result = if is_admin {
+    let mut result = if is_admin {
         repo.share_as_admin(*dashboard_id, &request, auth.user_id())
             .await?
     } else {
@@ -343,7 +355,84 @@ pub async fn share_dashboard(
             .build(),
     );
 
+    // The response names only people the sharer may already know about.
+    nanosiem_core::db::repository::share_disclosure::limit_affected_people(
+        &state.pool,
+        auth.user_id(),
+        auth.has_permission(permissions::USERS_VIEW) || auth.has_permission(permissions::GROUPS_VIEW),
+        &mut result.users_who_lost_access,
+    )
+    .await;
+    if let Some(accounts) = auth.readable_accounts(&state.pool).await? {
+        result.users_who_lost_access.retain(|user| accounts.contains(&user.user_id));
+    }
     Ok(Json(result))
+}
+
+/// Dashboards record no tenant, so acting on ones the caller does not own needs
+/// an administrator who is not limited to one tenant.
+fn acts_on_any_dashboard(auth: &AuthContext) -> Result<(), ApiError> {
+    ensure_permission(auth, permissions::SETTINGS_SYSTEM)?;
+    crate::handlers::settings::ensure_not_tenant_limited(auth)
+}
+
+/// Give a dashboard whose owner was deleted to another user
+///
+/// Its visibility does not change: a private dashboard becomes private to the
+/// new owner. List the candidates with `GET /api/dashboards?filter=orphaned`.
+#[utoipa::path(
+    put,
+    path = "/api/dashboards/{id}/owner",
+    tag = "dashboards",
+    params(
+        ("id" = String, Path, description = "Dashboard ID")
+    ),
+    request_body = ReassignDashboardRequest,
+    responses(
+        (status = 200, description = "Dashboard has a new owner", body = Dashboard),
+        (status = 400, description = "The new owner does not exist or is not active"),
+        (status = 403, description = "Forbidden - needs dashboards:edit and settings:system, and no tenant limit"),
+        (status = 404, description = "Dashboard not found"),
+        (status = 409, description = "The dashboard already has an owner"),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn reassign_dashboard_owner(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(client): Extension<ClientContext>,
+    Path(id): Path<TypeIdParam>,
+    Json(request): Json<ReassignDashboardRequest>,
+) -> Result<Json<Dashboard>, ApiError> {
+    ensure_permission(&auth, permissions::DASHBOARDS_EDIT)?;
+    acts_on_any_dashboard(&auth)?;
+
+    let owner = state.user_repo.get_user_by_id(request.owner_id).await;
+    if !owner.is_ok_and(|user| user.status == "active") {
+        return Err(ApiError::BadRequest("The new owner must be an active user".to_string()));
+    }
+
+    let dashboard = DashboardRepository::new(state.pool.clone())
+        .reassign_owner(*id, request.owner_id)
+        .await
+        .map_err(|error| match error {
+            nanosiem_core::db::repository::DashboardRepositoryError::Conflict(_) => {
+                ApiError::Conflict("This dashboard already has an owner.".to_string())
+            }
+            other => other.into(),
+        })?;
+
+    state.emit_audit(
+        AuditEvent::builder(AuditSource::Dashboard, DASHBOARD_UPDATED)
+            .actor(Some(auth.user_id()), None)
+            .api_key(auth.api_key_id, auth.api_key_name.clone())
+            .resource("dashboard", Some(dashboard.id), Some(dashboard.name.clone()))
+            .client_context(&client)
+            .details(serde_json::json!({ "new_owner_id": request.owner_id }))
+            .build(),
+    );
+
+    Ok(Json(dashboard))
 }
 
 /// Delete a dashboard (only owner can delete their private dashboards)
@@ -368,12 +457,12 @@ pub async fn delete_dashboard(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::DASHBOARDS_DELETE)?;
-    ensure_not_excluded_demo_dashboard(&state, &auth, *id).await?;
+    ensure_dashboard_in_reach(&state, &auth, *id).await?;
 
     let repo = DashboardRepository::new(state.pool.clone());
     // DSH2: owner-or-admin only. Legacy (owner-less) dashboards are no longer
     // deletable by arbitrary users; admins use the explicit admin path.
-    let is_admin = check_permission(&auth, permissions::SETTINGS_SYSTEM).is_ok();
+    let is_admin = acts_on_any_dashboard(&auth).is_ok();
     if is_admin {
         repo.delete_as_admin(*id).await?;
     } else {
@@ -481,11 +570,22 @@ pub(super) fn check_demo_dashboard_exclusion(
 
 /// Enforce fail-closed demo isolation on single-dashboard read, export, and
 /// mutation endpoints (`get`, `export`, `update`, `share`, `delete`).
-pub(super) async fn ensure_not_excluded_demo_dashboard(
+pub(crate) async fn ensure_dashboard_in_reach(
     state: &AppState,
     auth: &AuthContext,
     dashboard_id: uuid::Uuid,
 ) -> Result<(), ApiError> {
+    // NAN-6308: a shared dashboard is still another tenant's when its owner is.
+    if let Some(accounts) = auth.readable_accounts(&state.pool).await? {
+        let owner: Option<Option<uuid::Uuid>> =
+            sqlx::query_scalar("SELECT owner_id FROM dashboards WHERE id = $1")
+                .bind(dashboard_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        if !owner.flatten().is_some_and(|owner| accounts.contains(&owner)) {
+            return Err(ApiError::NotFound("Dashboard not found".to_string()));
+        }
+    }
     if !auth.claims.roles.iter().any(|r| r == "demo_analyst") {
         return Ok(());
     }
@@ -502,6 +602,25 @@ pub(super) async fn ensure_not_excluded_demo_dashboard(
 mod tests {
     use super::super::types::MAX_DESCRIPTION_LENGTH;
     use super::*;
+
+    /// NAN-6308 review round 1, P1 7: `settings:system` with a tenant claim is
+    /// not authority over other tenants' dashboards.
+    #[test]
+    fn only_an_admin_of_every_tenant_acts_on_any_dashboard() {
+        use crate::handlers::test_callers::caller;
+        let system = &[permissions::SETTINGS_SYSTEM][..];
+        assert!(acts_on_any_dashboard(&caller(&["admin"], system, &[])).is_ok());
+        assert!(acts_on_any_dashboard(&caller(&["ops"], system, &["hr"])).is_ok());
+        for (roles, held) in [
+            (&["admin", "tenant:acme"][..], system),
+            (&["admin", "tenant:"], system),
+            (&["analyst"], &[permissions::DASHBOARDS_VIEW][..]),
+            (&["viewer"], &[]),
+        ] {
+            assert!(acts_on_any_dashboard(&caller(roles, held, &[])).is_err(), "{roles:?}");
+        }
+    }
+
     use std::collections::HashSet;
     use uuid::Uuid;
 

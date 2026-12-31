@@ -33,6 +33,8 @@ use super::scope::{deny_bind_values, ScopeSet};
 pub struct ViewerScope {
     user_id: Uuid,
     scope: ScopeSet,
+    /// The principal lacks `cases:view`.
+    cases_hidden: bool,
 }
 
 impl ViewerScope {
@@ -40,7 +42,19 @@ impl ViewerScope {
     /// half, including the `audit` gate — the same composition every case read
     /// uses).
     pub fn new(user_id: Uuid, scope: ScopeSet) -> Self {
-        Self { user_id, scope }
+        Self { user_id, scope, cases_hidden: false }
+    }
+
+    /// Record whether the principal holds `cases:view`. Without it the notebook
+    /// of a case is not readable through the notebook routes either.
+    pub fn with_cases_view(mut self, allowed: bool) -> Self {
+        self.cases_hidden = !allowed;
+        self
+    }
+
+    /// The principal lacks `cases:view`.
+    pub fn cases_hidden(&self) -> bool {
+        self.cases_hidden
     }
 
     /// The ACL principal (case creator / assignee / group member checks).

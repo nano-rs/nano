@@ -1159,6 +1159,7 @@ mod tests {
             r"(?i)\brelname\s*=\s*'(?:public\.)?([a-z_][a-z0-9_]*)'",
             r"(?i)\btablename\s*=\s*'(?:public\.)?([a-z_][a-z0-9_]*)'",
             r"(?i)\bto_regclass\s*\(\s*'(?:public\.)?([a-z_][a-z0-9_]*)'",
+            r"(?i)\binformation_schema\.tables\b[^;]*?\btable_name\s*=\s*'([a-z_][a-z0-9_]*)'",
         ];
         let mut out = std::collections::HashSet::new();
         for p in patterns {
@@ -1237,6 +1238,16 @@ mod tests {
         let g = guarded_tables(sql);
         assert!(g.contains("cases"), "guard name lost: {g:?}");
         assert!(!g.contains("decoy"), "guard read from a comment: {g:?}");
+
+        // The information_schema form (migration 426). A column lookup is not
+        // a table guard.
+        let g = guarded_tables(
+            "IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = \
+             current_schema() AND table_name = 'on_demand') THEN NULL; END IF; \
+             SELECT 1 FROM information_schema.columns WHERE table_name = 'other';",
+        );
+        assert!(g.contains("on_demand"), "guard name lost: {g:?}");
+        assert!(!g.contains("other"), "column lookup read as a table guard: {g:?}");
     }
 
     #[test]

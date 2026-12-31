@@ -105,47 +105,69 @@ pub fn pre_aggregation_subquery(query: &Query) -> Option<&Query> {
 /// `gate_command` / `gate_search_expr` visitor in
 /// `search/query_processing/query_manipulation.rs`.
 pub fn contains_risk_command(query: &Query) -> bool {
+    any_command_in_query(query, &|cmd| matches!(cmd, Command::Risk { .. }))
+}
+
+/// Check if a query (or any nested subsearch inside `IN [...]`, `| join`,
+/// `| append`, or `transaction`/`sequence`/`funnel` conditions) contains a
+/// `| prevalence` stage (NAN-6428).
+pub fn contains_prevalence_command(query: &Query) -> bool {
+    any_command_in_query(query, &|cmd| matches!(cmd, Command::Prevalence { .. }))
+}
+
+/// Exhaustive recursive AST visitor testing whether any `Command` anywhere in
+/// `query` (including nested `join`/`append` subsearches, `IN [subsearch]`
+/// predicates, and `transaction`/`sequence`/`funnel` conditions) satisfies
+/// `pred`.
+fn any_command_in_query(query: &Query, pred: &impl Fn(&Command) -> bool) -> bool {
     match query {
-        // F-37: a bare `Query::Search` is NOT automatically risk-free — a
-        // subsearch (`field IN [ … | risk … ]`) can hide `| risk` inside it, so
-        // walk the expression instead of returning `false`.
-        Query::Search(expr) => risk_in_search_expr(expr),
+        // F-37: a bare `Query::Search` is NOT automatically command-free — a
+        // subsearch (`field IN [ … | <cmd> … ]`) can hide a command inside it,
+        // so walk the expression instead of returning `false`.
+        Query::Search(expr) => any_command_in_search_expr(expr, pred),
         Query::Piped { source, command } => {
-            risk_in_command(command) || contains_risk_command(source)
+            pred(command)
+                || any_command_in_nested_command(command, pred)
+                || any_command_in_query(source, pred)
         }
     }
 }
 
-/// F-37: does this single `Command` (or anything nested inside it) carry `| risk`?
+/// F-37: does anything nested inside `command` satisfy `pred`?
 ///
 /// EXHAUSTIVE match with NO `_` wildcard arm: a future `Command` variant that
 /// nests a `Query`/`SearchExpr` becomes a compile error here rather than a
-/// silent feedback-loop-guard bypass. Structure mirrors `gate_command`.
-fn risk_in_command(command: &Command) -> bool {
+/// silent guard bypass. Structure mirrors `gate_command`.
+fn any_command_in_nested_command(command: &Command, pred: &impl Fn(&Command) -> bool) -> bool {
     match command {
-        // The target itself.
-        Command::Risk { .. } => true,
         // Subsearch-bearing commands: recurse into the nested `Query`.
         Command::Join { subsearch, .. } | Command::Append { subsearch, .. } => {
-            contains_risk_command(subsearch)
+            any_command_in_query(subsearch, pred)
         }
         // `SearchExpr`-bearing commands: walk the condition(s) for `IN [subsearch]`.
-        Command::Where { condition } => risk_in_search_expr(condition),
+        Command::Where { condition } => any_command_in_search_expr(condition, pred),
         Command::Transaction {
             startswith,
             endswith,
             ..
         } => {
-            startswith.as_ref().is_some_and(risk_in_search_expr)
-                || endswith.as_ref().is_some_and(risk_in_search_expr)
+            startswith
+                .as_ref()
+                .is_some_and(|e| any_command_in_search_expr(e, pred))
+                || endswith
+                    .as_ref()
+                    .is_some_and(|e| any_command_in_search_expr(e, pred))
         }
-        Command::Sequence { conditions, .. } => conditions.iter().any(risk_in_search_expr),
-        Command::Funnel { steps, .. } => {
-            steps.iter().any(|(_, condition)| risk_in_search_expr(condition))
-        }
+        Command::Sequence { conditions, .. } => conditions
+            .iter()
+            .any(|e| any_command_in_search_expr(e, pred)),
+        Command::Funnel { steps, .. } => steps
+            .iter()
+            .any(|(_, condition)| any_command_in_search_expr(condition, pred)),
         // Commands carrying no nested `Query`/`SearchExpr`. Listed explicitly
         // (no `_` arm) so the fail-closed property above holds.
-        Command::Stats { .. }
+        Command::Risk { .. }
+        | Command::Stats { .. }
         | Command::Chart { .. }
         | Command::StreamStats { .. }
         | Command::Sort { .. }
@@ -189,21 +211,23 @@ fn risk_in_command(command: &Command) -> bool {
     }
 }
 
-/// F-37: does this `SearchExpr` (or any subsearch nested inside it) carry
-/// `| risk`?
+/// F-37: does this `SearchExpr` (or any subsearch nested inside it) carry a
+/// command satisfying `pred`?
 ///
 /// EXHAUSTIVE match with NO `_` wildcard arm — same fail-closed rationale as
-/// `risk_in_command`. Structure mirrors `gate_search_expr`. `EvalExpression`
-/// (carried by the function/boolean-function leaves) holds no `Query`/
-/// `SearchExpr`, so those are genuine leaves here.
-fn risk_in_search_expr(expr: &SearchExpr) -> bool {
+/// `any_command_in_nested_command`. Structure mirrors `gate_search_expr`.
+/// `EvalExpression` (carried by the function/boolean-function leaves) holds no
+/// `Query`/`SearchExpr`, so those are genuine leaves here.
+fn any_command_in_search_expr(expr: &SearchExpr, pred: &impl Fn(&Command) -> bool) -> bool {
     match expr {
         // The nesting node: `field IN [ <subsearch> ]` — walk the subsearch.
-        SearchExpr::InSubsearch { subsearch, .. } => contains_risk_command(subsearch),
+        SearchExpr::InSubsearch { subsearch, .. } => any_command_in_query(subsearch, pred),
         SearchExpr::And(left, right) | SearchExpr::Or(left, right) => {
-            risk_in_search_expr(left) || risk_in_search_expr(right)
+            any_command_in_search_expr(left, pred) || any_command_in_search_expr(right, pred)
         }
-        SearchExpr::Not(inner) | SearchExpr::Group(inner) => risk_in_search_expr(inner),
+        SearchExpr::Not(inner) | SearchExpr::Group(inner) => {
+            any_command_in_search_expr(inner, pred)
+        }
         // Leaves — carry no nested `Query`. Listed explicitly (no `_` arm).
         SearchExpr::Keyword(_)
         | SearchExpr::FieldFilter { .. }
@@ -851,6 +875,59 @@ mod tests {
             assert!(
                 !preserves_event_timestamp(&parsed),
                 "expected preserves_event_timestamp=false for `{q}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_contains_prevalence_command_across_top_level_nested_and_negative_cases() {
+        let positive = [
+            // Top-level forms (filtered, enrich, positional, bare, piped)
+            r#"class_uid=4003 | prevalence registered_domain_first_seen > now()-65m"#,
+            r#"class_uid=1007 | prevalence hash_prevalence < 5 window=24h"#,
+            r#"class_uid=4003 | prevalence enrich=true"#,
+            r#"class_uid=4003 | prevalence src_endpoint.ip"#,
+            r#"class_uid=4003 | prevalence"#,
+            r#"class_uid=4003 | prevalence | where is_rare=true"#,
+            // Nested inside subsearch-bearing commands
+            r#"class_uid=1007 | join device.hostname [class_uid=4003 | prevalence registered_domain_prevalence < 3]"#,
+            r#"class_uid=1007 | append [class_uid=4003 | prevalence]"#,
+            // Nested inside SearchExpr `IN [subsearch]` (base search and `| where`)
+            r#"src_endpoint.ip IN [class_uid=4003 | prevalence domain_first_seen > now()-24h | table src_endpoint.ip]"#,
+            r#"class_uid=1007 | where src_endpoint.ip IN [class_uid=4003 | prevalence | table src_endpoint.ip]"#,
+            // Nested inside `transaction`, `sequence`, and `funnel` SearchExpr conditions
+            r#"class_uid=1007 | transaction device.hostname startswith=(src_endpoint.ip IN [class_uid=4003 | prevalence | table src_endpoint.ip]) maxspan=5m"#,
+            r#"class_uid=1007 | transaction device.hostname endswith=(src_endpoint.ip IN [class_uid=4003 | prevalence domain_prevalence < 5 | table src_endpoint.ip]) maxspan=5m"#,
+            r#"class_uid=1007 | sequence by device.hostname maxspan=5m [class_uid=1007] [src_endpoint.ip IN [class_uid=4003 | prevalence | table src_endpoint.ip]]"#,
+            r#"class_uid=1007 | funnel by device.hostname maxspan=5m step1=(class_uid=1007) step2=(src_endpoint.ip IN [class_uid=4003 | prevalence | table src_endpoint.ip])"#,
+        ];
+
+        for q in positive {
+            let parsed = parse_query(q).unwrap_or_else(|e| panic!("failed to parse `{q}`: {e}"));
+            assert!(
+                contains_prevalence_command(&parsed),
+                "expected contains_prevalence_command=true for `{q}`"
+            );
+        }
+
+        let negative = [
+            r#"class_uid=4003"#,
+            r#"class_uid=4003 | stats count by device.hostname"#,
+            r#"class_uid=4003 | where query.hostname="prevalence.example.com""#,
+            r#"class_uid=4003 | where message="| prevalence registered_domain_first_seen > now()-65m""#,
+            r#"// | prevalence registered_domain_first_seen > now()-65m
+class_uid=4003"#,
+            r#"/* | prevalence hash_prevalence < 5 */ class_uid=4003 | table device.hostname"#,
+            r#"class_uid=1007 | eval prevalence_flag="prevalence" | table device.hostname, prevalence_flag"#,
+            r#"class_uid=1007 | join device.hostname [class_uid=4003 | where query.hostname="prevalence.test"]"#,
+            r#"class_uid=1007 | where src_endpoint.ip IN [class_uid=4003 | table src_endpoint.ip]"#,
+        ];
+
+        for q in negative {
+            let parsed = parse_query(q).unwrap_or_else(|e| panic!("failed to parse `{q}`: {e}"));
+            assert!(
+                !contains_prevalence_command(&parsed),
+                "expected contains_prevalence_command=false for `{q}`"
             );
         }
     }

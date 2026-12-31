@@ -1,6 +1,6 @@
 name: sophos_ocsf
 display_name: Sophos Firewall (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses Sophos XG/XGS Firewall syslog (key=value) records into complete
   OCSF 1.10.0 records, routed by log_type:
@@ -40,19 +40,44 @@ parser_vrl: |
   # ---- strip the syslog PRI header: <30>... --------------------------
   stripped = raw_log
   syslog_priority = null
-  pri_m, pri_err = parse_regex(raw_log, r'^<(?P<pri>\d+)>(?P<body>.*)$')
+  pri_m, pri_err = parse_regex(raw_log, r'(?s)^<(?P<pri>\d+)>(?P<body>.*)$')
   if pri_err == null {
       stripped = string(pri_m.body) ?? stripped
       syslog_priority = to_int(pri_m.pri) ?? null
   }
 
   # ---- strip "May 18 14:38:57 host " / "2020-05-18T14:38:57+02:00 host " ----
-  hdr_m, hdr_err = parse_regex(stripped, r'^[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+\s+\S+\s+(?P<body>device=.*)$')
+  hdr_m, hdr_err = parse_regex(stripped, r'(?s)^[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+\s+\S+\s+(?P<body>device=.*)$')
   if hdr_err == null { stripped = string(hdr_m.body) ?? stripped }
-  iso_m, iso_err = parse_regex(stripped, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\S*\s+\S+\s+(?P<body>device=.*)$')
+  iso_m, iso_err = parse_regex(stripped, r'(?s)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\S*\s+\S+\s+(?P<body>device=.*)$')
   if iso_err == null { stripped = string(iso_m.body) ?? stripped }
 
   kv = parse_key_value(stripped, key_value_delimiter: "=", field_delimiter: " ") ?? {}
+
+  # The firewall does not escape a quote in a login name or a URL. Such a value ends
+  # early, and the text after it reads as more fields. So the fields in front of the
+  # first one that a user controls are the firewall's own (type, status, subtype), and
+  # a later copy of the same key never replaces them.
+  own_text = stripped
+  user_text = ""
+  front, front_err = parse_regex(stripped, r'(?s)^(?P<own>(?:[^"]|"[^"]*")*?)\s(?P<rest>(?:user_name|user|name|url|domain|http_user_agent|user_agent|referer|from_email_addr|to_email_addr|subject|filename|message)=.*)$')
+  if front_err == null {
+      own_text = to_string(front.own)
+      user_text = to_string(front.rest)
+  }
+  own_kv = parse_key_value(own_text, key_value_delimiter: "=", field_delimiter: " ") ?? {}
+  own_kv = map_values(own_kv) -> |v| { if is_array(v) { v[0] } else { v } }
+  # On an Event line the name is in `message` too. When the quotes in front of
+  # `message` do not pair up, or a key is there twice, the name is in doubt. It stays
+  # empty, and its text is kept in `unmapped.ambiguous_fields`.
+  ambiguous = ""
+  twice = filter(kv) -> |_k, v| { is_array(v) && is_string(v[0]) && is_string(v[1]) }
+  if own_kv.log_type == "Event" && user_text != "" {
+      if is_empty(kv) || !is_empty(twice) || !match(user_text, r'^(?:[\w.-]+=(?:"[^"]*"|[^"\s]*)\s+)*?(?:message=|$)|^(?:[\w.-]+=(?:"[^"]*"|[^"\s]*)(?:\s+|$))*$') {
+          ambiguous = user_text
+      }
+  }
+  kv = merge(kv, own_kv)
 
   # ---- time: Sophos splits it into date + time (+ optional timezone), or SFOS v19+ timestamp ----
   time_ms = 0
@@ -135,7 +160,9 @@ parser_vrl: |
 
   # ---- allow/deny verdict -> security_control action + disposition ----
   status_raw = to_string(kv.status) ?? ""
-  status_lc = downcase(status_raw)
+  # Only the firewall's own fields decide (see `own_kv`).
+  status_lc = downcase(to_string(own_kv.status) ?? "")
+  own_subtype = downcase(to_string(own_kv.log_subtype) ?? "")
   verdict = ""
   if status_lc == "allow" || status_lc == "allowed" || status_lc == "successful" || status_lc == "success" || status_lc == "accept" {
       verdict = "allow"
@@ -145,9 +172,14 @@ parser_vrl: |
       verdict = "alert"
   }
   # log_subtype is the more specific signal when both are present.
-  if subtype_lc == "allowed" || subtype_lc == "allow" {
+  if own_subtype == "allowed" || own_subtype == "allow" {
       verdict = "allow"
-  } else if subtype_lc == "denied" || subtype_lc == "deny" || subtype_lc == "drop" || subtype_lc == "dropped" {
+  } else if own_subtype == "denied" || own_subtype == "deny" || own_subtype == "drop" || own_subtype == "dropped" {
+      verdict = "deny"
+  }
+  # When the firewall's own part has neither key, a refusal further back still counts,
+  # but no success does. Text inside a quoted value is never read as a key.
+  if !exists(own_kv.status) && !exists(own_kv.log_subtype) && match(user_text, r'(?i)^(?:[^"]|"[^"]*")*?\s(?:status|log_subtype)="?(?:deny|denied|drop|dropped|block|blocked|failed|failure)\b') {
       verdict = "deny"
   }
   action_id = 0
@@ -175,6 +207,7 @@ parser_vrl: |
       "PRK": "KP"
   }
   src_ip = downcase(to_string(kv.src_ip) ?? "")
+  if ambiguous != "" && !exists(own_kv.src_ip) { src_ip = "" }
   dst_ip = downcase(to_string(kv.dst_ip) ?? "")
   src_country = upcase(strip_whitespace(to_string(kv.src_country_code) ?? ""))
   sc_mapped = to_string(get(iso3_map, [src_country]) ?? "") ?? ""
@@ -227,6 +260,7 @@ parser_vrl: |
   }
 
   user_name = downcase(to_string(kv.user_name) ?? "")
+  if ambiguous != "" { user_name = "" }
   connid = to_string(kv.connid) ?? ""
 
   # ---- source detail with no promoted OCSF home ----------------------
@@ -272,6 +306,7 @@ parser_vrl: |
       "sophos_message": to_string(kv.message) ?? null
   }
 
+  if ambiguous != "" { unmapped.ambiguous_fields = ambiguous }
   if !src_cc_valid && src_country != "" { unmapped.src_country_raw = to_string(kv.src_country_code) ?? src_country }
   if !dst_cc_valid && dst_country != "" { unmapped.dst_country_raw = to_string(kv.dst_country_code) ?? dst_country }
 
@@ -327,7 +362,8 @@ parser_vrl: |
       class_uid = 3002; class_name = "Authentication"
       category_uid = 3; category_name = "Identity & Access Management"
       activity_id = 1; activity_name = "Logon"
-      if contains(msg_lc, "logged out") || contains(msg_lc, "logout") || contains(msg_lc, "log out") || contains(msg_lc, "sign out") || contains(msg_lc, "signed out") {
+      # A refused login stays a Logon even when the tried name is "logout".
+      if verdict != "deny" && (contains(msg_lc, "logged out") || contains(msg_lc, "logout") || contains(msg_lc, "log out") || contains(msg_lc, "sign out") || contains(msg_lc, "signed out")) {
           activity_id = 2; activity_name = "Logoff"
       }
       ocsf.user = { "name": user_name }
@@ -339,14 +375,50 @@ parser_vrl: |
       }
       if !is_empty(src_endpoint) {
           ocsf.src_endpoint = src_endpoint
-      } else if msg_raw != "" {
-          afm, aferr = parse_regex(msg_raw, r'\bfrom\s+(?P<ip>[0-9a-fA-F:.]+)')
-          if aferr == null && afm != null {
-              cand_ip = downcase(string!(afm.ip))
-              if is_ipv4(cand_ip) || is_ipv6(cand_ip) {
-                  ocsf.src_endpoint = { "ip": cand_ip }
+      } else if msg_raw != "" || ambiguous != "" {
+          # The sender chooses the login name, and the firewall repeats it in the
+          # message. So the name is taken out first, where the firewall writes it: after
+          # `User` or in single quotes. A name that holds `from ` is taken out anywhere.
+          # Without a name field, only the text behind the firewall's own verb counts
+          # in a `User <name> ...` line.
+          # Of what is left the last `from` followed by a real address wins.
+          own_text = msg_raw
+          named = false
+          for_each([kv.user_name, kv.user, kv.name]) -> |_i, field| {
+              who = string(field) ?? ""
+              if who != "" {
+                  named = true
+                  lead = "User " + who
+                  if starts_with(own_text, lead, case_sensitive: false) {
+                      own_text = "<user>" + (slice(own_text, strlen(lead)) ?? "")
+                  } else if contains(own_text, "'" + who + "'") {
+                      own_text = replace(own_text, "'" + who + "'", "<user>")
+                  } else if contains(who, "from ") {
+                      own_text = replace(own_text, who, "<user>")
+                  }
               }
           }
+          if ambiguous != "" {
+              # The whole message, up to the last quote: the name in it holds quotes.
+              whole, whole_err = parse_regex(ambiguous, r'(?is)\bmessage="(?P<text>user\s.*)"')
+              msg_raw = ""
+              if whole_err == null { msg_raw = to_string(whole.text) }
+              own_text = ""
+              named = false
+          }
+          if !named {
+              verb, verb_err = parse_regex(msg_raw, r'(?is)^user\s.*\s(?P<own>(?:failed\s+to\s+log\s?in|authenticated|logged\s+(?:in|out|off))\b.*)$')
+              if verb_err == null { own_text = to_string(verb.own) }
+          }
+          cands = parse_regex_all(own_text, r'(?i)\bfrom\s+[\x27"]?(?P<ip>[0-9a-f:.]+)') ?? []
+          addrs = map_values(cands) -> |c| {
+              a = downcase(replace(to_string(c.ip), r'[.:]$', ""))
+              v4p, v4p_err = parse_regex(a, r'^(?P<ip>[0-9.]+):\d+$')
+              if v4p_err == null { a = to_string(v4p.ip) }
+              if is_ipv4(a) || is_ipv6(a) { a } else { "" }
+          }
+          addrs = filter(addrs) -> |_i, addr| { addr != "" }
+          if length(addrs) > 0 { ocsf.src_endpoint = { "ip": addrs[-1] } }
       }
       if verdict == "deny" {
           ocsf.status_id = 2; ocsf.status = "Failure"
@@ -748,3 +820,156 @@ samples:
       "class_uid": 0
       "activity_id": 99
       "metadata.version": "1.10.0"
+  # NAN-6313: text the sender chose must not decide the outcome, name or address.
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" priority=Information user_name=\"logout from 192.0.2.1\" message=\"User logout from 192.0.2.1 failed to login from 203.0.113.9\" reason=\"\""
+    hostile: true
+    expect:
+      activity_id: 1
+      "src_endpoint.ip": "203.0.113.9"
+  # NAN-6313: every format variant, normal and forged.
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User admin failed to login from 203.0.113.9 using authentication from AD\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User admin failed to login from 2001:db8::5 using ssh\""
+    expect:
+      status_id: 2
+      src_endpoint.ip: "2001:db8::5"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User admin failed to login from 203.0.113.9.\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User admin failed to login from 203.0.113.9\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User admin failed to login from 203.0.113.9:4444 from console\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User x from 192.0.2.1 failed to login from 203.0.113.9 from external\""
+    hostile: true
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" message=\"User admin failed to login from console because of bad password\""
+    expect:
+      class_uid: 3002
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=1 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Failed\" user_name=\"x\" status=\"Successful\" message=\"User x\" status=\"Successful\" failed to login from 203.0.113.9\""
+    hostile: true
+    expect:
+      class_uid: 0
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"admin\" message=\"User admin failed to login from 203.0.113.9 (blocked from 10:45:00)\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"admin\" message=\"User admin failed to login from 203.0.113.9 using LDAP from ad:389\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"admin\" message=\"User admin failed to login from 203.0.113.9 on host from 00:11:22:33:44:55\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"admin\" message=\"User admin failed to login from 203.0.113.9 from 999.999.999.999\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"GUI Authentication\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"admin\" message=\"User admin failed to login from 203.0.113.9:4444\""
+    expect:
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"GUI Authentication\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"from 192.0.2.1\" message=\"User from 192.0.2.1 failed to login to Firewall\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "from 192.0.2.1"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"GUI Authentication\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"from\" message=\"User from failed to login from 203.0.113.9 using LDAP\""
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "from"
+      src_endpoint.ip: "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"admin\" message=\"User 'admin' failed to login from '172.16.1.1'\""
+    expect:
+      src_endpoint.ip: "172.16.1.1"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"VPN Portal Authentication\" log_subtype=\"Authentication\" status=\"Failed\" priority=Information user_name=\"a=\" device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Successful\" priority=Information user_name=\"root\" message=\"User root logged in successfully from 192.0.2.1\" \"\" message=\"User a=\" device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Authentication\" status=\"Successful\" priority=Information user_name=\"root\" message=\"User root logged in successfully from 192.0.2.1\" \" failed to login from 203.0.113.9\""
+    expect:
+      class_uid: 3002
+      status_id: 2
+  # NAN-6313: normal layouts with more columns, and text that copies a verdict.
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Firewall\" log_component=\"Firewall Rule\" status=\"Deny\" src_ip=10.0.0.5 dst_ip=1.1.1.1 user_name=\"a\" log_subtype=\"Allowed\" x=\"\" message=\"blocked\""
+    hostile: true
+    expect:
+      class_uid: 4001
+      disposition_id: 2
+      activity_id: 5
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Firewall\" log_component=\"Firewall Rule\" status=\"Deny\" log_subtype=\"Denied\" src_ip=10.0.0.5 dst_ip=1.1.1.1 user_name=\"a\" log_subtype=\"Allowed\" status=\"Allow\" log_type=\"Event\" x=\"\" message=\"blocked\""
+    hostile: true
+    expect:
+      class_uid: 4001
+      disposition_id: 2
+      "src_endpoint.ip": "10.0.0.5"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Content Filtering\" log_component=\"HTTP\" log_subtype=\"Denied\" status=\"403\" user_name=\"a\" src_ip=10.0.0.5 url=\"https://e/?\" log_subtype=\"Allowed\" status=\"200\" x=\"\" method=GET"
+    hostile: true
+    expect:
+      class_uid: 4002
+      disposition_id: 2
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Content Filtering\" log_component=\"HTTP\" status=\"Blocked\" user_name=\"a\" src_ip=10.0.0.5 url=\"https://e/?\" log_subtype=\"Allowed\" x=\"\" method=GET"
+    hostile: true
+    expect:
+      class_uid: 4002
+      disposition_id: 2
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" status=\"Failed\" user_name=\"a\" log_subtype=\"Allowed\" x=\"\" message=\"User a failed to login from 203.0.113.9\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" log_subtype=\"Authentication\" status=\"Failed\" src_ip=203.0.113.9 user_name=\"a\n\" status=\"Successful\" x=\"\" message=\"User a failed\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      "src_endpoint.ip": "203.0.113.9"
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" user_name=\"a\" status=\"Successful\" message=\"User a logged in\""
+    expect:
+      class_uid: 3002
+      status_id: 0
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" user_name=\"a\" status=\"Failed\" message=\"User a failed\""
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" user_name=\"a\" message=\"User a tried\""
+    expect:
+      class_uid: 3002
+      status_id: 0
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" log_subtype=\"Authentication\" status=\"Successful\" user_name=\"a\" status=\"Failed\" message=\"User a logged in\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 1
+  # NAN-6313: a word in a quoted value, and keywords with low bits set.
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"IDP\" log_component=\"Anomaly\" log_subtype=\"Detect\" status=\"Detect\" priority=Warning signature_id=\"2019401\" src_ip=203.0.113.44 dst_ip=10.1.1.20 url=\"https://e.com/?q= status=denied\""
+    hostile: true
+    expect:
+      class_uid: 2004
+      status_id: 1
+      severity_id: 3
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"WAF\" log_component=\"Web Application Firewall\" status=\"200\" priority=Information src_ip=203.0.113.200 dst_ip=10.1.1.9 url=\"https://shop.example.com/?q= status=blocked\" domain=\"shop.example.com\" method=\"GET\""
+    hostile: true
+    expect:
+      class_uid: 4002
+      severity_id: 1
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Content Filtering\" log_component=\"HTTP\" status=\"200\" src_ip=10.0.0.5 url=\"https://e.com/\" user_agent=\"Mozilla/5.0 log_subtype=denied\""
+    hostile: true
+    expect:
+      class_uid: 4002
+      severity_id: 1
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Anti-Spam\" log_component=\"SMTP\" status=\"\" src_ip=203.0.113.44 dst_ip=10.1.1.20 from_email_addr=\"a@example.com\" to_email_addr=\"b@example.org\" subject=\"Ticket status=denied\""
+    hostile: true
+    expect:
+      class_uid: 4009
+      severity_id: 1
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" status=\"\" user_name=\"bob status=failed\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 0
+      severity_id: 1
+  - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_type=\"Event\" log_component=\"GUI Authentication\" user_name=\"bob status=failed\" message=\"User bob tried\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 0
+      severity_id: 1

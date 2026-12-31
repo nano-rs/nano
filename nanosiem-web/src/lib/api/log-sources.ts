@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type {
   LogSource,
   NewLogSource,
@@ -212,7 +213,7 @@ export class LogSourcesApi {
   }
 
   async getLogSource(id: string): Promise<LogSource> {
-    return this.request(`/api/log-sources/${id}`);
+    return this.request(`/api/log-sources/${pathSegment(id)}`);
   }
 
   async createLogSource(request: NewLogSource): Promise<LogSource> {
@@ -223,7 +224,7 @@ export class LogSourcesApi {
   }
 
   async updateLogSource(id: string, request: UpdateLogSource): Promise<LogSource> {
-    return this.request(`/api/log-sources/${id}`, {
+    return this.request(`/api/log-sources/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
@@ -232,7 +233,7 @@ export class LogSourcesApi {
   // NAN-5678: a delete re-renders and reloads Vector (up to the 180 s ack
   // cap), so it gets the deploy budget, not the 60 s default.
   async deleteLogSource(id: string): Promise<{ deleted: boolean }> {
-    return this.deployRequest(`/api/log-sources/${id}`, {
+    return this.deployRequest(`/api/log-sources/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -249,14 +250,14 @@ export class LogSourcesApi {
   }
 
   async toggleLogSource(id: string, enabled: boolean): Promise<LogSource> {
-    return this.request(`/api/log-sources/${id}/toggle`, {
+    return this.request(`/api/log-sources/${pathSegment(id)}/toggle`, {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     });
   }
 
   async validateLogSource(id: string): Promise<LogSourceVrlValidationResult> {
-    return this.request(`/api/log-sources/${id}/validate`, {
+    return this.request(`/api/log-sources/${pathSegment(id)}/validate`, {
       method: 'POST',
     });
   }
@@ -341,14 +342,14 @@ export class LogSourcesApi {
 
   async deployLogSource(id: string, options?: DeployCallOptions): Promise<EnhancedDeploymentResponse> {
     return this.runDeployJob(
-      `/api/log-sources/${id}/deploy`,
+      `/api/log-sources/${pathSegment(id)}/deploy`,
       { method: 'POST', ...jsonBody(ocsfGateBody(options?.ocsf)) },
       options,
     );
   }
 
   async undeployLogSource(id: string, options?: DeployCallOptions): Promise<EnhancedDeploymentResponse> {
-    return this.runDeployJob(`/api/log-sources/${id}/undeploy`, { method: 'POST' }, options);
+    return this.runDeployJob(`/api/log-sources/${pathSegment(id)}/undeploy`, { method: 'POST' }, options);
   }
 
   async deployAllLogSources(options?: DeployCallOptions): Promise<{ deployed: boolean }> {
@@ -361,11 +362,11 @@ export class LogSourcesApi {
   }
 
   async getLogSourceDeployments(id: string): Promise<LogSourceDeployment[]> {
-    return this.request(`/api/log-sources/${id}/deployments`);
+    return this.request(`/api/log-sources/${pathSegment(id)}/deployments`);
   }
 
   async getLogSourceHealth(id: string): Promise<LogSourceHealth> {
-    return this.request(`/api/log-sources/${id}/health`);
+    return this.request(`/api/log-sources/${pathSegment(id)}/health`);
   }
 
   /** NAN-4922: where senders reach this deployment's Vector listeners. */
@@ -391,7 +392,7 @@ export class LogSourcesApi {
   // Version management
 
   async getLogSourceVersions(id: string): Promise<LogSourceVersion[]> {
-    return this.request(`/api/log-sources/${id}/versions`);
+    return this.request(`/api/log-sources/${pathSegment(id)}/versions`);
   }
 
   /**
@@ -404,7 +405,7 @@ export class LogSourcesApi {
     options?: DeployCallOptions,
   ): Promise<EnhancedDeploymentResponse> {
     return this.runDeployJob(
-      `/api/log-sources/${id}/publish`,
+      `/api/log-sources/${pathSegment(id)}/publish`,
       {
         method: 'POST',
         ...jsonBody({
@@ -417,13 +418,13 @@ export class LogSourcesApi {
   }
 
   async revertLogSourceVersion(id: string, versionId: number): Promise<LogSourceVersion> {
-    return this.request(`/api/log-sources/${id}/versions/${versionId}/revert`, {
+    return this.request(`/api/log-sources/${pathSegment(id)}/versions/${pathSegment(versionId)}/revert`, {
       method: 'POST',
     });
   }
 
   async discardLogSourceDraft(id: string, expectedUpdatedAt?: string): Promise<LogSource> {
-    return this.request(`/api/log-sources/${id}/discard-draft`, {
+    return this.request(`/api/log-sources/${pathSegment(id)}/discard-draft`, {
       method: 'POST',
       ...(expectedUpdatedAt
         ? { body: JSON.stringify({ expected_updated_at: expectedUpdatedAt }) }
@@ -432,7 +433,7 @@ export class LogSourcesApi {
   }
 
   async getLogSourceDraftStatus(id: string): Promise<LogSourceWithDraftStatus> {
-    return this.request(`/api/log-sources/${id}/draft-status`);
+    return this.request(`/api/log-sources/${pathSegment(id)}/draft-status`);
   }
 
   /**

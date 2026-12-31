@@ -101,10 +101,17 @@ pub async fn count_currently_failing_rules<'e>(db: impl PgExecutor<'e>) -> Resul
 }
 
 /// Number of failing rules (see the module docs).
-pub async fn count_failing_rules<'e>(db: impl PgExecutor<'e>) -> Result<i64, sqlx::Error> {
+///
+/// `visible` limits the count to those rules (`RuleReadScope::visible_rule_ids`).
+pub async fn count_failing_rules<'e>(
+    db: impl PgExecutor<'e>,
+    visible: Option<&[Uuid]>,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*)::bigint FROM detection_rules r WHERE {FAILING_PREDICATE}"
+        "SELECT COUNT(*)::bigint FROM detection_rules r \
+          WHERE {FAILING_PREDICATE} AND ($1::uuid[] IS NULL OR r.id = ANY($1))"
     )))
+    .bind(visible)
     .fetch_one(db)
     .await
 }
@@ -150,7 +157,13 @@ const RUNNING_RULE_PREDICATE: &str = "r.archived = false AND r.mode IN ('live', 
 /// 7 days sum past `weekly_threshold`. Uses the same rule set as
 /// `GET /api/rules/noisy`, so an archived (deleted) rule drops out at once
 /// rather than after its stats age past the 7-day window.
-pub async fn count_noisy_rules<'e>(db: impl PgExecutor<'e>, weekly_threshold: i64) -> Result<i64, sqlx::Error> {
+///
+/// `visible` limits the count to those rules (`RuleReadScope::visible_rule_ids`).
+pub async fn count_noisy_rules<'e>(
+    db: impl PgExecutor<'e>,
+    weekly_threshold: i64,
+    visible: Option<&[Uuid]>,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT COUNT(*)::bigint FROM (
@@ -158,12 +171,14 @@ pub async fn count_noisy_rules<'e>(db: impl PgExecutor<'e>, weekly_threshold: i6
             FROM detection_daily_stats s
             JOIN detection_rules r ON r.id = s.rule_id
             WHERE s.date >= CURRENT_DATE - 7 AND {RUNNING_RULE_PREDICATE}
+              AND ($2::uuid[] IS NULL OR r.id = ANY($2))
             GROUP BY s.rule_id
             HAVING SUM(s.match_count) > $1
         ) noisy
         "#
     )))
     .bind(weekly_threshold)
+    .bind(visible)
     .fetch_one(db)
     .await
 }

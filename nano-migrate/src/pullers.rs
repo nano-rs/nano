@@ -15,6 +15,8 @@
 //!   On self-hosted deployments, RFC 1918 / IPv6-ULA private networks are allowed
 //!   for self-managed on-prem SIEMs (`Splunk`, `Elastic`, `Wazuh`, `Qradar`) unless
 //!   explicitly opted out via `NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=false`.
+//!   The caller needs `settings:system` for them
+//!   ([`PullNetworkPolicy::public_addresses_only`]).
 //!   On hosted enclaves (`NANO_ENCLAVE_ID` / `NANO_ENCLAVE_SLUG` /
 //!   `NANO_HOSTED_INGEST_MODE` / `DEPLOYMENT_MODE=managed|demo`), public-only SSRF
 //!   and strict TLS verification are unconditionally enforced.
@@ -85,6 +87,13 @@ pub enum PullError {
     PolicyDenied(String),
     #[error("SSRF policy blocked target URL: {0}")]
     SsrfBlocked(String),
+    /// The host name has no address. Only an admin gets this one.
+    #[error("SSRF policy blocked target URL: {0}")]
+    NameNotResolved(String),
+    /// The caller is not an admin (NAN-6317), and the address is internal or the
+    /// name has none. The text is the same for both; `unresolved` is for the audit log.
+    #[error("{}", address_refusal(.admin_can_pull))]
+    AddressRefused { unresolved: bool, admin_can_pull: bool },
     #[error("vendor API request failed: {0}")]
     Upstream(String),
     #[error("vendor API response exceeded size limit: {0}")]
@@ -314,6 +323,21 @@ pub struct PullResult {
     pub used_private_network: bool,
 }
 
+/// What a caller without `settings:system` reads for an internal address and for
+/// a name that does not resolve, so that the answer does not tell them apart.
+pub const ADDRESS_NEEDS_ADMIN: &str = "nano cannot pull from this address. The name does not resolve, or it is inside a private network. Check the spelling, or ask an admin with settings:system to start the migration.";
+
+/// The same where an admin could not pull from a private address either.
+pub const ADDRESS_NOT_ALLOWED: &str = "nano cannot pull from this address. The name does not resolve, or it is inside a private network, which this server or vendor does not allow. Check the spelling, or use Paste / Upload Export instead.";
+
+fn address_refusal(admin_can_pull: &bool) -> &'static str {
+    if *admin_can_pull {
+        ADDRESS_NEEDS_ADMIN
+    } else {
+        ADDRESS_NOT_ALLOWED
+    }
+}
+
 /// Outbound network & TLS security policy for vendor rule pullers.
 #[derive(Debug, Clone)]
 pub struct PullNetworkPolicy {
@@ -322,6 +346,8 @@ pub struct PullNetworkPolicy {
     allow_private_networks: bool,
     allow_insecure_tls: bool,
     allow_loopback_for_tests: bool,
+    /// The caller may not reach internal addresses, whatever the server allows.
+    public_addresses_only: bool,
     pub max_response_bytes: usize,
     pub max_pages: usize,
 }
@@ -338,7 +364,7 @@ fn rfc1918_and_ula_cidrs() -> Vec<IpCidr> {
 }
 
 fn is_rfc1918_or_ula(ip: IpAddr) -> bool {
-    RFC1918_AND_ULA_CIDRS.iter().any(|cidr| cidr.contains(ip))
+    RFC1918_AND_ULA_CIDRS.iter().any(|cidr| cidr.contains(ip.to_canonical()))
 }
 
 /// Detect hosted/managed enclave execution from environment variables.
@@ -421,6 +447,7 @@ impl PullNetworkPolicy {
             allow_private_networks: allow_private,
             allow_insecure_tls: true,
             allow_loopback_for_tests: false,
+            public_addresses_only: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
@@ -441,6 +468,7 @@ impl PullNetworkPolicy {
             allow_private_networks: false,
             allow_insecure_tls: false,
             allow_loopback_for_tests: false,
+            public_addresses_only: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
@@ -455,6 +483,7 @@ impl PullNetworkPolicy {
             allow_private_networks: false,
             allow_insecure_tls: false,
             allow_loopback_for_tests: false,
+            public_addresses_only: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
@@ -472,9 +501,17 @@ impl PullNetworkPolicy {
             allow_private_networks: true,
             allow_insecure_tls: true,
             allow_loopback_for_tests: false,
+            public_addresses_only: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
+    }
+
+    /// The same policy for a caller without `settings:system`: public addresses
+    /// only (NAN-6317). Decided on the resolved address that is then dialed.
+    pub fn public_addresses_only(mut self) -> Self {
+        self.public_addresses_only = true;
+        self
     }
 
     /// Whether this policy enforces hosted-enclave hard locks.
@@ -504,6 +541,7 @@ impl PullNetworkPolicy {
             allow_private_networks: true,
             allow_insecure_tls: true,
             allow_loopback_for_tests: true,
+            public_addresses_only: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
@@ -520,6 +558,7 @@ impl PullNetworkPolicy {
             allow_private_networks: !hosted_enclave,
             allow_insecure_tls: !hosted_enclave,
             allow_loopback_for_tests: true,
+            public_addresses_only: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
@@ -534,13 +573,14 @@ impl PullNetworkPolicy {
             allow_private_networks: true,
             allow_insecure_tls: true,
             allow_loopback_for_tests: true,
+            public_addresses_only: false,
             max_response_bytes,
             max_pages,
         }
     }
 
     fn ssrf_validator_for(&self, vendor: VendorKind) -> SsrfValidator {
-        if self.allow_loopback_for_tests {
+        if self.allow_loopback_for_tests && !self.public_addresses_only {
             return SsrfValidator::new(SsrfConfig {
                 allow_http: self.allow_http,
                 allow_private_networks: true,
@@ -548,7 +588,9 @@ impl PullNetworkPolicy {
                 ..Default::default()
             });
         }
-        let permit_rfc1918 = self.allows_private_networks() && vendor.is_self_managed();
+        let permit_rfc1918 = self.allows_private_networks()
+            && vendor.is_self_managed()
+            && !self.public_addresses_only;
         SsrfValidator::new(SsrfConfig {
             allow_http: self.allow_http,
             allow_private_networks: false,
@@ -711,6 +753,20 @@ fn format_upstream_request_error(
 }
 
 fn map_ssrf_error(err: SsrfError, policy: &PullNetworkPolicy, vendor: VendorKind) -> PullError {
+    let unresolved = matches!(err, SsrfError::DnsResolutionFailed(..));
+    let internal = matches!(
+        err,
+        SsrfError::PrivateIpBlocked(_)
+            | SsrfError::LocalhostBlocked
+            | SsrfError::LinkLocalBlocked(_)
+            | SsrfError::MetadataEndpointBlocked(_)
+    );
+    if (internal || unresolved) && policy.public_addresses_only {
+        return PullError::AddressRefused {
+            unresolved,
+            admin_can_pull: policy.allows_private_networks() && vendor.is_self_managed(),
+        };
+    }
     match err {
         SsrfError::PrivateIpBlocked(_) => {
             if policy.is_hosted_enclave() {
@@ -733,6 +789,7 @@ fn map_ssrf_error(err: SsrfError, policy: &PullNetworkPolicy, vendor: VendorKind
         SsrfError::HttpNotAllowed => PullError::SsrfBlocked(
             "HTTP URLs are not allowed; use https:// (custom corporate CA PEM and self-signed on-prem TLS are supported under TLS & Network)".into(),
         ),
+        err @ SsrfError::DnsResolutionFailed(..) => PullError::NameNotResolved(err.to_string()),
         other => PullError::SsrfBlocked(other.to_string()),
     }
 }
@@ -2458,114 +2515,155 @@ pub fn parse_pasted_rules(
     })
 }
 
-/// Detect YAML anchor (`&name`) or alias (`*name`) tokens outside quoted strings,
-/// comments, and indented block scalars before passing untrusted YAML to `serde_yaml`,
-/// neutralizing Billion Laughs / quadratic alias expansion DoS payloads (P1-7).
+/// Whether untrusted YAML uses aliases (`*name`), which repeat an anchored
+/// node and let a few lines expand without limit (P1-7, NAN-6307).
+///
+/// The YAML parser itself decides what is an alias, so a `*` in quoted text,
+/// a block scalar or a comment is never one. [`yaml_expands_past_its_text`]
+/// guards the rest: a document that multiplies its content is refused however
+/// it does it.
 pub(crate) fn contains_yaml_anchor_or_alias(input: &str) -> bool {
-    let mut block_scalar_min_indent: Option<usize> = None;
+    yaml_has_alias(input) || yaml_expands_past_its_text(input)
+}
 
-    for raw_line in input.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        let trimmed = line.trim();
+/// Rename every `*name` to a name no anchor has. In text that only changes
+/// the text; a real alias becomes an unknown anchor, which the parser reports
+/// before it expands anything.
+fn yaml_has_alias(input: &str) -> bool {
+    use serde::de::{Deserialize, IgnoredAny};
 
-        if let Some(min_indent) = block_scalar_min_indent {
-            if trimmed.is_empty() || indent > min_indent {
-                continue;
-            }
-            block_scalar_min_indent = None;
+    let is_name_byte = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    if !input.as_bytes().windows(2).any(|w| w[0] == b'*' && is_name_byte(&w[1])) {
+        return false;
+    }
+    // Every number that starts an `&x<number>` in the text, found in one pass.
+    let mut used = std::collections::HashSet::new();
+    for (at, _) in input.match_indices("&x") {
+        let mut number = 0u64;
+        for digit in input[at + 2..].bytes().take_while(u8::is_ascii_digit).take(12) {
+            number = number * 10 + u64::from(digit - b'0');
+            used.insert(number);
         }
-
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        let mut starts_block_scalar = false;
-
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_double {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_double = false;
-                }
-                i += 1;
-                continue;
+    }
+    let unused = (1u64..).find(|n| !used.contains(n)).map(|n| format!("x{n}")).unwrap_or_default();
+    let mut renamed = String::with_capacity(input.len() + 64);
+    let mut parts = input.split('*').peekable();
+    while let Some(part) = parts.next() {
+        renamed.push_str(part);
+        if let Some(next) = parts.peek() {
+            renamed.push('*');
+            if next.as_bytes().first().is_some_and(is_name_byte) {
+                renamed.push_str(&unused);
             }
-            if in_single {
-                if b == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-                break;
-            }
-            if b == b'"' {
-                in_double = true;
-                i += 1;
-                continue;
-            }
-            if b == b'\'' {
-                in_single = true;
-                i += 1;
-                continue;
-            }
-
-            if (b == b'&' || b == b'*')
-                && (i == 0
-                    || bytes[i - 1].is_ascii_whitespace()
-                    || matches!(bytes[i - 1], b':' | b'-' | b',' | b'[' | b'{' | b'?'))
-            {
-                if let Some(&next) = bytes.get(i + 1) {
-                    if !next.is_ascii_whitespace()
-                        && !matches!(next, b',' | b'[' | b']' | b'{' | b'}')
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            if (b == b'|' || b == b'>')
-                && (i == 0
-                    || bytes[i - 1].is_ascii_whitespace()
-                    || matches!(bytes[i - 1], b':' | b'-'))
-            {
-                let before = line[..i].trim_end();
-                let valid_prefix = before.is_empty()
-                    || before.ends_with(':')
-                    || before.ends_with('-');
-                let rest = line[i + 1..].trim();
-                let header = rest.split('#').next().unwrap_or("").trim();
-                if valid_prefix
-                    && (header.is_empty()
-                        || header
-                            .bytes()
-                            .all(|c| matches!(c, b'+' | b'-' | b'1'..=b'9')))
-                {
-                    starts_block_scalar = true;
-                    break;
-                }
-            }
-
-            i += 1;
         }
+    }
+    let first_error =
+        yaml_documents(&renamed).find_map(|document| IgnoredAny::deserialize(document).err());
+    // A document with a syntax error is refused in any case. If it also seems
+    // to use an alias, that is the error to name.
+    first_error
+        .is_some_and(|e| e.to_string().contains("unknown anchor") || seems_to_use_alias(input))
+}
 
-        if starts_block_scalar {
-            block_scalar_min_indent = Some(indent);
+/// A `*name` where a YAML value can start.
+fn seems_to_use_alias(input: &str) -> bool {
+    input.match_indices('*').any(|(at, _)| {
+        input[..at].trim_end_matches(' ').ends_with(['[', ',', ':', '-', '{'])
+            && input[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    })
+}
+
+/// The documents of `input`. After a syntax error `serde_yaml` returns that
+/// error again and again, so stop at the most documents the text can hold:
+/// each `---` or `...` needs its own line.
+fn yaml_documents(input: &str) -> impl Iterator<Item = serde_yaml::Deserializer<'_>> {
+    serde_yaml::Deserializer::from_str(input).take(input.lines().count() + 1)
+}
+
+/// Reads the documents through once, storing nothing, and stops as soon as
+/// they hold more than the text could without aliases.
+fn yaml_expands_past_its_text(input: &str) -> bool {
+    use serde::de::{DeserializeSeed, Deserializer, EnumAccess, Error, MapAccess, SeqAccess, VariantAccess, Visitor};
+    use std::cell::Cell;
+
+    /// Counts one unit per node and per byte of text.
+    #[derive(Clone, Copy)]
+    struct Count<'a>(&'a Cell<Option<usize>>);
+
+    impl Count<'_> {
+        fn spend<E: Error>(self, units: usize) -> Result<(), E> {
+            let left = self.0.get().and_then(|left| left.checked_sub(units));
+            self.0.set(left);
+            left.map(|_| ()).ok_or_else(|| E::custom("expands past its text"))
         }
     }
 
+    impl<'de> DeserializeSeed<'de> for Count<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, node: D) -> Result<(), D::Error> {
+            self.spend(1)?;
+            node.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Count<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any YAML value")
+        }
+        fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i128<E: Error>(self, _: i128) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u128<E: Error>(self, _: u128) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: Error>(self, text: &str) -> Result<(), E> {
+            self.spend(text.len())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+            while items.next_element_seed(self)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+            while entries.next_key_seed(self)?.is_some() {
+                entries.next_value_seed(self)?;
+            }
+            Ok(())
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, tagged: A) -> Result<(), A::Error> {
+            let ((), value) = tagged.variant_seed(self)?;
+            value.newtype_variant_seed(self)
+        }
+    }
+
+    // Without aliases every node and every byte of text is written out at
+    // least once, so twice the input plus a little is never reached.
+    let left = Cell::new(Some(input.len().saturating_mul(2).saturating_add(1024)));
+    for document in yaml_documents(input) {
+        // A malformed document is the caller's parse to report.
+        let _ = Count(&left).deserialize(document);
+        if left.get().is_none() {
+            return true;
+        }
+    }
     false
 }
 
@@ -3292,4 +3390,73 @@ fn extract_mitre_techniques_from_text(text: &str) -> Vec<String> {
         }
     }
     seen.into_iter().collect()
+}
+
+#[cfg(test)]
+mod address_permission_tests {
+    use super::*;
+
+    /// NAN-6317: which addresses an admin and everyone else may pull from. The same check runs on
+    /// literal addresses and on every address a name resolves to.
+    #[test]
+    fn only_an_admin_reaches_private_addresses() {
+        let server = PullNetworkPolicy::production_with_private_networks();
+        let allowed = |policy: &PullNetworkPolicy, vendor: VendorKind, ip: &str| {
+            policy.ssrf_validator_for(vendor).validate_ip_address(ip.parse().unwrap()).is_ok()
+        };
+        let others = server.clone().public_addresses_only();
+        for vendor in [VendorKind::Splunk, VendorKind::Elastic, VendorKind::Wazuh, VendorKind::Qradar] {
+            for public in ["8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+                assert!(allowed(&server, vendor, public) && allowed(&others, vendor, public), "{public}");
+            }
+            for private in ["10.0.0.5", "172.16.4.20", "192.168.1.50", "::ffff:10.0.0.5", "fd12::1"] {
+                assert!(allowed(&server, vendor, private), "admin, as in v2.7.6: {private}");
+                assert!(is_rfc1918_or_ula(private.parse().unwrap()), "audited as private: {private}");
+                assert!(!allowed(&others, vendor, private), "{private}");
+            }
+            // Refused for an admin too, as before.
+            for never in ["127.0.0.1", "::1", "169.254.1.1", "fe80::1", "169.254.169.254", "100.64.0.1"] {
+                assert!(!allowed(&server, vendor, never) && !allowed(&others, vendor, never), "{never}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_does_not_tell_what_a_name_resolves_to() {
+        let server = PullNetworkPolicy::production_with_private_networks();
+        let ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let refused = || {
+            [
+                SsrfError::DnsResolutionFailed("siem.corp".into(), "no such host 10.0.0.5".into()),
+                SsrfError::PrivateIpBlocked(ip),
+                SsrfError::LocalhostBlocked,
+                SsrfError::LinkLocalBlocked(ip),
+                SsrfError::MetadataEndpointBlocked("10.0.0.5".into()),
+            ]
+        };
+        for err in refused() {
+            let shown = map_ssrf_error(err, &server.clone().public_addresses_only(), VendorKind::Splunk);
+            assert!(matches!(shown, PullError::AddressRefused { admin_can_pull: true, .. }), "{shown:?}");
+            assert_eq!(shown.to_string(), ADDRESS_NEEDS_ADMIN);
+        }
+        // An admin keeps the exact DNS error.
+        let dns = SsrfError::DnsResolutionFailed("siem.corp".into(), "no such host".into());
+        let exact = dns.to_string();
+        match map_ssrf_error(dns, &server, VendorKind::Splunk) {
+            PullError::NameNotResolved(message) => assert_eq!(message, exact),
+            other => panic!("{other:?}"),
+        }
+        // An admin could not pull there either, so the message does not send anyone to one.
+        for (policy, vendor) in [
+            (PullNetworkPolicy::hosted_enclave(), VendorKind::Splunk),
+            (PullNetworkPolicy::production_strict(), VendorKind::Splunk),
+            (server.clone(), VendorKind::Datadog),
+        ] {
+            for err in refused() {
+                let shown = map_ssrf_error(err, &policy.clone().public_addresses_only(), vendor);
+                assert!(matches!(shown, PullError::AddressRefused { admin_can_pull: false, .. }), "{shown:?}");
+                assert_eq!(shown.to_string(), ADDRESS_NOT_ALLOWED);
+            }
+        }
+    }
 }

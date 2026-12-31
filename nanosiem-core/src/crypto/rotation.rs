@@ -231,6 +231,18 @@ pub const TARGETS: &[Target] = &[
         "ca_key_enc",
         "Vector native mTLS sender CA private key",
     ),
+    // NAN-6392 (enterprise): the Decision AI provider API credential. Added to
+    // melod_settings by enterprise migration 9000212 as a BYTEA holding the JSON
+    // envelope `{"ciphertext","nonce"}` (see nanosiem-melod decision_ai.rs
+    // encrypt/decrypt), so it is JsonBytes, pk `id` (the 'default' singleton).
+    // The column is absent in open builds (skipped at run time).
+    json(
+        "melod_settings.decision_ai_credentials_encrypted",
+        "melod_settings",
+        "id",
+        "decision_ai_credentials_encrypted",
+        "Decision AI provider API credential",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

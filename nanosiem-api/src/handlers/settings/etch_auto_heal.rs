@@ -228,6 +228,18 @@ impl EtchAutoHealStoredState {
         }
     }
 
+    /// The last action names a parser or a source of any tenant. A caller who
+    /// may not read every source, or is limited to one tenant, does not get it
+    /// (NAN-6317).
+    pub(crate) fn for_caller(mut self, auth: &AuthContext) -> Self {
+        if auth.is_limited_to_one_tenant()
+            || !auth.effective_viewer_scope().artifact_deny_set().is_empty()
+        {
+            self.last_action = None;
+        }
+        self
+    }
+
     pub fn into_response_with_env(
         self,
         env_override: Option<bool>,
@@ -805,7 +817,7 @@ pub async fn get_etch_auto_heal_settings(
             .await
             .unwrap_or(0);
 
-    Ok(Json(stored.into_response_with_live_context(
+    Ok(Json(stored.for_caller(&auth).into_response_with_live_context(
         env_auto_heal_override(),
         Utc::now().date_naive(),
         pivt_available,
@@ -921,7 +933,7 @@ pub async fn update_etch_auto_heal_settings(
             .await
             .unwrap_or(0);
 
-    Ok(Json(after.into_response_with_live_context(
+    Ok(Json(after.for_caller(&auth).into_response_with_live_context(
         env_auto_heal_override(),
         Utc::now().date_naive(),
         pivt_available,
@@ -1261,5 +1273,47 @@ mod tests {
         let after_live = load_etch_auto_heal_state(&pool).await.unwrap();
         assert_eq!(after_live.day_utc, Some(pg_today));
         assert_eq!(after_live.day_count, 1);
+    }
+
+    /// NAN-6317: the last action can name any source of any tenant.
+    #[test]
+    fn last_action_is_kept_from_restricted_and_tenant_limited_callers() {
+        let caller = |roles: &[&str], denied: &[&str]| {
+            let mut auth = AuthContext::from_api_key(&nanosiem_core::auth::api_key::ApiKeyInfo {
+                id: uuid::Uuid::now_v7(),
+                user_id: Some(uuid::Uuid::now_v7()),
+                name: "test".into(),
+                permissions: vec![permissions::PARSERS_VIEW.to_string()],
+                agent_lane: false,
+            });
+            auth.claims.roles = roles.iter().map(ToString::to_string).collect();
+            auth.denied_sources = nanosiem_core::auth::ScopeSet::from_denied(
+                denied.iter().map(ToString::to_string).collect(),
+            );
+            auth
+        };
+        for (who, auth, shown) in [
+            ("unrestricted", caller(&["analyst"], &[]), true),
+            ("source-restricted", caller(&["analyst"], &["hr_payroll"]), false),
+            ("limited to one tenant", caller(&["tenant:acme"], &[]), false),
+        ] {
+            let state = EtchAutoHealStoredState {
+                last_action: Some("Auto-repaired parser hr_payroll_ocsf".into()),
+                day_count: 3,
+                ..Default::default()
+            };
+            let scoped = state.for_caller(&auth);
+            assert_eq!(scoped.last_action.is_some(), shown, "{who}");
+            assert_eq!(scoped.day_count, 3, "{who}");
+        }
+        for (source, handler) in [
+            (include_str!("etch_auto_heal.rs"), "get_etch_auto_heal_settings"),
+            (include_str!("etch_auto_heal.rs"), "update_etch_auto_heal_settings"),
+            (include_str!("../parsers_forge.rs"), "forge_status"),
+        ] {
+            let body = source.split_once(&format!("pub async fn {handler}(")).unwrap().1;
+            let body = body.split_once("\n}\n").unwrap().0;
+            assert!(body.contains(".for_caller(&auth)"), "{handler}");
+        }
     }
 }

@@ -140,6 +140,28 @@ pub fn is_direct_ocsf_marked_payload(payload: &Value) -> bool {
         == Some(true)
 }
 
+/// The raw vendor log that a reparse may feed to a parser again, `None` if the row has none.
+///
+/// `raw_data` always is the raw log. `message` is the raw log only on rows no parser recognized
+/// (`class_uid == 0`); on a parsed event it is a normalized field whose text the sender chose, and
+/// parsing that would let a sender replace the event with one of its own making (f290).
+pub fn reparse_raw_text(rec: &OcsfRecord) -> Option<String> {
+    let text = |key: &str| {
+        rec.payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(raw) = text("raw_data") {
+        return Some(raw);
+    }
+    if rec.class_uid != 0 {
+        return None;
+    }
+    text("message").or_else(|| serde_json::to_string(&rec.payload).ok())
+}
+
 /// Canonical normalized OCSF event moving from `ingest` -> `storage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcsfRecord {
@@ -749,6 +771,20 @@ pub enum FilterExpr {
     True,
 }
 
+/// Log source names only nano itself can write detection findings under. Ingest refuses them from
+/// any untrusted sender, so a finding is proven to be nano's own ONLY by one of these names.
+/// Readers that act on findings (the Risk index) must check this list and nothing wider.
+pub const RESERVED_FINDING_SOURCE_TYPES: [&str; 3] = ["detection_finding", "findings", "signals"];
+
+/// Case-insensitive membership in [`RESERVED_FINDING_SOURCE_TYPES`].
+#[inline]
+pub fn is_reserved_finding_source_type(source_type: &str) -> bool {
+    let name = source_type.trim();
+    RESERVED_FINDING_SOURCE_TYPES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 /// Summary report emitted by each binary gate test / benchmark.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateResult {
@@ -1125,23 +1161,31 @@ pub fn normalize_prevalence_hex_hash(raw: &str) -> Option<String> {
     normalize_prevalence_hex_hash_cow(raw).map(std::borrow::Cow::into_owned)
 }
 
+/// True when a lowercased value is a GDPR redaction placeholder (`[gdpr_redacted]` or
+/// `[gdpr_redacted]_*`) that must never pollute prevalence baselines.
+#[inline]
+pub(crate) fn is_gdpr_redacted_placeholder(lower: &str) -> bool {
+    lower == "[gdpr_redacted]" || lower.starts_with("[gdpr_redacted]_")
+}
+
 #[inline]
 fn is_placeholder_prevalence_domain(lower: &str) -> bool {
-    matches!(
-        lower,
-        "unknown"
-            | "<unknown>"
-            | "(unknown)"
-            | "none"
-            | "(none)"
-            | "null"
-            | "(null)"
-            | "nil"
-            | "n/a"
-            | "na"
-            | "undefined"
-            | "localhost"
-    )
+    is_gdpr_redacted_placeholder(lower)
+        || matches!(
+            lower,
+            "unknown"
+                | "<unknown>"
+                | "(unknown)"
+                | "none"
+                | "(none)"
+                | "null"
+                | "(null)"
+                | "nil"
+                | "n/a"
+                | "na"
+                | "undefined"
+                | "localhost"
+        )
 }
 
 /// Normalize a DNS / HTTP hostname for `PrevalenceEntityKind::Domain` (excludes IP literals and
@@ -1224,8 +1268,15 @@ pub fn normalize_process_basename_cow(raw: &str) -> Option<std::borrow::Cow<'_, 
         return None;
     }
     if has_ascii_uppercase(base) {
-        Some(std::borrow::Cow::Owned(base.to_ascii_lowercase()))
+        let lower = base.to_ascii_lowercase();
+        if is_gdpr_redacted_placeholder(lower.as_str()) {
+            return None;
+        }
+        Some(std::borrow::Cow::Owned(lower))
     } else {
+        if is_gdpr_redacted_placeholder(base) {
+            return None;
+        }
         Some(std::borrow::Cow::Borrowed(base))
     }
 }

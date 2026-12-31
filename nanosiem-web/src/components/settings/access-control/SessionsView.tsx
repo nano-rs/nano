@@ -197,80 +197,84 @@ export function SessionsView() {
           )}
         </div>
 
-        <div className="shrink-0 grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 px-6 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
-          <span>User / client</span>
-          <span>Device</span>
-          <span>IP</span>
-          <span>Started</span>
-          <span>Last seen</span>
-          <span />
-        </div>
+        <div className="flex-1 min-h-0 flex flex-col overflow-x-auto">
+          <div className="min-w-[760px] flex-1 min-h-0 flex flex-col">
+            <div className="shrink-0 grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 px-6 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
+              <span>User / client</span>
+              <span>Device</span>
+              <span>IP</span>
+              <span>Started</span>
+              <span>Last seen</span>
+              <span />
+            </div>
 
-        <div className="flex-1 overflow-y-auto scrollbar-thin">
-          {loading && (
-            <div className="flex items-center justify-center py-12">
-              <LoadingIcon className="w-5 h-5 text-muted-foreground" />
-            </div>
-          )}
-          {!loading && filtered.length === 0 && (
-            <div className="px-6 py-12 text-center text-[12px] text-muted-foreground">
-              {rows.length === 0 ? 'No active sessions.' : 'No sessions match.'}
-            </div>
-          )}
-          {!loading && filtered.map(({ session, user }) => {
-            const isApi = (session.user_agent || '').toLowerCase().includes('python')
-              || (session.user_agent || '').toLowerCase().includes('curl')
-              || (session.user_agent || '').toLowerCase().startsWith('go-http');
-            return (
-              <div
-                key={session.id}
-                data-testid="session-row"
-                data-session-id={session.id}
-                className={cn(
-                  'grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 items-center px-6 h-8 border-b border-border/60 transition-colors',
-                  session.is_current ? 'bg-muted/60' : 'hover:bg-card/50',
-                )}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {isApi ? (
-                    <Bolt className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
-                  ) : (
-                    <UserIcon className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
-                  )}
-                  <span className="text-[12.5px] text-foreground truncate">
-                    {user?.name || user?.email || `user ${session.user_id.slice(0, 8)}`}
-                  </span>
-                  {session.is_current && (
-                    <span className="text-[11px] text-muted-foreground shrink-0">current</span>
-                  )}
+            <div className="flex-1 overflow-y-auto scrollbar-thin">
+              {loading && (
+                <div className="flex items-center justify-center py-12">
+                  <LoadingIcon className="w-5 h-5 text-muted-foreground" />
                 </div>
-                <div className="text-[11.5px] text-foreground/80 truncate">{deviceFromUA(session.user_agent)}</div>
-                <div className="font-mono text-[11px] text-muted-foreground truncate">{session.ip_address || '-'}</div>
-                <div className="font-mono text-[11px] text-muted-foreground">
-                  {formatRelativeCompact(session.created_at)}
+              )}
+              {!loading && filtered.length === 0 && (
+                <div className="px-6 py-12 text-center text-[12px] text-muted-foreground">
+                  {rows.length === 0 ? 'No active sessions.' : 'No sessions match.'}
                 </div>
-                <div className="font-mono text-[11px] text-muted-foreground">
-                  {formatRelativeCompact(session.last_used_at)}
-                </div>
-                {canRevoke ? (
-                  <button
-                    disabled={session.is_current}
-                    onClick={() => setPendingRevoke(session)}
+              )}
+              {!loading && filtered.map(({ session, user }) => {
+                const isApi = (session.user_agent || '').toLowerCase().includes('python')
+                  || (session.user_agent || '').toLowerCase().includes('curl')
+                  || (session.user_agent || '').toLowerCase().startsWith('go-http');
+                return (
+                  <div
+                    key={session.id}
+                    data-testid="session-row"
+                    data-session-id={session.id}
                     className={cn(
-                      'text-[11px] text-right',
-                      session.is_current
-                        ? 'text-muted-foreground/40 cursor-not-allowed'
-                        : 'text-destructive hover:underline',
+                      'grid grid-cols-[minmax(140px,1.2fr)_minmax(160px,1.4fr)_minmax(120px,1fr)_100px_100px_80px] gap-3 items-center px-6 h-8 border-b border-border/60 transition-colors',
+                      session.is_current ? 'bg-muted/60' : 'hover:bg-card/50',
                     )}
                   >
-                    Revoke
-                  </button>
-                ) : (
-                  <span />
-                )}
-              </div>
-            );
-          })}
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isApi ? (
+                        <Bolt className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
+                      ) : (
+                        <UserIcon className="w-[12px] h-[12px] text-muted-foreground shrink-0" />
+                      )}
+                      <span className="text-[12.5px] text-foreground truncate">
+                        {user?.name || user?.email || `user ${session.user_id.slice(0, 8)}`}
+                      </span>
+                      {session.is_current && (
+                        <span className="text-[11px] text-muted-foreground shrink-0">current</span>
+                      )}
+                    </div>
+                    <div className="text-[11.5px] text-foreground/80 truncate">{deviceFromUA(session.user_agent)}</div>
+                    <div className="font-mono text-[11px] text-muted-foreground truncate">{session.ip_address || '-'}</div>
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      {formatRelativeCompact(session.created_at)}
+                    </div>
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      {formatRelativeCompact(session.last_used_at)}
+                    </div>
+                    {canRevoke ? (
+                      <button
+                        disabled={session.is_current}
+                        onClick={() => setPendingRevoke(session)}
+                        className={cn(
+                          'text-[11px] text-right',
+                          session.is_current
+                            ? 'text-muted-foreground/40 cursor-not-allowed'
+                            : 'text-destructive hover:underline',
+                        )}
+                      >
+                        Revoke
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         <div className="shrink-0 h-8 px-6 border-t border-border flex items-center gap-4 text-[11px] tabular-nums text-muted-foreground">

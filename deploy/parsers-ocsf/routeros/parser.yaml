@@ -1,6 +1,6 @@
 name: routeros_ocsf
 display_name: MikroTik RouterOS (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses MikroTik RouterOS remote syslog into OCSF 1.10.0. The envelope matrix
@@ -23,13 +23,13 @@ parser_vrl: |
   # MikroTik RouterOS -> OCSF 1.10.0
 
   raw_log = string!(.message)
-  body = raw_log
+  body = replace(raw_log, r'[\r\n]+$', "")
 
   severity_id = 1
   severity = "Informational"
 
   # ---- optional PRI ----
-  pm, pe = parse_regex(body, r'^<(?P<pri>\d+)>(?P<rest>.*)$')
+  pm, pe = parse_regex(body, r'(?s)^<(?P<pri>\d+)>(?P<rest>.*)$')
   if pe == null && pm != null {
       body = string!(pm.rest)
       pri_val = to_int(pm.pri) ?? 30
@@ -42,7 +42,7 @@ parser_vrl: |
 
   # ---- optional timestamp: iso8601 or bsd-syslog ----
   time_ms = to_int(to_unix_timestamp(now(), unit: "milliseconds"))
-  im, ie = parse_regex(body, r'^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?P<rest>.*)$')
+  im, ie = parse_regex(body, r'(?s)^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?P<rest>.*)$')
   if ie == null && im != null {
       body = string!(im.rest)
       ts, ts_err = parse_timestamp(string!(im.ts), "%Y-%m-%dT%H:%M:%S%.fZ")
@@ -53,7 +53,7 @@ parser_vrl: |
           if ts2_err == null { time_ms = to_int(to_unix_timestamp(ts2, unit: "milliseconds")) }
       }
   } else {
-      bm, be = parse_regex(body, r'^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(?P<rest>.*)$')
+      bm, be = parse_regex(body, r'(?s)^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(?P<rest>.*)$')
       if be == null && bm != null {
           body = string!(bm.rest)
           ts_str = string!(bm.ts)
@@ -78,19 +78,66 @@ parser_vrl: |
       }
   }
 
+  # Every topic RouterOS documents, its severities, and the services that log in
+  # the same way. All checks for a topic word below use this one list.
+  topic_words = [
+      "account", "acme-client", "amt", "async", "backup", "bfd", "bgp", "bridge", "calc",
+      "caps", "certificate", "clock", "container", "ddns", "dhcp", "discover", "disk", "dns",
+      "dot1x", "dude", "e-mail", "event", "evpn", "fetch", "firewall", "ftp", "gps", "gsm",
+      "health", "hotspot", "igmp-proxy", "interface", "ipsec", "iscsi", "isdn", "isis",
+      "kvm", "l2tp", "ldp", "lora", "lte", "manager", "mme", "mpls", "mqtt", "mvrp",
+      "natpmp", "netinstall", "netwatch", "ntp", "ospf", "ovpn", "pim", "poe-in", "poe-out",
+      "pon", "ppp", "pppoe", "pptp", "ptp", "queue", "radius", "radvd", "read", "rip",
+      "route", "rpki", "rproxy", "rsvp", "script", "sertcp", "simulator", "smb", "snmp",
+      "socksify", "ssh", "ssld", "sstp", "state", "store", "stp", "system", "telephony",
+      "telnet", "tftp", "timer", "tr069", "update", "upnp", "ups", "vpls", "vrrp",
+      "watchdog", "web-proxy", "wifi", "wiliot", "wireguard", "wireless", "write",
+      "zerotier", "critical", "debug", "error", "info", "packet", "raw", "warning"
+  ]
+
   # ---- optional hostname, consumed only when what follows still looks like a
   # topic list or a known message family ----
   dvc_host = ""
-  hm, he = parse_regex(body, r'^(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*)\s+(?P<rest>(?:[a-z]+(?:,[a-z]+)*\s+)?(?:query |done query|local query|user |login failure|forward:|input:|output:|prerouting:|postrouting:|dhcp).*)$')
+  service_line = false
+  hm, he = parse_regex(body, r'(?s)^(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*)\s+(?P<rest>(?:[^\s:]+:\s+)?(?:[a-z][a-z0-9-]*(?:,[a-z0-9][a-z0-9-]*)*:?\s+)?(?:[^\s:]+:\s+)?(?:query |done query|local query|user |login failure|forward:|input:|output:|prerouting:|postrouting:|dhcp|\S+ (?:de)?assigned ).*)$')
   if he == null && hm != null {
       dvc_host = string!(hm.host)
       body = string!(hm.rest)
   }
 
-  # ---- optional topic prefix ----
+  if dvc_host == "" {
+      hl, hle = parse_regex(body, r'(?s)^(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*)\s+(?P<rest>(?P<list>[a-z][a-z0-9-]*(?:,[a-z0-9][a-z0-9-]*)+):?\s.*)$')
+      if hle == null && hl.host != "user" && length(filter(split(to_string(hl.list), ",")) -> |_i, w| { !includes(topic_words, w) }) == 0 {
+          if match(to_string(hl.rest), r'^\S*(?:account|dhcp|dns|firewall|system)') {
+              dvc_host = to_string(hl.host)
+              body = to_string(hl.rest)
+          } else {
+              service_line = true
+              if contains(to_string(hl.list), "critical") { severity_id = 5; severity = "Critical" }
+              if contains(to_string(hl.list), "error") { severity_id = 4; severity = "High" }
+              if contains(to_string(hl.list), "warning") { severity_id = 3; severity = "Medium" }
+          }
+      }
+  }
+
+  # ---- optional logging prefix in front of the topics ("fw1: system,info ...") ----
+  px, pxe = parse_regex(body, r'(?s)^[^\s:,]+:\s+(?P<rest>[a-z][a-z0-9-]*(?:,[a-z0-9][a-z0-9-]*)+:?\s.*)$')
+  if pxe == null && px != null { body = string!(px.rest) }
+
+  # ---- optional topic list, with or without a colon after it ----
+  # The BSD syslog format sends no topics unless add-topics-string is on.
   topics = ""
-  tm, te = parse_regex(body, r'^(?P<topics>[a-z]+(?:,[a-z]+)+|dns|dhcp|firewall|system|account|ssh)\s+(?P<rest>.*)$')
-  if te == null && tm != null {
+  # One topic word with no severity behind it. RouterOS does not log like that, so
+  # it is a cut list or a router that is named like a topic: nothing tells which.
+  lone_topic = false
+  if includes(topic_words, dvc_host) && dvc_host != "account" && dvc_host != "system" && !match(body, r'^[a-z][a-z0-9-]*(?:,[a-z0-9][a-z0-9-]*)+:?\s') {
+      topics = dvc_host
+      dvc_host = ""
+      lone_topic = true
+  }
+  tm, te = parse_regex(body, r'(?s)^(?P<topics>[a-z][a-z0-9-]*(?:,[a-z0-9][a-z0-9-]*)*):?\s+(?P<rest>.*)$')
+  if te == null && tm != null && (contains(to_string(tm.topics), ",") || includes(topic_words, tm.topics)) {
+      lone_topic = lone_topic || !contains(to_string(tm.topics), ",")
       topics = string!(tm.topics)
       body = string!(tm.rest)
       if contains(topics, "critical") { severity_id = 5; severity = "Critical" }
@@ -132,8 +179,64 @@ parser_vrl: |
 
   matched = false
 
+  # ---- message family ----
+  # Written by the router: the topics and the fixed words of each message. Written
+  # by a peer: login, DNS, DHCP and hotspot names. A name may hold a copy of
+  # another message, so each event class is taken only from its own topic, and only
+  # when the message has that shape from its first word on. A login must have it up
+  # to the end of the line.
+  # `(<ip>): ` after a name is how hotspot and similar services write a line. A
+  # login name may hold that too, so it only counts when the line is no login.
+  topic_list = split(topics, ",")
+  has_dns = includes(topic_list, "dns")
+  has_dhcp = includes(topic_list, "dhcp")
+  has_firewall = includes(topic_list, "firewall")
+  has_account = includes(topic_list, "account")
+  # A complete login sentence up to the end of the line is the router's own: a
+  # hotspot line always has more text behind the name.
+  login_line = match(body, r'(?s)^(?:[^\s:]+:\s+)?(?:[A-Za-z0-9._-]+\s+){0,3}?(?:login failure for user\s.*|user\s.*\slogged\s+(?:in|out))\s+from\s+(?:\S+\s+via\s+\S+|[0-9A-Fa-f.:]+)\s*$')
+  no_topics = topics == "" && !service_line && (login_line || !match(body, r'\s\((?:\d{1,3}\.){3}\d{1,3}\): '))
+  # Only the router's own log: no service topic such as hotspot next to it.
+  login_log = no_topics || (match(topics, r'^(?:account|system|info|error|critical|warning|debug|packet|raw)(?:,(?:account|system|info|error|critical|warning|debug|packet|raw))*$') && (has_account || includes(topic_list, "system")))
+
+  # A router identity may hold spaces ("My Router login failure ..."). Its other
+  # words are still in front here. A word that names a topic is never one of them.
+  if no_topics && match(raw_log, r'^(?:<\d+>)?(?:[A-Z][a-z]{2}\s+\d{1,2}\s\d\d:|\d{4}-\d\d-\d\dT)') {
+      ident, ident_err = parse_regex(body, r'(?s)^(?P<more>[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+){0,2}?)\s+(?P<rest>(?:login failure for user|user|query from|local query:|done query:)\s.*)$')
+      if ident_err == null && length(filter(split(to_string(ident.more), r'\s+')) -> |_i, w| { includes(topic_words, w) || includes(["user", "failed", "failure", "login"], w) }) == 0 {
+          dvc_host = strip_whitespace(dvc_host + " " + to_string(ident.more))
+          body = to_string(ident.rest)
+      }
+  }
+
+  family = ""
+  login_body = ""
+  dns_body = ""
+  # A successful login behind a logging prefix ("fw1: ") needs the `account` topic:
+  # a script writes the same shape. A failed one needs an error topic or none.
+  fam, fam_err = parse_regex(body, r'(?s)^(?:(?P<prefix>[^\s:]+):\s+)?(?P<rest>(?P<kind>login failure for user|user)\s.*)$')
+  if fam_err == null && fam != null {
+      prefix = to_string(fam.prefix)
+      failure = to_string(fam.kind) != "user"
+      if failure || match(body, r'\slogged\s+(?:in|out)\s') {
+          family = "login"
+          prefix_ok = prefix == "" || has_account
+          if failure && !includes(topic_words, prefix) {
+              prefix_ok = prefix_ok || no_topics || includes(topic_list, "critical") || includes(topic_list, "error")
+          }
+          if login_log && prefix_ok { login_body = string!(fam.rest) }
+      }
+  }
+  if family == "" && (has_dns || no_topics) {
+      dm0, dm0e = parse_regex(body, r'(?s)^(?:(?P<prefix>[^\s:]+):\s+)?(?P<rest>(?:query from|local query:|done query:)\s.*)$')
+      if dm0e == null && dm0 != null && (has_dns || !includes(topic_words, to_string(dm0.prefix))) {
+          family = "dns"
+          dns_body = string!(dm0.rest)
+      }
+  }
+
   # ---- DNS query: "query from 192.168.1.100: #12345 google.com. A" ----
-  dq, dqe = parse_regex(body, r'query from (?P<src_ip>[^:\s]+):\s+#(?P<qid>\d+)\s+(?P<qname>\S+?)\.?\s+(?P<qtype>[A-Z]+)\b')
+  dq, dqe = parse_regex(dns_body, r'^query from (?P<src_ip>[^:\s]+):\s+#(?P<qid>\d+)\s+(?P<qname>\S+?)\.?\s+(?P<qtype>[A-Z]+)\b')
   if dqe == null && dq != null {
       src_ip = string!(dq.src_ip)
       qid = string!(dq.qid)
@@ -146,7 +249,7 @@ parser_vrl: |
   }
 
   if !matched {
-      dl, dle = parse_regex(body, r'local query:\s+#(?P<qid>\d+)\s+(?P<qname>\S+?)\.?\s+(?P<qtype>[A-Z]+)\b')
+      dl, dle = parse_regex(dns_body, r'^local query:\s+#(?P<qid>\d+)\s+(?P<qname>\S+?)\.?\s+(?P<qtype>[A-Z]+)\b')
       if dle == null && dl != null {
           qid = string!(dl.qid)
           qname = string!(dl.qname)
@@ -159,7 +262,7 @@ parser_vrl: |
   }
 
   if !matched {
-      nx, nxe = parse_regex(body, r'done query:\s+#(?P<qid>\d+)\s+dns name does not exist')
+      nx, nxe = parse_regex(dns_body, r'^done query:\s+#(?P<qid>\d+)\s+dns name does not exist')
       if nxe == null && nx != null {
           qid = string!(nx.qid)
           rcode = "NXDomain"
@@ -173,7 +276,7 @@ parser_vrl: |
   }
 
   if !matched {
-      nd, nde = parse_regex(body, r'done query:\s+#(?P<qid>\d+)\s+dns name exists, but no appropriate record')
+      nd, nde = parse_regex(dns_body, r'^done query:\s+#(?P<qid>\d+)\s+dns name exists, but no appropriate record')
       if nde == null && nd != null {
           qid = string!(nd.qid)
           rcode = "NoError"
@@ -187,7 +290,7 @@ parser_vrl: |
   }
 
   if !matched {
-      da, dae = parse_regex(body, r'done query:\s+#(?P<qid>\d+)\s+(?P<qname>\S+?)\.?\s+(?P<answer>[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]{3,})\s*$')
+      da, dae = parse_regex(dns_body, r'^done query:\s+#(?P<qid>\d+)\s+(?P<qname>\S+?)\.?\s+(?P<answer>[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]{3,})\s*$')
       if dae == null && da != null {
           qid = string!(da.qid)
           qname = string!(da.qname)
@@ -201,8 +304,9 @@ parser_vrl: |
   }
 
   # ---- login / logout ----
-  if !matched {
-      lm, le = parse_regex(body, r'user\s+(?P<user>\S+)\s+logged\s+(?P<dir>in|out)\s+from\s+(?P<src_ip>\S+)(?:\s+via\s+(?P<via>\S+))?')
+  # The LAST ` from <ip>` is the router's own: it is written after the name.
+  if !matched && family == "login" {
+      lm, le = parse_regex(login_body, r'(?s)^user\s+(?P<user>\S.*\S|\S)\s+logged\s+(?P<dir>in|out)\s+from\s+(?P<src_ip>\S+)(?:\s+via\s+(?P<via>\S+))?\s*$')
       if le == null && lm != null {
           user_name = string!(lm.user)
           src_ip = string!(lm.src_ip)
@@ -219,8 +323,8 @@ parser_vrl: |
       }
   }
 
-  if !matched {
-      lf, lfe = parse_regex(body, r'login failure for user\s+(?P<user>\S+)\s+from\s+(?P<src_ip>\S+)(?:\s+via\s+(?P<via>\S+))?')
+  if !matched && family == "login" {
+      lf, lfe = parse_regex(login_body, r'(?s)^login failure for user\s+(?P<user>\S.*\S|\S)\s+from\s+(?P<src_ip>\S+)(?:\s+via\s+(?P<via>\S+))?\s*$')
       if lfe == null && lf != null {
           user_name = string!(lf.user)
           src_ip = string!(lf.src_ip)
@@ -240,7 +344,8 @@ parser_vrl: |
   }
 
   # ---- firewall connection tracking ----
-  if !matched {
+  # Without topics only a line with the full `<chain>: in:... out:..., ...` shape.
+  if !matched && family == "" && (has_firewall || (no_topics && match(body, r'^(?:[^\s,]+\s+){0,3}[^\s,]+:\s+in:\S+(?:\s\S+)*\s+out:.*,\s'))) {
       fm, fe = parse_regex(body, r'(?P<src_ip>[0-9]{1,3}(?:\.[0-9]{1,3}){3}):(?P<src_port>\d+)->(?P<dst_ip>[0-9]{1,3}(?:\.[0-9]{1,3}){3}):(?P<dst_port>\d+)')
       if fe == null && fm != null {
           src_ip = string!(fm.src_ip)
@@ -269,9 +374,9 @@ parser_vrl: |
   }
 
   # ---- DHCP ----
-  if !matched {
-      dm, dme = parse_regex(body, r'(?P<server>\S+)\s+(?P<action>assigned|deassigned)\s+(?P<ip>[0-9]{1,3}(?:\.[0-9]{1,3}){3})\s+(?:to|from)\s+(?P<mac>[0-9a-fA-F:]{11,17})')
-      if dme == null && dm != null {
+  if !matched && family == "" && (has_dhcp || no_topics) {
+      dm, dme = parse_regex(body, r'(?s)^(?:\S+\s+){0,2}?(?P<server>\S+)\s+(?P<action>assigned|deassigned)\s+(?P<ip>[0-9]{1,3}(?:\.[0-9]{1,3}){3})\s+(?:to|from)\s+(?P<mac>[0-9a-fA-F:]{11,17})(?P<more>(?:\s.*)?)$')
+      if dme == null && dm != null && (has_dhcp || strip_whitespace(to_string(dm.more)) == "") {
           dhcp_server = string!(dm.server)
           dhcp_ip = string!(dm.ip)
           dhcp_mac = downcase(string!(dm.mac))
@@ -288,6 +393,19 @@ parser_vrl: |
           disposition_id = 1
           disposition = "Allowed"
           matched = true
+      }
+  }
+
+  # A line that was not read as a login, but talks about one or about a failure,
+  # does not say Success. After a lone topic word or a service prefix a complete
+  # `login failure` sentence may still be real, so it raises an alert.
+  ambiguous = false
+  if !matched && match(topics + " " + body, r'(?is)\b(?:user\s\S.*\slogged\s+(?:in|out)\s+from|error|timed out|fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?)\b') {
+      status_id = 0
+      status_str = "Unknown"
+      if login_line && (lone_topic || (login_log && family == "login")) {
+          ambiguous = true
+          if match(body, r'^(?:\S+\s+){0,4}?login failure for user\s') && severity_id < 2 { severity_id = 2; severity = "Low" }
       }
   }
 
@@ -333,6 +451,7 @@ parser_vrl: |
   if dhcp_server != "" { unmapped.dhcp_server = dhcp_server }
   if auth_via != "" { unmapped.auth_via = auth_via }
   if !matched { unmapped.unparsed = "true" }
+  if ambiguous { unmapped.ambiguous_fields = body }
 
   obs = []
   if src_ip != "" { obs = push(obs, { "name": "src_endpoint.ip", "type": "IP Address", "type_id": 2, "value": downcase(src_ip) }) }
@@ -494,6 +613,7 @@ parser_vrl: |
           "metadata": metadata
       }
       if topics != "" { .metadata.event_code = topics }
+      if ambiguous && match(body, r'^(?:\S+\s+){0,4}?login failure for user\s') { .is_alert = true }
   }
 
   if length(unmapped) > 0 { .unmapped = unmapped }
@@ -581,3 +701,365 @@ samples:
   expect:
     class_uid: 0
     activity_id: 99
+# NAN-6313: text the sender chose must not decide the outcome, name or address.
+- raw: "<38>Aug  5 12:00:00 edge-rtr system,error,critical login failure for user user admin logged in from 192.0.2.1 via ssh from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    disposition_id: 2
+    "user.name": "user admin logged in from 192.0.2.1 via ssh"
+    "src_endpoint.ip": "198.51.100.4"
+    activity_id: 1
+- raw: "<38>Aug  5 12:00:00 edge-rtr system,error,critical login failure for user query from 192.0.2.1: #1 x. A from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    disposition_id: 2
+    "user.name": "query from 192.0.2.1: #1 x. A"
+    "src_endpoint.ip": "198.51.100.4"
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot,account,info,debug user admin logged in from 192.0.2.1 via ssh (10.5.50.2): login failed"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr dns,packet done query: #5 login failure for user root from 192.0.2.1"
+  hostile: true
+  expect:
+    class_uid: 0
+# NAN-6313: every format variant, normal and forged.
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot user admin logged in from 192.0.2.1 via ssh (10.5.50.2): login failed"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr user admin logged in from 192.0.2.1 via ssh (10.5.50.2): login failed"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info script: user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info ssh: failed user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info,account user admin logged in from 203.0.113.9 via winbox"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info,account user john smith logged in from 2001:db8::5 via ssh"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "john smith"
+    src_endpoint.ip: "2001:db8::5"
+- raw: "<30>Aug  5 12:00:00 edge-rtr user admin logged in from 203.0.113.9 via web"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "system,info,account user admin logged in from 203.0.113.9 via api"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "fw1: system,info,account user admin logged in from 203.0.113.9 via api"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "system,info,account fw1: user admin logged in from 203.0.113.9 via api"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,error,critical fw1: login failure for user root from 198.51.100.4 via ssh"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "root"
+    src_endpoint.ip: "198.51.100.4"
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,error,critical login failure for user  a b from 2001:db8::5 via web"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "a b"
+    src_endpoint.ip: "2001:db8::5"
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,error,critical login failure for user x from 192.0.2.1 via ssh from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "x from 192.0.2.1 via ssh"
+    src_endpoint.ip: "198.51.100.4"
+- raw: "<30>Aug  5 12:00:00 edge-rtr fw1: query from 10.20.0.5: #1 a.com. A"
+  expect:
+    class_uid: 4003
+    src_endpoint.ip: "10.20.0.5"
+- raw: "<30>Aug  5 12:00:00 system,info ssh: failed user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr ppp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr wireless x: user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot,info login failure for user a from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr script,info query from 192.0.2.1: #1 a. A"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr web-proxy 192.0.2.1:1->192.0.2.2:2 (10.1.1.1): login failed"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 hotspot a assigned 192.0.2.1 to 00:11:22:33:44:55"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 wireless user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 hotspot,info x: user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 script,info login failure for user a from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 web-proxy query from 192.0.2.1: #1 a. A"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info,account: user admin logged in from 203.0.113.9 via ssh"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info,account: user admin logged out from 203.0.113.9 via ssh"
+  expect:
+    class_uid: 3002
+    activity_id: 2
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot,info: login failure for user root from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot,info: query from 192.0.2.1: #1 evil.com. A"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot,info: 192.0.2.1:1234->192.0.2.2:443"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr hotspot,info: dhcp1 assigned 192.0.2.1 to 00:11:22:33:44:55"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 dot1x user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 smb user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 ftp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 wireguard user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 snmp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 certificate user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 mqtt user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 tftp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 container user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 e-mail user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info script: login failure for user root from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr ssh,info user x fake assigned 192.0.2.1 to 00:11:22:33:44:55 failed"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr dhcp,info dhcp1 offering lease 10.0.0.5 to fake assigned 192.0.2.1 to 00:11:22:33:44:55"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info user x 192.0.2.1:80->192.0.2.2:443 rejected"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr ftp: x query from 192.0.2.1: #1 evil.com. A"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "system,info,account user admin logged in from 203.0.113.9 via winbox"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "<30>Nov 18 10:43:49 My Router user admin logged in from 203.0.113.9 via winbox"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "admin"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "<27>Nov 18 10:43:49 MikroTik login failure for user guest from 192.168.88.17 via ssh"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "guest"
+    src_endpoint.ip: "192.168.88.17"
+- raw: "<30>Aug  5 12:00:00 edge-rtr firewall,info: DROP forward: in:ether1 out:ether2, proto TCP (SYN), 203.0.113.9:5555->10.0.0.5:22, len 60"
+  expect:
+    class_uid: 4001
+    src_endpoint.ip: "203.0.113.9"
+- raw: "<30>Aug  5 12:00:00 edge-rtr dhcp,info: defconf assigned 10.0.0.9 to 00:11:22:33:44:55"
+  expect:
+    class_uid: 4004
+    activity_id: 5
+    src_endpoint.ip: "10.0.0.9"
+- raw: "<30>Aug  5 12:00:00 edge-rtr ppp,debug: 192.0.2.1:1->192.0.2.2:2 forward: in:a out:b, proto TCP, 192.0.2.1:1->192.0.2.2:2, len 60"
+  hostile: true
+  expect:
+    class_uid: 0
+- raw: "<27>Nov 18 10:43:49 MikroTik login failure for user admin from 198.51.100.4 via ssh"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    src_endpoint.ip: "198.51.100.4"
+    device.hostname: "MikroTik"
+    user.name: "admin"
+- raw: "<27>Nov 18 10:43:49 MikroTik login failure for user admin (1.2.3.4):  from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    src_endpoint.ip: "198.51.100.4"
+    device.hostname: "MikroTik"
+- raw: "<27>Nov 18 10:43:49 MikroTik login failure for user admin (1.2.3.4): logged in from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    src_endpoint.ip: "198.51.100.4"
+    device.hostname: "MikroTik"
+- raw: "<30>Aug  5 12:00:00 dude user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 ntp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 bgp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 ospf user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 upnp user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 lte user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 tr069 user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 zerotier user admin logged in from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 dude login failure for user root from 192.0.2.1 via ssh"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+    is_alert: true
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info the request was blocked"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info the request is ready"
+  hostile: true
+  expect:
+    status_id: 1
+# NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+- raw: "<27>Nov 18 10:43:49 MikroTik login failure for user a\nb from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    "src_endpoint.ip": "198.51.100.4"
+    "user.name": "a\nb"
+- raw: "<27>Nov 18 10:43:49 MikroTik system,error,critical login failure for user a\nb from 198.51.100.4 via ssh"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    "src_endpoint.ip": "198.51.100.4"
+    "user.name": "a\nb"
+- raw: "<30>Aug  5 12:00:00 edge-rtr script,info backup logged 0 issues"
+  expect:
+    class_uid: 0
+    status_id: 1
+    severity_id: 1
+- raw: "<30>Aug  5 12:00:00 edge-rtr system,info failover to wan2"
+  expect:
+    class_uid: 0
+    status_id: 1

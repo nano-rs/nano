@@ -325,7 +325,7 @@ export function SettingsLanding() {
   });
 
   return (
-    <div className="w-full px-6 pt-5 pb-6 flex flex-col gap-6">
+    <div className="w-full px-3 sm:px-6 pt-5 pb-6 flex flex-col gap-6">
         <PageHeader
           title="Settings"
           description="Configure access control, workspace workflows, storage retention, and detection behavior."

@@ -12,6 +12,7 @@ import { LateralNodeDrawer } from './LateralNodeDrawer';
 import { LateralEdgeDrawer } from './LateralEdgeDrawer';
 import { LateralEmpty } from './LateralEmpty';
 import { lateralFilter, lateralNodeKey, rewriteLateralSeed, stripLateralCommand } from './helpers';
+import { addSearchFilter } from '@/lib/npl-pipeline';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import type { SemanticField } from '@/lib/schema-fields';
 import type {
@@ -271,7 +272,7 @@ export function LateralView({
     }
     const withoutLateral = stripLateralCommand(query);
     const filter = lateralFilter(fieldMap, key, node.label);
-    const base = withoutLateral ? `${withoutLateral} ${filter}` : filter;
+    const base = addSearchFilter(withoutLateral, filter);
     onSetQuery(`${base} | asset`);
   };
 
@@ -295,7 +296,7 @@ export function LateralView({
     if (query && onSetQuery) {
       const withoutLateral = stripLateralCommand(query);
       const filter = lateralFilter(fieldMap, key, value);
-      onSetQuery(withoutLateral ? `${withoutLateral} ${filter}` : filter);
+      onSetQuery(addSearchFilter(withoutLateral, filter));
     } else if (onAddToQuery) {
       onAddToQuery(fieldMap.field(key), value, false);
     }

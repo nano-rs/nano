@@ -192,6 +192,8 @@ pub async fn list_reports(
     Query(params): Query<ListReportsParams>,
 ) -> Result<Json<ListReportsResponse>, ApiError> {
     crate::middleware::ensure_permission(&auth, nanosiem_core::auth::permissions::SETTINGS_SYSTEM)?;
+    // The report names and counts every tenant's rules (NAN-6308).
+    crate::handlers::settings::ensure_not_tenant_limited(&auth)?;
 
     let limit = params.limit.clamp(1, 100);
     let offset = params.offset.max(0);
@@ -250,6 +252,8 @@ pub async fn get_latest_report(
     Query(params): Query<LatestReportParams>,
 ) -> Result<Json<Option<SiemHealthReport>>, ApiError> {
     crate::middleware::ensure_permission(&auth, nanosiem_core::auth::permissions::SETTINGS_SYSTEM)?;
+    // The report names and counts every tenant's rules (NAN-6308).
+    crate::handlers::settings::ensure_not_tenant_limited(&auth)?;
 
     let repo = SiemHealthRepository::new(state.pool.clone());
     let viewer_scope = auth.effective_viewer_scope();
@@ -353,6 +357,8 @@ pub async fn get_report(
     Path(id): Path<Uuid>,
 ) -> Result<Json<SiemHealthReport>, ApiError> {
     crate::middleware::ensure_permission(&auth, nanosiem_core::auth::permissions::SETTINGS_SYSTEM)?;
+    // The report names and counts every tenant's rules (NAN-6308).
+    crate::handlers::settings::ensure_not_tenant_limited(&auth)?;
 
     let repo = SiemHealthRepository::new(state.pool.clone());
     let viewer_scope = auth.effective_viewer_scope();
@@ -397,6 +403,8 @@ pub async fn trigger_health_check(
 ) -> Result<Json<TriggerResponse>, ApiError> {
     // Require admin permission
     crate::middleware::ensure_permission(&auth, nanosiem_core::auth::permissions::SETTINGS_SYSTEM)?;
+    // The report names and counts every tenant's rules (NAN-6308).
+    crate::handlers::settings::ensure_not_tenant_limited(&auth)?;
 
     let repo = SiemHealthRepository::new(state.pool.clone());
 

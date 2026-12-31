@@ -385,7 +385,7 @@ export function NotificationBell() {
       <PopoverContent
         align="end"
         sideOffset={8}
-        className="w-[360px] p-0 rounded-md border-border"
+        className="w-[360px] max-w-[calc(100vw-1rem)] p-0 rounded-md border-border"
       >
         {/* Header */}
         <div className="px-3 py-2.5 border-b border-border flex items-center gap-2">

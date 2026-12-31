@@ -13744,7 +13744,7 @@ impl DistributedCompactorGc {
                                         tracing::warn!(
                                             key = %key,
                                             batch_idx = idx,
-                                            error = %err,
+                                            error = %format!("{err:#}"),
                                             "transient ObjectStore GET failure for .bhd behavior delta; holding chronological barrier for retry"
                                         );
                                         (FetchOutcome::TransientErr(idx), 0, Some(idx))
@@ -22712,9 +22712,19 @@ impl DistributedCompactorGc {
         fencing_epoch: u64,
         report: &mut CompactorCycleReport,
     ) -> Result<()> {
+        // Read from the catalog now, as the log retention is: the value an admin set, else the
+        // deployment's (NAN-6368). Nodes that are gone never shrink their manifests, so a shorter
+        // value has to apply here too.
+        let retention_days = match self.reload_retention_policy_checked().await {
+            Ok((days, _)) => days,
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "skipping remote OTel GC: retention could not be read");
+                return Ok(());
+            }
+        };
         let otel_gc_cfg = RemoteOtelGcConfig {
             prefix: self.cfg.otel_object_prefix.clone(),
-            retention_days: self.cfg.retention_days,
+            retention_days,
             grace_secs: self.cfg.orphan_grace_secs.max(self.cfg.gc_grace_secs),
             max_deletes_per_cycle: self.cfg.otel_gc_max_deletes_per_cycle,
         };
@@ -22725,12 +22735,22 @@ impl DistributedCompactorGc {
         .await
         .context("join remote OTel GC plan task")??;
 
+        let mut last_retention_check: Option<std::time::Instant> = None;
         for cand in plan.candidates {
             if self.is_shutdown_requested() {
                 report.aborted_for_shutdown = true;
                 break;
             }
             self.assert_fencing_epoch(fencing_epoch).await?;
+            // The plan holds only while the retention is the same; the next cycle makes a new one.
+            if last_retention_check.map_or(true, |t| t.elapsed() >= Duration::from_secs(2)) {
+                let live = self.reload_retention_policy_checked().await;
+                if !matches!(live, Ok((days, _)) if days == retention_days) {
+                    tracing::warn!("stopping remote OTel GC: retention changed or could not be read");
+                    break;
+                }
+                last_retention_check = Some(std::time::Instant::now());
+            }
             let store_del = Arc::clone(&self.store);
             let key_del = cand.key.clone();
             let del_res = tokio::task::spawn_blocking(move || store_del.delete(&key_del))
@@ -26314,22 +26334,87 @@ pub async fn rebuild_catalog_from_object_store_with_uri_base(
 #[cfg(test)]
 mod tests {
 
+    /// Read a sibling file relative to the parent `nanosiem` workspace root, returning `None`
+    /// only in standalone `nano-rs/spool` mirror checkouts (where neither the target nor
+    /// `../nanosiem-core/Cargo.toml` exists). In the monorepo this fails closed via `panic!`
+    /// if the expected companion file is missing or unreadable.
+    fn read_monorepo_file_if_present(rel_from_workspace_root: &str) -> Option<String> {
+        read_monorepo_file_if_present_from(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            rel_from_workspace_root,
+        )
+    }
+
+    fn read_monorepo_file_if_present_from(
+        manifest_dir: &std::path::Path,
+        rel_from_workspace_root: &str,
+    ) -> Option<String> {
+        let path = manifest_dir.join("..").join(rel_from_workspace_root);
+        if !path.exists() && !manifest_dir.join("../nanosiem-core/Cargo.toml").is_file() {
+            return None;
+        }
+        Some(
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {rel_from_workspace_root}: {e}")),
+        )
+    }
+
+    #[test]
+    fn nan_6291_read_monorepo_file_if_present_standalone_and_monorepo_fail_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Standalone `nano-rs/spool` mirror checkout: no sibling `nanosiem-core` or `migrations/`.
+        let standalone_manifest = tmp.path().join("standalone/spool");
+        std::fs::create_dir_all(&standalone_manifest).expect("create standalone dir");
+        assert_eq!(
+            read_monorepo_file_if_present_from(
+                &standalone_manifest,
+                "migrations/postgres/448_nanostore_segments_source_type_counts.sql",
+            ),
+            None
+        );
+
+        // 2. Monorepo checkout with companion migration present: returns file contents.
+        let mono_root = tmp.path().join("monorepo");
+        let mono_manifest = mono_root.join("nano-spool");
+        std::fs::create_dir_all(&mono_manifest).expect("create mono manifest dir");
+        std::fs::create_dir_all(mono_root.join("nanosiem-core")).expect("create core dir");
+        std::fs::write(mono_root.join("nanosiem-core/Cargo.toml"), "[package]\n")
+            .expect("write core marker");
+        std::fs::create_dir_all(mono_root.join("migrations/postgres")).expect("create mig dir");
+        std::fs::write(
+            mono_root.join("migrations/postgres/448_nanostore_segments_source_type_counts.sql"),
+            "ALTER TABLE public.nanostore_segments ADD COLUMN IF NOT EXISTS source_type_counts JSONB;",
+        )
+        .expect("write mig 448");
+        let read_back = read_monorepo_file_if_present_from(
+            &mono_manifest,
+            "migrations/postgres/448_nanostore_segments_source_type_counts.sql",
+        )
+        .expect("monorepo migration must be read");
+        assert!(read_back.contains("source_type_counts"));
+
+        // 3. Monorepo checkout with missing companion migration: fails closed via panic.
+        let missing = std::panic::catch_unwind(|| {
+            read_monorepo_file_if_present_from(
+                &mono_manifest,
+                "migrations/postgres/450_nanostore_hot_tail_flush_id.sql",
+            )
+        });
+        assert!(
+            missing.is_err(),
+            "missing companion migration inside monorepo must fail closed"
+        );
+    }
+
     /// R2 E2-1: `scripts/nano-ocsf-backup.py` creates the catalog schema on restore with a copy
     /// of `PG_SCHEMA_STATEMENTS`; fail if the two drift.
     #[test]
     fn r2_e2_1_backup_script_schema_matches_pg_schema_statements() {
-        let script_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/nano-ocsf-backup.py");
-        if !script_path.exists()
-            && !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../nanosiem-core/Cargo.toml")
-                .is_file()
-        {
+        let Some(script) = read_monorepo_file_if_present("scripts/nano-ocsf-backup.py") else {
             // Standalone nano-rs/spool mirror checkout (no parent monorepo scripts/).
             return;
-        }
-        let script = std::fs::read_to_string(&script_path)
-            .expect("read scripts/nano-ocsf-backup.py");
+        };
         for stmt in PG_SCHEMA_STATEMENTS {
             assert!(
                 script.contains(stmt),
@@ -26725,9 +26810,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_pg_catalog_schema_ddl_and_lazy_init() {
-        assert_eq!(PG_SCHEMA_STATEMENTS.len(), 13);
+        assert_eq!(PG_SCHEMA_STATEMENTS.len(), 14);
         assert!(PG_SCHEMA_STATEMENTS[0].contains("CREATE TABLE IF NOT EXISTS nanostore_segments"));
         assert!(PG_SCHEMA_STATEMENTS[0].contains("raw_wire_bytes    BIGINT NOT NULL DEFAULT 0"));
+        assert!(PG_SCHEMA_STATEMENTS[0]
+            .contains("source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb"));
         assert!(PG_SCHEMA_STATEMENTS[0].contains("tombstoned_at_ms"));
         assert!(PG_SCHEMA_STATEMENTS[0].contains("updated_seq       BIGSERIAL NOT NULL"));
         assert!(PG_SCHEMA_STATEMENTS
@@ -26736,6 +26823,9 @@ mod tests {
         assert!(PG_SCHEMA_STATEMENTS
             .iter()
             .any(|s| s.contains("ADD COLUMN IF NOT EXISTS raw_wire_bytes BIGINT NOT NULL DEFAULT 0")));
+        assert!(PG_SCHEMA_STATEMENTS.iter().any(|s| s.contains(
+            "ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb"
+        )));
         assert!(PG_SCHEMA_STATEMENTS
             .iter()
             .any(|s| s.contains("idx_nanostore_segments_active_time")
@@ -28430,6 +28520,106 @@ mod tests {
             prom.contains("nanostore_compactor_otel_orphans_swept_total 2\n"),
             "prom=\n{prom}"
         );
+    }
+
+    /// NAN-6368: the remote OTel GC follows the retention an admin set, also while it runs.
+    #[tokio::test]
+    async fn nan_6368_remote_otel_gc_uses_the_live_retention() {
+        struct AdminStore {
+            inner: InMemoryObjectStore,
+            catalog: Arc<InMemorySegmentCatalog>,
+            on_delete: Option<u32>,
+        }
+        impl ObjectStore for AdminStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                if let Some(days) = self.on_delete {
+                    self.catalog.set_retention_policy(days, None, "ui");
+                    // The sweep looks at the policy every 2 seconds.
+                    std::thread::sleep(Duration::from_millis(2_100));
+                }
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        // Three segments that a node which is gone still lists.
+        // (deployment value, admin value before the cycle, admin value set by the first delete,
+        //  age in days, blobs left)
+        let cases = [
+            (30, None, None, 40, 0),
+            (0, None, None, 40, 3),
+            (30, Some(90), None, 40, 3),
+            (30, Some(0), None, 40, 3),
+            (30, Some(7), None, 15, 0),
+            (0, Some(7), None, 15, 0),
+            (30, None, Some(90), 40, 2),
+        ];
+        for (deployed, before, on_delete, age, left) in cases {
+            let written = now_unix_ms();
+            let now = written + age * MS_PER_DAY;
+            let catalog = Arc::new(InMemorySegmentCatalog::new());
+            if let Some(days) = before {
+                catalog.set_retention_policy(days, None, "ui");
+            }
+            let store = Arc::new(AdminStore {
+                inner: InMemoryObjectStore::new(),
+                catalog: Arc::clone(&catalog),
+                on_delete,
+            });
+            let segs: Vec<serde_json::Value> = (0..3)
+                .map(|i| {
+                    let file = format!("s{i}.ospan");
+                    store.put(&format!("otel/spans/ingest-1/{file}"), b"span").unwrap();
+                    serde_json::json!({
+                        "segment_id": format!("s{i}"), "file_name": file, "row_count": 1,
+                        "file_bytes": 4, "min_time_ns": written * 1_000_000,
+                        "max_time_ns": written * 1_000_000, "services": ["api"],
+                        "tenants": ["default"], "created_at_ms": written
+                    })
+                })
+                .collect();
+            let manifest = serde_json::json!({
+                "version": 1, "node_id": "ingest-1", "updated_at_ms": now, "span_generation": 1,
+                "metric_generation": 1, "span_segments": segs, "metric_segments": []
+            });
+            store
+                .put("otel/manifests/ingest-1.json", &serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let mut cfg = CompactorGcConfig::new("compactor-6368", scratch.path())
+                .with_orphan_sweep_interval_secs(0);
+            cfg.retention_days = deployed;
+            cfg.prevalence_enabled = false;
+            let compactor = DistributedCompactorGc::new(cfg, catalog, store.clone());
+            compactor.run_cycle(now).await.unwrap();
+            assert_eq!(
+                store.list_prefix("otel/spans/").unwrap().len(),
+                left,
+                "deployed {deployed}, admin {before:?}, during the sweep {on_delete:?}, age {age}"
+            );
+        }
     }
 
     #[test]
@@ -34492,21 +34682,31 @@ mod tests {
                 }
             }
         }
-        // Verify the companion SQL migration 448 adds `source_type_counts` idempotently.
-        let mig_448 = include_str!("../../../migrations/postgres/448_nanostore_segments_source_type_counts.sql");
-        assert!(mig_448.contains("to_regclass('public.nanostore_segments') IS NOT NULL"));
-        assert!(mig_448.contains("ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT"));
-        // Verify the companion SQL migration 450 adds `flush_id` (metadata-only, no blocking
-        // non-concurrent index on live `nanostore_segments`) and `nanostore_committed_flushes`
-        // idempotently (NAN-6224, Fable P1-6).
-        let mig_450 = include_str!("../../../migrations/postgres/450_nanostore_hot_tail_flush_id.sql");
-        assert!(mig_450.contains("to_regclass('public.nanostore_segments') IS NOT NULL"));
-        assert!(mig_450.contains("ADD COLUMN IF NOT EXISTS flush_id TEXT"));
-        assert!(
-            !mig_450.contains("idx_nanostore_segments_flush_id"),
-            "migration 450 must not create a blocking non-concurrent index on live nanostore_segments"
-        );
-        assert!(mig_450.contains("nanostore_committed_flushes"));
+        // Verify the companion monorepo SQL migration 448 adds `source_type_counts` idempotently
+        // (read at test runtime rather than `include_str!` so standalone `nano-rs/spool` mirror
+        // checkouts do not escape the crate root at compile time; NAN-6291).
+        if let Some(mig_448) = read_monorepo_file_if_present(
+            "migrations/postgres/448_nanostore_segments_source_type_counts.sql",
+        ) {
+            assert!(mig_448.contains("to_regclass('public.nanostore_segments') IS NOT NULL"));
+            assert!(
+                mig_448.contains("ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT")
+            );
+        }
+        // Verify the companion monorepo SQL migration 450 adds `flush_id` (metadata-only, no
+        // blocking non-concurrent index on live `nanostore_segments`) and
+        // `nanostore_committed_flushes` idempotently (NAN-6224, Fable P1-6, NAN-6291).
+        if let Some(mig_450) = read_monorepo_file_if_present(
+            "migrations/postgres/450_nanostore_hot_tail_flush_id.sql",
+        ) {
+            assert!(mig_450.contains("to_regclass('public.nanostore_segments') IS NOT NULL"));
+            assert!(mig_450.contains("ADD COLUMN IF NOT EXISTS flush_id TEXT"));
+            assert!(
+                !mig_450.contains("idx_nanostore_segments_flush_id"),
+                "migration 450 must not create a blocking non-concurrent index on live nanostore_segments"
+            );
+            assert!(mig_450.contains("nanostore_committed_flushes"));
+        }
 
         let url = std::env::var("TEST_POSTGRES_URL")
             .ok()

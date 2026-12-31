@@ -1,6 +1,6 @@
 name: syslog_ocsf
 display_name: Generic Syslog (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses RFC 3164 (BSD) and RFC 5424 syslog into OCSF 1.10.0. Syslog is a
@@ -182,60 +182,111 @@ parser_vrl: |
   ssh_ok = false
   ssh_activity_id = 1
   ssh_activity_name = "Logon"
+  # A login name and a sudo command line are chosen by the sender and may hold
+  # any text, including a copy of another message ("x Accepted password for root
+  # from 192.0.2.1 port 22"). So every pattern below is anchored to the start of
+  # the daemon's own message, and sender text can hold spaces the
+  # copy in it is told apart from the daemon's own words, or left out.
+  # auth_body is msg_body without what a relay puts in front of that message: the
+  # RFC 5424 empty structured data `-`, `[...]` tags, a BOM, and rsyslog's
+  # `message repeated N times: [ ... ]`.
+  auth_body = ""
+  ambiguous = false
+  if app_lower == "sshd" || app_lower == "sshd-session" || app_lower == "sudo" {
+      auth_body = msg_body
+      # msg_body ends at the first line break. A login name or a directory may hold
+      # one, so the lines behind it belong to the message too.
+      more, more_err = parse_regex(replace(raw_log, r'[\r\n]+$', ""), r'(?s)^[^\n]*(?P<rest>\n.*)$')
+      if more_err == null { auth_body = auth_body + to_string(more.rest) }
+      abm, abmerr = parse_regex(auth_body, r'(?s)^(?:-\s+)?(?:\[[^\]]*\]\s*)*\x{FEFF}?\s*(?P<b>.*)$')
+      if abmerr == null { auth_body = to_string(abm.b) }
+      rpt, rpterr = parse_regex(auth_body, r'(?s)^message repeated \d+ times: \[\s*(?P<b>.*?)\]?\s*$')
+      if rpterr == null { auth_body = to_string(rpt.b) }
+  }
   if app_lower == "sshd" || app_lower == "sshd-session" {
-      acc, accerr = parse_regex(msg_body, r'Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
-      if accerr == null {
+      # What sshd writes: `Accepted|Failed <method> for [invalid user ]<name> from <ip>
+      # port <n>[ ssh2[: <key type> [<fingerprint>] [ID <key id> (serial n) CA ...]
+      # [client user "..." client host "..."]]]`. The sender picks the key ID, the
+      # client user and the client host, and the name too when it is an `invalid user`.
+      #  - No `invalid user`: the name is an account that exists, so the FIRST
+      #    ` from <ip> port <n>` is sshd's own and everything after it is ignored.
+      #  - `invalid user`: the first and the last one may differ. With a password the
+      #    last is sshd's own. With a certificate both the name and the key ID may hold
+      #    a copy, nothing in the line tells which: name and address stay empty, the text goes
+      #    to `unmapped.ambiguous_fields`, and the failure still raises an alert.
+      ssh_v = ""
+      ssh_m, ssh_e = parse_regex(auth_body, r'(?s)^(?P<verdict>Accepted|Failed)\s+(?P<method>\S+)\s+for\s+(?:(?P<inv>invalid user)\s(?P<iuser>.*?)|(?P<user>\S.*?))\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)(?P<tail>(?:\s.*)?)$')
+      ssh_name = ""
+      ssh_addr = ""
+      ssh_from_port = 0
+      ssh_meth = ""
+      if ssh_e == null {
+          ssh_v = to_string(ssh_m.verdict)
+          ssh_meth = to_string(ssh_m.method)
+          ssh_name = to_string(ssh_m.user)
+          ssh_addr = to_string(ssh_m.ip)
+          ssh_from_port = to_int(to_string(ssh_m.port)) ?? 0
+          if to_string(ssh_m.inv) != "" {
+              ssh_name = to_string(ssh_m.iuser)
+              ssh_l, ssh_le = parse_regex(auth_body, r'(?s)^\S+\s+\S+\s+for\s+invalid user\s(?P<user>.*)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)(?P<tail>(?:\s.*)?)$')
+              if ssh_le == null && ssh_l.tail != ssh_m.tail {
+                  plain_end = match(to_string(ssh_l.tail), r'^(?:\s+ssh[12])?(?::\s+[A-Z0-9-]+\s+[A-Za-z0-9+/=:]+)?(?:\s+\[preauth\])?\s*$')
+                  no_key = match(ssh_meth, r'^(?:password|none|keyboard-interactive\S*)$')
+                  no_cert = ssh_meth == "publickey" && !match(to_string(ssh_m.tail), r'\sssh2:\s+\S+\s+(?:\S+\s+)?ID\s')
+                  ssh_name = ""
+                  ssh_addr = ""
+                  ssh_from_port = 0
+                  ambiguous = !(plain_end && (no_key || no_cert))
+                  if !ambiguous {
+                      ssh_name = to_string(ssh_l.user)
+                      ssh_addr = to_string(ssh_l.ip)
+                      ssh_from_port = to_int(to_string(ssh_l.port)) ?? 0
+                  }
+              }
+          }
+      }
+      if ssh_v != "" {
           routed = "auth_ssh"
-          ssh_ok = true
-          ssh_method = to_string(acc.method)
-          ssh_user = to_string(acc.user)
-          ssh_ip = to_string(acc.ip)
-          ssh_port = to_int(to_string(acc.port)) ?? 0
+          ssh_ok = ssh_v == "Accepted"
+          ssh_method = ssh_meth
+          ssh_user = ssh_name
+          ssh_ip = ssh_addr
+          ssh_port = ssh_from_port
       } else {
-          fal, falerr = parse_regex(msg_body, r'Failed\s+(?P<method>\S+)\s+for\s+(?:invalid user\s+)?(?P<user>\S+)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
-          if falerr == null {
+          inv, inverr = parse_regex(auth_body, r'(?s)^Invalid\s+user\s+(?P<user>.*)\s+from\s+(?P<ip>\S+)(?:\s+port\s+(?P<port>\d+))?(?:\s+\[preauth\])?\s*$')
+          if inverr == null {
               routed = "auth_ssh"
               ssh_ok = false
-              ssh_method = to_string(fal.method)
-              ssh_user = to_string(fal.user)
-              ssh_ip = to_string(fal.ip)
-              ssh_port = to_int(to_string(fal.port)) ?? 0
+              ssh_method = "invalid_user"
+              ssh_user = to_string(inv.user)
+              ssh_ip = to_string(inv.ip)
+              ssh_port = to_int(to_string(inv.port)) ?? 0
           } else {
-              inv, inverr = parse_regex(msg_body, r'Invalid\s+user\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)(?:\s+port\s+(?P<port>\d+))?')
-              if inverr == null {
+              pam_close, pcerr = parse_regex(auth_body, r'^pam_unix\([^)]*\):\s+session\s+closed\s+for\s+user\s+(?P<user>[^\s(](?:[^(]*[^\s(])?)')
+              if pcerr == null {
                   routed = "auth_ssh"
-                  ssh_ok = false
-                  ssh_method = "invalid_user"
-                  ssh_user = to_string(inv.user)
-                  ssh_ip = to_string(inv.ip)
-                  ssh_port = to_int(to_string(inv.port)) ?? 0
+                  ssh_ok = true
+                  ssh_activity_id = 2
+                  ssh_activity_name = "Logoff"
+                  ssh_user = to_string(pam_close.user)
               } else {
-                  pam_close, pcerr = parse_regex(msg_body, r'pam_unix\([^)]*\):\s+session\s+closed\s+for\s+user\s+(?P<user>[^\s(]+)')
-                  if pcerr == null {
+                  disc, derr = parse_regex(auth_body, r'(?s)^Disconnected\s+from\s+(?:(?P<qual>authenticating|invalid)\s+)?user\s+(?P<user>.*)\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)(?:\s+\[preauth\])?\s*$')
+                  if derr == null {
+                      qual = to_string(disc.qual)
+                      is_preauth = match(auth_body, r'(?i)\[preauth\]\s*$')
                       routed = "auth_ssh"
-                      ssh_ok = true
-                      ssh_activity_id = 2
-                      ssh_activity_name = "Logoff"
-                      ssh_user = to_string(pam_close.user)
-                  } else {
-                      disc, derr = parse_regex(msg_body, r'Disconnected\s+from\s+(?:(?P<qual>authenticating|invalid)\s+)?user\s+(?P<user>\S+)\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
-                      if derr == null {
-                          qual = to_string(disc.qual)
-                          is_preauth = contains(downcase(msg_body), "[preauth]")
-                          routed = "auth_ssh"
-                          ssh_user = to_string(disc.user)
-                          ssh_ip = to_string(disc.ip)
-                          ssh_port = to_int(to_string(disc.port)) ?? 0
-                          if qual != "" || is_preauth {
-                              ssh_ok = false
-                              ssh_activity_id = 1
-                              ssh_activity_name = "Logon"
-                              ssh_method = "preauth_disconnect"
-                          } else {
-                              ssh_ok = true
-                              ssh_activity_id = 2
-                              ssh_activity_name = "Logoff"
-                          }
+                      ssh_user = to_string(disc.user)
+                      ssh_ip = to_string(disc.ip)
+                      ssh_port = to_int(to_string(disc.port)) ?? 0
+                      if qual != "" || is_preauth {
+                          ssh_ok = false
+                          ssh_activity_id = 1
+                          ssh_activity_name = "Logon"
+                          ssh_method = "preauth_disconnect"
+                      } else {
+                          ssh_ok = true
+                          ssh_activity_id = 2
+                          ssh_activity_name = "Logoff"
                       }
                   }
               }
@@ -251,8 +302,15 @@ parser_vrl: |
   sudo_pwd = ""
   sudo_ok = true
   sudo_reason = ""
+  # A sudo user name has no colon, so `[^:]` stops the name at sudo's own ` : `
+  # and a ` : TTY=...` inside the command line is never read as a second record.
+  # A reason never starts with `(`: that is sudo's `(command continued)` line,
+  # which holds only command-line text.
+  # The directory and the command are sender text and may hold a second `USER=`. When
+  # they disagree the target stays empty and the line raises an alert: a normal
+  # sudo line has one target, and the other one may be root.
   if app_lower == "sudo" {
-      sm, smerr = parse_regex(msg_body, r'(?P<user>\S+)\s+:\s+TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S+)\s*;\s*USER=(?P<target_user>\S+)\s*;\s*COMMAND=(?P<command>.*)')
+      sm, smerr = parse_regex(auth_body, r'(?s)^\s*(?P<user>[^:\s](?:[^:]*[^:\s])?)\s+:\s+TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S.*?)\s*;\s*USER=(?P<target_user>\S+)\s*;\s*COMMAND=(?P<command>.*)')
       if smerr == null {
           routed = "auth_sudo"
           sudo_ok = true
@@ -261,8 +319,11 @@ parser_vrl: |
           sudo_cmd = to_string(sm.command)
           sudo_tty = to_string(sm.tty)
           sudo_pwd = to_string(sm.pwd)
+          targets = parse_regex_all(auth_body, r';\s*USER=(?P<target_user>\S+)\s*(?:;\s*(?:COMMAND|ENV|GROUP)=|$)') ?? []
+          others = filter(targets) -> |_i, t| { t.target_user != sudo_target }
+          if length(others) > 0 { sudo_target = ""; ambiguous = true }
       } else {
-          sf, sferr = parse_regex(msg_body, r'(?P<user>\S+)\s+:\s+(?P<reason>[^;]+?)\s*;\s*TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S+)\s*;\s*USER=(?P<target_user>\S+)(?:\s*;\s*COMMAND=(?P<command>.*))?')
+          sf, sferr = parse_regex(auth_body, r'(?s)^\s*(?P<user>[^:\s](?:[^:]*[^:\s])?)\s+:\s+(?P<reason>[^;(][^;]*?)\s*;\s*TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S.*?)\s*;\s*USER=(?P<target_user>\S+)(?:\s*;\s*COMMAND=(?P<command>.*))?')
           if sferr == null {
               routed = "auth_sudo"
               sudo_ok = false
@@ -272,6 +333,9 @@ parser_vrl: |
               sudo_cmd = to_string(sf.command)
               sudo_tty = to_string(sf.tty)
               sudo_pwd = to_string(sf.pwd)
+              targets = parse_regex_all(auth_body, r';\s*USER=(?P<target_user>\S+)\s*(?:;\s*(?:COMMAND|ENV|GROUP)=|$)') ?? []
+              others = filter(targets) -> |_i, t| { t.target_user != sudo_target }
+              if length(others) > 0 { sudo_target = ""; ambiguous = true }
           }
       }
   }
@@ -294,18 +358,27 @@ parser_vrl: |
           # (`[DROP]`, `[12345.678]`, `[INPUT-DROP]:`), and stop only when an embedded ICMP
           # error inner packet (`[SRC=... DST=...]` or `[` after outer `SRC=` is captured) starts.
           in_embedded = false
-          for_each(split(fw_body, " ")) -> |_fi, tok| {
-              if starts_with(tok, "[SRC=") || (starts_with(tok, "[") && exists(fw.SRC)) { in_embedded = true }
+          seen_src = false
+          fw_pairs = map_values(split(fw_body, " ")) -> |tok| {
+              pair = [null, null]
+              if starts_with(tok, "[SRC=") || (starts_with(tok, "[") && seen_src) { in_embedded = true }
               if !in_embedded && !starts_with(tok, "[") && contains(tok, "=") {
                   fp = split(tok, "=", limit: 2)
                   fk = strip_whitespace(string(fp[0]) ?? "")
                   fv = strip_whitespace(string(fp[1]) ?? "")
-                  if fk != "" && fv != "" { fw = set!(fw, [fk], fv) }
+                  if fk != "" && fv != "" {
+                      pair = [fk, fv]
+                      if fk == "SRC" { seen_src = true }
+                  }
               }
+              pair
           }
+          fw = object_from_array(fw_pairs)
           if length(fw) > 0 { routed = "firewall" }
       }
   }
+
+  if ambiguous { unmapped.ambiguous_fields = auth_body }
 
   if routed == "auth_ssh" {
       status_id = 2
@@ -327,7 +400,7 @@ parser_vrl: |
           "severity": sev,
           "status_id": status_id,
           "status": status_str,
-          "is_alert": !ssh_ok,
+          "is_alert": !ssh_ok || ambiguous,
           "time": time_ms,
           "raw_data": raw_log,
           "metadata": metadata,
@@ -369,7 +442,7 @@ parser_vrl: |
           "severity": sudo_sev,
           "status_id": sudo_status_id,
           "status": sudo_status_str,
-          "is_alert": !sudo_ok,
+          "is_alert": !sudo_ok || ambiguous,
           "time": time_ms,
           "raw_data": raw_log,
           "metadata": metadata,
@@ -553,3 +626,364 @@ samples:
     expect:
       class_uid: 3002
       activity_id: 1
+  # NAN-6313: text the sender chose must not decide the outcome, name or address.
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Invalid user x Accepted password for root from 192.0.2.1 port 22 from 198.51.100.66 port 40122"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "x Accepted password for root from 192.0.2.1 port 22"
+      "src_endpoint.ip": "198.51.100.66"
+      "src_endpoint.port": 40122
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for invalid user x from 192.0.2.1 port 22 from 198.51.100.66 port 40122 ssh2"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "x from 192.0.2.1 port 22"
+      "src_endpoint.ip": "198.51.100.66"
+      "src_endpoint.port": 40122
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for invalid user Accepted password for root from 192.0.2.1 port 22 ssh2 from 198.51.100.66 port 40122 ssh2"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "Accepted password for root from 192.0.2.1 port 22 ssh2"
+      "src_endpoint.ip": "198.51.100.66"
+      "src_endpoint.port": 40122
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Disconnected from invalid user pam_unix(sshd:session): session closed for user root 198.51.100.66 port 40122 [preauth]"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "pam_unix(sshd:session): session closed for user root"
+      "src_endpoint.ip": "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Disconnected from authenticating user bob 192.0.2.1 port 1 198.51.100.66 port 40122 [preauth]"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "bob 192.0.2.1 port 1"
+      "src_endpoint.ip": "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Connection closed by invalid user Accepted password for root from 192.0.2.1 port 22 198.51.100.66 port 40122 [preauth]"
+    hostile: true
+    expect:
+      class_uid: 0
+  - raw: "<86>Aug  5 12:01:10 host1 sudo[9911]:      bob : command not allowed ; TTY=pts/2 ; PWD=/srv ; USER=root ; COMMAND=/bin/echo bob : TTY=pts/2 ; PWD=/srv ; USER=root ; COMMAND=/bin/true"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      "actor.user.name": "bob"
+      "user.name": "root"
+      status_detail: "command not allowed"
+  - raw: "<86>Aug  5 12:01:10 host1 sudo[9911]:      bob : (command continued) x ; TTY=pts/2 ; PWD=/srv ; USER=root ; COMMAND=/bin/true"
+    hostile: true
+    expect:
+      class_uid: 0
+  - raw: "<86>Aug  5 12:01:10 host1 sudo[9911]: CORP\\john smith : TTY=pts/2 ; PWD=/srv ; USER=root ; COMMAND=/bin/true"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      "actor.user.name": "CORP\\john smith"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 192.0.2.1 port 1 ssh2: RSA SHA256:z from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "x from 192.0.2.1 port 1 ssh2: RSA SHA256:z"
+      "src_endpoint.ip": "198.51.100.66"
+      "src_endpoint.port": 40122
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID x from 192.0.2.1 port 22 (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      activity_id: 1
+      status_id: 2
+      "user.name": "root"
+      "src_endpoint.ip": "198.51.100.66"
+      "src_endpoint.port": 40122
+  # NAN-6313: every format variant, normal and forged.
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT ID x from 192.0.2.1 port 22 (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      src_endpoint.ip: "198.51.100.66"
+      user.name: "root"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed hostbased for root from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc client user \"x from 192.0.2.1 port 22\" client host \"evil\""
+    hostile: true
+    expect:
+      src_endpoint.ip: "198.51.100.66"
+      user.name: "root"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted publickey for CORP\\john smith from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID x from 192.0.2.1 port 22 (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      src_endpoint.ip: "198.51.100.66"
+      user.name: "CORP\\john smith"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:q ID x from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:z ID y (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      src_endpoint.ip: "198.51.100.66"
+      user.name: "root"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted password for root from 198.51.100.66 port 40122 ssh2"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted publickey for root from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID me (serial 0) CA RSA SHA256:def"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT ID me (serial 0) CA RSA SHA256:def"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted keyboard-interactive/pam for CORP\\john smith from 198.51.100.66 port 40122 ssh2"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "CORP\\john smith"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted password for john from sales from 198.51.100.66 port 40122 ssh2"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "john from sales"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted gssapi-with-mic for bob from 2001:db8::5 port 40122 ssh2: bob@EXAMPLE.COM"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "bob"
+      src_endpoint.ip: "2001:db8::5"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted hostbased for bob from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc client user \"bob\" client host \"h1\""
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "bob"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for root from 198.51.100.66 port 40122 ssh2"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for root from 198.51.100.66 port 40122"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for invalid user john smith from 198.51.100.66 port 40122 ssh2 [preauth]"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "john smith"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for invalid user  from 198.51.100.66 port 40122 ssh2"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed none for invalid user admin from 198.51.100.66 port 40122 ssh2"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "admin"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user git from 198.51.100.66 port 40122 ssh2: RSA 1b:2c:3d"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "git"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user git from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID me (serial 0) CA RSA SHA256:def [preauth]"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "git"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "root"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Accepted publickey for a b from 198.51.100.66 port 40122 ssh2: RSA-CERT ID x from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:abc ID z (serial 0) CA RSA SHA256:def (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 1
+      user.name: "a b"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for a b from 198.51.100.66 port 40122 ssh2: RSA-CERT ID x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "a b"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed password for invalid user x from 192.0.2.1 port 22 ssh2 from 198.51.100.66 port 40122 ssh2"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "x from 192.0.2.1 port 22 ssh2"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed keyboard-interactive/pam for invalid user x from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:abc ID a (serial 0) CA RSA SHA256:def from 198.51.100.66 port 40122 ssh2"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "x from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:abc ID a (serial 0) CA RSA SHA256:def"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:abc ID a (serial 0) CA RSA SHA256:def from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID b (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID a from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:abc ID b (serial 0) CA RSA SHA256:def (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 198.51.100.66 port 40122 ssh2: RSA-CERT ID a from 192.0.2.1 port 22 ssh2: RSA SHA256:abc (serial 0) CA RSA SHA256:def"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 198.51.100.66 port 40122 ssh2: RSA-CERT ID a from 192.0.2.1 port 22 ssh2: RSA SHA256:ab"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed publickey for invalid user x from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID a from 192.0.2.1 port 22 ssh2: RSA SHA256:abc"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Failed hostbased for invalid user x from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc client user \"a from 192.0.2.1 port 22 ssh2: RSA SHA256:abc\" client host \"h from 192.0.2.1 port 22 ssh2: RSA abc\""
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Invalid user  from 198.51.100.66 port 40122"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Invalid user john smith from 198.51.100.66"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "john smith"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Invalid user x from 192.0.2.1 port 22 from 198.51.100.66 port 40122"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "x from 192.0.2.1 port 22"
+      src_endpoint.ip: "198.51.100.66"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Disconnected from user bob 203.0.113.5 port 22"
+    expect:
+      class_uid: 3002
+      activity_id: 2
+      user.name: "bob"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: Disconnected from authenticating user root 203.0.113.5 port 22 [preauth]"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      user.name: "root"
+      src_endpoint.ip: "203.0.113.5"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: pam_unix(sshd:session): session closed for user bob"
+    expect:
+      activity_id: 2
+      user.name: "bob"
+  - raw: "<38>Aug  5 12:00:05 host1 sshd[1240]: pam_unix(sshd:session): session closed for user CORP\\john smith"
+    expect:
+      activity_id: 2
+      user.name: "CORP\\john smith"
+  - raw: "<86>Aug  5 12:01:10 host1 sudo[9911]:      bob : TTY=pts/2 ; PWD=/tmp/x ; USER=nobody ; COMMAND=/bin/ls ; USER=root ; COMMAND=/bin/sh"
+    hostile: true
+    expect:
+      class_uid: 3002
+      actor.user.name: "bob"
+      status_id: 1
+  - raw: "<30>Aug  5 12:00:00 h1 sudo[1]: bob : command not allowed ; TTY=pts/1 ; PWD=/tmp/x ; USER=nobody ; COMMAND=/bin/ls ; USER=root"
+    hostile: true
+    expect:
+      actor.user.name: "bob"
+  - raw: "<30>Aug  5 12:00:00 h1 sshd[1]: Failed publickey for invalid user a from 192.0.2.1 port 22 ssh2: RSA SHA256:x ID b from 203.0.113.9 port 5555 ssh2: RSA SHA256:y"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      is_alert: true
+  - raw: "<30>Aug  5 12:00:00 h1 sudo[1]: bob : TTY=pts/1 ; PWD=/tmp/a b ; USER=root ; COMMAND=/bin/ls"
+    expect:
+      class_uid: 3002
+      status_id: 1
+      actor.user.name: "bob"
+      user.name: "root"
+  - raw: "<30>Aug  5 12:00:00 h1 sudo[1]: bob : TTY=pts/1 ; PWD=/tmp/x ; USER=nobody ; COMMAND=/bin/ls ; USER=root ; COMMAND=/bin/sh"
+    hostile: true
+    expect:
+      actor.user.name: "bob"
+      is_alert: true
+  # NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+  - raw: "<38>Aug  5 12:00:05 h1 sudo[1]: bob : command not allowed ; TTY=pts/1 ; PWD=/tmp/a\nb ; USER=root ; COMMAND=/bin/sh"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      is_alert: true
+      "user.name": "root"
+  - raw: "<38>Aug  5 12:00:05 h1 sudo[1]: bob : user NOT in sudoers ; TTY=pts/1 ; PWD=/tmp/a\nb ; USER=root ; COMMAND=/bin/sh\n"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      is_alert: true
+      "user.name": "root"
+  - raw: "<38>1 2026-08-05T12:00:05Z h1 sshd 1 - - Failed password for invalid user a\nb from 198.51.100.4 port 5 ssh2"
+    hostile: true
+    expect:
+      class_uid: 3002
+      status_id: 2
+      "src_endpoint.ip": "198.51.100.4"
+      "user.name": "a\nb"
+  - raw: "<38>Aug  5 12:00:05 h1 app[1]: line one\nline two"
+    expect:
+      class_uid: 0
+      status_id: 0
+      severity_id: 1
+  - raw: "<38>Aug  5 12:00:05 h1 sshd[1]: Failed password for root from 198.51.100.4 port 5 ssh2\r\n"
+    expect:
+      class_uid: 3002
+      status_id: 2
+      "src_endpoint.ip": "198.51.100.4"

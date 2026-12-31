@@ -19,4 +19,8 @@ describe('rewriteRetroQuery (NAN-6140)', () => {
     expect(rewriteRetroQuery('ioc=1.2.3.4', 'summary', null)).toBeNull();
     expect(rewriteRetroQuery(undefined, 'summary', null)).toBeNull();
   });
+
+  it('ignores a retro stage name inside a quoted indicator (NAN-6321)', () => {
+    expect(rewriteRetroQuery('ioc="a | retro by b" | retro by user', 'list', null)).toBe('ioc="a | retro by b" | retro');
+  });
 });

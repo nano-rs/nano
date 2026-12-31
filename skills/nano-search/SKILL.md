@@ -7,7 +7,7 @@ metadata:
   author: nano-rs
   version: "1.0"
   product: nano search (nPL)
-  tested-with: nano 2.7.4
+  tested-with: nano 2.7.7
   ocsf: "1.10.0"
   storage: nano/spool
 ---
@@ -108,14 +108,48 @@ Commands (full syntax and examples in `references/npl-syntax.md`):
 | `eval x = expr` | Derive a field (see eval functions below) |
 | `dedup f` / `rename a as b` / `fields f1,f2` | Shape rows |
 | `rex field=f "(?<name>...)"` | Extract with a named-capture regex |
-| `prevalence field` | How common a value is across the environment |
+| `lookup <table> <event_field> [AS <col>] OUTPUT ...` | Enrich from a lookup table (note: `<event_field> AS <table_column>` is the **reverse** of Splunk's `<lookup_field> AS <event_field>` order) |
+| `prevalence <cond\|enrich=true\|field>` | Filter/enrich by tenant-wide artifact rarity & `*_first_seen` (8 kinds on `nano/spool`) |
 | `resolve_identity field` | Resolve an IP/host/user to its canonical entity |
 
 Eval functions include the security set: `cidr_match`, `is_private_ip`,
-`extract_domain`, `defang`, `base64_decode`/`base64_encode`, `urldecode`,
-`md5`/`sha1`/`sha256`, plus `if`, `case`, `coalesce`, `lower`/`upper`,
-`replace`, `split`, `substr`, `len`, `match`, `like`, `round`, `tostring`,
-`tonumber`, `strftime`, `now`.
+`extract_domain`, `registered_domain` (alias `extract_root_domain`, PSL eTLD+1),
+`extract_subdomain`, `domain_depth`, `defang`, `base64_decode`/`base64_encode`,
+`urldecode`, `md5`/`sha1`/`sha256`, plus `if`, `case`, `coalesce`,
+`lower`/`upper`, `replace`, `split`, `substr`, `len`, `match`, `like`, `round`,
+`tostring`, `tonumber`, `strftime`, `now`.
+
+### Prevalence (`nano/spool`)
+
+On `nano/spool`, `| prevalence` reads the tenant's **30-day rolling snapshot**
+(`prevalence.snap` + mmap `.prev` disk index) natively across **8 entity
+kinds**: `registered_domain_*` (public-suffix-aware eTLD+1), `domain_*`,
+`hash_*`, `ip_*` (dst), `src_ip_*`, `web_src_ip_*`, `process_*`, and
+`parent_child_*` — each supporting both `*_prevalence <op> <count>` and
+`*_first_seen <op> now() - <duration>`. *(ClickHouse `| prevalence` filters
+support only `hash_*` and `domain_*`.)*
+
+Native `nano/spool` `| prevalence` stages emit `prevalence_host_count`,
+`prevalence_is_exact` (`true` for `<= 16` hosts), `prevalence_first_seen_ms`
+(`0` when unseen-in-snapshot `novel` or `unknown`), `prevalence_last_seen_ms`,
+`prevalence_rarity` (`novel`/`rare`/`uncommon`/`common`/`unknown`),
+`host_count`, `is_rare`, and `total_occurrences`. *(ClickHouse emits
+`host_count`, `is_rare`, `prevalence_score`, `prevalence_first_seen`,
+`prevalence_last_seen`, `total_occurrences`, `prevalence_type`,
+`prevalence_artifact`.)* Put `enrich=true` **inline** on a filter stage so those
+columns stay scoped strictly to the filtered entity kind:
+
+```
+// First-seen registered domains in DNS over the last 65m (nano/spool)
+class_uid=4003
+| prevalence registered_domain_first_seen > now() - 65m enrich=true
+| eval regdom = lower(registered_domain(query.hostname))
+| where isnotnull(regdom) AND regdom != ""
+| stats count() as queries, dc(device.hostname) as hosts, min(prevalence_first_seen_ms) as first_seen_ms, min(prevalence_host_count) as host_count, first(prevalence_rarity) as rarity by regdom
+| sort -queries
+```
+
+Add `| lookup tranco_top_domains regdom AS domain OUTPUT rank CASE_INSENSITIVE | where isnull(rank) OR tonumber(rank) > 100000` if a Tranco lookup table is loaded (`lookup <table> <event_field> AS <table_column>` is the **reverse** of Splunk's `<lookup_field> AS <event_field>` order). Full `| prevalence` field table and `nano/spool` vs ClickHouse column matrix: `references/npl-syntax.md`.
 
 ## Datasets
 

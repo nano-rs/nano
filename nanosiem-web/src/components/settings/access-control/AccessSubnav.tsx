@@ -52,7 +52,7 @@ export function AccessSubnav({ activeTab, counts = {} }: AccessSubnavProps) {
   };
 
   return (
-    <div className="flex items-center gap-1 border-b border-border px-6 shrink-0">
+    <div className="flex items-center gap-1 border-b border-border px-3 sm:px-6 shrink-0 max-w-full overflow-x-auto overflow-y-hidden md:overflow-visible">
       {visibleTabs.map(t => {
         const Icon = t.icon;
         const active = activeTab === t.id;
@@ -62,7 +62,7 @@ export function AccessSubnav({ activeTab, counts = {} }: AccessSubnavProps) {
             key={t.id}
             onClick={() => onJump(t.id)}
             className={cn(
-              'relative h-9 px-3 flex items-center gap-1.5 text-[12px] transition-colors',
+              'relative shrink-0 whitespace-nowrap h-9 px-3 flex items-center gap-1.5 text-[12px] transition-colors',
               active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground/80',
             )}
           >

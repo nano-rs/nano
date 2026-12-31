@@ -362,9 +362,50 @@ pub struct WalIngestBatchItem {
     pub content_encoding: Option<String>,
     #[serde(default)]
     pub source_type: Option<String>,
+    /// What the edge established about the sender when it authenticated the batch. Absent from an
+    /// older Worker, and on rows it queued before an upgrade.
+    #[serde(default)]
+    pub auth: Option<WalBatchAuth>,
     #[serde(alias = "payload_b64")]
     pub payload_base64: String,
 }
+
+/// The authenticated sender of a WAL batch. The edge checks the token when it accepts the batch and
+/// records the result, because the token may be revoked before the flush and an accepted batch must
+/// still be stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WalBatchAuth {
+    /// `"app"` for an in-app ingest token, `"edge"` for the enclave-level edge credential.
+    #[serde(default)]
+    pub credential: String,
+    /// The app token's `ingest_mode`. Anything but `"direct_ocsf"` is standard.
+    #[serde(default)]
+    pub ingest_mode: Option<String>,
+    /// The source the token may write. It wins over every sender-declared source.
+    #[serde(default)]
+    pub bound_source_type: Option<String>,
+    /// The source the sender declared in a header, kept as `unmapped.claimed_source_type` when it
+    /// differs from the bound one.
+    #[serde(default)]
+    pub claimed_source_type: Option<String>,
+}
+
+impl WalBatchAuth {
+    /// Same rule as `POST /v1/direct-ocsf`. The edge credential belongs to the whole enclave and
+    /// has always been allowed here.
+    fn allows_direct_ocsf(&self) -> bool {
+        self.credential == "edge"
+            || (self.credential == "app"
+                && IngestMode::from_wire(self.ingest_mode.as_deref()).allows_direct_ocsf())
+    }
+}
+
+/// Most bytes the batches of one `POST /internal/wal/ingest-batch` may expand to together.
+const MAX_WAL_REQUEST_DECODED_BYTES: usize = 64 * 1024 * 1024;
+/// WAL batches stored without [`WalBatchAuth`] since start.
+static WAL_BATCHES_WITHOUT_AUTH: AtomicU64 = AtomicU64::new(0);
+/// WAL batches refused because the sender's token does not permit them.
+static WAL_BATCHES_AUTH_REJECTED: AtomicU64 = AtomicU64::new(0);
 
 /// Verified durability commit acknowledgement returned by `POST /internal/wal/ingest-batch`
 /// strictly AFTER object-store upload + segment catalog registration succeed.
@@ -413,6 +454,16 @@ pub type GdprEraseHandler =
 /// behind `NANO_INTERNAL_CONTROL_TOKEN` (D30-7). Triggers an immediate object-store sync +
 /// hot-swap into [`IngestEnricher`] and returns JSON status `{ reloaded, ipinfo_loaded, ioc_count, generation }`.
 pub type EnrichmentReloadHandler = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+/// Boxed async future returned by [`PrevalenceReloadHandler`].
+pub type PrevalenceReloadFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<serde_json::Value>> + Send>>;
+
+/// Pluggable async live prevalence reload callback mounted at `POST /internal/prevalence/reload`
+/// behind `NANO_INTERNAL_CONTROL_TOKEN` (`NAN-6429`). Triggers an immediate on-disk reload
+/// (Single-VM via `spawn_blocking`) or object-store sync (Multi-VM async `.await` with zero
+/// nested `block_on` deadlock), guarded by a single-flight concurrency semaphore (`409 Conflict`).
+pub type PrevalenceReloadHandler = Arc<dyn Fn() -> PrevalenceReloadFuture + Send + Sync>;
 
 /// Storage write-path health check: `Some(reason)` when not healthy (R2 H-1).
 pub type StorageHealthProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -472,6 +523,21 @@ pub enum IngestMode {
     Standard,
     /// Also accepted on `POST /v1/direct-ocsf`.
     DirectOcsf,
+}
+
+impl IngestMode {
+    /// An unknown or missing mode is the least privileged one.
+    pub(crate) fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("direct_ocsf") => Self::DirectOcsf,
+            _ => Self::Standard,
+        }
+    }
+
+    /// The one rule for who may send pre-mapped OCSF, on the HTTP route and through the WAL.
+    fn allows_direct_ocsf(self) -> bool {
+        self == Self::DirectOcsf
+    }
 }
 
 /// What an authenticated token may do beyond standard ingest. Only the token decides this, never
@@ -684,6 +750,9 @@ struct DynamicTokenTable {
     active_count: usize,
     /// O(1) lookup table keyed by raw 32-byte SHA-256 digest (`NAN-6235`).
     active_by_digest: HashMap<[u8; 32], IndexedDynamicToken>,
+    /// Digests listed only as `enabled: false`. They are refused even when the same secret is also
+    /// a static key, so a token disabled in the UI stops working there too.
+    disabled_digests: std::collections::HashSet<[u8; 32]>,
     /// Test-only direct-injection compatibility bucket (`direct_ocsf.rs` white-box tests).
     #[cfg(test)]
     active_tokens: Vec<ActiveDynamicToken>,
@@ -721,6 +790,7 @@ impl DynamicIngestTokenStore {
         let mut active_ids_vec: Vec<String> = Vec::new();
         let mut loaded = 0usize;
         let mut active_by_digest: HashMap<[u8; 32], IndexedDynamicToken> = HashMap::new();
+        let mut disabled_digests = std::collections::HashSet::new();
         let mut seen_active: HashMap<String, (Option<String>, Option<String>, IngestTokenPolicy)> =
             HashMap::new();
         for (idx, mut tok) in incoming.into_iter().enumerate() {
@@ -796,9 +866,12 @@ impl DynamicIngestTokenStore {
                 if !clean_id.is_empty() {
                     active_ids_vec.push(clean_id);
                 }
+            } else if let Some(digest) = decode_sha256_hex(&normalized_hash) {
+                disabled_digests.insert(digest);
             }
             validated.push(tok);
         }
+        disabled_digests.retain(|d| !active_by_digest.contains_key(d));
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for id in &active_ids_vec {
             guard
@@ -827,6 +900,7 @@ impl DynamicIngestTokenStore {
         guard.tokens = validated;
         guard.active_count = loaded;
         guard.active_by_digest = active_by_digest;
+        guard.disabled_digests = disabled_digests;
         #[cfg(test)]
         guard.active_tokens.clear();
         Ok(loaded)
@@ -1007,8 +1081,11 @@ impl DynamicIngestTokenStore {
         let mut bound_source_type: Option<String> = None;
         // Entries sharing a hash carry the same policy (`replace_tokens`).
         let mut policy = IngestTokenPolicy::default();
-        if has_dynamic {
+        if has_dynamic || !guard.disabled_digests.is_empty() {
             let presented_digest = crate::storage::sha256(presented.as_bytes());
+            if guard.disabled_digests.contains(&presented_digest) {
+                return None;
+            }
             if let Some(tok) = guard.active_by_digest.get(&presented_digest) {
                 if constant_time_eq(&presented_digest, &tok.digest) {
                     dynamic_matched = 1;
@@ -1406,6 +1483,9 @@ pub struct IngestServerConfig {
     pub enrichment_grant: EnrichmentGrant,
     /// Optional immediate enrichment feed reload callback mounted at `POST /internal/enrichment/reload` (D30-7).
     pub enrichment_reload_handler: Option<EnrichmentReloadHandler>,
+    /// Optional immediate async prevalence reload callback mounted at
+    /// `POST /internal/prevalence/reload` behind fail-closed `NANO_INTERNAL_CONTROL_TOKEN` (`NAN-6429`).
+    pub prevalence_reload_handler: Option<PrevalenceReloadHandler>,
     /// Optional CrowdStrike FDR lookup (`aidmaster` / `managedassets` / `userinfo`) ingestion
     /// callback mounted at `POST /internal/entity-directory/fdr-lookups`.
     pub fdr_lookups_handler: Option<FdrLookupsIngestHandler>,
@@ -1611,6 +1691,10 @@ impl std::fmt::Debug for IngestServerConfig {
             .field(
                 "has_enrichment_reload_handler",
                 &self.enrichment_reload_handler.is_some(),
+            )
+            .field(
+                "has_prevalence_reload_handler",
+                &self.prevalence_reload_handler.is_some(),
             )
             .field("has_fdr_lookups_handler", &self.fdr_lookups_handler.is_some())
             .field("has_behavior_ledger", &self.behavior_ledger.is_some())
@@ -1857,6 +1941,7 @@ impl Default for IngestServerConfig {
             enricher: None,
             enrichment_grant: EnrichmentGrant::all_enabled(),
             enrichment_reload_handler: None,
+            prevalence_reload_handler: None,
             fdr_lookups_handler: None,
             behavior_ledger: None,
             auto_parsers_dir: default_auto_parsers_dir_from_env(),
@@ -3762,6 +3847,8 @@ pub(crate) struct ServerState {
     enricher: Option<Arc<IngestEnricher>>,
     enrichment_grant: EnrichmentGrant,
     enrichment_reload_handler: Option<EnrichmentReloadHandler>,
+    prevalence_reload_handler: Option<PrevalenceReloadHandler>,
+    prevalence_reload_permits: Arc<Semaphore>,
     fdr_lookups_handler: Option<FdrLookupsIngestHandler>,
     behavior_ledger: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
     behavior_ledger_configured: bool,
@@ -5749,6 +5836,8 @@ fn build_router_with_config_inner(
         enricher: config.enricher,
         enrichment_grant: config.enrichment_grant,
         enrichment_reload_handler: config.enrichment_reload_handler,
+        prevalence_reload_handler: config.prevalence_reload_handler,
+        prevalence_reload_permits: Arc::new(Semaphore::new(1)),
         fdr_lookups_handler: config.fdr_lookups_handler,
         behavior_ledger,
         behavior_ledger_configured,
@@ -5934,6 +6023,10 @@ fn build_router_with_config_inner(
         .route(
             "/internal/enrichment/reload",
             post(handle_internal_enrichment_reload),
+        )
+        .route(
+            "/internal/prevalence/reload",
+            post(handle_internal_prevalence_reload),
         )
         .route(
             "/internal/enrichment/lookup/{ip}",
@@ -7301,6 +7394,17 @@ async fn handle_metrics(
         state.backpressure_fast_rejected.load(Ordering::Relaxed),
         state.body_buffer_budget_kib.saturating_sub(body_budget_free_kib).saturating_mul(1024),
     );
+    let _ = writeln!(
+        out,
+        "# HELP nano_ingest_wal_batches_without_auth_total WAL batches stored without the sender's token details (older edge Worker), so source binding and ingest_mode were not checked.\n\
+         # TYPE nano_ingest_wal_batches_without_auth_total counter\n\
+         nano_ingest_wal_batches_without_auth_total {}\n\
+         # HELP nano_ingest_wal_batches_auth_rejected_total WAL batches refused because the sender's token does not permit them.\n\
+         # TYPE nano_ingest_wal_batches_auth_rejected_total counter\n\
+         nano_ingest_wal_batches_auth_rejected_total {}",
+        WAL_BATCHES_WITHOUT_AUTH.load(Ordering::Relaxed),
+        WAL_BATCHES_AUTH_REJECTED.load(Ordering::Relaxed),
+    );
     // Round 3 #4: shared idempotency / quota state.
     let _ = writeln!(
         out,
@@ -7557,13 +7661,12 @@ async fn handle_otlp_logs(
         let mut otlp_pipeline_dropped = 0usize;
         if !records.is_empty() {
             if let Some(ref bound_src) = bound_source_type {
-                if let Some(claimed) = normalized_claimed_source_type(
-                    Some(bound_src.as_str()),
+                pin_records_with_claim(
+                    &mut records,
+                    &registry,
+                    bound_src,
                     declared_header_source.as_deref(),
-                ) {
-                    stamp_claimed_source_type(&mut records, claimed, false);
-                }
-                pin_records_to_bound_source(&mut records, &registry, bound_src);
+                );
             }
             let mut filtered = Vec::with_capacity(records.len());
             for r in records {
@@ -8126,7 +8229,7 @@ async fn handle_forge_synth(
     let rt_handle = tokio::runtime::Handle::current();
 
     // Offload CPU-heavy VRL compile/verify/CEGIS synthesis to blocking pool (P1-3).
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job(move || {
         let _permit = forge_permit;
         let artifact = match override_engine {
             Some(engine) => rt_handle.block_on(engine.forge(&samples, source_hint.as_deref())),
@@ -8238,7 +8341,7 @@ async fn handle_forge_validate(
     };
     let parser_yaml = req.parser_yaml;
     let min_entity_coverage = req.min_entity_coverage;
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job(move || {
         validate_parser_yaml(&parser_yaml, &samples, min_entity_coverage)
     })
     .await;
@@ -8426,7 +8529,7 @@ async fn handle_forge_repair(
     let promote = req.promote;
     let rt_handle = tokio::runtime::Handle::current();
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job(move || {
         let _permit = forge_permit;
         rt_handle.block_on(async {
             tokio::time::timeout(
@@ -8603,7 +8706,7 @@ async fn handle_forge_promote(
         },
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job(move || {
         let _permit = forge_permit;
         // Ledger key: the tenant the forge bridge stores the parser under (global scope is
         // `default`) and the sanitized name from the YAML.
@@ -9156,7 +9259,7 @@ async fn handle_forge_parser_status(
     let ledger = Arc::clone(&state.forge_control);
     let auto_dir = state.auto_parsers_dir.clone();
     let control_revision = req.revision;
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job(move || {
         // FABLE wave 2: an enable/disable is ordered against promotes and deletes of the same
         // parser by its Postgres revision. A toggle does not change the parser's content or
         // remove it, so it leaves the ledger as it is: the parser's revision stays the guard.
@@ -9370,7 +9473,7 @@ async fn handle_forge_parser_rollback(
     let target_version = req.target_version;
     let control_revision = req.revision;
     let replaces_revision = req.replaces_revision;
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job(move || {
         // FABLE wave 2: a rollback installs (older) content as the parser's new state, so it is
         // guarded and recorded exactly like a promote: a stale revision cannot replace a newer
         // one or bring a deleted parser back from its preserved `.revisions/`.
@@ -10851,6 +10954,27 @@ fn build_verified_wal_commit_receipt(
     })
 }
 
+fn wal_endpoint_path(endpoint: &str) -> &str {
+    let raw_path = endpoint.split('?').next().unwrap_or("").trim();
+    if raw_path.len() > 1 {
+        raw_path.trim_end_matches('/')
+    } else {
+        raw_path
+    }
+}
+
+/// The source a token binding pins a WAL batch to, as the live route for `endpoint` would store it.
+/// The usual name is in the canonical form the token loader gives it. The edge also accepts names
+/// the loader refuses (a comma, over 100 bytes, `unknown`): direct OCSF refuses them, as its live
+/// route does, and the other endpoints pin the events to the name as written, because the edge has
+/// already accepted them. `None` is a refusal, never "unbound".
+fn wal_bound_source(endpoint: &str, raw: &str) -> Option<String> {
+    direct_ocsf::canonical_bound_source(raw).or_else(|| {
+        let name = raw.trim();
+        (!name.is_empty() && wal_endpoint_path(endpoint) != "/v1/direct-ocsf").then(|| name.to_owned())
+    })
+}
+
 /// Pure parsing + strict validation for one decoded Durable Object WAL batch without touching
 /// any sink, so poison batches are rejected with HTTP 400 before anything is written or flushed.
 #[allow(clippy::too_many_arguments)]
@@ -10860,20 +10984,22 @@ fn parse_wal_batch_records(
     endpoint: &str,
     content_type: Option<&str>,
     source_type: Option<&str>,
+    auth: Option<&WalBatchAuth>,
+    bound_source: Option<&str>,
     body: &[u8],
     ingest_time_ms: i64,
     shard_id: u16,
     max_records_per_request: usize,
     max_body_bytes: usize,
 ) -> Result<(Vec<OcsfRecord>, bool), (StatusCode, String)> {
-    let raw_path = endpoint.split('?').next().unwrap_or("").trim();
-    let norm_path = if raw_path.len() > 1 {
-        raw_path.trim_end_matches('/')
-    } else {
-        raw_path
+    let norm_path = wal_endpoint_path(endpoint);
+    // For a bound token the edge repeats the binding in `source_type`; the sender did not claim it.
+    let declared_source = match auth {
+        Some(a) if a.bound_source_type.is_some() => a.claimed_source_type.as_deref(),
+        _ => source_type,
     };
     let explicit_source = sanitize_untrusted_source_hint(
-        source_type
+        declared_source
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
@@ -10882,9 +11008,21 @@ fn parse_wal_batch_records(
 
     match norm_path {
         "/v1/direct-ocsf" => {
+            // 422, not 403: the edge dead-letters a 422 (the payload is kept and can be replayed)
+            // but would retry a 403 forever.
+            if auth.is_some_and(|a| !a.allows_direct_ocsf()) {
+                WAL_BATCHES_AUTH_REJECTED.fetch_add(1, Ordering::Relaxed);
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "ingest_mode_mismatch: this token's ingest_mode is not direct_ocsf; \
+                     create an ingest token with ingest_mode direct_ocsf and use it for /v1/direct-ocsf"
+                        .to_string(),
+                ));
+            }
             let records = direct_ocsf::parse_wal_direct_ocsf_records(
                 registry,
                 enclave_id,
+                bound_source,
                 explicit_source.as_deref(),
                 body,
                 ingest_time_ms,
@@ -10906,7 +11044,7 @@ fn parse_wal_batch_records(
             }
             let policy = registry.dirty_data_policy();
             let max_decompressed = otlp_max_decompressed_bytes(max_body_bytes);
-            let (records, _fmt) = decode_and_unpack_otlp_logs_with_guard(
+            let (mut records, _fmt) = decode_and_unpack_otlp_logs_with_guard(
                 &otlp_headers,
                 body,
                 max_decompressed,
@@ -10930,6 +11068,9 @@ fn parse_wal_batch_records(
                         "OTLP logs WAL batch exceeds max_records_per_request limit of {max_records_per_request}"
                     ),
                 ));
+            }
+            if let Some(bound) = bound_source {
+                pin_records_with_claim(&mut records, registry, bound, explicit_source.as_deref());
             }
             let mut filtered = Vec::with_capacity(records.len());
             for r in records {
@@ -10963,7 +11104,7 @@ fn parse_wal_batch_records(
                 registry,
                 enclave_id,
                 explicit_source.as_deref(),
-                None,
+                bound_source,
                 ingest_time_ms,
                 shard_id,
                 false,
@@ -11072,7 +11213,7 @@ fn parse_wal_batch_records(
                 registry,
                 enclave_id,
                 raw_hint.as_deref(),
-                None,
+                bound_source,
                 ingest_time_ms,
                 shard_id,
                 false,
@@ -11170,7 +11311,7 @@ fn parse_wal_batch_records(
                 registry,
                 enclave_id,
                 explicit_source.as_deref(),
-                None,
+                bound_source,
                 ingest_time_ms,
                 shard_id,
                 false,
@@ -11466,17 +11607,41 @@ async fn handle_internal_wal_ingest_batch(
         endpoint: String,
         content_type: Option<String>,
         source_type: Option<String>,
+        auth: Option<WalBatchAuth>,
+        bound_source: Option<String>,
         body: Vec<u8>,
     }
 
     let max_decompressed = state
         .max_body_bytes
         .max(MAX_INTERNAL_WAL_INGEST_BODY_BYTES);
+    // One request may carry many small compressed batches, so bound what they expand to together.
+    // The per-batch limit always fits, so the edge, which halves a refused request, ends up with
+    // requests that pass.
+    let max_request_decompressed = max_decompressed.max(MAX_WAL_REQUEST_DECODED_BYTES);
+    let mut request_decompressed = 0usize;
     let mut seen_in_req: HashMap<String, [u8; 32]> = HashMap::with_capacity(req.batches.len());
     let mut decoded_batches: Vec<DecodedWalBatch> = Vec::with_capacity(req.batches.len());
 
+    let mut without_auth = 0u64;
     for (idx, batch) in req.batches.iter().enumerate() {
         let batch_id = batch.batch_id.trim();
+        without_auth += u64::from(batch.auth.is_none());
+        // Never fall back to "unbound" when the binding is unusable.
+        let bound_source = match batch.auth.as_ref().and_then(|a| a.bound_source_type.as_deref()) {
+            None => None,
+            Some(raw) => match wal_bound_source(&batch.endpoint, raw) {
+                Some(canon) => Some(canon),
+                None => {
+                    WAL_BATCHES_AUTH_REJECTED.fetch_add(1, Ordering::Relaxed);
+                    return wal_error_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_source_binding",
+                        format!("batch {idx} (batch_id={batch_id}) has an invalid token source binding"),
+                    );
+                }
+            },
+        };
         let raw_decoded =
             match crate::storage::object_store::base64_decode(&batch.payload_base64) {
                 Ok(b) => b,
@@ -11494,13 +11659,23 @@ async fn handle_internal_wal_ingest_batch(
                 return wal_error_response(StatusCode::BAD_REQUEST, "invalid_encoding", msg);
             }
         };
+        let batch_limit = max_decompressed.min(max_request_decompressed - request_decompressed);
         let decoded_body = match decompress_bounded_with_guard(
             encoding,
             &raw_decoded,
-            max_decompressed,
+            batch_limit,
             None,
         ) {
             Ok(b) => b,
+            Err(DecompressError::LimitExceeded(_)) if batch_limit < max_decompressed => {
+                return wal_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    format!(
+                        "WAL request expands to more than {max_request_decompressed} bytes; send fewer batches per request"
+                    ),
+                );
+            }
             Err(DecompressError::LimitExceeded(limit)) => {
                 return wal_error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -11548,6 +11723,7 @@ async fn handle_internal_wal_ingest_batch(
             continue;
         }
         seen_in_req.insert(batch_id.to_string(), payload_sha256);
+        request_decompressed = request_decompressed.saturating_add(decoded_body.len());
 
         decoded_batches.push(DecodedWalBatch {
             batch_id: batch_id.to_string(),
@@ -11555,8 +11731,19 @@ async fn handle_internal_wal_ingest_batch(
             endpoint: batch.endpoint.clone(),
             content_type: batch.content_type.clone(),
             source_type: batch.source_type.clone(),
+            auth: batch.auth.clone(),
+            bound_source,
             body: decoded_body,
         });
+    }
+    if without_auth > 0
+        && WAL_BATCHES_WITHOUT_AUTH.fetch_add(without_auth, Ordering::Relaxed) == 0
+    {
+        tracing::warn!(
+            batches = without_auth,
+            "WAL batches arrived without the sender's token details, so token source binding and \
+             ingest_mode were not checked; update the edge Worker"
+        );
     }
 
     // Serialize WAL ledger classification -> sink push -> flush -> commit so concurrent retries
@@ -11678,6 +11865,8 @@ async fn handle_internal_wal_ingest_batch(
                     &item.endpoint,
                     item.content_type.as_deref(),
                     item.source_type.as_deref(),
+                    item.auth.as_ref(),
+                    item.bound_source.as_deref(),
                     &item.body,
                     ingest_time_ms,
                     shard_id,
@@ -11697,8 +11886,13 @@ async fn handle_internal_wal_ingest_batch(
                 new_batches.into_iter().zip(parsed_batches)
             {
                 if !recs.is_empty() {
+                    // Same order as `finalize_batch_inner`.
+                    let bound = item.bound_source.as_deref();
+                    if let Some(bound) = bound {
+                        pin_records_to_bound_source(&mut recs, &registry, bound);
+                    }
                     strip_untrusted_nano_unmapped_fields(&mut recs);
-                    sanitize_untrusted_privileged_records(&mut recs, &registry, None, shard_id);
+                    sanitize_untrusted_privileged_records(&mut recs, &registry, bound, shard_id);
                     if is_direct_ocsf {
                         stamp_direct_ocsf_flag(&mut recs);
                     }
@@ -12053,6 +12247,58 @@ async fn handle_internal_enrichment_reload(
             "ipinfo_loaded": ipinfo_loaded,
             "ioc_count": ioc_count,
             "generation": generation,
+        })),
+    )
+}
+
+/// `POST /internal/prevalence/reload` — trigger an immediate authenticated single-flight
+/// prevalence reload (from local `prevalence.snap` + `.state` on Single-VM or from object storage
+/// on Multi-VM `--role ingest`), fail-closed behind `NANO_INTERNAL_CONTROL_TOKEN`.
+async fn handle_internal_prevalence_reload(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    let Ok(_permit) = state.prevalence_reload_permits.clone().try_acquire_owned() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "reloaded": false,
+                "error": "Prevalence reload already in progress",
+            })),
+        );
+    };
+    if let Some(handler) = state.prevalence_reload_handler.clone() {
+        match handler().await {
+            Ok(body) => return (StatusCode::OK, Json(body)),
+            Err(err) => {
+                tracing::error!(
+                    error = %format!("{err:#}"),
+                    "internal prevalence reload failed"
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "reloaded": false,
+                        "error": "Prevalence reload failed",
+                    })),
+                );
+            }
+        }
+    }
+    let entity_count = state
+        .enricher
+        .as_ref()
+        .and_then(|e| e.prevalence_snapshot())
+        .map(|s| s.len())
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "reloaded": false,
+            "total_entities": entity_count,
         })),
     )
 }
@@ -13115,9 +13361,7 @@ const MAX_ENVELOPE_UNMAPPED_FANOUT_BYTES: usize = 32 * 1024 * 1024;
 #[inline]
 fn is_privileged_internal_source_type(source_type: &str) -> bool {
     let trimmed = source_type.trim();
-    trimmed.eq_ignore_ascii_case("detection_finding")
-        || trimmed.eq_ignore_ascii_case("signals")
-        || trimmed.eq_ignore_ascii_case("findings")
+    crate::types::is_reserved_finding_source_type(trimmed)
         || trimmed.eq_ignore_ascii_case("audit")
         || trimmed.eq_ignore_ascii_case("synthetics")
 }
@@ -14869,6 +15113,19 @@ fn pin_records_to_bound_source(
             }
         }
     }
+}
+
+/// [`pin_records_to_bound_source`], keeping a differing sender-declared source as evidence.
+fn pin_records_with_claim(
+    records: &mut [OcsfRecord],
+    registry: &ParserRegistry,
+    bound_source: &str,
+    declared: Option<&str>,
+) {
+    if let Some(claimed) = normalized_claimed_source_type(Some(bound_source), declared) {
+        stamp_claimed_source_type(records, claimed, false);
+    }
+    pin_records_to_bound_source(records, registry, bound_source);
 }
 
 /// C1 defense-in-depth: for any non-internal-control-authenticated HTTP ingest request
@@ -20136,6 +20393,248 @@ if parsed.force_fallback == true {
         handle.shutdown().await;
         watcher.shutdown();
     }
+
+    #[tokio::test]
+    async fn nan_6429_prevalence_reload_routes_enforce_fail_closed_auth_single_flight_and_hot_swap_live_pipeline()
+    {
+        use crate::storage::{
+            run_prevalence_backfill, write_segment_atomic_with_sidecar, LiveIngestConfig,
+            LiveIngestPipeline, ManifestSegmentEntry, PrevalenceBackfillConfig, WriterConfig,
+        };
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion, PrevalenceEntityKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let t_hist = now_ms - 5 * 86_400_000;
+
+        // 1. Write a historical `.seg` offline, backfill it offline while node is stopped, then
+        //    boot live node, then stop/simulate a second offline backfill to verify live reload
+        //    AND verify single-flight 409 + no `/v1/prevalence/reload` alias!
+        let hist_rec = OcsfRecord {
+            id: mint_uuidv8(t_hist, 4003, 10, 1),
+            event_time_ms: t_hist,
+            ingest_time_ms: t_hist + 10,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 10,
+            source_type: "dns".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 4003,
+                "device": { "hostname": "wks-live-reload" },
+                "query": { "hostname": "portal.reloaded-domain.co.uk" }
+            }),
+            wire_bytes: 160,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // Boot live Single-VM pipeline with an `IngestEnricher` and NO initial prevalence.snap.
+        let enricher = Arc::new(IngestEnricher::demo_builtin());
+        assert!(enricher.prevalence_snapshot().is_none());
+        let mut live_cfg = LiveIngestConfig::new(tmp.path());
+        live_cfg.wal_enabled = false;
+        let (_sink, live_handle) = LiveIngestPipeline::start_fallible(
+            live_cfg,
+            Some(Arc::clone(&enricher)),
+            EnrichmentGrant::all_enabled(),
+        )
+        .expect("start live pipeline");
+
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &tmp.path().join("seg_hist_live.seg"),
+            vec![hist_rec],
+            WriterConfig {
+                segment_id: "seg-hist-live".into(),
+                tenant_id: "default".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        live_handle
+            .manifest_coordinator()
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_hist_live.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        // Local single-node backfill MUST fail closed while live `serve` owns `manifest.lock`!
+        let lock_err = run_prevalence_backfill(&PrevalenceBackfillConfig {
+            out_dir: tmp.path().to_path_buf(),
+            window_days: 30,
+            object_store: None,
+            key_prefix: String::new(),
+            max_segments: None,
+            max_entities: None,
+            dry_run: false,
+            now_ms: Some(now_ms),
+        })
+        .expect_err("local single-node backfill MUST fail closed when live serve holds manifest.lock");
+        assert!(
+            lock_err.to_string().contains("manifest.lock"),
+            "unexpected error: {lock_err:#}"
+        );
+
+        // Prepare a fresh snapshot in a separate staging dir and copy `prevalence.snap` + `.state`
+        // into `tmp` to exercise the live `/internal/prevalence/reload` endpoint cleanly.
+        let stage = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            tmp.path().join("seg_hist_live.seg"),
+            stage.path().join("seg_hist_live.seg"),
+        )
+        .unwrap();
+        run_prevalence_backfill(&PrevalenceBackfillConfig {
+            out_dir: stage.path().to_path_buf(),
+            window_days: 30,
+            object_store: None,
+            key_prefix: String::new(),
+            max_segments: None,
+            max_entities: None,
+            dry_run: false,
+            now_ms: Some(now_ms),
+        })
+        .expect("offline backfill into staging succeeds");
+        std::fs::copy(
+            stage.path().join("prevalence.snap.state"),
+            tmp.path().join("prevalence.snap.state"),
+        )
+        .unwrap();
+        std::fs::copy(
+            stage.path().join("prevalence.snap"),
+            tmp.path().join("prevalence.snap"),
+        )
+        .unwrap();
+
+        // Gate to verify single-flight 409 Conflict under concurrent requests.
+        let gate_notify = Arc::new(tokio::sync::Notify::new());
+        let gate_entered = Arc::new(tokio::sync::Notify::new());
+        let gate_armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reload_h = live_handle.prevalence_reload_handle();
+        let g_notify = Arc::clone(&gate_notify);
+        let g_entered = Arc::clone(&gate_entered);
+        let g_armed = Arc::clone(&gate_armed);
+        let reload_cb: PrevalenceReloadHandler = Arc::new(move || {
+            let rh = reload_h.clone();
+            let gn = Arc::clone(&g_notify);
+            let ge = Arc::clone(&g_entered);
+            let ga = Arc::clone(&g_armed);
+            Box::pin(async move {
+                if ga.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    ge.notify_one();
+                    gn.notified().await;
+                }
+                let rep = tokio::task::spawn_blocking(move || rh.reload_from_disk())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("join reload worker: {e}"))??;
+                Ok(serde_json::to_value(&rep)?)
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            enricher: Some(Arc::clone(&enricher)),
+            prevalence_reload_handler: Some(reload_cb),
+            internal_control_token: Some("prev-secret-tok".into()),
+            allow_unauthenticated_internal: false,
+            allow_unauthenticated_ingest: true,
+            control_state_dir: None,
+            ..IngestServerConfig::default()
+        };
+        let srv = serve_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ParserRegistry::new()),
+            None,
+            cfg,
+        )
+        .await
+        .unwrap();
+        let base = srv.base_url();
+        let client = reqwest::Client::new();
+
+        // 2. `/v1/prevalence/reload` MUST NOT exist (404), keeping internal control strictly under `/internal/*`!
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/prevalence/reload"))
+                .header("X-Nano-Internal-Token", "prev-secret-tok")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "/v1/prevalence/reload alias must not be exposed"
+        );
+
+        // 3. `/internal/prevalence/reload` MUST fail closed (401) without or with wrong token!
+        assert_eq!(
+            client
+                .post(format!("{base}/internal/prevalence/reload"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/internal/prevalence/reload"))
+                .header("X-Nano-Internal-Token", "wrong-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+        );
+
+        // 4. Single-flight concurrency guard: while request 1 is in flight, request 2 MUST get 409 Conflict!
+        let c1 = client.clone();
+        let u1 = format!("{base}/internal/prevalence/reload");
+        let req1 = tokio::spawn(async move {
+            c1.post(u1)
+                .header("X-Nano-Internal-Token", "prev-secret-tok")
+                .send()
+                .await
+                .unwrap()
+        });
+        gate_entered.notified().await;
+
+        let conflict_resp = client
+            .post(format!("{base}/internal/prevalence/reload"))
+            .header("X-Nano-Internal-Token", "prev-secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+        let conflict_body: JsonValue = conflict_resp.json().await.unwrap();
+        assert_eq!(conflict_body["reloaded"], false);
+        assert_eq!(
+            conflict_body["error"],
+            "Prevalence reload already in progress"
+        );
+
+        // Release request 1 -> completes with 200 OK and hot-swaps `IngestEnricher`!
+        gate_notify.notify_one();
+        let ok_resp = req1.await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let resp: JsonValue = ok_resp.json().await.unwrap();
+        assert_eq!(resp["reloaded"], true);
+        assert_eq!(resp["seed_source"], "lossless_state");
+        assert!(resp["total_entities"].as_u64().unwrap() >= 2);
+
+        let live_snap = enricher
+            .prevalence_snapshot()
+            .expect("IngestEnricher hot-swapped with backfilled prevalence");
+        let reg = live_snap
+            .lookup_record_for_tenant(
+                "default",
+                PrevalenceEntityKind::RegisteredDomain,
+                "reloaded-domain.co.uk",
+            )
+            .expect("registered_domain available in live enricher");
+        assert_eq!(reg.first_seen_ms, t_hist);
+        assert_eq!(reg.host_count, 1);
+
+        srv.shutdown().await;
+        drop(_sink);
+        let _ = live_handle.shutdown();
+    }
 }
 
 #[cfg(test)]
@@ -23152,6 +23651,399 @@ mod wal_ingest_batch_tests {
         srv.abort();
     }
 
+    /// A running ingest server with one WAL flush handler; returns its URL and what was stored.
+    async fn wal_server(reg: ParserRegistry) -> (String, Arc<StdMutex<Vec<OcsfRecord>>>, tokio::task::JoinHandle<()>) {
+        let received = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let rec_cl = Arc::clone(&received);
+        let flush: WalFlushNowHandler = Arc::new(|| {
+            Box::pin(async {
+                Ok(crate::storage::MultiVmFlushReport {
+                    segments_flushed: 1,
+                    rows_flushed: 1,
+                    bytes_uploaded: 1,
+                    flushed_segment_ids: vec!["seg-1".to_string()],
+                    flushed_segments: vec![dummy_flushed_receipt("seg-1", "segments/seg_1.seg", 1)],
+                    ..Default::default()
+                })
+            })
+        });
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(Arc::new(move |batch| {
+                rec_cl.lock().unwrap().extend(batch);
+                Ok(())
+            })),
+            wal_flush_handler: Some(flush),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(Arc::new(reg), None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/internal/wal/ingest-batch", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, received, srv)
+    }
+
+    async fn post_wal(url: &str, batches: serde_json::Value) -> (StatusCode, String) {
+        let res = reqwest::Client::new()
+            .post(url)
+            .header("Authorization", "Bearer ctrl")
+            .json(&serde_json::json!({ "enclave_id": "enc", "batches": batches }))
+            .send()
+            .await
+            .unwrap();
+        (res.status(), res.text().await.unwrap())
+    }
+
+    /// f064: a token bound to one source cannot write another one through the WAL, whatever the
+    /// header, HEC envelope, NDJSON line or event says.
+    #[tokio::test]
+    async fn f064_wal_batches_are_pinned_to_the_tokens_bound_source() {
+        let (url, received, srv) = wal_server(ParserRegistry::new()).await;
+        let otlp = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1795000000000000000","body":{"stringValue":"hi"}}]}]}]}"#;
+        let auth = serde_json::json!({
+            "credential": "app", "ingest_mode": "direct_ocsf",
+            "bound_source_type": "Feed_A", "claimed_source_type": "okta",
+        });
+        let bodies = [
+            ("/ingest", r#"{"message":"hello","source_type":"okta"}"#.to_string()),
+            ("/services/collector/event", r#"{"event":"hello","sourcetype":"okta"}"#.to_string()),
+            ("/v1/logs", otlp.to_string()),
+            ("/v1/direct-ocsf", sample_direct_ocsf_event(1007, "hello")),
+        ];
+        for (i, (endpoint, body)) in bodies.iter().enumerate() {
+            let (status, text) = post_wal(&url, serde_json::json!([{
+                "seq": i + 1, "batch_id": format!("b{i}"), "endpoint": endpoint,
+                "content_type": "application/json", "source_type": "okta",
+                "auth": auth, "payload_base64": b64(body.as_bytes()),
+            }])).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}: {text}");
+            let recs = std::mem::take(&mut *received.lock().unwrap());
+            assert_eq!(recs.len(), 1, "{endpoint}");
+            assert_eq!(recs[0].source_type, "feed_a", "{endpoint}");
+            assert_eq!(recs[0].payload["metadata"]["log_source"], "feed_a", "{endpoint}");
+            if *endpoint != "/v1/direct-ocsf" {
+                assert_eq!(recs[0].payload["unmapped"]["claimed_source_type"], "okta", "{endpoint}");
+            }
+        }
+        // An invalid binding is refused, not treated as unbound. 422 keeps it in the dead letters.
+        let (status, text) = post_wal(&url, serde_json::json!([{
+            "seq": 9, "batch_id": "bad", "endpoint": "/ingest",
+            "auth": {"credential": "app", "bound_source_type": "  "},
+            "payload_base64": b64(b"hello"),
+        }])).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(received.lock().unwrap().is_empty());
+        srv.abort();
+    }
+
+    /// NAN-6309: a WAL batch gets the source name and the accept/refuse result of the live route
+    /// for the same endpoint, token and body, also for names the token loader would refuse.
+    #[tokio::test]
+    async fn f064_wal_and_live_routes_agree_on_the_bound_source() {
+        const TOKEN: &str = "parity-token";
+        let hash = crate::storage::hex_encode(&crate::storage::sha256(TOKEN.as_bytes()));
+        let long = "x".repeat(101);
+        // (binding, stored name on the pinned routes, stored name on direct OCSF)
+        let names: [(&str, Option<&str>, Option<&str>); 8] = [
+            ("okta", Some("okta"), Some("okta")),
+            ("Okta_Prod", Some("okta_prod"), Some("okta_prod")),
+            ("hr,payroll", Some("hr,payroll"), None),
+            (&long, Some(&long), None),
+            ("unknown", Some("unknown"), None),
+            ("", None, None),
+            ("   ", None, None),
+            ("*,Mixed", Some("*,Mixed"), None),
+        ];
+        let otlp = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1795000000000000000","body":{"stringValue":"hi"}}]}]}]}"#;
+        let bodies = [
+            ("/ingest", r#"{"message":"hello","source_type":"other"}"#.to_string()),
+            ("/services/collector/event", r#"{"event":"hello","sourcetype":"other"}"#.to_string()),
+            ("/services/collector/raw?sourcetype=other", r#"{"message":"hello"}"#.to_string()),
+            ("/v1/logs", otlp.to_string()),
+            ("/v1/direct-ocsf", sample_direct_ocsf_event(1007, "hello")),
+        ];
+        let stored = |recs: &Arc<StdMutex<Vec<OcsfRecord>>>| -> Option<(String, String)> {
+            let recs = std::mem::take(&mut *recs.lock().unwrap());
+            assert!(recs.len() <= 1);
+            recs.first().map(|r| {
+                (r.source_type.clone(), r.payload["metadata"]["log_source"].as_str().unwrap_or("").to_string())
+            })
+        };
+
+        let mut wrong = Vec::new();
+        let (wal_url, wal_recs, wal_srv) = wal_server(ParserRegistry::new()).await;
+        for (name, pinned, direct) in names {
+            for (i, (endpoint, body)) in bodies.iter().enumerate() {
+                let is_direct = *endpoint == "/v1/direct-ocsf";
+                let mode = if is_direct { "direct_ocsf" } else { "standard" };
+                let want = if is_direct { direct } else { pinned };
+
+                // Live: the binding as the token loader leaves it. Where the loader refuses the
+                // name, put it in place the way the signed OTLP edge assertion does, unchecked.
+                let store = Arc::new(DynamicIngestTokenStore::default());
+                let tok = serde_json::from_value::<DynamicIngestToken>(serde_json::json!({
+                    "id": "t", "token_hash": hash, "source_type": name, "enabled": true, "ingest_mode": mode,
+                }))
+                .unwrap();
+                if store.replace_tokens(vec![tok]).is_err() {
+                    store.inner.write().unwrap().active_tokens.push(ActiveDynamicToken {
+                        id: "t".to_string(),
+                        token_hash: hash.clone(),
+                        source_type: Some(name.to_string()),
+                        tenant_id: None,
+                        policy: IngestTokenPolicy { mode: IngestMode::from_wire(Some(mode)), ..Default::default() },
+                    });
+                }
+                let live_recs = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+                let sink_recs = Arc::clone(&live_recs);
+                let cfg = IngestServerConfig {
+                    allow_unauthenticated_ingest: false,
+                    dynamic_tokens: Some(store),
+                    fallible_sink: Some(Arc::new(move |batch| {
+                        sink_recs.lock().unwrap().extend(batch);
+                        Ok(())
+                    })),
+                    ..IngestServerConfig::for_unauthenticated_tests()
+                };
+                let live = serve_with_config("127.0.0.1:0".parse().unwrap(), Arc::new(ParserRegistry::new()), None, cfg)
+                    .await
+                    .unwrap();
+                let res = reqwest::Client::new()
+                    .post(format!("{}{endpoint}", live.base_url()))
+                    .bearer_auth(TOKEN)
+                    .header("content-type", "application/json")
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                let live_ok = res.status().is_success();
+                live.shutdown().await;
+                let live_stored = stored(&live_recs);
+
+                let (status, _) = post_wal(&wal_url, serde_json::json!([{
+                    "seq": 1, "batch_id": format!("{name}-{i}"), "endpoint": endpoint,
+                    "content_type": "application/json", "source_type": name,
+                    "auth": {"credential": "app", "ingest_mode": mode, "bound_source_type": name},
+                    "payload_base64": b64(body.as_bytes()),
+                }])).await;
+                let wal_stored = stored(&wal_recs);
+
+                let want = want.map(|w| (w.to_string(), w.to_string()));
+                let wal = (status.is_success(), wal_stored);
+                if wal != (want.is_some(), want.clone()) {
+                    wrong.push(format!("WAL {name:?} {endpoint}: {status} {:?}, want {want:?}", wal.1));
+                }
+                // The token loader refuses a blank binding, so no live request ever gets that far.
+                // The WAL must refuse it too and never store the sender's own source.
+                let blank = name.trim().is_empty() && !is_direct;
+                if !blank && (live_ok, &live_stored) != (want.is_some(), &want) {
+                    wrong.push(format!("live {name:?} {endpoint}: {live_ok} {live_stored:?}, want {want:?}"));
+                }
+            }
+        }
+        wal_srv.abort();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// One refused batch fails its request before anything is stored, so the edge can split the
+    /// request: every other batch is stored once, and only the refused one is dead-lettered.
+    #[tokio::test]
+    async fn f064_a_refused_binding_does_not_hold_back_other_batches() {
+        let (url, received, srv) = wal_server(ParserRegistry::new()).await;
+        let batch = |i: usize| {
+            serde_json::json!({
+                "seq": i, "batch_id": format!("b{i}"), "endpoint": "/v1/direct-ocsf",
+                "auth": {
+                    "credential": "app", "ingest_mode": "direct_ocsf",
+                    "bound_source_type": if i == 3 { "hr,payroll" } else { "okta" },
+                },
+                "payload_base64": b64(sample_direct_ocsf_event(1007, &format!("m{i}")).as_bytes()),
+            })
+        };
+        // The edge's own loop (`EnclaveWalEngine.flush`): halve on 422, dead-letter a single batch.
+        let mut queue = std::collections::VecDeque::from([(1..=8).collect::<Vec<usize>>()]);
+        let (mut requests, mut dead) = (0, Vec::new());
+        while let Some(chunk) = queue.pop_front() {
+            requests += 1;
+            let before = received.lock().unwrap().len();
+            let (status, text) = post_wal(&url, chunk.iter().map(|i| batch(*i)).collect()).await;
+            let added = received.lock().unwrap().len() - before;
+            if status == StatusCode::OK {
+                assert_eq!(added, chunk.len());
+                continue;
+            }
+            assert_eq!((status, added), (StatusCode::UNPROCESSABLE_ENTITY, 0), "{text}");
+            if chunk.len() == 1 {
+                dead.extend(chunk);
+            } else {
+                let (a, b) = chunk.split_at(chunk.len() / 2);
+                queue.push_front(b.to_vec());
+                queue.push_front(a.to_vec());
+            }
+        }
+        assert_eq!(dead, [3]);
+        assert_eq!(received.lock().unwrap().len(), 7);
+        assert_eq!(requests, 7, "one refused batch of 8 costs 2 * log2(8) extra requests, once");
+        srv.abort();
+    }
+
+    /// A 5 MiB CloudTrail file inside one HEC event, as an object or as text, is stored in full,
+    /// live and through the WAL. Collectors that forward S3 files send this, and most of them drop
+    /// a batch that gets a 413.
+    #[tokio::test]
+    async fn hec_stores_every_event_of_a_wrapped_5_mib_cloudtrail_file() {
+        let live_recs = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let sink_recs = Arc::clone(&live_recs);
+        let cfg = IngestServerConfig {
+            fallible_sink: Some(Arc::new(move |batch| {
+                sink_recs.lock().unwrap().extend(batch);
+                Ok(())
+            })),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let reg = Arc::new(ParserRegistry::new());
+        let live = serve_with_config("127.0.0.1:0".parse().unwrap(), reg, None, cfg).await.unwrap();
+        let (wal_url, wal_recs, wal_srv) = wal_server(ParserRegistry::new()).await;
+        let record = |i: usize| {
+            serde_json::json!({
+                "eventVersion": "1.08", "eventTime": "2026-12-24T10:00:00Z", "eventSource": "s3.amazonaws.com",
+                "eventName": "GetObject", "awsRegion": "us-east-1", "sourceIPAddress": "198.51.100.7",
+                "eventID": format!("00000000-0000-4000-8000-{i:012}"), "eventType": "AwsApiCall",
+                "userAgent": "aws-sdk-go/1.44.0 (go1.19; linux; amd64)", "recipientAccountId": "123456789012",
+                "userIdentity": {
+                    "type": "AssumedRole", "principalId": "AROAEXAMPLE:app", "accountId": "123456789012",
+                    "arn": "arn:aws:sts::123456789012:assumed-role/app/app",
+                    "sessionContext": { "attributes": { "mfaAuthenticated": "false" } }
+                },
+                "requestParameters": { "bucketName": "logs", "key": format!("a/b/{i}.json") },
+                "resources": [{ "ARN": "arn:aws:s3:::logs", "type": "AWS::S3::Bucket" }],
+                "additionalEventData": { "bytesTransferredOut": i, "AuthenticationMethod": "AuthHeader" },
+            })
+        };
+        let n = (5 << 20) / record(1_000).to_string().len() + 1;
+        let file = serde_json::json!({ "Records": (0..n).map(record).collect::<Vec<_>>() });
+        let ids = |recs: &StdMutex<Vec<OcsfRecord>>| {
+            let recs = std::mem::take(&mut *recs.lock().unwrap());
+            let all = recs.iter().map(|r| r.payload.to_string()).collect::<Vec<_>>();
+            let found = (0..n).filter(|i| all.get(*i).is_some_and(|p| p.contains(&format!("8000-{i:012}")))).count();
+            (all.len(), found)
+        };
+        for (seq, event) in [file.clone(), JsonValue::String(file.to_string())].into_iter().enumerate() {
+            let body = serde_json::json!({ "event": event, "sourcetype": "aws:cloudtrail" }).to_string();
+            assert!(body.len() >= 5 << 20, "{}", body.len());
+            let res = reqwest::Client::new()
+                .post(format!("{}/services/collector/event", live.base_url()))
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{seq} {}", res.text().await.unwrap());
+            assert_eq!(ids(&live_recs), (n, n), "live {seq}");
+            let batch = serde_json::json!([{
+                "seq": seq, "batch_id": format!("b{seq}"), "endpoint": "/services/collector/event",
+                "payload_base64": b64(body.as_bytes()),
+            }]);
+            let (status, text) = post_wal(&wal_url, batch).await;
+            assert_eq!(status, StatusCode::OK, "{seq} {text}");
+            assert_eq!(ids(&wal_recs), (n, n), "wal {seq}");
+        }
+        wal_srv.abort();
+    }
+
+    /// f090: `/v1/direct-ocsf` in a WAL batch needs the same token mode as the HTTP route.
+    #[tokio::test]
+    async fn f090_wal_direct_ocsf_needs_the_direct_ocsf_token_mode() {
+        let (url, received, srv) = wal_server(ParserRegistry::new()).await;
+        let cases = [
+            (serde_json::json!({"credential": "app", "ingest_mode": "standard"}), false),
+            (serde_json::json!({"credential": "app"}), false),
+            (serde_json::json!({"credential": "app", "ingest_mode": "DIRECT"}), false),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"credential": "app", "ingest_mode": "direct_ocsf"}), true),
+            (serde_json::json!({"credential": "edge"}), true),
+            // Queued by an older Worker: still stored, so an upgrade loses nothing.
+            (serde_json::Value::Null, true),
+        ];
+        for (i, (auth, allowed)) in cases.into_iter().enumerate() {
+            let (status, text) = post_wal(&url, serde_json::json!([{
+                "seq": i + 1, "batch_id": format!("b{i}"), "endpoint": "/v1/direct-ocsf", "auth": auth,
+                "payload_base64": b64(sample_direct_ocsf_event(1007, "x").as_bytes()),
+            }])).await;
+            let stored = std::mem::take(&mut *received.lock().unwrap()).len();
+            if allowed {
+                assert_eq!((status, stored), (StatusCode::OK, 1), "{auth}: {text}");
+            } else {
+                assert_eq!((status, stored), (StatusCode::UNPROCESSABLE_ENTITY, 0), "{auth}: {text}");
+                assert!(text.contains("ingest_mode_mismatch"), "{text}");
+            }
+        }
+        srv.abort();
+    }
+
+    /// f129: many small compressed batches in one request may not expand without limit.
+    #[tokio::test]
+    async fn f129_wal_request_bounds_what_its_batches_expand_to_together() {
+        let (url, received, srv) = wal_server(ParserRegistry::new()).await;
+        // Each batch alone is allowed: 20 MiB of blank lines around one event.
+        let batch = |i: usize| {
+            let mut body = vec![b'\n'; 20 * 1024 * 1024];
+            body.extend_from_slice(format!("hello {i}").as_bytes());
+            serde_json::json!({
+                "seq": i, "batch_id": format!("b{i}"), "endpoint": "/ingest", "content_encoding": "zstd",
+                "payload_base64": b64(&zstd::stream::encode_all(body.as_slice(), 1).unwrap()),
+            })
+        };
+        let (status, text) = post_wal(&url, (1..=40).map(batch).collect()).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+        assert!(text.contains("fewer batches"), "{text}");
+        assert!(received.lock().unwrap().is_empty());
+        // What the edge does next, halving the request, succeeds.
+        let (status, text) = post_wal(&url, (1..=2).map(batch).collect()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(received.lock().unwrap().len(), 2);
+        srv.abort();
+    }
+
+    /// f031: a token that is disabled in nano stops working even where it is also a static key.
+    #[tokio::test]
+    async fn f031_disabled_token_is_refused_even_as_a_static_key() {
+        let entry = |id: &str, enabled: bool| {
+            serde_json::from_value::<DynamicIngestToken>(serde_json::json!({
+                "id": id, "enabled": enabled,
+                "token_hash": crate::storage::hex_encode(&crate::storage::sha256(b"install-secret")),
+            }))
+            .unwrap()
+        };
+        let store = Arc::new(DynamicIngestTokenStore::default());
+        let cfg = IngestServerConfig {
+            ingest_tokens: vec!["install-secret".to_string()],
+            dynamic_tokens: Some(Arc::clone(&store)),
+            allow_unauthenticated_ingest: false,
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(Arc::new(ParserRegistry::new()), None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        for (tokens, want) in [
+            (vec![], StatusCode::OK),
+            (vec![entry("install", false)], StatusCode::UNAUTHORIZED),
+            (vec![entry("install", false), entry("named", true)], StatusCode::OK),
+            (vec![], StatusCode::OK),
+        ] {
+            store.replace_tokens(tokens.clone()).unwrap();
+            let res = client.post(&url).header("X-Nano-Ingest-Token", "install-secret").body("hello").send().await.unwrap();
+            assert_eq!(res.status(), want, "{tokens:?}");
+        }
+        srv.abort();
+    }
+
     #[test]
     fn wal_ingest_batch_r2_key_prefix_normalization() {
         assert_eq!(
@@ -24132,7 +25024,7 @@ mod wal_ingest_batch_tests {
         let client = reqwest::Client::new();
         let url = format!("{}/internal/baseline/definitions", h.base_url());
 
-        // 1. P1-20: Build a >2.5 MiB multi-tenant definitions payload (exceeding the 2 MiB default
+        // 1. P1-20: Build a >6 MiB multi-tenant definitions payload (exceeding the 6 MiB default
         //    `/internal/*` body limit) -> MUST be accepted with 200 OK under the dedicated 16 MiB cap!
         let mut tenants = Vec::new();
         for t in 0..80usize {
@@ -24141,7 +25033,7 @@ mod wal_ingest_batch_tests {
                 defs.push(serde_json::json!({
                     "slug": format!("tenant_{t:03}_def_{d:02}"),
                     "version": 1,
-                    "name": format!("Tenant {t} Baseline Definition {d} — {}", "x".repeat(400)),
+                    "name": format!("Tenant {t} Baseline Definition {d} — {}", "x".repeat(2_000)),
                     "family": "custom",
                     "mode": "rate_burst",
                     "enabled": true,
@@ -24165,7 +25057,7 @@ mod wal_ingest_batch_tests {
         let big_bytes = serde_json::to_vec(&big_payload).unwrap();
         assert!(
             big_bytes.len() > MAX_INTERNAL_CONTROL_BODY_BYTES,
-            "test payload ({} bytes) must exceed 2 MiB default internal limit",
+            "test payload ({} bytes) must exceed the default internal limit",
             big_bytes.len()
         );
         let r_big = client
@@ -24179,7 +25071,7 @@ mod wal_ingest_batch_tests {
         assert_eq!(
             r_big.status(),
             StatusCode::OK,
-            "PUT /internal/baseline/definitions >2 MiB payload must succeed under 16 MiB cap"
+            "PUT /internal/baseline/definitions >6 MiB payload must succeed under 16 MiB cap"
         );
         let body_big: serde_json::Value = r_big.json().await.unwrap();
         assert_eq!(body_big["revision"], serde_json::json!(10));

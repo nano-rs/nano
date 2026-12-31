@@ -157,8 +157,14 @@ fn apply_contract(engine: ForgeEngine, custom: Option<Arc<OcsfContract>>) -> For
     }
 }
 
+fn main() -> Result<()> {
+    // A worker for submitted VRL: nothing else may run in that process.
+    ocsf_forge::vrl_sandbox::run_worker_if_requested();
+    async_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
@@ -275,7 +281,7 @@ async fn main() -> Result<()> {
             if !parsed.golden_samples.is_empty() {
                 if let Ok(compiled) = compile_vrl_safe(&parsed.parser_vrl) {
                     for (idx, g) in parsed.golden_samples.iter().enumerate() {
-                        match execute_vrl_on_sample(&compiled.program, &g.raw) {
+                        match execute_vrl_on_sample(&compiled, &g.raw) {
                             Ok(out) => {
                                 let actual = out.get("class_uid").and_then(Value::as_u64);
                                 let validation = contract.validate_event(&out);

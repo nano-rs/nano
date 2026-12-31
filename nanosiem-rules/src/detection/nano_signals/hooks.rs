@@ -629,6 +629,8 @@ pub(crate) fn alert_matches_signal_for_live_demotion_recovery(
 ) -> bool {
     let mut sanitized_sig = sig_matched_event.clone();
     sanitize_json_for_pg(&mut sanitized_sig);
+    // The evaluator drops sender-supplied engine keys before it stores the event.
+    nanosiem_core::auth::strip_sender_engine_stamps(&mut sanitized_sig);
     let is_signal = |stored: &Value| match (stored, &sanitized_sig) {
         (Value::Object(stored), Value::Object(sig)) => {
             let payload = |key: &str| !TIER0_EVENT_STAMPS.contains(&key);

@@ -16,6 +16,12 @@ on:
     paths:
       - docker-compose.opensource.yml
       - docker-compose.siem-only.yml
+      - scripts/tests/test_ip_allowlist_off_switch.py
+      - scripts/lib/allowlist-switch.sh
+      - deploy/helm/nano/templates/app/**
+      - deploy/helm/nano/templates/nanostore/**
+      - deploy/helm/nano/templates/NOTES.txt
+      - deploy/helm/nanosiem/templates/**
       - images.lock
       - install.sh
       - scripts/lib/resource-sizing.sh
@@ -68,6 +74,8 @@ on:
       - scripts/tests/storage-cutover.test.sh
       - scripts/lib/storage-cutover.sh
       - deploy/compose/docker-compose.inplace-nanostore.yml
+      - deploy/compose/docker-compose.nanostore.yml
+      - deploy/compose/docker-compose.nanostore-multivm.yml
       - deploy/compose/config/nanostore-edge/**
       - scripts/tests/test_ocsf_legacy_backfill.py
       - scripts/ocsf-legacy-backfill.py
@@ -75,6 +83,13 @@ on:
       - scripts/lib/ocsf_contracts/**
       - scripts/tests/install-v2030-audit.test.sh
       - scripts/tests/test_nano_upgrade_v2030_audit.py
+      - scripts/lib/pre-upgrade-check.sh
+      - scripts/lib/pre-upgrade-check.sql
+      - scripts/tests/test_pre_upgrade_check.py
+      - scripts/tests/fixtures/pre-upgrade-check-affected.sql
+      - deploy/helm/*/templates/pre-upgrade-check.yaml
+      - deploy/helm/*/files/pre-upgrade-check*
+      - scripts/lib/pre-upgrade-check-job.sh
       - scripts/nano-upgrade-readiness.py
       - scripts/tests/test_nano_upgrade_readiness.py
       - scripts/tests/test_nano_upgrade_readiness_encrypt.py
@@ -86,6 +101,8 @@ on:
       - scripts/lib/vector-native-pki.sh
       - scripts/tests/vector-native-mtls.test.sh
       - scripts/tests/vector-native-mtls.live.sh
+      - scripts/tests/spool-key-access.test.sh
+      - scripts/tests/spool-key-install-paths.test.sh
       - scripts/tests/test_nano_upgrade_vector_native_pki.py
       - scripts/lib/data-mount.sh
       - scripts/tests/install-data-mount.test.sh
@@ -161,6 +178,12 @@ on:
     paths:
       - docker-compose.opensource.yml
       - docker-compose.siem-only.yml
+      - scripts/tests/test_ip_allowlist_off_switch.py
+      - scripts/lib/allowlist-switch.sh
+      - deploy/helm/nano/templates/app/**
+      - deploy/helm/nano/templates/nanostore/**
+      - deploy/helm/nano/templates/NOTES.txt
+      - deploy/helm/nanosiem/templates/**
       - images.lock
       - install.sh
       - scripts/lib/resource-sizing.sh
@@ -213,6 +236,8 @@ on:
       - scripts/tests/storage-cutover.test.sh
       - scripts/lib/storage-cutover.sh
       - deploy/compose/docker-compose.inplace-nanostore.yml
+      - deploy/compose/docker-compose.nanostore.yml
+      - deploy/compose/docker-compose.nanostore-multivm.yml
       - deploy/compose/config/nanostore-edge/**
       - scripts/tests/test_ocsf_legacy_backfill.py
       - scripts/ocsf-legacy-backfill.py
@@ -220,6 +245,13 @@ on:
       - scripts/lib/ocsf_contracts/**
       - scripts/tests/install-v2030-audit.test.sh
       - scripts/tests/test_nano_upgrade_v2030_audit.py
+      - scripts/lib/pre-upgrade-check.sh
+      - scripts/lib/pre-upgrade-check.sql
+      - scripts/tests/test_pre_upgrade_check.py
+      - scripts/tests/fixtures/pre-upgrade-check-affected.sql
+      - deploy/helm/*/templates/pre-upgrade-check.yaml
+      - deploy/helm/*/files/pre-upgrade-check*
+      - scripts/lib/pre-upgrade-check-job.sh
       - scripts/nano-upgrade-readiness.py
       - scripts/tests/test_nano_upgrade_readiness.py
       - scripts/tests/test_nano_upgrade_readiness_encrypt.py
@@ -231,6 +263,8 @@ on:
       - scripts/lib/vector-native-pki.sh
       - scripts/tests/vector-native-mtls.test.sh
       - scripts/tests/vector-native-mtls.live.sh
+      - scripts/tests/spool-key-access.test.sh
+      - scripts/tests/spool-key-install-paths.test.sh
       - scripts/tests/test_nano_upgrade_vector_native_pki.py
       - scripts/lib/data-mount.sh
       - scripts/tests/install-data-mount.test.sh
@@ -438,6 +472,17 @@ jobs:
             echo "vector-native-mtls live test not in this tree (public mirror); skipping"
           fi
 
+      # NAN-6340: nano-spool (uid 999) can read the listener key the installer
+      # writes as another user; owner, group and mode on a Linux file system.
+      - name: Vector-native listener key access for nano-spool (Docker)
+        run: |
+          if [ -f scripts/tests/spool-key-access.test.sh ]; then
+            bash scripts/tests/spool-key-install-paths.test.sh
+            bash scripts/tests/spool-key-access.test.sh
+          else
+            echo "spool-key-access test not in this tree (public mirror); skipping"
+          fi
+
       # NAN-5874: the pinned Vector keeps every acknowledged HEC and HTTP event
       # across a hot reload that re-points an unchanged input (the v2.0.35
       # upgrade's _source_tz insert, a parser extension toggle) and across an
@@ -524,6 +569,23 @@ jobs:
             echo "install-v2030-audit test not in this tree (public mirror); skipping"
           fi
 
+      # NAN-6339: the read-only pre-upgrade check, against a throwaway PostgreSQL
+      # with the v2.7.6 schema. Without helm its chart tests skip, so a failed
+      # download does not fail this gate.
+      - name: Set up Helm
+        continue-on-error: true
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v4.3.1
+      - name: Pre-upgrade check
+        run: |
+          if [ -f scripts/tests/test_pre_upgrade_check.py ]; then
+            python3 -I scripts/tests/test_pre_upgrade_check.py -v
+            python3 -I scripts/tests/test_nano_upgrade.py UpgradeScenarioTests.test_the_pre_upgrade_check_never_stops_an_upgrade
+          else
+            echo "pre-upgrade check test not in this tree (public mirror); skipping"
+          fi
+
       # NAN-5251: never install onto Docker's root disk while the data disk
       # that should hold DockerRootDir is unmounted.
       - name: install.sh data-disk guard
@@ -543,6 +605,16 @@ jobs:
             bash scripts/tests/install-umask.live.sh
           else
             echo "install-umask live test not in this tree (public mirror); skipping"
+          fi
+
+      # NAN-6347: the way back in after an IP allowlist lockout reaches the API and
+      # search services on every Compose layout.
+      - name: IP allowlist off switch
+        run: |
+          if [ -f scripts/tests/test_ip_allowlist_off_switch.py ]; then
+            python3 -I scripts/tests/test_ip_allowlist_off_switch.py -v
+          else
+            echo "allowlist switch test not in this tree (public mirror); skipping"
           fi
 
       # NAN-5556: the read-only upgrade readiness check and content export

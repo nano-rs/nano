@@ -346,6 +346,7 @@ fn list_ingest_tokens_filter_hides_denied_tokens_sources_and_redacts_install_bin
             route_key: "okta".into(),
             enabled: true,
             deployed: true,
+            may_receive: true,
         },
         BindableSource {
             source_id: denied_src_id,
@@ -354,6 +355,7 @@ fn list_ingest_tokens_filter_hides_denied_tokens_sources_and_redacts_install_bin
             route_key: "hr_payroll".into(),
             enabled: true,
             deployed: true,
+            may_receive: true,
         },
         BindableSource {
             source_id: alias_denied_src_id,
@@ -362,6 +364,7 @@ fn list_ingest_tokens_filter_hides_denied_tokens_sources_and_redacts_install_bin
             route_key: "workday".into(),
             enabled: true,
             deployed: true,
+            may_receive: true,
         },
     ];
 
@@ -412,4 +415,29 @@ fn list_ingest_tokens_filter_hides_denied_tokens_sources_and_redacts_install_bin
     assert_eq!(filtered_install.source_name, None);
     assert_eq!(filtered_install.route_key, None);
     assert_eq!(filtered_install.source_bound_at, None);
+}
+
+/// Every handler that turns a source on or off calls the push of the token
+/// list. That push is for nano/spool only: with Vector and a shared token file,
+/// the change arrives with the next reconcile, and this test says nothing about it.
+#[test]
+fn every_source_switch_pushes_the_token_list() {
+    let src = include_str!("log_sources.rs");
+    for handler in [
+        "pub async fn update_log_source(",
+        "async fn delete_and_audit(",
+        "pub async fn toggle_log_source(",
+        "pub async fn deploy_log_source(",
+        "pub async fn undeploy_log_source(",
+        "pub async fn publish_log_source(",
+    ] {
+        let start = src.find(handler).unwrap_or_else(|| panic!("{handler} not found"));
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("sync_ingest_tokens_after_source_change("), "{handler}");
+    }
+    for handler in ["pub async fn delete_log_source(", "pub async fn bulk_delete_log_sources("] {
+        let body = &src[src.find(handler).unwrap()..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("delete_and_audit("), "{handler}");
+    }
 }

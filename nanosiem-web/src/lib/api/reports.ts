@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import { authenticatedFetch } from '../authenticated-fetch';
 import type {
   CreateReportRequest,
@@ -44,12 +45,12 @@ export class ReportsApi {
   }
 
   async getReport(id: string): Promise<ReportDefinition> {
-    const res = await this.request<ReportResponse>(`/api/reports/${id}`);
+    const res = await this.request<ReportResponse>(`/api/reports/${pathSegment(id)}`);
     return res.report;
   }
 
   async updateReport(id: string, request: UpdateReportRequest): Promise<ReportDefinition> {
-    const res = await this.request<ReportResponse>(`/api/reports/${id}`, {
+    const res = await this.request<ReportResponse>(`/api/reports/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
@@ -57,12 +58,12 @@ export class ReportsApi {
   }
 
   async deleteReport(id: string): Promise<void> {
-    await this.request<void>(`/api/reports/${id}`, { method: 'DELETE' });
+    await this.request<void>(`/api/reports/${pathSegment(id)}`, { method: 'DELETE' });
   }
 
   /** Triggers a manual run; returns 202 with the new run id. */
   async runReport(id: string): Promise<string> {
-    const res = await this.request<RunReportResponse>(`/api/reports/${id}/run`, {
+    const res = await this.request<RunReportResponse>(`/api/reports/${pathSegment(id)}/run`, {
       method: 'POST',
     });
     return res.run_id;
@@ -73,13 +74,13 @@ export class ReportsApi {
    * `artifacts` array — fetch a single run via getReportRun to get artifacts.
    */
   async getReportRuns(id: string): Promise<ReportRun[]> {
-    const res = await this.request<ReportRunsResponse>(`/api/reports/${id}/runs`);
+    const res = await this.request<ReportRunsResponse>(`/api/reports/${pathSegment(id)}/runs`);
     return res.runs;
   }
 
   /** Single run, with populated `artifacts`. */
   async getReportRun(runId: string): Promise<ReportRun> {
-    const res = await this.request<ReportRunResponse>(`/api/reports/runs/${runId}`);
+    const res = await this.request<ReportRunResponse>(`/api/reports/runs/${pathSegment(runId)}`);
     return res.run;
   }
 
@@ -89,7 +90,7 @@ export class ReportsApi {
    * token, read the blob, and trigger a browser download via an object URL.
    */
   async downloadArtifact(artifactId: string, filename: string): Promise<void> {
-    const endpoint = `/api/reports/artifacts/${artifactId}/download`;
+    const endpoint = `/api/reports/artifacts/${pathSegment(artifactId)}/download`;
     const url = `${getServiceUrl(endpoint)}${endpoint}`;
 
     const response = await authenticatedFetch(endpoint, url, { method: 'GET' });

@@ -12,7 +12,8 @@ use nanosiem_core::schema::{profile_for_id, SchemaId};
 use nanosiem_core::search::query_processing::enforce_source_scope;
 use nanosiem_core::search::touches_signals_dataset;
 
-const SIGNALS_SOURCE_SENTINEL: &str = "__nano_signals_source__";
+/// The fixed part of the placeholder; the rest is random per process (NAN-6307).
+const SIGNALS_SOURCE_SENTINEL: &str = "__nano_signals_source_";
 const UNRESOLVED: &str = "'__nano:unresolved_source__'";
 
 fn time_range() -> TimeRange {
@@ -60,11 +61,14 @@ fn spans_strip_the_multi_member_deny_gate() {
 
 #[test]
 fn spans_strip_the_single_member_non_audit_gate() {
-    let sql = scoped_sql("error", &["insider"], Dataset::Spans);
-    assert!(
-        !sql.contains("source_type") && !sql.contains("'insider'"),
-        "spans must strip the single-member NOT-IN gate: {sql}"
-    );
+    // The last two: a computed predicate has no `Group` of its own (NAN-6307).
+    for q in ["error", "(a - b) > 5", "total > a + b"] {
+        let sql = scoped_sql(q, &["insider"], Dataset::Spans);
+        assert!(
+            !sql.contains("source_type") && !sql.contains("'insider'"),
+            "spans must strip the single-member NOT-IN gate for `{q}`: {sql}"
+        );
+    }
 }
 
 #[test]

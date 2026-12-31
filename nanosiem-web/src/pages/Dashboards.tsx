@@ -93,7 +93,7 @@ function DashCardGallery({ d, onDelete, canDelete }: DashCardProps) {
         </span>
       </Link>
       {canDelete && (
-        <div className="absolute top-2.5 right-2.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+        <div className="absolute top-2.5 right-2.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           <DashboardRowMenu onDelete={onDelete} />
         </div>
       )}
@@ -155,7 +155,7 @@ function DashCardList({ d, onDelete, canDelete }: DashCardProps) {
             <div className="truncate text-[11.5px] text-muted-foreground">{d.description}</div>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-5 text-[11px] text-muted-foreground">
+        <div className="hidden sm:flex shrink-0 items-center gap-5 text-[11px] text-muted-foreground">
           <span className="w-[68px] tabular-nums">
             {d.panel_count} {d.panel_count === 1 ? 'panel' : 'panels'}
           </span>
@@ -164,7 +164,7 @@ function DashCardList({ d, onDelete, canDelete }: DashCardProps) {
         </div>
       </Link>
       {canDelete && (
-        <div className="absolute top-1/2 -translate-y-1/2 right-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+        <div className="absolute top-1/2 -translate-y-1/2 right-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           <DashboardRowMenu onDelete={onDelete} />
         </div>
       )}
@@ -439,7 +439,7 @@ export function Dashboards() {
   });
 
   return (
-    <div className="flex w-full flex-col gap-4 px-6 pt-5 pb-6">
+    <div className="flex w-full flex-col gap-4 px-1 sm:px-6 pt-5 pb-6">
       <input
         type="file"
         ref={fileInputRef}

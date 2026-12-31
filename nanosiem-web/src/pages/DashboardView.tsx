@@ -19,7 +19,8 @@ import { ScheduleReportDialog } from '@/components/reports/ScheduleReportDialog'
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { GridLayout, Panel, VisualizationRenderer, DashboardEditor, buildSearchUrl, VariableControls, DashboardShareDialog, ObsMetricWidget, metricSeriesToRows } from '@/components/dashboard';
-import { extractDrilldownBaseQuery } from '@/components/dashboard/drilldown';
+import { getBaseSearch, unsearchableFieldMessage } from '@/lib/npl-pipeline';
+import { extractDrilldownBaseQuery, unsearchableFilterFields } from '@/components/dashboard/drilldown';
 import type { PanelDataState, DrilldownPayload } from '@/components/dashboard/Panel';
 import { substituteVariables as substituteQueryVariables } from '@/components/dashboard/variable-substitution';
 import {
@@ -38,6 +39,7 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { toast as sonnerToast } from 'sonner';
 import { useToast } from '@/hooks/use-toast';
 import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { useDashboard, usePanelQuery, useBatchPanelQuery, useExportDashboard, useUpdateDashboard, toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
@@ -1039,6 +1041,18 @@ export function DashboardView() {
     const startTime = payload.anchorStart ?? effectiveAbs.start;
     const endTime = payload.anchorEnd ?? effectiveAbs.end;
 
+    // Only fields that end up in a search term matter. A template replaces the
+    // filters and knows the first one only; after a pipe any field name works.
+    const template = panel.drilldownTemplate?.trim();
+    const templateUsesField = template ? /\$field\b/.test(getBaseSearch(template)) : false;
+    const searched = template ? payload.filters.slice(0, templateUsesField ? 1 : 0) : payload.filters;
+    const unsearchable = unsearchableFilterFields(searched, { isOcsf, knownSchemaFields });
+    if (unsearchable.length > 0) {
+      sonnerToast.warning(unsearchableFieldMessage(unsearchable.join(', ')));
+      // Nothing left to drill into, or a template that needs the field name.
+      if (unsearchable.length === searched.length) return;
+    }
+
     const searchUrl = buildSearchUrl(payload.filters, {
       baseQuery,
       startTime,
@@ -1152,7 +1166,7 @@ export function DashboardView() {
 
   if (error || !dashboard) {
     return (
-      <div className="w-full px-6 pt-5 pb-6">
+      <div className="w-full px-1 sm:px-6 pt-5 pb-6">
         <Notice
           tone="danger"
           icon={<CircleAlert className="w-[14px] h-[14px]" strokeWidth={1.5} />}
@@ -1172,7 +1186,7 @@ export function DashboardView() {
   // back button at redesign density.
   if (isEditMode && canSaveDashboard) {
     return (
-      <div className="w-full px-6 pt-5 pb-6">
+      <div className="w-full px-1 sm:px-6 pt-5 pb-6">
         <div className="mb-3">
           <Button
             variant="ghost"

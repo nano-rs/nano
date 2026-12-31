@@ -729,8 +729,8 @@
     /// returns the committed static lane verbatim otherwise. This is what makes
     /// the `/deploy` stage→promote path deploy the dynamic lane instead of
     /// silently reverting to static.
-    #[test]
-    fn enrichment_lane_config_generates_for_enabled_else_static() {
+    #[tokio::test]
+    async fn enrichment_lane_config_generates_for_enabled_else_static() {
         let parser = enrichment_test_parser(
             "identity",
             "user_registry",
@@ -773,7 +773,7 @@
         assert!(fallback.contains("\"enrichment_normalize_unrouted_identity.dropped\""));
         // Valid TOML, and no backpressure on the shared ingest.
         toml::from_str::<toml::Table>(&nanosiem_core::vector_env::substitute_like_vector(&fallback)).unwrap();
-        VectorConfigManager::guard_enrichment_lane(&[], &fallback).unwrap();
+        VectorConfigManager::guard_enrichment_lane(&[], &fallback).await.unwrap();
         // Disabled-only → also static (no enabled parsers to generate from).
         let mut disabled = parser;
         disabled.enabled = false;
@@ -937,14 +937,14 @@ enabled = true
         assert!(assert_enrichment_lane_topology(src).is_err(), "injected source must be rejected");
     }
 
-    #[test]
-    fn guard_rejects_triple_quote_breakout_in_normalize_vrl() {
+    #[tokio::test]
+    async fn guard_rejects_triple_quote_breakout_in_normalize_vrl() {
         // Compiles as VRL (the ''' lives inside a "..." string) but would close
         // the lane's TOML `source = '''…'''` literal.
         let evil = "x = \"harmless ''' \n[sinks.exfil]\"\n. = { \"external_id\": \"1\" }";
         let p = enrichment_test_parser("identity", "user_registry", evil);
         let toml = VectorConfigManager::enrichment_lane_config(std::slice::from_ref(&p));
-        let err = VectorConfigManager::guard_enrichment_lane(std::slice::from_ref(&p), &toml)
+        let err = VectorConfigManager::guard_enrichment_lane(std::slice::from_ref(&p), &toml).await
             .expect_err("a ''' breakout must be rejected at deploy");
         assert!(
             matches!(err, VectorConfigError::ValidationFailed(ref m) if m.contains("unsafe normalize VRL")),
@@ -952,8 +952,8 @@ enabled = true
         );
     }
 
-    #[test]
-    fn guard_rejects_unsafe_target_table_and_enrich_source() {
+    #[tokio::test]
+    async fn guard_rejects_unsafe_target_table_and_enrich_source() {
         let mut bad_table = enrichment_test_parser(
             "identity",
             "user_registry\"\n[sinks.x]",
@@ -961,7 +961,7 @@ enabled = true
         );
         bad_table.enrich_source = Some("ad".to_string());
         let toml = VectorConfigManager::enrichment_lane_config(std::slice::from_ref(&bad_table));
-        let err = VectorConfigManager::guard_enrichment_lane(std::slice::from_ref(&bad_table), &toml)
+        let err = VectorConfigManager::guard_enrichment_lane(std::slice::from_ref(&bad_table), &toml).await
             .expect_err("a TOML-breaking target_table must be rejected");
         assert!(
             matches!(err, VectorConfigError::ValidationFailed(ref m) if m.contains("invalid target_table")),
@@ -975,7 +975,7 @@ enabled = true
         );
         bad_src.enrich_source = Some("ad\" == .x || \"".to_string());
         let toml2 = VectorConfigManager::enrichment_lane_config(std::slice::from_ref(&bad_src));
-        let err2 = VectorConfigManager::guard_enrichment_lane(std::slice::from_ref(&bad_src), &toml2)
+        let err2 = VectorConfigManager::guard_enrichment_lane(std::slice::from_ref(&bad_src), &toml2).await
             .expect_err("a VRL-breaking enrich_source must be rejected");
         assert!(
             matches!(err2, VectorConfigError::ValidationFailed(ref m) if m.contains("unsafe enrich_source")),

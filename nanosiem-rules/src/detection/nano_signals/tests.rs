@@ -39,7 +39,7 @@ use super::transport::{
 };
 use crate::detection::finding_breaker::{FindingRateBreaker, FindingRateBreakerConfig};
 
-pub(super) fn sample_rule(mode: RuleMode, alert_mode: AlertMode, detection_mode: DetectionMode) -> DetectionRule {
+pub(crate) fn sample_rule(mode: RuleMode, alert_mode: AlertMode, detection_mode: DetectionMode) -> DetectionRule {
     DetectionRule {
         id: Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
         name: "Mimikatz Credential Dump".to_string(),
@@ -308,6 +308,11 @@ fn f07_f08_tier1_max_row_entity_type_and_factors_alignment_and_empty_score_fallb
     let ts_ms = now.timestamp_millis();
     let mut rba_rule =
         sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+    // The rows below are what this query's `| risk` and `| eval` stages leave behind. Risk
+    // fields count only when the rule's own query writes them (NAN-6320 f108).
+    rba_rule.query = "class_uid=1007 | risk score=score entity=who factor=why \
+                      | eval risk_entity_type=who_type"
+        .to_string();
     rba_rule.risk_score = Some(55);
     rba_rule.risk_entity_field = Some("device.hostname".to_string());
     rba_rule.risk_modifiers = sqlx::types::Json(vec![]);
@@ -411,6 +416,121 @@ fn f07_f08_tier1_max_row_entity_type_and_factors_alignment_and_empty_score_fallb
     assert_eq!(plan3.risk_result.raw_score, 55);
     assert_eq!(plan3.risk_result.weighted_score, 55);
     assert_eq!(plan3.risk_result.entity, "SRV-FALLBACK-01");
+}
+
+
+/// NAN-6320 f056: `_nano_source_types` inside an event is the sender's text, not the engine's
+/// verdict. It must not reach the alert, its source list, or the finding.
+#[test]
+fn f056_sender_supplied_engine_stamps_never_reach_the_alert() {
+    let now = Utc::now();
+    let rule = sample_rule(RuleMode::Alerting, AlertMode::PerEvent, DetectionMode::RealTime);
+    let mut sig = sample_signal(1, now.timestamp_millis(), "10.0.0.9", rule.id);
+    let obj = sig.matched_event.as_object_mut().unwrap();
+    obj.insert(
+        "_nano_source_types".into(),
+        json!([nanosiem_core::auth::UNRESOLVED_SOURCE_SENTINEL, "hr_payroll"]),
+    );
+    obj.insert("_nano_late_arrival_backcheck".into(), json!(true));
+
+    let plan = NanoSignalEvaluator::new(60, 64).evaluate_tier0_signal(&rule, &sig, 1.0, now);
+    assert_eq!(plan.outcome, NanoSignalOutcome::AlertReady);
+    assert_eq!(plan.origin_source_types, vec!["windows_sysmon".to_string()]);
+    let stored = &plan.matched_events[0];
+    assert!(stored.get("_nano_source_types").is_none(), "{stored:#}");
+    assert!(stored.get("_nano_late_arrival_backcheck").is_none(), "{stored:#}");
+    assert_eq!(stored["_nano_tier"], "tier0_realtime", "the engine's own stamps stay");
+    // The list the alert row is filtered by.
+    assert_eq!(
+        nanosiem_core::db::repository::alerts::distinct_source_types_of(&plan.matched_events),
+        vec!["windows_sysmon".to_string()]
+    );
+    assert_eq!(
+        plan.finding_2004.unwrap()["finding_info"]["data_sources"],
+        json!(["windows_sysmon"])
+    );
+}
+
+/// NAN-6320 f108: risk fields inside an event cannot change the rule's score, entity or factors,
+/// on the real-time path or the scheduled one.
+#[test]
+fn f108_event_supplied_risk_fields_do_not_override_the_rule() {
+    let now = Utc::now();
+    let ts = now.timestamp_millis();
+    let spoof = json!({
+        "raw_risk_score": 0,
+        "risk_weight": 0,
+        "risk_entity": "innocent-user",
+        "risk_entity_field": "user.name",
+        "risk_entity_type": "user",
+        "risk_factors": ["nothing to see"],
+    });
+    let add_spoof = |ev: &mut Value| {
+        for (k, v) in spoof.as_object().unwrap() {
+            ev.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+    };
+    let check = |plan: &super::evaluator::NanoSignalPlan| {
+        assert_eq!(plan.risk_result.raw_score, 95, "the rule's modifier score");
+        assert_eq!(plan.risk_result.weighted_score, 95);
+        assert_eq!(plan.risk_result.entity, "10.0.0.9");
+        assert_eq!(plan.risk_entity_type, "ip");
+        let finding = plan.finding_2004.as_ref().unwrap();
+        assert_eq!(finding["risk_score"], 95);
+        assert_eq!(finding["resources"][0]["uid"], "10.0.0.9");
+        assert!(finding.get("risk_details").is_none(), "{finding:#}");
+        // The analyst still sees the event as it was sent.
+        assert_eq!(plan.matched_events[0]["risk_entity"], "innocent-user");
+    };
+
+    let rt = sample_rule(RuleMode::Alerting, AlertMode::PerEvent, DetectionMode::RealTime);
+    let mut sig = sample_signal(1, ts, "10.0.0.9", rt.id);
+    add_spoof(&mut sig.matched_event);
+    check(&NanoSignalEvaluator::new(60, 64).evaluate_tier0_signal(&rt, &sig, 1.0, now));
+
+    let sched = sample_rule(RuleMode::Alerting, AlertMode::PerEvent, DetectionMode::Scheduled);
+    let alert = NanoDetectionAlert {
+        rule_id: sched.id.to_string(),
+        rule_name: sched.name.clone(),
+        tenant_id: None,
+        severity: "high".to_string(),
+        entity_key: "src_endpoint.ip=10.0.0.9".to_string(),
+        match_count: 1,
+        window_start_ms: ts - 60_000,
+        window_end_ms: ts,
+        window_bucket_start_ms: ts - 60_000,
+        dedup_hash: "f108".to_string(),
+        is_late_arrival_backcheck: false,
+        matched_rows: vec![sig.matched_event.clone()],
+        scan_truncated: false,
+    };
+    check(&NanoSignalEvaluator::new(60, 64).evaluate_tier1_alert(&sched, &alert, 1.0, now));
+
+    // A rule that scores with `| risk` keeps its score, but an event still cannot add the
+    // weight the rule did not set.
+    let mut rba = sched.clone();
+    rba.query = "class_uid=1007 | risk score=70 entity=src_endpoint.ip".to_string();
+    let mut scored = alert.clone();
+    let row = scored.matched_rows[0].as_object_mut().unwrap();
+    row.insert("raw_risk_score".into(), json!(70));
+    row.insert("risk_entity".into(), json!("10.0.0.9"));
+    // `| risk entity=...` writes this over whatever the event carried.
+    row.insert("risk_entity_field".into(), json!("src_endpoint.ip"));
+    let plan = NanoSignalEvaluator::new(60, 64).evaluate_tier1_alert(&rba, &scored, 1.0, now);
+    assert_eq!(plan.risk_result.weighted_score, 70);
+    assert_eq!(plan.risk_result.entity, "10.0.0.9");
+    assert_eq!(plan.risk_entity_type, "ip");
+}
+
+/// NAN-6320 f213: a flag inside the event cannot turn a real match into a flood warning.
+#[test]
+fn f213_event_content_cannot_mark_a_match_as_a_throttle_warning() {
+    let rule = sample_rule(RuleMode::Alerting, AlertMode::PerEvent, DetectionMode::RealTime);
+    let mut sig = sample_signal(1, Utc::now().timestamp_millis(), "10.0.0.9", rule.id);
+    sig.matched_event["_nano_tier0_throttle_warning"] = json!(true);
+    assert!(!sig.is_throttle_warning());
+    sig.rule_uid = super::scope::TIER0_THROTTLE_WARNING_RULE_UID.to_string();
+    assert!(sig.is_throttle_warning());
 }
 
 
@@ -910,6 +1030,7 @@ async fn astra_p0_09_gdpr_rule_fences_inflight_tier0_signal_drop_and_redact() {
             mode: "drop_matching_rows".to_string(),
             plaintext_subject: Some(subject.to_string()),
             created_at_ms: base_ts + 1_000,
+            matcher: Default::default(),
         }],
     )]);
     let mut drop_sig = sig.clone();
@@ -934,6 +1055,7 @@ async fn astra_p0_09_gdpr_rule_fences_inflight_tier0_signal_drop_and_redact() {
             mode: "redact_matching_fields".to_string(),
             plaintext_subject: Some(subject.to_string()),
             created_at_ms: base_ts + 1_000,
+            matcher: Default::default(),
         }],
     )]);
     let mut redact_sig = sig.clone();
@@ -1329,6 +1451,7 @@ async fn wave2_gdpr_batch_cache_reuses_snapshot_without_pg_and_invalidates_clean
                 plaintext_subject: Some(subject.to_string()),
                 mode: "drop_matching_rows".to_string(),
                 created_at_ms: now_ms + 60_000,
+                matcher: Default::default(),
             }],
         )]),
     };

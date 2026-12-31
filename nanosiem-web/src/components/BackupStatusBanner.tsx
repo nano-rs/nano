@@ -59,9 +59,9 @@ export function BackupStatusBanner() {
   return (
     <div
       role="status"
-      className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px]"
+      className="mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px]"
     >
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
         <DatabaseBackup className="h-4 w-4 shrink-0 text-warning" strokeWidth={1.5} />
         <span className="font-medium">No successful backup in {status.stale_after_hours} hours</span>
         <span className="truncate text-muted-foreground">

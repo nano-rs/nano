@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type { DiskLevel, DiskVolumeHealth } from './siem-health';
 
 /** NAN-5450: `GET /api/system/disk-alert`. */
@@ -123,15 +124,15 @@ export class SystemHealthApi {
   }
 
   acknowledge(id: string): Promise<SystemHealthEvent> {
-    return this.request(`/api/system-health/events/${id}/acknowledge`, { method: 'POST' });
+    return this.request(`/api/system-health/events/${pathSegment(id)}/acknowledge`, { method: 'POST' });
   }
 
   resolve(id: string): Promise<SystemHealthEvent> {
-    return this.request(`/api/system-health/events/${id}/resolve`, { method: 'POST' });
+    return this.request(`/api/system-health/events/${pathSegment(id)}/resolve`, { method: 'POST' });
   }
 
   listDeliveries(id: string, limit = 50): Promise<SystemHealthDelivery[]> {
-    return this.request(`/api/system-health/events/${id}/deliveries?limit=${limit}`);
+    return this.request(`/api/system-health/events/${pathSegment(id)}/deliveries?limit=${limit}`);
   }
 
   /** NAN-5450: data disks at 80 % or more, with the forecast, for the admin banner. */

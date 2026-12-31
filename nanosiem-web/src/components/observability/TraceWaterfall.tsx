@@ -27,6 +27,7 @@ import {
 import { cn } from '@/lib/utils';
 import { parseUTCTimestamp } from '@/lib/date-utils';
 import type { OtelSpan } from '@/lib/api/types';
+import { nplExactEquals } from '@/lib/npl-quote';
 import { Term } from '@/components/ui/term';
 
 // Padding added either side of the trace's own [start,end] when pivoting to the
@@ -39,13 +40,12 @@ const TRACE_LOGS_PAD_MS = 10 * 60 * 1000;
 
 // Build the trace→logs pivot URL, centered on the trace's own time window so the
 // analyst lands on the correlated logs rather than the search's default preset.
-// Normalizes the trace ID to lowercase, escapes quotes/backslashes, and matches
+// Normalizes the trace ID to lowercase, and matches exactly that value in
 // both `trace_id` and OCSF `metadata.correlation_uid`.
 export function buildTraceLogsHref(traceId: string, traceStartMs: number, durMs: number): string {
   const normalized = traceId.trim().toLowerCase();
-  const escaped = normalized.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const params = new URLSearchParams();
-  params.set('q', `trace_id="${escaped}" OR metadata.correlation_uid="${escaped}"`);
+  params.set('q', `${nplExactEquals('trace_id', normalized)} OR ${nplExactEquals('metadata.correlation_uid', normalized)}`);
   if (Number.isFinite(traceStartMs) && traceStartMs > 0) {
     const startMs = traceStartMs - TRACE_LOGS_PAD_MS;
     const endMs = traceStartMs + (Number.isFinite(durMs) ? Math.max(durMs, 0) : 0) + TRACE_LOGS_PAD_MS;

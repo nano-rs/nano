@@ -145,7 +145,29 @@ async fn demo_install_finds_only_active_sessions() {
         nanosiem_core::demo::is_demo_session_active(&pool, Uuid::new_v4()).await,
     );
     let after = rollbacks(&pool).await;
+    // NAN-6308: a demo user has no groups, so the per-request role refresh must
+    // keep the role injected at sign-in, and only while the demo runs.
+    let mut roles_in_force = Vec::new();
+    for user in [active, expired] {
+        let mut claims = nanosiem_core::auth::TokenClaims {
+            sid: None,
+            iss: String::new(),
+            aud: String::new(),
+            sub: user,
+            roles: vec!["demo_analyst".into(), "admin".into()],
+            permissions: vec![],
+            exp: i64::MAX,
+            iat: 0,
+            jti: Uuid::now_v7(),
+            purpose: "access".into(),
+        };
+        let resolver = nanosiem_core::auth::UserStatusResolver::new(pool.clone());
+        assert!(resolver.admit_token(&mut claims).await.unwrap().is_some());
+        roles_in_force.push(claims.roles);
+    }
     drop_db(admin, pool, name).await;
+    // `ReadOnly` comes from the Everyone group every user is in.
+    assert_eq!(roles_in_force, [vec!["ReadOnly", "demo_analyst"], vec!["ReadOnly"]]);
     assert_eq!(results, (true, false, false, false, false), "(active, expired, cleaned up, no session, unknown)");
     assert_eq!(after - before, 0, "no statement failed server-side");
 }

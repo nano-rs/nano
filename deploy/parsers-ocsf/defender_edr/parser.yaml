@@ -1,6 +1,6 @@
 name: defender_edr_ocsf
 display_name: Microsoft Defender for Endpoint (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses Microsoft Defender for Endpoint (Advanced Hunting JSON) into
   complete OCSF 1.10.0 records, routed by ActionType:
@@ -254,17 +254,22 @@ parser_vrl: |
           mitre_ids = []
           techniques_raw = []
           if is_array(p.AttackTechniques) { techniques_raw = array(p.AttackTechniques) ?? [] }
-          for_each(techniques_raw) -> |_i, tq| {
+          rows = map_values(techniques_raw) -> |tq| {
+              row = null
               tq_str = to_string(tq) ?? ""
               m, merr = parse_regex(tq_str, r'(?P<tid>[tT]\d{4}(?:\.\d{3})?)')
-              if merr == null { mitre_ids = push(mitre_ids, upcase(string(m.tid) ?? "")) }
+              if merr == null { row = upcase(string(m.tid) ?? "") }
+              row
           }
+          mitre_ids = filter(rows) -> |_ri, row| { row != null }
           mitre_ids = unique(mitre_ids)
           if length(mitre_ids) > 0 {
-              attacks = []
-              for_each(mitre_ids) -> |_i, tid| {
-                  attacks = push(attacks, { "technique": { "uid": tid } })
+              rows = map_values(mitre_ids) -> |tid| {
+                  row = null
+                  row = { "technique": { "uid": tid } }
+                  row
               }
+              attacks = filter(rows) -> |_ri, row| { row != null }
               ocsf.attacks = attacks
           }
 

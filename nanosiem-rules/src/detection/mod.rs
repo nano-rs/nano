@@ -66,10 +66,12 @@ pub use materialized_view::{MaterializedViewError, MaterializedViewGenerator};
 pub use risk::{RiskError, RiskModifier, RiskResult, ScoreCalculator};
 pub use scheduler::{calculate_next_run_phased, validate_cron_expression};
 pub use service::{
+    prevalence_backtest_warning_for_ast, prevalence_backtest_warning_for_query,
     resolve_alert_tenant_id, CaseStormBreaker, CaseStormBreakerConfig, DailyMatchCount,
     DetectionService, DetectionServiceConfig, HistoricalAnalysisResult,
     StormBreakerCaseGroupingHook, StormRollupContext, StormRollupStore,
-    StormRollupVisibilityDecision, TimeBucket,
+    StormRollupVisibilityDecision, TimeBucket, PREVALENCE_BACKTEST_WARNING_CLICKHOUSE,
+    PREVALENCE_BACKTEST_WARNING_NANO_SPOOL,
 };
 pub use signal_processor::{SignalProcessor, SignalProcessorConfig};
 pub use test_admission::{RuleTestAdmission, RuleTestAdmissionError, RuleTestPermit};

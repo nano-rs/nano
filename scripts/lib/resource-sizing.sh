@@ -30,6 +30,7 @@ postgres_mib=""
 postgres_shared_mib=""
 operator_env=""
 pg_pool_plan_only=""
+api_mem_floor_only=0
 nanostore_role=""
 nanostore_monitoring=0
 
@@ -71,26 +72,36 @@ VECTOR_LARGE_TIER_MEMORY_MIB=8192
 # about 210 MiB). The proportional split gave a 10 GiB host 449 MiB, so on an
 # enterprise install the API gets at least this much where co-located
 # PostgreSQL (above 512 MiB) or ClickHouse (above its floor) can fund it.
-# Open-core installs have no Evidence Pack and keep the proportional split.
+# Open-core installs have no Evidence Pack and use OPEN_API_MIN_MIB below.
 ENTERPRISE_API_MIN_MIB=1024
-# NAN-5506: nano-api idles at about 210 MiB, so the old 160 MiB service floor
-# (a 4 GiB single node) left it restart-looping with no hint why. Open core's
-# API gets at least this much, funded like the enterprise floor; a host that
+# NAN-5506 / NAN-6292: nanosiem-api transiently spikes to ~566 MiB RSS at
+# startup before settling around ~271 MiB, so the old 384 MiB floor (and
+# 522 MiB on a 10 GiB single node) left it cgroup OOM-looping (ExitCode 137)
+# on 8-10 GiB hosts. Open core's API gets at least 768 MiB (~202 MiB headroom
+# above the startup spike), funded like the enterprise floor; a host that
 # cannot fund the floor for its edition is refused with the RAM shortfall
 # instead of rendering a limit nano-api cannot boot in.
-OPEN_API_MIN_MIB=384
-# NAN-5506: the enterprise refusal point. ENTERPRISE_API_MIN_MIB stays the
-# funded target, but a host that ends a few MiB under it (12 GiB + monitoring:
-# 1022 MiB, ClickHouse held at its 6 GiB feed floor) still runs a pack. The pack
-# needs a busy API (~300 MiB) plus a 400-day pack's headroom (~239 MiB); below
-# this it cannot run, so the host is refused rather than sized.
-ENTERPRISE_API_REFUSE_MIB=640
-# NAN-5822: the most the PostgreSQL pool floor may take back from an enterprise
-# API above its funded target, as its last source (enterprise + monitoring on
-# 8-12.6 GiB, where ClickHouse is at its floor). 768 MiB still leaves a busy
-# API (~300 MiB) more than the 400-day pack's ~239 MiB of headroom, while
+OPEN_API_MIN_MIB=768
+# NAN-5506 / NAN-6292: the enterprise refusal point. ENTERPRISE_API_MIN_MIB
+# stays the 1 GiB funded target, and tight monitoring shapes (7.5 GiB +
+# monitoring: 784 MiB; 12 GiB + monitoring: 782 MiB, ClickHouse held at its
+# 6 GiB feed floor) still boot past the ~566 MiB startup spike and run a
+# 400-day Evidence Pack (~239 MiB headroom over ~300 MiB busy RSS). Below
+# 768 MiB the API cannot clear the startup spike safely, so the host is
+# refused rather than sized.
+ENTERPRISE_API_REFUSE_MIB=768
+# NAN-5822 / NAN-6292: the most the PostgreSQL pool floor may take back from
+# nano-api above its floor before touching nano-jobs (e.g. enterprise +
+# monitoring on 8-12.6 GiB, where ClickHouse is at its floor). 768 MiB
+# matches both the startup-spike floor and Evidence Pack headroom while
 # pools below their floors would starve nano-jobs' advisory-lock connections.
 PG_FLOOR_API_FLOOR_MIB=768
+# NAN-6292: the lowest the PostgreSQL pool floor may reclaim nano-jobs as a
+# final fallback on tight open+monitoring shapes (e.g. 12 GiB + monitoring,
+# where ClickHouse holds 6 GiB and API holds 768 MiB). Preserves the NAN-5668
+# 384 MiB MITRE catalog floor while keeping PostgreSQL's connection pools
+# funded (nano-jobs itself depends on those advisory-lock connections).
+JOBS_PG_FLOOR_RECLAIM_MIB=384
 # NAN-5668 / NAN-5746: nano-jobs runs every leader scheduler (content channels,
 # the MITRE catalog, repository syncs, enrichment, retention) and every
 # scheduled detection rule. The proportional 15% app share gave an 8 GB single
@@ -281,6 +292,9 @@ Usage: resource-sizing.sh [options]
   --pg-pool-plan MIB           Print only the PostgreSQL settings and pools a
                                PostgreSQL budget of MIB holds, then exit
                                (Compose defaults, Helm values, e2e)
+  --api-mem-floor              Print only this release's nano-api memory floor
+                               for --edition (NANO_API_MEM_FLOOR_MIB /
+                               NANO_API_MEM_RECOMMENDED_MIB), then exit
   --nanostore-role ROLE        Size a nano/spool bare-metal/VM node (single,
                                ingest, compactor, search, agentlane, api, jobs,
                                app, or postgres) with uncapped RAM scaling and
@@ -327,6 +341,7 @@ while [[ $# -gt 0 ]]; do
         --postgres-mib) [[ $# -ge 2 ]] || fail "--postgres-mib needs a value"; postgres_mib="$2"; shift 2 ;;
         --postgres-shared-mib) [[ $# -ge 2 ]] || fail "--postgres-shared-mib needs a value"; postgres_shared_mib="$2"; shift 2 ;;
         --pg-pool-plan) [[ $# -ge 2 ]] || fail "--pg-pool-plan needs a value"; pg_pool_plan_only="$2"; shift 2 ;;
+        --api-mem-floor) api_mem_floor_only=1; shift ;;
         --nanostore-role) [[ $# -ge 2 ]] || fail "--nanostore-role needs a value"; nanostore_role="$2"; shift 2 ;;
         --monitoring) nanostore_monitoring=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -366,6 +381,20 @@ if [[ -n "$pg_pool_plan_only" ]]; then
     printf 'NANO_CONNECTOR_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_connector"
     printf 'NANO_PG_BUDGET_FLOOR_MIB=%s\n' "$(pg_budget_floor_mib "$app_hosts")"
     printf 'NANO_PG_UNDERFUNDED=%s\n' "$pg_plan_underfunded"
+    exit 0
+fi
+
+# NAN-6292: single source of truth for nano-api's minimum memory floor so
+# scripts/nano-upgrade.py never drifts from the sizer when raising legacy
+# below-floor NANO_API_MEM_LIMIT values during prepare.
+if (( api_mem_floor_only )); then
+    if [[ "$edition" == enterprise ]]; then
+        printf 'NANO_API_MEM_FLOOR_MIB=%s\n' "$ENTERPRISE_API_REFUSE_MIB"
+        printf 'NANO_API_MEM_RECOMMENDED_MIB=%s\n' "$ENTERPRISE_API_MIN_MIB"
+    else
+        printf 'NANO_API_MEM_FLOOR_MIB=%s\n' "$OPEN_API_MIN_MIB"
+        printf 'NANO_API_MEM_RECOMMENDED_MIB=%s\n' "$OPEN_API_MIN_MIB"
+    fi
     exit 0
 fi
 
@@ -1234,14 +1263,27 @@ if has_role app && (( jobs_mib < JOBS_MIN_MIB )); then
     reduce_memory_budget search_mib 256
     jobs_mib=$(( jobs_mib + jobs_shortfall - memory_excess ))
     memory_excess=0
+    # NAN-6292: if nano-jobs is still below the 384 MiB MITRE catalog floor
+    # (e.g. 12 GiB + tenzir + monitoring where ClickHouse's optional 6 GiB
+    # platform-feed floor absorbed the headroom), reclaim up to 384 MiB from
+    # ClickHouse's enrichment surplus down to its 2 GiB minimum.
+    if (( jobs_mib < JOBS_PG_FLOOR_RECLAIM_MIB )) && has_role clickhouse && (( ch_mib > 2048 )); then
+        jobs_mitre_shortfall=$(( JOBS_PG_FLOOR_RECLAIM_MIB - jobs_mib ))
+        memory_excess=$jobs_mitre_shortfall
+        reduce_memory_budget ch_mib 2048
+        jobs_mib=$(( jobs_mib + jobs_mitre_shortfall - memory_excess ))
+        memory_excess=0
+    fi
 fi
 
-# NAN-5822: PostgreSQL up to its pool floor, funded as the jobs floor is:
-# ClickHouse down to its floor (the 6 GiB platform-feed floor where that
-# applies), then Vector down to its target and nano-search down to 256 MiB,
-# then an enterprise API down to PG_FLOOR_API_FLOOR_MIB. A host that still
-# cannot fund it (below the 8 GB minimum) gets pools shrunk to fit, with a
-# warning.
+# NAN-5822 / NAN-6292: PostgreSQL up to its pool floor, funded as the jobs
+# floor is: ClickHouse down to its floor (the 6 GiB platform-feed floor where
+# that applies), then Vector down to its target and nano-search down to
+# 256 MiB, then nano-api down to PG_FLOOR_API_FLOOR_MIB (768 MiB), then
+# nano-jobs down to JOBS_PG_FLOOR_RECLAIM_MIB (384 MiB, the NAN-5668 MITRE
+# floor), and finally ClickHouse's optional enrichment surplus down to 2 GiB
+# (for crowded 12 GiB + tenzir + monitoring hosts). A host that still cannot
+# fund it (below the 8 GB minimum) gets pools shrunk to fit, with a warning.
 if has_role postgres && (( pg_mib < pg_floor_mib )); then
     pg_shortfall=$(( pg_floor_mib - pg_mib ))
     memory_excess=$pg_shortfall
@@ -1252,7 +1294,9 @@ if has_role postgres && (( pg_mib < pg_floor_mib )); then
     fi
     has_role ingest && reduce_memory_budget ingest_mib "$ingest_target_mib"
     has_role app && reduce_memory_budget search_mib 256
-    has_role app && [[ "$edition" == enterprise ]] && reduce_memory_budget api_mib "$PG_FLOOR_API_FLOOR_MIB"
+    has_role app && reduce_memory_budget api_mib "$PG_FLOOR_API_FLOOR_MIB"
+    has_role app && reduce_memory_budget jobs_mib "$JOBS_PG_FLOOR_RECLAIM_MIB"
+    has_role clickhouse && reduce_memory_budget ch_mib 2048
     pg_mib=$(( pg_mib + pg_shortfall - memory_excess ))
     memory_excess=0
 fi
@@ -1876,8 +1920,7 @@ if has_role app; then
         api_need_what="nano-api needs at least ${api_refuse_mib} MiB (${api_min_mib} MiB recommended)"
         (( api_refuse_mib == api_min_mib )) && api_need_what="nano-api needs at least ${api_min_mib} MiB"
         [[ "$edition" == enterprise ]] && api_need_what="${api_need_what} on an enterprise install (Evidence Pack, NAN-5433)"
-        api_effect="it would not stay up (it idles at about 210 MiB)"
-        (( final_api_mib >= OPEN_API_MIN_MIB )) && api_effect="the Evidence Pack would refuse to run"
+        api_effect="it would not stay up (startup spikes past 565 MiB before settling around 270 MiB)"
         sized_api_mib=$(mib_from_memory_string "$sized_api_mem_limit")
         if [[ -n "$api_mem_set_in" && "$NANO_API_MEM_LIMIT" != "$sized_api_mem_limit" ]] \
             && [[ -n "$sized_api_mib" ]] && (( sized_api_mib >= api_refuse_mib )); then

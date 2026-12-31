@@ -926,21 +926,15 @@ impl LogSourceService {
 
         check_sample_limits(samples)?;
         // Safety before conformance: a program the VRL safety layer would
-        // quarantine at render never earns an OCSF receipt. The check compiles
-        // in this process (memoized with the render's own check), so it runs
-        // off the async workers.
-        let parser_vrl = log_source.parser_vrl.clone();
-        let extension = effective_extension(log_source).map(str::to_owned);
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            crate::parsers::vrl_safety::check_program("parser_vrl", &parser_vrl)?;
-            if let Some(extension) = extension {
-                crate::parsers::vrl_safety::check_program("extension_vrl", &extension)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| LogSourceServiceError::OcsfValidationFailed(format!("VRL safety check stopped: {e}")))?
-        .map_err(LogSourceServiceError::OcsfValidationFailed)?;
+        // quarantine at render never earns an OCSF receipt. The worker compiles
+        // it (NAN-6314); the render reuses the verdict.
+        let extension = effective_extension(log_source).map(|vrl| ("extension_vrl", vrl));
+        for (field, vrl) in [("parser_vrl", log_source.parser_vrl.as_str())].into_iter().chain(extension) {
+            crate::parsers::vrl_safety::check_program_isolated(field, vrl)
+                .await
+                .map_err(super::crud::not_checked)?
+                .map_err(LogSourceServiceError::OcsfValidationFailed)?;
+        }
         let results = self
             .test_ocsf_samples(&log_source.parser_vrl, effective_extension(log_source), samples)
             .await?;

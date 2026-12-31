@@ -556,7 +556,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                 <Label className="text-[11px] text-muted-foreground font-medium">
                   Visualization type
                 </Label>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                   {VISUALIZATION_TYPES.map(type => {
                     const selected = visualizationType === type.value;
                     return (
@@ -632,7 +632,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                 </div>
                 {queryMode === 'sql' && (
                   <p className="text-[11px] text-muted-foreground">
-                    Click-to-drilldown is available for piped nPL panels.
+                    Click-to-drilldown is available for piped <Term id="npl">nPL</Term> panels.
                   </p>
                 )}
                 {drilldownEnabled && queryMode !== 'sql' && !isObsMetric && (

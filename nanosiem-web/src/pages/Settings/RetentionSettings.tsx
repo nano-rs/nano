@@ -127,7 +127,7 @@ export function RetentionSettings() {
   });
 
   return (
-    <div className="w-full px-6 pt-5 pb-6 space-y-5">
+    <div className="w-full px-3 sm:px-6 pt-5 pb-6 space-y-5">
         <SettingsPageHeader
           title="Storage & Retention"
           description="Where OCSF events are stored (nano/spool), how long they are kept, and optional cold storage."

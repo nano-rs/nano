@@ -390,6 +390,8 @@ services:
       # every request looked like it came from the nginx container.
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       TRUSTED_CLIENT_IP_HEADERS: ${TRUSTED_CLIENT_IP_HEADERS:-x-forwarded-for}
+      # Way back in after an IP allowlist lockout (NAN-6347). Empty = the allowlist is on.
+      NANO_IP_ALLOWLIST_DISABLED: ${NANO_IP_ALLOWLIST_DISABLED:-}
       AUTH_ENABLED: "true"
       # install.sh flips this to "true" when BASE_URL is http:// so the refresh
       # cookie is set without the Secure flag (NAN-807 bug #12).
@@ -617,6 +619,8 @@ services:
       # every request looked like it came from the nginx container.
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       TRUSTED_CLIENT_IP_HEADERS: ${TRUSTED_CLIENT_IP_HEADERS:-x-forwarded-for}
+      # Way back in after an IP allowlist lockout (NAN-6347). Empty = the allowlist is on.
+      NANO_IP_ALLOWLIST_DISABLED: ${NANO_IP_ALLOWLIST_DISABLED:-}
       AUTH_ENABLED: "true"
       NANOSIEM_DEV_MODE: ${NANOSIEM_DEV_MODE:-false}
       # Storage schema profile (udm | ocsf). Must match nano-api (above).

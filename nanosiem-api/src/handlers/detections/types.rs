@@ -2,6 +2,7 @@
 
 //! Request/response types for detection endpoints
 
+use crate::middleware::AuthContext;
 use nanosiem_core::DetectionRule;
 use nanosiem_core::Severity;
 use serde::{Deserialize, Serialize};
@@ -103,11 +104,44 @@ pub struct ImportResponse {
     pub errors: Vec<String>,
 }
 
+/// Rule fields that count firings over every source.
+const FIRING_FIELDS: [&str; 3] = ["match_count", "live_match_count", "last_match_at"];
+
+/// A rule as one caller may see it. The firing counters have no source
+/// dimension, so a caller denied a source gets the rule without them (NAN-6308).
+#[derive(Debug)]
+pub struct RuleForCaller {
+    rule: DetectionRule,
+    hide_firing: bool,
+}
+
+impl RuleForCaller {
+    pub fn new(auth: &AuthContext, rule: DetectionRule) -> Self {
+        Self { rule, hide_firing: auth.denied_sources.is_restricted() }
+    }
+}
+
+impl Serialize for RuleForCaller {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !self.hide_firing {
+            return self.rule.serialize(serializer);
+        }
+        let mut rule = serde_json::to_value(&self.rule).map_err(serde::ser::Error::custom)?;
+        if let Some(fields) = rule.as_object_mut() {
+            for field in FIRING_FIELDS {
+                fields.remove(field);
+            }
+        }
+        rule.serialize(serializer)
+    }
+}
+
 /// Response for detection creation/update with optional warnings
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DetectionResponse {
     #[serde(flatten)]
-    pub rule: DetectionRule,
+    #[schema(value_type = DetectionRule)]
+    pub rule: RuleForCaller,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -296,7 +330,8 @@ pub struct ValidateDetectionResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DetectionHealthSummary {
     /// Unread tuning notifications across all users
-    pub needs_tuning: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_tuning: Option<i64>,
     /// Count of rules that produced > 500 matches in the last 7 days
     pub noisy_count: i64,
     /// Count of Live/Alerting rules with no matches in the last 7 days

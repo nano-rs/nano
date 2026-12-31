@@ -283,7 +283,8 @@ function RoleDetailView({
               Loading permission catalog…
             </div>
           ) : (
-            <div>
+            <div className="overflow-x-auto">
+              <div className="min-w-[640px]">
               <div className="grid grid-cols-[minmax(200px,1.6fr)_repeat(5,80px)] gap-2 px-3 py-2 border-b border-border">
                 <div className="text-[11.5px] text-muted-foreground font-medium">Resource</div>
                 {[...CANONICAL_ACTIONS, 'special'].map(a => (
@@ -343,6 +344,7 @@ function RoleDetailView({
                   ))}
                 </div>
               ))}
+              </div>
             </div>
           )}
         </div>

@@ -32,6 +32,14 @@ const DISCRIMINATOR_MIN_MI: f64 = 0.15;
 const DISCRIMINATOR_MIN_WEIGHTED_MI: f64 = 0.08;
 const DISCRIMINATOR_MIN_VARYING_FRAC: f64 = 0.25;
 const DISCRIMINATOR_MAX_DISTINCT: usize = 1024;
+/// Ceiling on the fields profiled while scoring named columns as discriminators: 16 passes over
+/// the largest batch a request may carry (about 250,000 fields in 2 MiB), and thousands of passes
+/// over an ordinary one.
+const DISCRIMINATOR_MAX_SEMANTIC_CELLS: usize = 4_000_000;
+/// Ceiling on the (key pattern, row) pairs read while scoring discriminators by mutual
+/// information; one second of work or so. A batch of 500 rows with 300 optional fields and 300
+/// candidates stays below it (NAN-6314).
+const DISCRIMINATOR_MAX_MI_CELLS: usize = 100_000_000;
 const KV_ARRAY_MAX_SAMPLE_ELEMENTS: usize = 32;
 const DRAIN_MAX_DEPTH: usize = 4;
 const DRAIN_SIM_THRESHOLD: f64 = 0.50;
@@ -7492,6 +7500,10 @@ fn discover_discriminator_and_split(
         .map(|(k, _)| k.clone())
         .collect();
 
+    let presence = KeyPresenceIndex::new(&row_keys, &varying_keys);
+    let mut mi_by_partition: HashMap<Vec<u32>, f64> = HashMap::new();
+    let folded_paths = FoldedPaths::new(path_segments_map.keys());
+
     // Profile fields across the whole batch to screen out non-discriminator shapes (timestamps, IPs, etc.).
     let row_refs: Vec<&JsonMap<String, JsonValue>> = parsed_rows.iter().collect();
     let batch_fields = profile_cluster_fields(&row_refs);
@@ -7506,7 +7518,15 @@ fn discover_discriminator_and_split(
     let mut best: Option<(Vec<String>, Option<DiscriminatorNormalize>, f64, f64)> = None; // (path_segments, normalizer, raw_avg_mi, ranked_score)
 
     if varying_keys.len() >= 3 && total_keys > 0 && frac_varying >= DISCRIMINATOR_MIN_VARYING_FRAC {
-        for (path, segs) in &path_segments_map {
+        let mi_cells = presence.cells();
+        let mut mi_cells_left = DISCRIMINATOR_MAX_MI_CELLS;
+        let mut candidates: Vec<(&String, &Vec<String>)> = path_segments_map.iter().collect();
+        if candidates.len().saturating_mul(mi_cells) > DISCRIMINATOR_MAX_MI_CELLS {
+            prioritize_candidates(&mut candidates, |path| {
+                batch_fields.get(path).map_or(0, |shape| shape.non_empty_count)
+            });
+        }
+        for (path, segs) in candidates {
             if segs.len() > 3 {
                 continue;
             }
@@ -7539,9 +7559,7 @@ fn discover_discriminator_and_split(
             }
             // Reject mixed-case casing-drift siblings (e.g. `eventName` 4/8 + `eventname` 4/8)
             // when a single casing covers < 85% of rows so casing variants do not fracture routing.
-            let has_case_sibling = path_segments_map
-                .keys()
-                .any(|other| other != path && other.eq_ignore_ascii_case(path));
+            let has_case_sibling = folded_paths.has_case_sibling(path);
             if has_case_sibling && shape.non_empty_count * 100 < n * 85 {
                 continue;
             }
@@ -7581,11 +7599,9 @@ fn discover_discriminator_and_split(
                 } else {
                     String::new()
                 };
-                let has_dest_sibling = path_segments_map.keys().any(|k| {
-                    k.eq_ignore_ascii_case(&format!("{parent_prefix}destination"))
-                        || k.eq_ignore_ascii_case(&format!("{parent_prefix}dst"))
-                        || k.eq_ignore_ascii_case(&format!("{parent_prefix}target"))
-                });
+                let has_dest_sibling = ["destination", "dst", "target"]
+                    .iter()
+                    .any(|leaf| folded_paths.contains(&format!("{parent_prefix}{leaf}")));
                 if has_dest_sibling {
                     continue;
                 }
@@ -7695,18 +7711,28 @@ fn discover_discriminator_and_split(
             }
 
             // Compute average Conditional Key Mutual Information I(present(k); X_d) across varying keys k != path.
-            let mut mi_sum = 0.0_f64;
-            let mut mi_count = 0usize;
-            for vk in &varying_keys {
-                if vk == path {
-                    continue;
-                }
-                mi_sum += binary_key_mutual_info(&row_keys, vk, &values);
-                mi_count += 1;
-            }
+            // Keys present in the same rows share one computation, and so do candidates that split
+            // the rows the same way (NAN-6314).
+            let own_pattern = presence.pattern_of(path);
+            let mi_count = varying_keys.len() - usize::from(own_pattern.is_some());
             if mi_count == 0 {
                 continue;
             }
+            let labels = partition_labels(&values);
+            let mi_total = match mi_by_partition.get(&labels) {
+                Some(total) => *total,
+                None => {
+                    if mi_cells_left < mi_cells {
+                        continue;
+                    }
+                    mi_cells_left -= mi_cells;
+                    let total = presence.mutual_information_total(&labels);
+                    mi_by_partition.insert(labels.clone(), total);
+                    total
+                }
+            };
+            let mi_own = own_pattern.map_or(0.0, |p| presence.mutual_information(p, &labels));
+            let mi_sum = (mi_total - mi_own).max(0.0);
 
             let avg_mi = mi_sum / mi_count as f64;
             let weighted_mi = mi_sum / total_keys as f64;
@@ -7749,6 +7775,9 @@ fn discover_discriminator_and_split(
             .count()
             >= 4;
         let mut best_sem: Option<(Vec<String>, Option<DiscriminatorNormalize>, usize, f64)> = None;
+        let mut classes_by_partition: HashMap<Vec<u32>, usize> = HashMap::new();
+        let batch_cells = row_keys.iter().map(BTreeSet::len).sum::<usize>();
+        let mut semantic_cells_left = DISCRIMINATOR_MAX_SEMANTIC_CELLS;
         for (path, segs) in &path_segments_map {
             if segs.is_empty() || segs.len() > 2 {
                 continue;
@@ -7819,9 +7848,7 @@ fn discover_discriminator_and_split(
             if shape.is_array || shape.non_empty_count < min_present {
                 continue;
             }
-            let has_case_sibling = path_segments_map
-                .keys()
-                .any(|other| other != path && other.eq_ignore_ascii_case(path));
+            let has_case_sibling = folded_paths.has_case_sibling(path);
             if has_case_sibling && shape.non_empty_count * 100 < n * 85 {
                 continue;
             }
@@ -7895,30 +7922,55 @@ fn discover_discriminator_and_split(
                 continue;
             }
 
-            let mut distinct_classes: HashSet<u32> = HashSet::new();
-            for rows in by_val.values() {
-                let sub_fields = profile_cluster_fields(rows);
-                let cands = rank_structured_candidates(&DetectedFormat::Json, &sub_fields, &[], &[]);
-                if let Some(top) = cands.first() {
-                    if top.class_uid != 0 && top.score >= 3.0 {
-                        distinct_classes.insert(top.class_uid);
+            // Profiling the rows of every value costs one pass over the batch, so do it once per way
+            // of splitting the rows, and stop at a ceiling no real batch comes near: a batch can
+            // hold thousands of `<parent>.event` fields that each split it differently (NAN-6314).
+            let normalized: Vec<Option<String>> = row_scalars
+                .iter()
+                .map(|scalars| {
+                    let raw = scalars.get(path)?;
+                    Some(normalizer.as_ref().map_or_else(|| raw.clone(), |norm| norm.apply(raw)))
+                })
+                .collect();
+            let partition = partition_labels(
+                &normalized.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            );
+            let class_count = match classes_by_partition.get(&partition) {
+                Some(count) => *count,
+                None => {
+                    if semantic_cells_left < batch_cells {
+                        break;
                     }
+                    semantic_cells_left -= batch_cells;
+                    let mut distinct_classes: HashSet<u32> = HashSet::new();
+                    for rows in by_val.values() {
+                        let sub_fields = profile_cluster_fields(rows);
+                        let cands =
+                            rank_structured_candidates(&DetectedFormat::Json, &sub_fields, &[], &[]);
+                        if let Some(top) = cands.first() {
+                            if top.class_uid != 0 && top.score >= 3.0 {
+                                distinct_classes.insert(top.class_uid);
+                            }
+                        }
+                    }
+                    classes_by_partition.insert(partition, distinct_classes.len());
+                    distinct_classes.len()
                 }
-            }
-            if distinct_classes.len() >= 2 {
+            };
+            if class_count >= 2 {
                 let bonus = discriminator_name_bonus(&leaf);
                 let better = match &best_sem {
                     None => true,
                     Some((prev_segs, _, prev_cnt, prev_bonus)) => {
-                        distinct_classes.len() > *prev_cnt
-                            || (distinct_classes.len() == *prev_cnt && bonus > *prev_bonus + 1e-9)
-                            || (distinct_classes.len() == *prev_cnt
+                        class_count > *prev_cnt
+                            || (class_count == *prev_cnt && bonus > *prev_bonus + 1e-9)
+                            || (class_count == *prev_cnt
                                 && (bonus - *prev_bonus).abs() <= 1e-9
                                 && segs < prev_segs)
                     }
                 };
                 if better {
-                    best_sem = Some((segs.clone(), normalizer, distinct_classes.len(), bonus));
+                    best_sem = Some((segs.clone(), normalizer, class_count, bonus));
                 }
             }
         }
@@ -8065,8 +8117,195 @@ fn collect_row_keys_and_scalars(
     }
 }
 
-/// Mutual information `I(K; X_d)` in bits (`log2`) between binary presence of key `k`
-/// and categorical discriminator values `X_d`.
+/// Every flattened path of a batch, folded to ASCII lowercase, with how many spellings it has.
+struct FoldedPaths(HashMap<String, usize>);
+
+impl FoldedPaths {
+    fn new<'a>(paths: impl Iterator<Item = &'a String>) -> Self {
+        let mut spellings: HashMap<String, usize> = HashMap::new();
+        for path in paths {
+            *spellings.entry(path.to_ascii_lowercase()).or_default() += 1;
+        }
+        Self(spellings)
+    }
+
+    /// Whether `path` (in any case) is one of the paths.
+    fn contains(&self, path: &str) -> bool {
+        self.0.contains_key(&path.to_ascii_lowercase())
+    }
+
+    /// Whether another path differs from `path`, one of the paths, only in case.
+    fn has_case_sibling(&self, path: &str) -> bool {
+        self.0.get(&path.to_ascii_lowercase()).is_some_and(|spellings| *spellings > 1)
+    }
+}
+
+/// Number the distinct values of a discriminator candidate from 1 in order of appearance, one
+/// label per row. A row without the field gets 0: missing is a value of its own, and never looks
+/// like a present one. Two candidates that split the rows the same way get equal labels.
+fn partition_labels(disc_values: &[Option<&str>]) -> Vec<u32> {
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    disc_values
+        .iter()
+        .map(|value| {
+            let next = ids.len() as u32 + 1;
+            value.map_or(0, |value| *ids.entry(value).or_insert(next))
+        })
+        .collect()
+}
+
+/// When the work ceiling may not allow every candidate, score the likely ones first: a name that
+/// event types usually have, then the most rows covered. The order is stable.
+fn prioritize_candidates(
+    candidates: &mut [(&String, &Vec<String>)],
+    coverage: impl Fn(&str) -> usize,
+) {
+    candidates.sort_by_cached_key(|(path, segs)| {
+        let bonus = segs.last().map_or(0.0, |leaf| {
+            discriminator_name_bonus(&normalize_field_leaf_name(leaf))
+        });
+        std::cmp::Reverse(((bonus * 100.0).round() as u32, coverage(path)))
+    });
+}
+
+/// Which rows hold each varying key, with keys that appear in exactly the same rows merged.
+///
+/// Scoring one discriminator candidate then costs the number of (row, distinct pattern) pairs,
+/// not rows times keys. Before NAN-6314 a 2 MiB batch of two wide rows took minutes: every
+/// candidate walked every row for every key.
+struct KeyPresenceIndex {
+    rows: usize,
+    /// The rows that hold the key(s), and how many keys share this pattern.
+    patterns: Vec<(Vec<u32>, usize)>,
+    pattern_by_key: HashMap<String, usize>,
+    /// `log2(i)` for `i` in `0..=rows` (index 0 is never read).
+    log2: Vec<f64>,
+}
+
+impl KeyPresenceIndex {
+    fn new(row_keys: &[BTreeSet<String>], varying_keys: &[String]) -> Self {
+        let mut rows_by_key: BTreeMap<&str, Vec<u32>> =
+            varying_keys.iter().map(|k| (k.as_str(), Vec::new())).collect();
+        for (row, keys) in row_keys.iter().enumerate() {
+            for key in keys {
+                if let Some(rows) = rows_by_key.get_mut(key.as_str()) {
+                    rows.push(row as u32);
+                }
+            }
+        }
+        let mut patterns: Vec<(Vec<u32>, usize)> = Vec::new();
+        let mut index_by_rows: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut pattern_by_key = HashMap::with_capacity(rows_by_key.len());
+        for (key, rows) in rows_by_key {
+            let index = match index_by_rows.get(&rows) {
+                Some(index) => *index,
+                None => {
+                    patterns.push((rows.clone(), 0));
+                    index_by_rows.insert(rows, patterns.len() - 1);
+                    patterns.len() - 1
+                }
+            };
+            patterns[index].1 += 1;
+            pattern_by_key.insert(key.to_string(), index);
+        }
+        Self {
+            rows: row_keys.len(),
+            patterns,
+            pattern_by_key,
+            log2: (0..=row_keys.len()).map(|i| (i.max(1) as f64).log2()).collect(),
+        }
+    }
+
+    fn pattern_of(&self, key: &str) -> Option<usize> {
+        self.pattern_by_key.get(key).copied()
+    }
+
+    /// The work of one [`Self::mutual_information_total`]: every pattern and every row in it.
+    fn cells(&self) -> usize {
+        self.patterns.iter().map(|(rows, _)| 1 + rows.len()).sum()
+    }
+
+    /// Rows per label.
+    fn label_sizes(labels: &[u32]) -> Vec<u32> {
+        let mut sizes = vec![0u32; labels.iter().max().map_or(0, |max| *max as usize + 1)];
+        for label in labels {
+            sizes[*label as usize] += 1;
+        }
+        sizes
+    }
+
+    /// Mutual information `I(K; X_d)` in bits between the presence of a key with this pattern and
+    /// the candidate's values.
+    fn mutual_information(&self, pattern: usize, labels: &[u32]) -> f64 {
+        let sizes = Self::label_sizes(labels);
+        let mut present = vec![0u32; sizes.len()];
+        self.pattern_information(&self.patterns[pattern].0, labels, &sizes, &mut present, &mut Vec::new())
+    }
+
+    /// The sum of [`Self::mutual_information`] over every varying key.
+    fn mutual_information_total(&self, labels: &[u32]) -> f64 {
+        #[cfg(test)]
+        tests::MI_CELLS.with(|cells| {
+            cells.set(cells.get() + self.patterns.iter().map(|(rows, _)| 1 + rows.len()).sum::<usize>())
+        });
+        let sizes = Self::label_sizes(labels);
+        let mut present = vec![0u32; sizes.len()];
+        let mut touched = Vec::new();
+        self.patterns
+            .iter()
+            .map(|(rows, keys)| {
+                *keys as f64
+                    * self.pattern_information(rows, labels, &sizes, &mut present, &mut touched)
+            })
+            .sum()
+    }
+
+    /// `present` (all zero, one slot per label) and `touched` are scratch space, returned clean.
+    fn pattern_information(
+        &self,
+        pattern_rows: &[u32],
+        labels: &[u32],
+        sizes: &[u32],
+        present: &mut [u32],
+        touched: &mut Vec<u32>,
+    ) -> f64 {
+        let total_present = pattern_rows.len();
+        let total_absent = self.rows - total_present;
+        if total_present == 0 || total_absent == 0 {
+            return 0.0;
+        }
+        for row in pattern_rows {
+            let label = labels[*row as usize];
+            if present[label as usize] == 0 {
+                touched.push(label);
+            }
+            present[label as usize] += 1;
+        }
+        // p(x,k) * log2(p(x,k) / (p(x) * p(k))) with counts: c/n * log2(c * n / (size * total)).
+        let term = |count: usize, size: usize, total: usize| {
+            count as f64 * (self.log2[count] + self.log2[self.rows] - self.log2[size] - self.log2[total])
+        };
+        let mut sum = 0.0_f64;
+        let mut rows_in_touched = 0usize;
+        for label in touched.drain(..) {
+            let size = sizes[label as usize] as usize;
+            let with_key = std::mem::take(&mut present[label as usize]) as usize;
+            rows_in_touched += size;
+            sum += term(with_key, size, total_present);
+            if size > with_key {
+                sum += term(size - with_key, size, total_absent);
+            }
+        }
+        // Labels no row of the pattern has: count == size, so the terms add up.
+        let untouched = self.rows - rows_in_touched;
+        sum += untouched as f64 * (self.log2[self.rows] - self.log2[total_absent]);
+        (sum / self.rows as f64).max(0.0)
+    }
+}
+
+/// The definition [`KeyPresenceIndex`] must agree with: mutual information `I(K; X_d)` in bits
+/// (`log2`) between binary presence of key `k` and categorical discriminator values `X_d`.
+#[cfg(test)]
 fn binary_key_mutual_info(
     row_keys: &[BTreeSet<String>],
     key: &str,
@@ -8078,12 +8317,11 @@ fn binary_key_mutual_info(
     }
 
     let mut total_present = 0usize;
-    let mut by_val: HashMap<&str, (usize, usize)> = HashMap::new(); // (absent, present)
+    let mut by_val: HashMap<Option<&str>, (usize, usize)> = HashMap::new(); // (absent, present)
 
     for (keys, disc) in row_keys.iter().zip(disc_values.iter()) {
-        let label = disc.unwrap_or("__missing__");
         let present = keys.contains(key);
-        let entry = by_val.entry(label).or_insert((0, 0));
+        let entry = by_val.entry(*disc).or_insert((0, 0));
         if present {
             entry.1 += 1;
             total_present += 1;
@@ -12569,6 +12807,193 @@ fn finalize_candidates(mut scores: Vec<ClassScore>) -> Vec<ClassCandidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NAN-6314 (f082): the merged, sparse computation gives the numbers of the definition.
+    #[test]
+    fn key_presence_index_agrees_with_the_mutual_information_definition() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for round in 0..60 {
+            let rows = 2 + next(40) as usize;
+            let keys: Vec<String> = (0..1 + next(60)).map(|k| format!("k{k:02}")).collect();
+            let row_keys: Vec<BTreeSet<String>> = (0..rows)
+                .map(|_| keys.iter().filter(|_| next(3) != 0).cloned().collect())
+                .collect();
+            let raw: Vec<Option<String>> = (0..rows)
+                .map(|_| (next(5) != 0).then(|| format!("v{}", next(1 + round % 7))))
+                .collect();
+            let values: Vec<Option<&str>> = raw.iter().map(Option::as_deref).collect();
+            let index = KeyPresenceIndex::new(&row_keys, &keys);
+            let labels = partition_labels(&values);
+            let mut total = 0.0;
+            for key in &keys {
+                let expected = binary_key_mutual_info(&row_keys, key, &values);
+                let actual = index.mutual_information(index.pattern_of(key).unwrap(), &labels);
+                assert!((expected - actual).abs() < 1e-9, "{key}: {expected} vs {actual}");
+                total += expected;
+            }
+            assert!((total - index.mutual_information_total(&labels)).abs() < 1e-8);
+        }
+    }
+
+    /// Batches within the request limits (500 samples, 2 MiB) that made discovery quadratic.
+    fn hostile_batches() -> Vec<(&'static str, Vec<String>)> {
+        let batch = |rows: usize, line: &dyn Fn(usize) -> String| -> Vec<String> {
+            (0..rows).map(line).collect()
+        };
+        let field = |out: &mut String, key: &str, value: &str| {
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"{key}\":\"{value}\""));
+        };
+        vec![
+            // Many keys in one row or the other, many shared keys that tell the rows apart.
+            ("wide_pair", batch(12, &|row| {
+                let mut line = String::from("{");
+                for k in 0..6_000usize {
+                    field(&mut line, &format!("s{k:x}"), if (k + row) % 3 == 0 { "ab" } else { "cd" });
+                    if (k * 2_654_435_761) >> (row + 8) & 1 == 1 {
+                        field(&mut line, &format!("v{k:x}"), "x");
+                    }
+                }
+                line + "}"
+            })),
+            // Many `<parent>.event` fields, each splitting the rows in its own way.
+            ("named_columns", batch(24, &|row| {
+                let mut line = String::from("{");
+                for k in 0..2_500usize {
+                    if line.len() > 1 {
+                        line.push(',');
+                    }
+                    let bit = (k * 2_654_435_761) >> (row % 24 + 6) & 1;
+                    line.push_str(&format!("\"p{k:x}\":{{\"event\":\"{}\"}}", ["ab", "cd"][bit]));
+                }
+                line + "}"
+            })),
+            // Every candidate splits the rows in its own way and every other key is in a set of
+            // rows of its own, so no work can be shared.
+            ("all_different", {
+                // The `index`th set of `size` rows out of 20.
+                let subset = |mut index: usize, size: usize| -> u32 {
+                    let choose = |n: usize, k: usize| (0..k).fold(1usize, |c, i| c * (n - i) / (i + 1));
+                    let (mut set, mut left) = (0u32, size);
+                    for row in 0..20usize {
+                        if left == 0 {
+                            break;
+                        }
+                        let with_row = choose(19 - row, left - 1);
+                        if index < with_row {
+                            set |= 1 << row;
+                            left -= 1;
+                        } else {
+                            index -= with_row;
+                        }
+                    }
+                    set
+                };
+                let candidates: Vec<u32> = (0..7_500).map(|k| subset(k * 22, 11)).collect();
+                let optional: Vec<u32> = (0..15_500).map(|k| subset(k, 5)).collect();
+                batch(20, &|row| {
+                    let mut line = String::from("{");
+                    for (k, rows) in candidates.iter().enumerate() {
+                        if rows >> row & 1 == 1 {
+                            let value = if (k * 2_654_435_761) >> (row + 8) & 1 == 1 { "aa" } else { "bb" };
+                            field(&mut line, &format!("c{k:x}"), value);
+                        }
+                    }
+                    for (k, rows) in optional.iter().enumerate() {
+                        if rows >> row & 1 == 1 {
+                            field(&mut line, &format!("v{k:x}"), "x");
+                        }
+                    }
+                    line + "}"
+                })
+            }),
+        ]
+    }
+
+    #[test]
+    fn likely_discriminators_are_scored_first_under_the_ceiling() {
+        let paths = ["a.color", "b.event_type", "c.color", "d.category"].map(String::from);
+        let segments = paths.clone().map(|p| p.split('.').map(String::from).collect::<Vec<_>>());
+        let mut candidates: Vec<_> = paths.iter().zip(&segments).collect();
+        prioritize_candidates(&mut candidates, |path| if path == "c.color" { 9 } else { 5 });
+        let order: Vec<&str> = candidates.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(order, ["b.event_type", "d.category", "c.color", "a.color"]);
+    }
+
+    #[test]
+    fn a_missing_value_never_shares_a_label_with_a_present_one() {
+        let labels = |values: [Option<&str>; 3]| partition_labels(&values);
+        assert_ne!(labels([Some("x"), Some("y"), None]), labels([Some("p"), Some("q"), Some("r")]));
+        assert_ne!(labels([None, Some("x"), None]), labels([Some("p"), Some("q"), Some("p")]));
+        assert_ne!(labels([Some("__missing__"), None, None]), labels([None, None, None]));
+        assert_eq!(labels([Some("x"), None, Some("y")]), labels([Some("p"), None, Some("q")]));
+    }
+
+    /// NAN-6314 (f082): `alpha.event` is missing where `beta.event` has its third value. Read as
+    /// the same split, `beta.event` would get the class count of `alpha.event`.
+    #[test]
+    fn a_column_with_gaps_does_not_hide_a_better_discriminator() {
+        // Keys of every row, so that the class of the rows decides and not the keys they have.
+        let same = (0..100).map(|k| format!(r#""k{k}":"same""#)).collect::<Vec<_>>().join(",");
+        let row = |alpha: Option<&str>, beta: &str, rest: &str| {
+            let alpha = alpha.map_or(String::new(), |v| format!(r#""alpha":{{"event":"{v}"}},"#));
+            format!(r#"{{{alpha}"beta":{{"event":"{beta}"}},{rest},{same}}}"#)
+        };
+        let login = r#""user":"jdoe","src_ip":"192.0.2.7","result":"success","auth_method":"password","query":"","rcode":"""#;
+        let dns = r#""user":"","src_ip":"192.0.2.7","result":"","auth_method":"","query":"www.example.com","rcode":"NOERROR""#;
+        let with_gap: Vec<String> = (0..9)
+            .map(|i| match i % 3 {
+                0 => row(Some("x"), "p", login),
+                1 => row(Some("y"), "q", login),
+                _ => row(None, "r", dns),
+            })
+            .collect();
+        let without_alpha: Vec<String> = (0..9)
+            .map(|i| match i % 3 {
+                0 => row(None, "p", login),
+                1 => row(None, "q", login),
+                _ => row(None, "r", dns),
+            })
+            .collect();
+        let path = |samples: &[String]| profile_samples(samples).discriminator_path;
+        assert_eq!(path(&without_alpha), Some(vec!["beta".to_string(), "event".to_string()]));
+        assert_eq!(path(&with_gap), path(&without_alpha));
+    }
+
+    thread_local! {
+        /// The (key pattern, row) pairs read by [`KeyPresenceIndex::mutual_information_total`].
+        pub(super) static MI_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// NAN-6314 (f082). Before the fix each batch ran for minutes. The time depends on the machine,
+    /// so the scoring work is counted too.
+    #[test]
+    fn wide_batches_are_profiled_in_bounded_time() {
+        for (name, samples) in hostile_batches() {
+            let bytes: usize = samples.iter().map(String::len).sum();
+            assert!(bytes <= 2 * 1024 * 1024, "{name} is within the request limit: {bytes}");
+            let started = std::time::Instant::now();
+            MI_CELLS.set(0);
+            let profile = profile_samples(&samples);
+            let took = started.elapsed();
+            let cells = MI_CELLS.get();
+            eprintln!("{name}: {bytes} bytes in {took:?}, {cells} cells");
+            assert!(cells <= 100_000_000, "{name} read {cells} cells");
+            if name == "all_different" {
+                assert!(cells > 90_000_000, "this batch reaches the ceiling, not only {cells} cells");
+            }
+            assert!(!profile.sub_clusters.is_empty());
+            assert!(took < std::time::Duration::from_secs(60), "{name} took {took:?}");
+        }
+    }
 
     fn load_real_feeds() -> BTreeMap<String, Vec<String>> {
         let raw = include_str!("../tests/fixtures/real_feeds.json");

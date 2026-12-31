@@ -4,7 +4,7 @@
 //! delete / deploy-all / startup reconciliation (`state.nano_ocsf.is_some()` / zero-Vector mode).
 //!
 //! When NanoSIEM runs in NanoStore mode, editing and publishing/deploying/undeploying/reverting
-//! a Pipeline or Log Source compiles `# nano-pipe-v2` plans via [`compile_pipeline_to_vrl`] and
+//! a Pipeline or Log Source compiles `# nano-pipe-v2` plans via [`lower_pipeline_to_vrl`] and
 //! fans out the compiled VRL directly to every configured `nano-spool` ingest node over
 //! `/internal/parsers/pipeline/*` — without staging Vector `.toml` files or calling `reload_vector`.
 
@@ -30,6 +30,8 @@ use nanosiem_parsers::log_sources::{
     NanostorePipelineLockGuard, FORGED_VERSION_CHANGE_REASON,
 };
 use nanosiem_parsers::parsers::pipe;
+use nanosiem_parsers::parsers::test_sandbox::CompileCheck;
+use nanosiem_parsers::parsers::VrlValidator;
 use nanosiem_core::typeid;
 use nanosiem_core::vector_naming::safe_name;
 use serde::{Deserialize, Serialize};
@@ -41,7 +43,7 @@ use crate::handlers::parsers_forge::{
     log_source_allowed_for_scope, resolve_deployment_tenant_id,
     resolve_internal_control_token, NodeSyncFailure, INTERNAL_CONTROL_TOKEN_HEADER,
 };
-use crate::handlers::pipelines::compile_pipeline_to_vrl;
+use crate::handlers::pipelines::lower_pipeline_to_vrl;
 
 const PIPELINE_SYNC_HTTP_TIMEOUT_SECS: u64 = 15;
 /// Bounded concurrency for multi-node ingest fanout (P2-4).
@@ -294,95 +296,133 @@ fn indent_vrl(code: &str) -> String {
         .join("\n")
 }
 
-/// Compile a log source's `parser_vrl` (either a `# nano-pipe-v2` plan or plain VRL) plus any
-/// enabled `extension_vrl` into a single validated native VRL program for `nano-spool`.
-///
+/// `parser_vrl` + `extension_vrl` as one program: its text, and what a worker has to check before
+/// this process or an ingest node compiles it.
+struct LoweredSource {
+    program: String,
+    checks: Vec<(&'static str, CompileCheck)>,
+}
+
 /// Fails closed with HTTP `422` (`NANOSTORE_UNSUPPORTED_PIPE_STAGE`) whenever an enabled step in
 /// a `# nano-pipe-v2` plan requires a Vector-only stage (`dedupe`, `combine`, `route`, `split`).
-pub(crate) fn compile_source_to_nanostore_vrl(
+fn lower_source(
     parser_vrl: &str,
     extension_enabled: bool,
     extension_vrl: Option<&str>,
-) -> Result<String, ApiError> {
+) -> Result<LoweredSource, ApiError> {
     let ext = extension_enabled
         .then_some(extension_vrl)
         .flatten()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-
-    let trimmed_parser = parser_vrl.trim();
-    if trimmed_parser.is_empty() && ext.is_none() {
-        return Err(ApiError::BadRequest(
-            "Log source has no parser or extension VRL to deploy".to_string(),
-        ));
+    let has_parser = !parser_vrl.trim().is_empty();
+    let mut checks = Vec::new();
+    // Lowers `# nano-pipe-v2` plans and passes plain VRL through.
+    let parser = has_parser.then(|| lower_pipeline_to_vrl(parser_vrl)).transpose()?;
+    if parser_vrl.starts_with(pipe::HEADER) {
+        checks.push(("Pipeline step", CompileCheck::Plan(parser_vrl.to_string())));
     }
-
-    let lowered_parser = if trimmed_parser.is_empty() {
-        String::new()
-    } else {
-        // Lowers `# nano-pipe-v2` plans (failing closed 422 on Vector-only stages) and passes
-        // plain VRL through.
-        compile_pipeline_to_vrl(parser_vrl)?
-    };
-
-    if let Some(ext_code) = ext {
-        pipe::compile_plan_program(ext_code).map_err(|err| {
-            ApiError::BadRequest(format!(
-                "Extension VRL compilation failed: {}",
-                err.render(ext_code)
+    // On its own first, so that an error says which of the two it is in.
+    if let (Some(_), Some(ext)) = (&parser, ext) {
+        checks.push(("Extension VRL compilation failed", CompileCheck::PlanProgram(ext.to_string())));
+    }
+    let program = match (parser, ext) {
+        (None, None) => {
+            return Err(ApiError::BadRequest(
+                "Log source has no parser or extension VRL to deploy".to_string(),
             ))
-        })?;
-    }
-
-    let combined = match (lowered_parser.trim().is_empty(), ext) {
-        (true, Some(ext_code)) => ext_code.to_string(),
-        (false, None) => lowered_parser,
-        (false, Some(ext_code)) => {
-            format!(
-                "{lowered_parser}\nif is_object(.) {{\n{}\n}}",
-                indent_vrl(ext_code)
-            )
         }
-        (true, None) => unreachable!("checked non-empty above"),
+        (None, Some(ext)) => ext.to_string(),
+        (Some(parser), None) => parser,
+        (Some(parser), Some(ext)) if parser.trim().is_empty() => ext.to_string(),
+        (Some(parser), Some(ext)) => {
+            format!("{parser}\nif is_object(.) {{\n{}\n}}", indent_vrl(ext))
+        }
     };
-
-    if combined.len() > MAX_PIPELINE_VRL_BYTES {
+    if program.len() > MAX_PIPELINE_VRL_BYTES {
         return Err(ApiError::BadRequest(format!(
             "Compiled pipeline VRL exceeds {MAX_PIPELINE_VRL_BYTES} bytes"
         )));
     }
-
-    // Verify the final VRL program compiles cleanly against both the guarded parser allowlist
-    // and nano-spool's exact ingest VRL compiler (catches invalid plain VRL, blocked
-    // functions, and any interaction between parser + extension BEFORE fanout).
-    pipe::compile_plan_program(&combined).map_err(|err| {
-        ApiError::BadRequest(format!(
-            "Pipeline VRL compilation failed: {}",
-            err.render(&combined)
-        ))
-    })?;
-    nano_spool::ingest::registry::compile_vrl(&combined).map_err(|err| {
-        ApiError::BadRequest(format!(
-            "NanoStore ingest VRL compilation failed: {err}"
-        ))
-    })?;
-
-    Ok(combined)
+    checks.push(("Pipeline VRL compilation failed", CompileCheck::PlanProgram(program.clone())));
+    Ok(LoweredSource { program, checks })
 }
 
-/// Async wrapper around [`compile_source_to_nanostore_vrl`] that offloads CPU-intensive VRL
-/// compilation onto Tokio's blocking pool so request worker threads are never stalled.
-pub(crate) async fn compile_source_to_nanostore_vrl_async(
-    parser_vrl: String,
+/// Digests of the programs that passed [`compile_source_to_nanostore_vrl`]. A publish compiles
+/// before and again under its lock, and the reconciler goes through every source each time.
+const COMPILED_REMEMBERED: usize = 1024;
+
+/// The oldest digest makes room for a new one. Dropping all of them at once would compile every
+/// source again in one go.
+#[derive(Default)]
+struct CompiledPrograms {
+    known: HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl CompiledPrograms {
+    fn contains(&self, digest: &str) -> bool {
+        self.known.contains(digest)
+    }
+
+    fn remember(&mut self, digest: String) {
+        if !self.known.insert(digest.clone()) {
+            return;
+        }
+        self.order.push_back(digest);
+        if self.order.len() > COMPILED_REMEMBERED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn compiled_programs() -> std::sync::MutexGuard<'static, CompiledPrograms> {
+    static COMPILED: std::sync::LazyLock<std::sync::Mutex<CompiledPrograms>> =
+        std::sync::LazyLock::new(Default::default);
+    COMPILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Compile a log source's `parser_vrl` (either a `# nano-pipe-v2` plan or plain VRL) plus any
+/// enabled `extension_vrl` into a single validated native VRL program for `nano-spool`.
+///
+/// A worker process compiles it first and measures the memory that takes (NAN-6314). Only then is
+/// it compiled in this process, against nano-spool's exact ingest compiler, before any fanout.
+pub(crate) async fn compile_source_to_nanostore_vrl(
+    parser_vrl: &str,
     extension_enabled: bool,
-    extension_vrl: Option<String>,
+    extension_vrl: Option<&str>,
 ) -> Result<String, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        compile_source_to_nanostore_vrl(&parser_vrl, extension_enabled, extension_vrl.as_deref())
+    let LoweredSource { program, checks } = lower_source(parser_vrl, extension_enabled, extension_vrl)?;
+    // The plan as well: two plans can lower to the same text, and only one of them be valid.
+    let digest = sha256_hex(format!("{checks:?}").as_bytes());
+    if compiled_programs().contains(&digest) {
+        return Ok(program);
+    }
+    let (labels, checks): (Vec<_>, Vec<_>) = checks.into_iter().unzip();
+    VrlValidator::new()
+        .check_compiles(checks)
+        .await
+        .map_err(|not_checked| ApiError::ServiceUnavailable(not_checked.to_string()))?
+        .map_err(|refusal| {
+            let label = refusal.index.and_then(|i| labels.get(i)).unwrap_or(&"Pipeline VRL refused");
+            ApiError::BadRequest(format!("{label}: {}", refusal.reason))
+        })?;
+    let program = tokio::task::spawn_blocking(move || {
+        nano_spool::ingest::registry::compile_vrl(&program).map(|_| program)
     })
     .await
     .map_err(|err| ApiError::InternalError(format!("pipeline compile worker failed: {err}")))?
+    .map_err(|err| ApiError::BadRequest(format!("NanoStore ingest VRL compilation failed: {err}")))?;
+    compiled_programs().remember(digest);
+    Ok(program)
 }
+
+/// The worker's limit and the one of nano-spool's own worker are the same.
+const _: () = assert!(
+    nanosiem_parsers::parsers::test_sandbox::MAX_INSTALL_BYTES == ocsf_forge::vrl_sandbox::MAX_INSTALL_BYTES
+);
 
 fn build_ingest_client() -> Result<reqwest::Client, String> {
     nanosiem_core::internal_tls_client::nanostore_client_builder()
@@ -866,10 +906,10 @@ impl PriorPipelineSnapshot {
         // (never from unversioned working-copy `source.parser_vrl`).
         let state = if let Some(v) = active_version {
             if source.enabled && should_reconcile_as_nanostore_pipeline(source, Some(v)) {
-                match compile_source_to_nanostore_vrl_async(
-                    v.parser_vrl.clone(),
+                match compile_source_to_nanostore_vrl(
+                    &v.parser_vrl,
                     v.extension_enabled,
-                    v.extension_vrl.clone(),
+                    v.extension_vrl.as_deref(),
                 )
                 .await
                 {
@@ -1463,10 +1503,10 @@ async fn publish_nanostore_pipeline_locked(
     let identity = resolve_pipeline_identity(&source);
     validate_pipeline_identity_non_privileged(&identity)?;
 
-    let compiled_vrl = compile_source_to_nanostore_vrl_async(
-        source.parser_vrl.clone(),
+    let compiled_vrl = compile_source_to_nanostore_vrl(
+        &source.parser_vrl,
         source.extension_enabled,
-        source.extension_vrl.clone(),
+        source.extension_vrl.as_deref(),
     )
     .await?;
 
@@ -1557,6 +1597,127 @@ async fn publish_nanostore_pipeline_locked(
             Err(err.into())
         }
     }
+}
+
+/// Return `true` when `source`'s working-copy parser/extension fields diverge from
+/// its committed `active` version. Normalizes `extension_vrl` (`None` == `Some("")`)
+/// so clearing/saving an empty extension editor never triggers a false-positive 409.
+pub(crate) fn working_copy_has_unpublished_parser_edits(
+    source: &LogSource,
+    active: &LogSourceVersion,
+) -> bool {
+    let working_ext = source.extension_vrl.as_deref().unwrap_or("");
+    let active_ext = active.extension_vrl.as_deref().unwrap_or("");
+    source.parser_vrl != active.parser_vrl
+        || source.extension_enabled != active.extension_enabled
+        || working_ext != active_ext
+}
+
+/// NAN-6432: Refuse `POST /api/log-sources/{id}/deploy` with `409 Conflict` whenever
+/// an active version already exists and the working copy has unpublished parser/extension
+/// edits, preserving P1-7 OCSF attestation while eliminating silent stale re-deploys.
+pub(crate) fn ensure_no_unpublished_parser_edits(
+    source: &LogSource,
+    active: Option<&LogSourceVersion>,
+    is_nanostore: bool,
+) -> Result<(), ApiError> {
+    if let Some(v) = active {
+        if working_copy_has_unpublished_parser_edits(source, v) {
+            let source_tid = typeid::encode(typeid::log_source::PREFIX, &source.id);
+            let target = if is_nanostore { "nano/spool" } else { "Vector" };
+            return Err(ApiError::Conflict(format!(
+                "Log source '{}' has unpublished working-copy parser changes compared to active version v{}. \
+                 Call POST /api/log-sources/{source_tid}/publish to publish and deploy your changes to {target}.",
+                source.name, v.version_number
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Compare working-copy routing (`name` / normalized `match_values`) against a live
+/// deployed pipeline for `active` revision and fail closed with `409 Conflict` on drift.
+///
+/// Note: `log_source_versions` snapshots parser/extension VRL but does not persist
+/// `match_values`, so when `live_identity` is `None` (e.g. after undeploy or cold restart)
+/// there is no separate live identity on ingest and clean re-deploy converges onto
+/// `working_identity`.
+fn ensure_no_unpublished_routing_edits(
+    source: &LogSource,
+    active: &LogSourceVersion,
+    log_source_tid: &str,
+    working_identity: &PipelineIdentity,
+    live_identity: Option<&PipelineIdentity>,
+) -> Result<(), ApiError> {
+    let Some(live) = live_identity else {
+        return Ok(());
+    };
+    let mut working_matches: Vec<String> = working_identity
+        .match_values
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    working_matches.sort();
+    working_matches.dedup();
+
+    let live_name_lc = live.name.to_ascii_lowercase();
+    let mut live_matches: Vec<String> = if live.match_values.is_empty() {
+        vec![live_name_lc.clone()]
+    } else {
+        live.match_values
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    if !live_matches.iter().any(|m| m == &live_name_lc) {
+        live_matches.push(live_name_lc);
+    }
+    live_matches.sort();
+    live_matches.dedup();
+
+    if working_identity.name != live.name || working_matches != live_matches {
+        return Err(ApiError::Conflict(format!(
+            "Log source '{}' has unpublished working-copy routing changes (match_values/identity) compared to live deployed version v{}. \
+             Call POST /api/log-sources/{log_source_tid}/publish to publish and deploy your changes to nano/spool.",
+            source.name, active.version_number
+        )));
+    }
+    Ok(())
+}
+
+/// Pre-job helper used by `deploy_log_source` (before `run_deploy_job`) so `?wait=false`
+/// immediately rejects unpublished live routing drift with `409 Conflict` without creating
+/// a doomed `deploy_jobs` row.
+pub(crate) async fn ensure_no_unpublished_live_routing_edits(
+    source: &LogSource,
+    active: &LogSourceVersion,
+    tenant_id: &str,
+    ingest_base_urls: &[String],
+    internal_token: Option<&str>,
+) -> Result<(), ApiError> {
+    let ingest_nodes = dedupe_urls(ingest_base_urls);
+    if ingest_nodes.is_empty() {
+        return Ok(());
+    }
+    let log_source_tid = typeid::encode(typeid::log_source::PREFIX, &source.id);
+    let working_identity = resolve_pipeline_identity(source);
+    let live_status = fanout_fetch_pipeline_status(&ingest_nodes, tenant_id, internal_token).await;
+    let live_identity = live_deployed_identity_for_revision(
+        &live_status,
+        tenant_id,
+        &log_source_tid,
+        active.version_number as i64,
+        &working_identity.name,
+    );
+    ensure_no_unpublished_routing_edits(
+        source,
+        active,
+        &log_source_tid,
+        &working_identity,
+        live_identity.as_ref(),
+    )
 }
 
 /// Mirror `nanosiem_parsers::log_sources::service::ocsf_attestation::source_parser_sha256` so
@@ -1668,17 +1829,47 @@ async fn deploy_nanostore_pipeline_locked(
     let commit_expected_updated_at = expected_updated_at
         .filter(|_| active_version.is_none() || expected_parser_sha256.is_some())
         .or(Some(source.updated_at));
+    let log_source_tid = typeid::encode(typeid::log_source::PREFIX, &source.id);
+
+    // NAN-6432: Preserve P1-7 OCSF attestation without silently lying. When an active version
+    // already exists and the working copy has unpublished parser/extension edits, refuse `/deploy`
+    // with 409 Conflict (zero ingest calls) and direct the caller to `/publish`.
+    ensure_no_unpublished_parser_edits(&source, active_version.as_ref(), true)?;
+
+    let ingest_nodes = dedupe_urls(ingest_base_urls);
+    let working_identity = resolve_pipeline_identity(&source);
 
     // P2-3: Align deploy eligibility with `should_reconcile_as_nanostore_pipeline` so deploying a
     // pure-Forge source (active version has `change_reason == "forged"` and no Nano Pipe plan or
     // enabled extension) does NOT push a pipeline override that the next reconcile tick would
     // immediately prune as a stray (flapping).
+    // NAN-6432: Check live routing (`match_values` / identity) drift BEFORE this early return so
+    // a pure-Forge source with a live override cannot silently succeed when working-copy routing
+    // diverged from the live deployed revision.
     if let Some(ref v) = active_version {
         let prospective_enabled = LogSource {
             enabled: true,
             ..source.clone()
         };
         if !should_reconcile_as_nanostore_pipeline(&prospective_enabled, Some(v)) {
+            if !ingest_nodes.is_empty() {
+                let live_status =
+                    fanout_fetch_pipeline_status(&ingest_nodes, tenant_id, internal_token).await;
+                let live_identity = live_deployed_identity_for_revision(
+                    &live_status,
+                    tenant_id,
+                    &log_source_tid,
+                    v.version_number as i64,
+                    &working_identity.name,
+                );
+                ensure_no_unpublished_routing_edits(
+                    &source,
+                    v,
+                    &log_source_tid,
+                    &working_identity,
+                    live_identity.as_ref(),
+                )?;
+            }
             progress.phase(DeployPhase::Activating);
             return Ok(store
                 .commit_deploy(id, commit_expected_updated_at, user_id)
@@ -1701,33 +1892,40 @@ async fn deploy_nanostore_pipeline_locked(
         ),
     };
 
+    // Compile effective VRL BEFORE making any ingest network calls so refused/uncompilable
+    // programs always fail closed on the VRL gate first.
     let compiled_vrl =
-        compile_source_to_nanostore_vrl_async(eff_parser, eff_ext_en, eff_ext_vrl).await?;
+        compile_source_to_nanostore_vrl(&eff_parser, eff_ext_en, eff_ext_vrl.as_deref()).await?;
 
-    let ingest_nodes = dedupe_urls(ingest_base_urls);
-    let log_source_tid = typeid::encode(typeid::log_source::PREFIX, &source.id);
     let live_status = if ingest_nodes.is_empty() {
         HashMap::new()
     } else {
         fanout_fetch_pipeline_status(&ingest_nodes, tenant_id, internal_token).await
     };
 
-    // P2-1 (Round 3): When an active version already exists, reuse the live deployed identity for
-    // that revision (mirroring the reconciler's P1-D pin) so re-deploying without publishing does
-    // NOT push unpublished working-copy `match_values` / `source_type` edits or unload the live name!
-    let working_identity = resolve_pipeline_identity(&source);
-    let identity = active_version
-        .as_ref()
-        .and_then(|v| {
-            live_deployed_identity_for_revision(
-                &live_status,
-                tenant_id,
-                &log_source_tid,
-                v.version_number as i64,
-                &working_identity.name,
-            )
-        })
-        .unwrap_or(working_identity);
+    // NAN-6432 + P2-1 (Round 3): When an active version already exists and a live pipeline is
+    // serving that revision, refuse `/deploy` with 409 Conflict (zero promote fanout calls) if the
+    // working copy's `match_values` / pipeline identity diverged from the live deployed identity.
+    let live_identity = active_version.as_ref().and_then(|v| {
+        live_deployed_identity_for_revision(
+            &live_status,
+            tenant_id,
+            &log_source_tid,
+            v.version_number as i64,
+            &working_identity.name,
+        )
+    });
+    if let Some(ref v) = active_version {
+        ensure_no_unpublished_routing_edits(
+            &source,
+            v,
+            &log_source_tid,
+            &working_identity,
+            live_identity.as_ref(),
+        )?;
+    }
+
+    let identity = live_identity.unwrap_or(working_identity);
     validate_pipeline_identity_non_privileged(&identity)?;
     ensure_no_pipeline_identity_conflict(store, id, &identity).await?;
 
@@ -1982,10 +2180,10 @@ async fn revert_nanostore_pipeline_locked(
         return Ok((version, false));
     }
 
-    let compiled_vrl = compile_source_to_nanostore_vrl_async(
-        target.parser_vrl.clone(),
+    let compiled_vrl = compile_source_to_nanostore_vrl(
+        &target.parser_vrl,
         target.extension_enabled,
-        target.extension_vrl.clone(),
+        target.extension_vrl.as_deref(),
     )
     .await?;
 
@@ -2399,17 +2597,37 @@ pub(crate) async fn reconcile_nanostore_pipelines_to_ingest_with_pool(
         }
         report.eligible_pipelines += 1;
 
-        let compiled_vrl = match compile_source_to_nanostore_vrl_async(
-            active_ver.parser_vrl.clone(),
+        let compiled_vrl = match compile_source_to_nanostore_vrl(
+            &active_ver.parser_vrl,
             active_ver.extension_enabled,
-            active_ver.extension_vrl.clone(),
+            active_ver.extension_vrl.as_deref(),
         )
         .await
         {
             Ok(vrl) => vrl,
             Err(err) => {
                 lock.release().await;
-                skipped_for_incomplete_snapshot = true;
+                // NAN-6314: the snapshot keeps what it has for this source, so that this source
+                // does not hold up changes to the others. Without an entry it stays incomplete:
+                // publishing it would remove the pipeline from the nodes.
+                let published = match pg_pool {
+                    Some(pool) => published_pipeline(pool, tenant_id, &log_source_tid).await,
+                    None => None,
+                };
+                let published = published.filter(|entry| {
+                    let is_ours = |owner: Option<&String>| owner.is_none_or(|o| *o == log_source_tid);
+                    is_ours(expected_owner_by_name.get(&entry.name))
+                        && entry.match_values.iter().all(|v| is_ours(expected_owner_by_alias.get(v)))
+                });
+                if let Some(entry) = published {
+                    expected_owner_by_name.insert(entry.name.clone(), log_source_tid.clone());
+                    for alias in &entry.match_values {
+                        expected_owner_by_alias.insert(alias.clone(), log_source_tid.clone());
+                    }
+                    canonical_pipelines.push(entry);
+                } else {
+                    skipped_for_incomplete_snapshot = true;
+                }
                 report.failed_operations += ingest_nodes.len();
                 tracing::warn!(
                     log_source_id = %fresh_source.id,
@@ -2622,6 +2840,27 @@ pub(crate) async fn reconcile_nanostore_pipelines_to_ingest_with_pool(
     Ok(report)
 }
 
+/// What the last published snapshot has for this log source.
+async fn published_pipeline(
+    pool: &sqlx::PgPool,
+    tenant_id: &str,
+    log_source_tid: &str,
+) -> Option<PipelinePromoteRequest> {
+    use nanosiem_core::nanostore_control_plane::{read_control_state, DOMAIN_PIPELINES};
+    let mut snapshot = match read_control_state(pool, DOMAIN_PIPELINES).await {
+        Ok(snapshot) => snapshot?,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed reading the published pipelines snapshot");
+            return None;
+        }
+    };
+    let entries: Vec<PipelinePromoteRequest> =
+        serde_json::from_value(snapshot.get_mut("pipelines")?.take()).ok()?;
+    entries.into_iter().find(|entry| {
+        entry.tenant_id == tenant_id && entry.log_source_id.as_deref() == Some(log_source_tid)
+    })
+}
+
 /// Convenience entrypoint reconciling PostgreSQL `log_sources` pipelines against all active
 /// Multi-VM ingest nodes (`nanostore_ingest_nodes`, falling back to `resolve_forge_ingest_base_urls()`)
 /// and publishing the canonical compiled snapshot into `nanostore_control_state.pipelines`.
@@ -2742,10 +2981,10 @@ pub(crate) async fn clear_shadowing_nanostore_pipelines_for_forged_parser(
             let identity = resolve_pipeline_identity(ls);
             let log_source_tid = typeid::encode(typeid::log_source::PREFIX, &ls.id);
             let ext_vrl = has_extension.then_some(effective_ext_vrl).flatten();
-            match compile_source_to_nanostore_vrl_async(
-                effective_vrl.to_string(),
+            match compile_source_to_nanostore_vrl(
+                effective_vrl,
                 has_extension,
-                ext_vrl.map(str::to_owned),
+                ext_vrl,
             )
             .await
             {
@@ -3034,12 +3273,33 @@ parsed = parse_json!(.message)
         mutate_on_commit_deploy: Option<(Uuid, String)>,
     }
 
+    /// NAN-6314: a full memory of compiled programs forgets the oldest, not all of them.
+    #[test]
+    fn a_new_program_replaces_only_the_oldest() {
+        let mut compiled = CompiledPrograms::default();
+        for i in 0..=COMPILED_REMEMBERED {
+            compiled.remember(i.to_string());
+            compiled.remember(i.to_string());
+        }
+        assert!(!compiled.contains("0"));
+        assert!((1..=COMPILED_REMEMBERED).all(|i| compiled.contains(&i.to_string())));
+        assert_eq!((compiled.known.len(), compiled.order.len()), (COMPILED_REMEMBERED, COMPILED_REMEMBERED));
+    }
+
+    /// A test process has no compile worker (NAN-6314). Every test that compiles
+    /// a pipeline needs this; without it the result depends on which test ran first.
+    fn permit_compiling() {
+        nanosiem_parsers::parsers::test_sandbox::permit_in_process_for_test_harness();
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
+    }
+
     struct MockPipelineSyncStore {
         inner: StdMutex<MockStoreState>,
     }
 
     impl MockPipelineSyncStore {
         fn new() -> Self {
+            permit_compiling();
             Self {
                 inner: StdMutex::new(MockStoreState {
                     next_version_id: 1,
@@ -3543,6 +3803,7 @@ parsed = parse_json!(.message)
         Arc<StdMutex<Vec<OcsfRecord>>>,
         tempfile::TempDir,
     ) {
+        permit_compiling();
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = Arc::new(ParserRegistry::new());
         let prog = compile_vrl(builtin_okta_vrl()).expect("compile builtin okta");
@@ -4329,6 +4590,124 @@ parsed = parse_json!(.message)
         );
     }
 
+    /// NAN-6314: publish, deploy and revert all ask the compile check, which refuses too large
+    /// programs (`tenant_vrl_compiles_in_worker.rs`) as it does this one. What is live stays.
+    #[tokio::test]
+    async fn a_refused_program_changes_nothing_on_publish_deploy_or_revert() {
+        let (node, _reg, _captured, _dir) = spawn_real_ingest_node().await;
+        let nodes = vec![node.base_url()];
+        let store = MockPipelineSyncStore::new();
+        let mut source =
+            make_log_source("Okta", "routed", Some(vec!["okta".to_string()]), &make_okta_pipe_plan("V1"));
+        let id = source.id;
+        store.insert_source(source.clone());
+        let token = Some(TEST_TOKEN);
+        publish_nanostore_pipeline(&store, id, "default", None, None, &nodes, token, &NoProgress).await.unwrap();
+        let live = || async {
+            let (status, _) = fanout_fetch_pipeline_status_with_warnings(&nodes, "default", token).await;
+            let items = status.into_values().flatten();
+            items.map(|item| (item.revision, item.vrl_sha256)).collect::<Vec<_>>()
+        };
+        let before = live().await;
+        assert_eq!(before.len(), 1);
+
+        let refused = r#". = parse_groks!(string!(.message), patterns: ["%{A}"], alias_sources: ["/etc/hosts"])"#;
+        // An older version from before the limit, and an edit.
+        source.parser_vrl = refused.to_string();
+        let mut old = make_active_version(&source, 7, "publish");
+        old.is_active = false;
+        let old_id = old.id;
+        store.insert_version(old);
+        store.update_working_copy(id, refused, false, None);
+        let published =
+            publish_nanostore_pipeline(&store, id, "default", None, None, &nodes, token, &NoProgress).await;
+        let reverted = revert_nanostore_pipeline(&store, id, old_id, "default", None, &nodes, token).await;
+        for error in [published.err().unwrap(), reverted.err().unwrap()] {
+            assert!(format!("{error:?}").contains("alias_sources"), "{error:?}");
+        }
+        assert_eq!(live().await, before);
+
+        // A deploy takes the active version.
+        let other = MockPipelineSyncStore::new();
+        source.name = "Duo".to_string();
+        source.match_values = Some(vec!["duo".to_string()]);
+        other.insert_source(source.clone());
+        other.insert_version(make_active_version(&source, 1, "publish"));
+        let deployed =
+            deploy_nanostore_pipeline(&other, id, "default", None, None, None, &nodes, token, &NoProgress).await;
+        assert!(format!("{:?}", deployed.err().unwrap()).contains("alias_sources"));
+        assert_eq!(live().await, before);
+    }
+
+    /// NAN-6314: needs a test database (`NANOSIEM_TEST_DATABASE_URL`).
+    #[tokio::test]
+    async fn a_source_that_does_not_compile_does_not_hold_up_the_published_snapshot() {
+        // One connection, so that the temporary table hides the real one.
+        let Ok(pool) = nanosiem_test_db::pg_pool(1).await else { return };
+        sqlx::query(
+            "CREATE TEMP TABLE nanostore_control_state (domain TEXT PRIMARY KEY, version BIGINT NOT NULL,
+             payload_json JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = MockPipelineSyncStore::new();
+        let mut sources = ["okta", "duo"].map(|slug| {
+            let mut source = make_log_source(
+                slug,
+                "routed",
+                Some(vec![slug.to_string()]),
+                &make_okta_pipe_plan("V1"),
+            );
+            source.enabled = true;
+            source.deployed = true;
+            source.lifecycle_status = "active".to_string();
+            source
+        });
+        let publish = |source: &LogSource, number: i32| {
+            store.insert_source(source.clone());
+            store.insert_version(make_active_version(source, number, "publish"));
+        };
+        let snapshot = || async {
+            reconcile_nanostore_pipelines_to_ingest_with_pool(&store, "default", &[], None, None, Some(&pool))
+                .await
+                .unwrap();
+            let state = nanosiem_core::nanostore_control_plane::read_control_state(&pool, "pipelines");
+            let state = state.await.unwrap()?;
+            let entries: Vec<PipelinePromoteRequest> =
+                serde_json::from_value(state["pipelines"].clone()).unwrap();
+            Some(entries.into_iter().map(|e| (e.name.clone(), e)).collect::<HashMap<_, _>>())
+        };
+
+        // Never published and broken: there is nothing to keep, so nothing is published.
+        let good_vrl = sources[0].parser_vrl.clone();
+        sources[0].parser_vrl = "# nano-pipe-v2\nif (unclosed {{{".to_string();
+        publish(&sources[0], 1);
+        publish(&sources[1], 1);
+        assert!(snapshot().await.is_none());
+
+        sources[0].parser_vrl = good_vrl.clone();
+        publish(&sources[0], 2);
+        let first = snapshot().await.unwrap();
+        assert_eq!(first.len(), 2);
+
+        // okta stops compiling while duo changes.
+        sources[0].parser_vrl = "# nano-pipe-v2\nif (unclosed {{{".to_string();
+        publish(&sources[0], 3);
+        sources[1].parser_vrl = make_okta_pipe_plan("V2");
+        publish(&sources[1], 2);
+        let second = snapshot().await.unwrap();
+        assert_eq!(second["okta"].revision, Some(2));
+        assert_eq!(second["okta"].vrl_source, first["okta"].vrl_source);
+        assert_eq!(second["duo"].revision, Some(2));
+        assert_ne!(second["duo"].vrl_source, first["duo"].vrl_source);
+
+        // The repaired source is published again.
+        sources[0].parser_vrl = make_okta_pipe_plan("V4");
+        publish(&sources[0], 4);
+        assert_eq!(snapshot().await.unwrap()["okta"].revision, Some(4));
+    }
+
     #[tokio::test]
     async fn reconcile_skips_unchanged_prunes_strays_respects_locks_and_scope() {
         let (node, reg, captured, _dir) = spawn_real_ingest_node().await;
@@ -4545,6 +4924,7 @@ parsed = parse_json!(.message)
         // `force: true` instead of masking 409 as synced!
         let drifted_vrl =
             compile_source_to_nanostore_vrl(&make_okta_pipe_plan("DriftedUncommittedV2"), false, None)
+                .await
                 .unwrap();
         let drift_req = PipelinePromoteRequest {
             tenant_id: "default".to_string(),
@@ -4857,10 +5237,11 @@ parsed = parse_json!(.message)
             "unpublished match_values edit must NOT hijack aws_cloudtrail or prune okta"
         );
 
-        // Round 3 P2-1: Re-deploying AND reverting an already-published source after an
-        // unpublished `match_values` edit MUST also stay pinned on "okta" (never hijacking
-        // "aws_cloudtrail" or unloading "okta"!).
-        let redep = deploy_nanostore_pipeline(
+        // NAN-6432 + Round 3 P2-1: Re-deploying an already-published source after an unpublished
+        // `match_values` edit MUST fail closed with 409 Conflict directing the operator to `/publish`
+        // (never hijacking "aws_cloudtrail", never unloading "okta", and never silently succeeding!),
+        // while reverting an active version still stays pinned on "okta".
+        let redep_err = deploy_nanostore_pipeline(
             &store,
             draft_id,
             "default",
@@ -4872,8 +5253,12 @@ parsed = parse_json!(.message)
             &NoProgress,
         )
         .await
-        .expect("re-deploy with unpublished match_values");
-        assert!(redep.success);
+        .expect_err("re-deploy with unpublished match_values must fail with 409 Conflict");
+        assert_eq!(redep_err.status_code(), StatusCode::CONFLICT);
+        assert!(
+            redep_err.to_string().contains("/publish"),
+            "409 conflict must point operator to /publish: {redep_err}"
+        );
         let v1 = store.snapshot_active_version(draft_id).unwrap();
         let (_, promoted_live) = revert_nanostore_pipeline(
             &store,
@@ -5543,5 +5928,264 @@ parsed = parse_json!(.message)
             .unwrap_or_default();
         assert!(names.contains(&"pii_feed"));
         assert!(names.contains(&"owner_src"));
+    }
+
+    #[tokio::test]
+    async fn nan6432_deploy_rejects_unpublished_working_copy_edits_with_409_and_allows_clean_redeploy() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Part 1: Counting mock ingest node proves ZERO promote calls when working copy has
+        // unpublished parser_vrl, extension_enabled, or extension_vrl edits.
+        let promote_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&promote_calls);
+        let mock_app = Router::new().route(
+            "/internal/parsers/pipeline/promote",
+            post(move || {
+                let c = Arc::clone(&calls_clone);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({ "promoted": true })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_url = format!("http://{}", listener.local_addr().unwrap());
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let store = MockPipelineSyncStore::new();
+        let v1_vrl = make_okta_pipe_plan("ActiveV1");
+        let mut src = make_log_source(
+            "Okta Guarded",
+            "routed",
+            Some(vec!["okta".to_string()]),
+            &v1_vrl,
+        );
+        src.enabled = true;
+        src.deployed = true;
+        src.lifecycle_status = "active".to_string();
+        let id = src.id;
+        let tid = typeid::encode(typeid::log_source::PREFIX, &id);
+        store.insert_source(src.clone());
+        store.insert_version(make_active_version(&src, 1, "publish"));
+
+        // 1a. Unpublished parser_vrl edit -> 409 Conflict, ZERO promote calls.
+        store.update_working_copy(id, &make_okta_pipe_plan("UnpublishedV2"), false, None);
+        let err_parser = deploy_nanostore_pipeline(
+            &store,
+            id,
+            "default",
+            None,
+            None,
+            None,
+            std::slice::from_ref(&mock_url),
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect_err("unpublished parser_vrl edit must fail /deploy with 409");
+        assert_eq!(err_parser.status_code(), StatusCode::CONFLICT);
+        assert!(
+            err_parser
+                .to_string()
+                .contains(&format!("POST /api/log-sources/{tid}/publish")),
+            "conflict message must name /publish endpoint: {err_parser}"
+        );
+        assert!(
+            err_parser.to_string().contains("nano/spool"),
+            "new user-facing conflict message should say nano/spool: {err_parser}"
+        );
+        assert_eq!(promote_calls.load(Ordering::SeqCst), 0);
+
+        // 1b. Unpublished extension_enabled / extension_vrl edit -> 409 Conflict, ZERO promote calls.
+        store.update_working_copy(id, &v1_vrl, true, Some(".ext_tag = \"draft\""));
+        let err_ext = deploy_nanostore_pipeline(
+            &store,
+            id,
+            "default",
+            None,
+            None,
+            None,
+            std::slice::from_ref(&mock_url),
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect_err("unpublished extension edit must fail /deploy with 409");
+        assert_eq!(err_ext.status_code(), StatusCode::CONFLICT);
+        assert_eq!(promote_calls.load(Ordering::SeqCst), 0);
+
+        // 1c. Unpublished extension_vrl edit even while extension_enabled == false -> 409 Conflict.
+        store.update_working_copy(id, &v1_vrl, false, Some(".ext_tag = \"saved_draft\""));
+        let err_ext_vrl = deploy_nanostore_pipeline(
+            &store,
+            id,
+            "default",
+            None,
+            None,
+            None,
+            std::slice::from_ref(&mock_url),
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect_err("unpublished extension_vrl edit must fail /deploy with 409");
+        assert_eq!(err_ext_vrl.status_code(), StatusCode::CONFLICT);
+        assert_eq!(promote_calls.load(Ordering::SeqCst), 0);
+
+        // 1d. Nit-2: `extension_vrl: Some("")` vs active `None` must NOT trigger a false-positive 409!
+        store.update_working_copy(id, &v1_vrl, false, Some(""));
+        let active_v = store.snapshot_active_version(id).unwrap();
+        let current_src = store.snapshot_source(id);
+        assert!(
+            !working_copy_has_unpublished_parser_edits(&current_src, &active_v),
+            "Some(\"\") vs None extension_vrl must normalize equal and not trigger false-positive 409"
+        );
+        ensure_no_unpublished_parser_edits(&current_src, Some(&active_v), true)
+            .expect("empty string vs None extension_vrl must not conflict");
+
+        mock_handle.abort();
+
+        // Part 2: Against a real ingest node, clean re-deploy (no unpublished edits) STILL succeeds
+        // both when re-enabling after undeploy AND when converging a drifted node, AND pure-Forge
+        // live routing drift is rejected BEFORE the pure-Forge early return!
+        let (node, _reg, captured, _dir) = spawn_real_ingest_node().await;
+        let base = node.base_url();
+        let nodes = vec![base.clone()];
+        let real_store = MockPipelineSyncStore::new();
+        let client = reqwest::Client::new();
+
+        // 2a. Pure-Forge source with a live override whose working-copy match_values drifted -> 409!
+        let forge_src = make_log_source(
+            "Pure Forge Drift",
+            "routed",
+            Some(vec!["forge_live".to_string()]),
+            builtin_okta_vrl(),
+        );
+        let forge_id = forge_src.id;
+        let forge_tid = typeid::encode(typeid::log_source::PREFIX, &forge_id);
+        let forge_live_req = PipelinePromoteRequest {
+            tenant_id: "default".to_string(),
+            name: "forge_live".to_string(),
+            match_values: vec!["forge_live".to_string()],
+            vrl_source: builtin_okta_vrl().to_string(),
+            ocsf_version: Some("1.10.0".to_string()),
+            revision: Some(1),
+            log_source_id: Some(forge_tid.clone()),
+            force: true,
+        };
+        assert!(fanout_promote_pipeline_to_ingest(&nodes, &forge_live_req, Some(TEST_TOKEN))
+            .await
+            .failed_nodes
+            .is_empty());
+        real_store.insert_source(forge_src.clone());
+        real_store.insert_version(make_active_version(
+            &forge_src,
+            1,
+            FORGED_VERSION_CHANGE_REASON,
+        ));
+        real_store.update_match_values(forge_id, vec!["forge_renamed".to_string()]);
+        let forge_drift_err = deploy_nanostore_pipeline(
+            &real_store,
+            forge_id,
+            "default",
+            None,
+            None,
+            None,
+            &nodes,
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect_err("pure-Forge source with drifted live match_values must return 409 before early return");
+        assert_eq!(forge_drift_err.status_code(), StatusCode::CONFLICT);
+        assert!(forge_drift_err.to_string().contains("/publish"));
+
+        let clean_src = make_log_source(
+            "Okta Clean Redeploy",
+            "routed",
+            Some(vec!["okta".to_string()]),
+            &make_okta_pipe_plan("PublishedV1"),
+        );
+        let clean_id = clean_src.id;
+        real_store.insert_source(clean_src);
+
+        let pub_res = publish_nanostore_pipeline(
+            &real_store,
+            clean_id,
+            "default",
+            None,
+            None,
+            &nodes,
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect("initial publish");
+        assert!(pub_res.success);
+
+        // Undeploy, then clean re-deploy with NO working-copy edits -> 200 OK & active v1 restored!
+        let undep = undeploy_nanostore_pipeline(
+            &real_store,
+            clean_id,
+            "default",
+            &nodes,
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect("undeploy");
+        assert!(undep.success);
+
+        let redep_after_undeploy = deploy_nanostore_pipeline(
+            &real_store,
+            clean_id,
+            "default",
+            None,
+            None,
+            None,
+            &nodes,
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect("clean re-deploy after undeploy must succeed");
+        assert!(redep_after_undeploy.success);
+        assert!(real_store.snapshot_source(clean_id).enabled);
+
+        // Re-deploy while already live with NO working-copy edits (converging a node) -> 200 OK!
+        let redep_live = deploy_nanostore_pipeline(
+            &real_store,
+            clean_id,
+            "default",
+            None,
+            None,
+            None,
+            &nodes,
+            Some(TEST_TOKEN),
+            &NoProgress,
+        )
+        .await
+        .expect("clean re-deploy while live must succeed");
+        assert!(redep_live.success);
+
+        client
+            .post(format!("{base}/ingest"))
+            .header("x-source-type", "okta")
+            .body("{\"actor_name\":\"alice\",\"secret\":\"pw\"}\n")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            captured.lock().unwrap()[0].payload["metadata"]["product"]["name"],
+            "PublishedV1"
+        );
     }
 }

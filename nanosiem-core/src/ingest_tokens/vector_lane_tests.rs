@@ -53,17 +53,22 @@ pub(super) enum Outcome {
 
 /// Runs `program` over `event` with the fork's credential stamp in metadata.
 pub(super) fn run(program: &str, event: Value, stamp: Option<(&str, &str)>) -> Outcome {
-    let compiled = vrl::compiler::compile(program, &vrl::stdlib::all())
-        .unwrap_or_else(|diagnostics| panic!("VRL compiles: {diagnostics:?}"))
-        .program;
     let mut metadata = serde_json::Map::new();
     if let Some((id, route)) = stamp {
         metadata.insert("nano_credential_id".into(), json!(id));
         metadata.insert("nano_credential_name".into(), json!(route));
     }
+    run_with_metadata(program, event, Value::Object(metadata))
+}
+
+/// Runs `program` over `event` with exactly this event metadata (`%`).
+fn run_with_metadata(program: &str, event: Value, metadata: Value) -> Outcome {
+    let compiled = vrl::compiler::compile(program, &vrl::stdlib::all())
+        .unwrap_or_else(|diagnostics| panic!("VRL compiles: {diagnostics:?}"))
+        .program;
     let mut target = vrl::compiler::TargetValue {
         value: vrl::value::Value::from(event),
-        metadata: vrl::value::Value::from(Value::Object(metadata)),
+        metadata: vrl::value::Value::from(metadata),
         secrets: vrl::value::Secrets::new(),
     };
     match vrl::compiler::runtime::Runtime::new(vrl::compiler::state::RuntimeState::default())
@@ -204,6 +209,109 @@ fn vector_native_events_get_a_fixed_route() {
     let (e, _) = kept(run(&with_env(&program, FLAG, "true"), event, None));
     assert_eq!(e["source_type"], "windows_sysmon");
     assert!(e.get("claimed_source_type").is_none());
+}
+
+/// NAN-6313: the Vector protocol carries the sender's event metadata. nano's own
+/// transforms keep their decisions there, so none of it may survive the lane.
+/// The event itself must come through unchanged: forwarders that worked before
+/// an upgrade keep working, with either setting of the trust switch.
+#[test]
+fn vector_native_drops_metadata_the_sender_set() {
+    const FLAG: &str = "NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE";
+    let program = transform_source(
+        include_str!("../../../config/vector/01-vector-source.toml"),
+        "vector_auth",
+    );
+    let event = json!({"message": "x", "source_type": "Windows_Sysmon", "host": "h1", "n": 1});
+    let forged = json!({
+        "source_type": "windows_sysmon",
+        "nano_credential_id": TOKEN,
+        "nano_credential_name": "windows_sysmon",
+        "nano_claimed_source_type": "forged",
+        "nano_ingest_client_ip": "192.0.2.1",
+        "nano_ingest_peer": "192.0.2.1",
+        "nano_hec": true,
+        "nano_hec_record": {"text": "forged"},
+        "nano_durable_ingest": true,
+        "nano_reserved_spill": true,
+        "nano_source_timezone": "Asia/Tokyo",
+        "splunk_hec": {"event_kind": "raw"},
+    });
+    for (flag, route, claimed) in [
+        ("", "vector_native", Some("windows_sysmon")),
+        ("true", "windows_sysmon", None),
+    ] {
+        let program = with_env(&program, FLAG, flag);
+        let (mut plain, plain_meta) = kept(run(&program, event.clone(), None));
+        let (mut attacked, metadata) =
+            kept(run_with_metadata(&program, event.clone(), forged.clone()));
+        let expected = match claimed {
+            Some(name) => json!({"nano_claimed_source_type": name}),
+            None => json!({}),
+        };
+        assert_eq!(metadata, expected, "trust switch {flag:?}");
+        assert_eq!(plain_meta, expected, "trust switch {flag:?}");
+        for event in [&mut plain, &mut attacked] {
+            event.as_object_mut().unwrap().remove("routing_timestamp");
+        }
+        assert_eq!(attacked, plain, "the event does not depend on the metadata");
+        assert_eq!(plain["source_type"], route);
+        assert_eq!(plain["message"], "x");
+        assert_eq!(plain["host"], "h1");
+        assert_eq!(plain["n"], 1);
+    }
+}
+
+/// The lane has to name each key it drops (Vector keeps `%vector` read-only, so
+/// `% = {}` does not compile there). A key added to any nano transform later
+/// must be added to the lane too.
+#[test]
+fn vector_native_drops_every_metadata_key_nano_reads() {
+    let lane = transform_source(
+        include_str!("../../../config/vector/01-vector-source.toml"),
+        "vector_auth",
+    );
+    assert!(
+        !lane.contains("% = "),
+        "Vector refuses to replace all metadata"
+    );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let key = regex::Regex::new(r"%(?:nano_[a-z0-9_]+|splunk_hec|source_type)\b").unwrap();
+    let mut pending = vec![
+        root.join("config/vector"),
+        root.join("nanosiem-parsers/src/parsers"),
+        root.join("nanosiem-parsers/src/source_configs"),
+        root.join("nanosiem-core/src/ingest_tokens"),
+    ];
+    let mut keys = std::collections::BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if path
+            .extension()
+            .is_some_and(|ext| ["toml", "rs", "vrl"].iter().any(|known| ext == *known))
+        {
+            let text = std::fs::read_to_string(&path).unwrap();
+            keys.extend(key.find_iter(&text).map(|m| m.as_str().to_string()));
+        }
+    }
+    assert!(keys.len() > 10, "found the pipeline sources: {keys:?}");
+    // The warning names what the lane drops.
+    for rule in [
+        "starts_with(name, \"nano_\")",
+        "name == \"source_type\"",
+        "name == \"splunk_hec\"",
+    ] {
+        assert!(lane.contains(rule), "the warning misses {rule}");
+    }
+    let missing: Vec<_> = keys
+        .iter()
+        .filter(|key| !lane.contains(&format!("del({key})\n")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "vector_auth keeps {missing:?} from the sender"
+    );
 }
 
 #[test]
@@ -395,6 +503,7 @@ pub(super) fn source(route: &str) -> BindableSource {
         route_key: route.into(),
         enabled: true,
         deployed: false,
+        may_receive: true,
     }
 }
 
@@ -458,6 +567,70 @@ fn install_token_entries_by_mode() {
     assert!(entries.is_empty());
     let entries = file_extra_entries(Some("install"), Some("install"), &settings(false, InstallTokenMode::Strict), None);
     assert!(entries.is_empty());
+}
+
+/// NAN-6309 (f031): what nanostore is told about an install token that Vector's file does not list.
+#[test]
+fn f031_install_token_on_nanostore_by_installation_and_state() {
+    use super::service::{install_token_on_nanostore, InstallTokenOnNanostore as Told, InstallTokenProblem::*};
+    use InstallTokenMode::{LegacyMultiplex, Strict};
+    const PUBLIC: &str = "nanosiem-default-token";
+    let bound = source("apache_access");
+    let switched_off = BindableSource { may_receive: false, ..source("apache_access") };
+    let told = |upgraded, token: &str, enabled, mode, src: Option<&BindableSource>, own: &[Option<&str>]| {
+        let settings = IngestTokenSettings { install_token_upgrade_grace: upgraded, ..settings(enabled, mode) };
+        let entries = file_extra_entries(Some(token), Some("platform"), &settings, src);
+        install_token_on_nanostore(Some(token), own, &entries, &settings, src)
+    };
+    let own = [Some("platform"), Some("nanostore")];
+    let refused = |token: &str| Told::Refused(super::sha256_hex(token));
+
+    // A new installation refuses a public or unbound token; an upgraded one keeps it and warns.
+    for (token, mode, src, problem) in [
+        ("install", Strict, None, Unbound),
+        (PUBLIC, Strict, None, PubliclyKnown),
+        (PUBLIC, Strict, Some(&bound), PubliclyKnown),
+        (PUBLIC, LegacyMultiplex, None, PubliclyKnown),
+        (" nanosiem-default-token ", LegacyMultiplex, None, PubliclyKnown),
+    ] {
+        assert_eq!(told(false, token, true, mode, src, &own), refused(token.trim()), "{token} {mode:?}");
+        assert_eq!(told(true, token, true, mode, src, &own), Told::KeptAfterUpgrade(problem), "{token} {mode:?}");
+    }
+    for upgraded in [false, true] {
+        // Switched off by an admin, or its source is: refused at once everywhere.
+        for token in ["install", PUBLIC] {
+            for (mode, src) in [(Strict, None), (Strict, Some(&bound)), (LegacyMultiplex, None)] {
+                assert_eq!(told(upgraded, token, false, mode, src, &own), refused(token));
+            }
+            assert_eq!(told(upgraded, token, true, Strict, Some(&switched_off), &own), refused(token));
+        }
+        // Bound, or a private token in legacy mode: accepted, nothing to warn about.
+        assert_eq!(told(upgraded, "install", true, Strict, Some(&bound), &own), Told::Accepted);
+        assert_eq!(told(upgraded, "install", true, LegacyMultiplex, None, &own), Told::Accepted);
+        // Refusing it would lock out nano's own services.
+        assert_eq!(told(upgraded, "install", false, Strict, None, &[None, Some("install")]), Told::SharedWithPlatform);
+    }
+    assert_eq!(install_token_on_nanostore(None, &own, &[], &IngestTokenSettings::default(), None), Told::Accepted);
+}
+
+/// The warning says what to do and never holds the token or its hash.
+#[test]
+fn f031_kept_install_token_warning_says_what_to_do_without_the_token() {
+    use super::service::InstallTokenProblem;
+    for (problem, advice) in [
+        (InstallTokenProblem::PubliclyKnown, "new random value"),
+        (InstallTokenProblem::Unbound, "Bind the install token"),
+    ] {
+        let event = problem.health_event();
+        assert!(event.remediation.as_deref().unwrap().contains(advice));
+        assert!(event.summary.contains("A later release will refuse it"));
+        let all = format!("{event:?}");
+        for token in crate::known_public_secrets::known_public_values(
+            crate::known_public_secrets::SecretKind::VectorInstallToken,
+        ) {
+            assert!(!all.contains(token) && !all.contains(&super::sha256_hex(token)));
+        }
+    }
 }
 
 /// NAN-5013: a publicly known install token is never listed, in any mode or
@@ -528,5 +701,16 @@ fn edited_vector_configs_have_no_bare_env_refs() {
     for (name, text) in [("00-base", BASE), ("02-hec", HEC), ("03-otlp", OTLP)] {
         let hits = bare_env_refs(text);
         assert!(hits.is_empty(), "{name}: {hits:?}");
+    }
+}
+
+/// The install token follows its bound source, by the rule the named tokens use.
+#[test]
+fn install_token_is_not_listed_for_a_switched_off_source() {
+    for listed in [true, false] {
+        let bound = BindableSource { may_receive: listed, ..source("apache") };
+        let entries =
+            file_extra_entries(Some("install"), None, &settings(true, InstallTokenMode::Strict), Some(&bound));
+        assert_eq!(!entries.is_empty(), listed);
     }
 }

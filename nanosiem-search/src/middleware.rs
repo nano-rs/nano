@@ -148,6 +148,20 @@ impl AuthContext {
         }
     }
 
+    /// Whether the caller is limited to one tenant's data (NAN-6308). The
+    /// operator of a single-customer enclave is not.
+    pub fn is_limited_to_one_tenant(&self) -> bool {
+        nanosiem_core::auth::RuleReadScope::for_caller(self.explicit_tenant_id().as_deref())
+            .is_limited()
+    }
+
+    /// Whether the caller may act on search work it does not own. That work may
+    /// be any tenant's, so an administrator limited to one tenant may not.
+    pub fn administers_every_tenant(&self) -> bool {
+        self.claims.has_permission(nanosiem_core::auth::permissions::SETTINGS_SYSTEM)
+            && !self.is_limited_to_one_tenant()
+    }
+
     /// NAN-2145: the real `users(id)` to use as the RESOURCE OWNER for this
     /// principal — the api key's owner for API keys, or `claims.sub` for JWT
     /// sessions. Returns `None` only for an API key with no recorded owner
@@ -441,6 +455,65 @@ async fn attach_owner_tenant_claim(
     Ok(())
 }
 
+/// An Agent Lane token acts for the person who created it, so it stops working with their
+/// account: a disabled, locked or deleted owner means 401, an unreadable account status 503.
+///
+/// Deleting a user sets `agentlane_tokens.owner_id` to NULL. Tokens for people are always created
+/// with an owner, so an owner-less one belongs to a deleted account. It must be refused rather
+/// than run with no owner, because the owner is also where its tenant limit comes from. Only the
+/// server's own hunt runner creates tokens without an owner.
+async fn require_active_token_owner(
+    auth_state: &AuthState,
+    owner: Option<Uuid>,
+    purpose: &str,
+) -> Result<(), Response> {
+    let owner_active = match (owner, auth_state.user_status_resolver.as_ref()) {
+        (Some(owner), Some(resolver)) => Some(
+            resolver
+                .resolve(owner)
+                .await
+                .map(|status| status.is_active()),
+        ),
+        // No account store configured (minimal setups): nothing to check against.
+        (Some(_), None) => Some(Ok(true)),
+        (None, _) => None,
+    };
+    token_owner_verdict(owner_active, purpose)
+}
+
+/// Pure half of [`require_active_token_owner`]. `owner_active` is `None` for a token without an
+/// owner, and an error when the account could not be read.
+fn token_owner_verdict<E: std::fmt::Display>(
+    owner_active: Option<Result<bool, E>>,
+    purpose: &str,
+) -> Result<(), Response> {
+    let server_owned = ["hunts", "internal"]
+        .iter()
+        .any(|p| purpose.eq_ignore_ascii_case(p));
+    match owner_active {
+        Some(Ok(true)) => Ok(()),
+        None if server_owned => Ok(()),
+        Some(Ok(false)) | None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "The account that owns this Agent Lane token is not active",
+            )),
+        )
+            .into_response()),
+        Some(Err(e)) => {
+            tracing::error!(error = %e, "Agent Lane token owner lookup failed — failing closed (503)");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(AuthErrorResponse {
+                    error: "user_status_unavailable".to_string(),
+                    message: "Account status is temporarily unavailable".to_string(),
+                }),
+            )
+                .into_response())
+        }
+    }
+}
+
 /// Pure half of [`attach_owner_tenant_claim`]: the one tenant role to attach,
 /// `None` when the owner is unscoped, the sentinel when claims conflict or
 /// are malformed.
@@ -681,6 +754,10 @@ async fn resolve_denied_sources(
     }
 }
 
+/// NAN-6308: the same check refuses a token whose login session was ended and
+/// replaces `claims.roles` (tenant claims included) with the roles the user
+/// holds now, so neither outlives the change until the token expires.
+///
 /// F-32 + CP-10: enforce that the JWT principal is still `active` and that the
 /// token was issued after any forced-revocation watermark, returning the
 /// freshly-fetched `users.authz_generation` so downstream `PermissionResolver`
@@ -694,30 +771,21 @@ async fn resolve_denied_sources(
 /// the API-key path checks the owner's status inside `ApiKeyService::validate_key`.
 async fn enforce_user_status(
     auth_state: &AuthState,
-    user_id: Uuid,
-    token_iat: i64,
+    claims: &mut nanosiem_core::auth::TokenClaims,
 ) -> Result<Option<i64>, Response> {
     let Some(resolver) = auth_state.user_status_resolver.as_ref() else {
         return Ok(None);
     };
-    match resolver.resolve(user_id).await {
-        Ok(snapshot) => {
-            if !snapshot.is_active() || snapshot.token_predates_revocation(token_iat) {
-                tracing::warn!(
-                    user_id = %user_id,
-                    status = %snapshot.status,
-                    "rejecting request: account not active or token revoked"
-                );
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(AuthErrorResponse::unauthorized(
-                        "Account is not active or the session has been revoked",
-                    )),
-                )
-                    .into_response());
-            }
-            Ok(snapshot.authz_generation)
-        }
+    let user_id = claims.sub;
+    match resolver.admit_token(claims).await {
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "Account is not active or the session has been revoked",
+            )),
+        )
+            .into_response()),
+        Ok(Some(snapshot)) => Ok(snapshot.authz_generation),
         Err(e) => {
             tracing::error!(
                 error = %e,
@@ -915,6 +983,8 @@ async fn authenticate_agentlane_nal_token(
         )
             .into_response());
     }
+
+    require_active_token_owner(auth_state, record.owner_id, &record.purpose).await?;
 
     let net_cidrs = match gate.load_network_allow_cidrs().await {
         Ok(cidrs) => cidrs,
@@ -1149,7 +1219,7 @@ pub async fn auth_middleware(
                     // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
                     // tokens (fail-closed 503 on lookup error) and reuse the fetched
                     // `users.authz_generation` for downstream permission & source-scope checks.
-                    let gen = enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
+                    let gen = enforce_user_status(&auth_state, &mut claims).await?;
                     // Resolve permissions server-side (not stored in JWT)
                     if let Some(ref resolver) = auth_state.permission_resolver {
                         claims.permissions = resolver
@@ -1646,6 +1716,33 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// f110: a token without a living owner is refused; only the hunt runner's has none.
+    #[tokio::test]
+    async fn f110_agentlane_token_needs_an_active_owner() {
+        let state = AuthState::from_jwt_secret("f110-test-secret-f110-test-secret-0000");
+        let deleted_owner = require_active_token_owner(&state, None, "external").await;
+        assert_eq!(deleted_owner.unwrap_err().status(), StatusCode::UNAUTHORIZED);
+        assert!(require_active_token_owner(&state, None, "hunts").await.is_ok());
+
+        // A disabled or locked owner, whatever the token is for.
+        for purpose in ["external", "hunts"] {
+            let disabled = token_owner_verdict(Some(Ok::<_, String>(false)), purpose);
+            assert_eq!(disabled.unwrap_err().status(), StatusCode::UNAUTHORIZED);
+            assert!(token_owner_verdict(Some(Ok::<_, String>(true)), purpose).is_ok());
+        }
+
+        // The owner's status cannot be read: refuse with 503, never let the token through.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let state = state.with_user_status_resolver(UserStatusResolver::new(pool));
+        for purpose in ["external", "hunts"] {
+            let unreadable = require_active_token_owner(&state, Some(Uuid::now_v7()), purpose).await;
+            assert_eq!(unreadable.unwrap_err().status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     #[test]

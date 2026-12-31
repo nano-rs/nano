@@ -473,7 +473,7 @@ function NotificationSettings() {
   const secretRequired = formType === 'pagerduty' && !editing;
 
   return (
-    <div className="w-full px-6 pt-5 pb-6 space-y-5">
+    <div className="w-full px-3 sm:px-6 pt-5 pb-6 space-y-5">
       {/* Page header */}
       <PageHeader
         title="Notifications"
@@ -498,7 +498,7 @@ function NotificationSettings() {
             <div className="min-w-0">
               <div className="text-[12.5px] font-medium text-foreground"><Term id="deep-link-base-url">Deep link base URL</Term></div>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                The address of nano. Alert links in every notification start with it.
+                The address of nano. Required for the &quot;View in nano&quot; button in Slack, Teams, PagerDuty, and email notifications.
               </div>
             </div>
           {!editingBaseUrl && (
@@ -677,6 +677,17 @@ function NotificationSettings() {
         submitLabel={editing ? 'Save changes' : 'Create channel'}
       >
           <div className="flex flex-col gap-4">
+            {!config?.resolved_base_url && (
+              <div
+                className="flex items-start gap-2 rounded-md border border-border bg-panel px-3 py-2 text-[11.5px] text-muted-foreground"
+                data-testid="channel-missing-base-url-hint"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  Deep link base URL is not set yet. Alert cards will omit the &quot;View in nano&quot; button until you configure it at the top of Notifications settings.
+                </span>
+              </div>
+            )}
             {/* Channel type */}
             <div>
               <label className="block text-[12px] font-medium text-foreground mb-1.5">Channel type</label>
@@ -973,7 +984,8 @@ function NotificationSettings() {
               <p className="text-[12.5px] text-foreground font-medium">No deliveries yet</p>
             </div>
           ) : (
-            <div className="flex flex-col">
+            <div className="overflow-x-auto">
+              <div className="min-w-[460px] flex flex-col">
               <div className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 px-6 py-1.5 border-b border-border text-[11px] text-muted-foreground font-medium">
                 <div></div>
                 <div>Event</div>
@@ -999,6 +1011,7 @@ function NotificationSettings() {
                   <span className="font-mono text-[11px] text-muted-foreground text-right">{formatUTC(d.delivered_at)}</span>
                 </div>
               ))}
+              </div>
             </div>
           )}
       </DetailSheet>

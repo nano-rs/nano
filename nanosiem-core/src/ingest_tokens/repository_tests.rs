@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use chrono::Utc;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::{
@@ -20,6 +20,7 @@ use super::{
 const MIGRATION: &str = concat!(
     include_str!("../../../migrations/postgres/290_ingest_tokens.sql"),
     include_str!("../../../migrations/postgres/416_ingest_token_direct_ocsf.sql"),
+    include_str!("../../../migrations/postgres/455_install_token_upgrade_grace.sql"),
 );
 const APACHE: Uuid = Uuid::from_u128(0xa1);
 const FIREWALL: Uuid = Uuid::from_u128(0xf1);
@@ -55,7 +56,10 @@ async fn pool_with(before: &str) -> Option<(PgPool, String)> {
              id UUID PRIMARY KEY, name TEXT NOT NULL, source_type TEXT NOT NULL,
              match_values TEXT[], enabled BOOLEAN NOT NULL DEFAULT TRUE,
              deployed BOOLEAN NOT NULL DEFAULT FALSE,
-             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
+             deployed_at TIMESTAMPTZ, first_deployed_at TIMESTAMPTZ,
+             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+         CREATE TABLE {schema}.log_source_deployments (
+             log_source_id UUID NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL);"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(setup.as_str())).execute(&pool).await.expect("setup");
     if !before.is_empty() {
@@ -378,7 +382,7 @@ async fn migration_detects_pre_existing_deployments_without_users() {
           INSERT INTO _sqlx_migrations VALUES (1, NOW() - interval '3 days');"),
         ("old log source", "INSERT INTO log_sources (id, name, source_type, created_at)
           VALUES (gen_random_uuid(), 'old', 'routed', NOW() - interval '2 hours');"),
-        ("deployment record", "CREATE TABLE log_source_deployments (id INT); INSERT INTO log_source_deployments VALUES (1);"),
+        ("deployment record", "INSERT INTO log_source_deployments VALUES (gen_random_uuid(), 'deploy', 'success');"),
         ("old source config", "CREATE TABLE source_configurations (created_at TIMESTAMPTZ);
           INSERT INTO source_configurations VALUES (NOW() - interval '1 day');"),
     ] {
@@ -400,6 +404,176 @@ async fn migration_detects_pre_existing_deployments_without_users() {
     let mode = IngestTokenRepository::new(pool.clone()).settings().await.unwrap().install_token_mode;
     assert_eq!(mode, InstallTokenMode::Strict);
     drop_schema(&pool, &schema).await;
+}
+
+/// NAN-6309 (f031): migration 455 keeps the install token only where the installation is older than
+/// the rule, and running it again never changes the answer.
+#[tokio::test]
+#[ignore = "requires a disposable NANOSIEM_TEST_DATABASE_URL"]
+async fn f031_migration_tells_upgraded_and_new_installations_apart() {
+    const FRESH: &str = "CREATE TABLE _sqlx_migrations (version BIGINT, installed_on TIMESTAMPTZ);
+         INSERT INTO _sqlx_migrations VALUES (1, NOW() - interval '2 minutes');
+         INSERT INTO log_sources (id, name, source_type) VALUES (gen_random_uuid(), 'seed', 'routed');";
+    for (state, before, upgraded) in [
+        ("new", FRESH, false),
+        ("a user", "INSERT INTO users (status) VALUES ('active');", true),
+        ("a switched-off user", "INSERT INTO users (status) VALUES ('disabled');", true),
+        ("old migration", "CREATE TABLE _sqlx_migrations (version BIGINT, installed_on TIMESTAMPTZ);
+          INSERT INTO _sqlx_migrations VALUES (1, NOW() - interval '3 days');", true),
+        ("old log source", "INSERT INTO log_sources (id, name, source_type, created_at)
+          VALUES (gen_random_uuid(), 'old', 'routed', NOW() - interval '2 hours');", true),
+        ("deployment record", "INSERT INTO log_source_deployments VALUES (gen_random_uuid(), 'deploy', 'success');", true),
+    ] {
+        let Some((pool, schema)) = pool_with(before).await else {
+            return;
+        };
+        let repo = IngestTokenRepository::new(pool.clone());
+        assert_eq!(repo.settings().await.unwrap().install_token_upgrade_grace, upgraded, "{state}");
+        // The first admin of a new installation does not turn it into an upgraded one.
+        sqlx::query("INSERT INTO users (status) VALUES ('active')").execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*MIGRATION.replace("SET LOCAL lock_timeout = '5s';", "")))
+            .execute(&pool)
+            .await
+            .expect("idempotent");
+        assert_eq!(repo.settings().await.unwrap().install_token_upgrade_grace, upgraded, "{state}, again");
+        // Every settings write keeps the flag.
+        let settings = repo.set_install_token_enabled(true, None).await.unwrap();
+        assert_eq!(settings.install_token_upgrade_grace, upgraded, "{state}, after a write");
+        // An API that starts before the migration has run keeps existing senders working.
+        sqlx::query("ALTER TABLE ingest_token_settings DROP COLUMN install_token_upgrade_grace")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo.settings().await.unwrap().install_token_upgrade_grace, "{state}, no column");
+        drop_schema(&pool, &schema).await;
+    }
+}
+
+/// NAN-6309: while an upgrade runs, v2.7.6 still reads and writes the settings. Its statements,
+/// prepared before migration 455, work after it and keep the flag. A run that is cut off leaves
+/// nothing behind, and the next one finds the same answer.
+#[tokio::test]
+#[ignore = "requires a disposable NANOSIEM_TEST_DATABASE_URL"]
+async fn f031_migration_455_is_safe_for_v2_7_6_and_after_a_cut_off_run() {
+    const GRACE: &str = include_str!("../../../migrations/postgres/455_install_token_upgrade_grace.sql");
+    // Copied from v2.7.6.
+    const OLD_COLUMNS: &str = "install_token_enabled, install_token_mode, install_token_source_id,
+        install_token_source_bound_at, updated_at, updated_by";
+    let old_read = format!("SELECT {OLD_COLUMNS} FROM ingest_token_settings WHERE singleton");
+    let old_write = format!(
+        "INSERT INTO ingest_token_settings (singleton, install_token_enabled, updated_by, updated_at)
+         VALUES (TRUE, $1, $2, NOW())
+         ON CONFLICT (singleton) DO UPDATE
+           SET install_token_enabled = EXCLUDED.install_token_enabled,
+               updated_by = EXCLUDED.updated_by,
+               updated_at = EXCLUDED.updated_at
+         RETURNING {OLD_COLUMNS}"
+    );
+    for (before, upgraded) in [("", false), ("INSERT INTO users (status) VALUES ('active');", true)] {
+        let Some((pool, schema)) = pool_with(before).await else {
+            return;
+        };
+        sqlx::query("ALTER TABLE ingest_token_settings DROP COLUMN install_token_upgrade_grace")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old_binary = || async {
+            for enabled in [false, true] {
+                let row = sqlx::query(sqlx::AssertSqlSafe(old_write.as_str()))
+                    .bind(enabled)
+                    .bind(None::<Uuid>)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("v2.7.6 write");
+                assert_eq!(row.len(), 6);
+                let row = sqlx::query(sqlx::AssertSqlSafe(old_read.as_str())).fetch_one(&pool).await.expect("v2.7.6 read");
+                assert_eq!(row.get::<bool, _>("install_token_enabled"), enabled);
+            }
+        };
+        old_binary().await;
+        // Cut off before the commit.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(GRACE).execute(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        old_binary().await;
+        // Started again, then once more.
+        for _ in 0..2 {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(GRACE).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            old_binary().await;
+            let settings = IngestTokenRepository::new(pool.clone()).settings().await.unwrap();
+            assert_eq!(settings.install_token_upgrade_grace, upgraded);
+        }
+        drop_schema(&pool, &schema).await;
+    }
+}
+
+/// NAN-6309 (f031): the health warning of an upgraded installation, from a public token over
+/// rotation, unbinding and switching off, next to a new installation with the same steps.
+#[tokio::test]
+#[ignore = "requires a disposable NANOSIEM_TEST_DATABASE_URL"]
+async fn f031_kept_install_token_warns_until_it_is_rotated_bound_or_switched_off() {
+    use super::{report_kept_install_token, InstallTokenOnNanostore as Told, InstallTokenProblem::*};
+    use crate::system_health::SystemHealthRepository;
+    const PUBLIC: &str = "nanosiem-default-token";
+    let health_tables = format!(
+        "ALTER TABLE log_sources ADD COLUMN stale_alert_enabled BOOLEAN;
+         CREATE TABLE permissions (id TEXT PRIMARY KEY, name TEXT, category TEXT, description TEXT);
+         CREATE TABLE roles (id UUID, name TEXT);
+         CREATE TABLE role_permissions (role_id UUID, permission_id TEXT);
+         CREATE TABLE webhooks (id UUID PRIMARY KEY, enabled BOOLEAN, event_types TEXT[], severity_filter TEXT[]);{}",
+        include_str!("../../../migrations/postgres/282_system_health_event_bus.sql")
+    );
+    for (upgraded, before) in [(true, "INSERT INTO users (status) VALUES ('active');"), (false, "")] {
+        let Some((pool, schema)) = pool_with(&format!("{health_tables}{before}")).await else {
+            return;
+        };
+        add_source(&pool, APACHE, "Apache", "http", &["apache_access"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let with = |token: &str| service(&pool, dir.path().join("t.json"), Some(token));
+        let health = SystemHealthRepository::new(pool.clone());
+        let step = |svc: IngestTokenService| {
+            let (pool, health) = (pool.clone(), &health);
+            async move {
+                let mut conn = pool.acquire().await.unwrap();
+                let entries = svc.active_entries_for_sync_on_conn(&mut conn).await.unwrap();
+                let told = svc.install_token_on_nanostore_on_conn(&mut conn, &entries).await.unwrap();
+                drop(conn);
+                report_kept_install_token(health, &told).await.unwrap();
+                let active: Vec<String> = sqlx::query_scalar(
+                    "SELECT concat(title, summary, remediation, diagnostic_context) FROM system_health_events WHERE status = 'active'",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert!(active.iter().all(|text| !text.contains(PUBLIC) && !text.contains(&sha256_hex(PUBLIC))));
+                (told, active.len())
+            }
+        };
+        let expect = |problem, token: &str| match upgraded {
+            true => (Told::KeptAfterUpgrade(problem), 1),
+            false => (Told::Refused(sha256_hex(token)), 0),
+        };
+        // Publicly known; the warning stays one warning.
+        assert_eq!(step(with(PUBLIC)).await, expect(PubliclyKnown, PUBLIC));
+        assert_eq!(step(with(PUBLIC)).await, expect(PubliclyKnown, PUBLIC));
+        // Rotated: accepted in legacy mode, where the upgraded installation still is.
+        let rotated = step(with("rotated-install")).await;
+        let want = if upgraded { (Told::Accepted, 0) } else { (Told::Refused(sha256_hex("rotated-install")), 0) };
+        assert_eq!(rotated, want);
+        // Strict and unbound, then bound.
+        with("rotated-install").set_install_token_strict(None).await.unwrap();
+        assert_eq!(step(with("rotated-install")).await, expect(Unbound, "rotated-install"));
+        with("rotated-install").bind_install_token(APACHE, None).await.unwrap();
+        assert_eq!(step(with("rotated-install")).await, (Told::Accepted, 0));
+        // Switched off: refused at once, also while it is public.
+        with(PUBLIC).set_install_token_enabled(false, None).await.unwrap();
+        for token in [PUBLIC, "rotated-install"] {
+            assert_eq!(step(with(token)).await, (Told::Refused(sha256_hex(token)), 0));
+        }
+        drop_schema(&pool, &schema).await;
+    }
 }
 
 /// P1-5: a rotation whose replacement cannot be published changes nothing:
@@ -693,5 +867,58 @@ async fn nanostore_usage_sampling_updates_last_used_and_skips_in_multivm_hpa() {
     assert_eq!(skipped, 0);
     assert_eq!(svc.get(cred_id).await.unwrap().unwrap().request_count, 512);
 
+    drop_schema(&pool, &schema).await;
+}
+
+/// Every state a source can be in after an upgrade, and whether its tokens work.
+/// One rule for the pushed list (HEC, HTTP), OTLP and the install token.
+#[tokio::test]
+#[ignore = "requires a disposable NANOSIEM_TEST_DATABASE_URL"]
+async fn only_an_enabled_or_never_deployed_source_keeps_its_token() {
+    let Some((pool, schema)) = pool_with("").await else {
+        return;
+    };
+    sqlx::query("ALTER TABLE log_sources ADD COLUMN lifecycle_status TEXT").execute(&pool).await.unwrap();
+    add_source(&pool, APACHE, "Apache", "http", &["apache"]).await;
+    add_source(&pool, FIREWALL, "Firewall", "http", &["firewall"]).await;
+    let repo = IngestTokenRepository::new(pool.clone());
+    let policy = IngestTokenPolicy::default;
+    let apache = repo.create("a", "nit_aaaaaaaa", &sha256_hex("a"), APACHE, policy(), None).await.unwrap();
+    let firewall = repo.create("f", "nit_ffffffff", &sha256_hex("f"), FIREWALL, policy(), None).await.unwrap();
+
+    // Deployment history: none, a failed deploy, or a successful one.
+    for history in [None, Some("failure"), Some("success")] {
+        for bits in 0..16u8 {
+            for lifecycle in [None, Some("draft"), Some("active")] {
+                let on = |bit: u8| bits & (1 << bit) != 0;
+                let (enabled, deployed, deployed_at, first_deployed) = (on(0), on(1), on(2), on(3));
+                sqlx::query("DELETE FROM log_source_deployments").execute(&pool).await.unwrap();
+                if let Some(status) = history {
+                    sqlx::query("INSERT INTO log_source_deployments VALUES ($1, 'deploy', $2)")
+                        .bind(APACHE).bind(status).execute(&pool).await.unwrap();
+                }
+                sqlx::query(
+                    "UPDATE log_sources SET enabled = $2, deployed = $3, lifecycle_status = $6,
+                            deployed_at = CASE WHEN $4 THEN NOW() END,
+                            first_deployed_at = CASE WHEN $5 THEN NOW() END
+                      WHERE id = $1",
+                )
+                .bind(APACHE).bind(enabled).bind(deployed).bind(deployed_at).bind(first_deployed)
+                .bind(lifecycle).execute(&pool).await.unwrap();
+
+                let ever = deployed || deployed_at || first_deployed || history == Some("success");
+                let expected = enabled || !ever;
+                let state = format!("{history:?} {bits:04b} {lifecycle:?}");
+                let listed: Vec<_> =
+                    repo.active_entries().await.unwrap().into_iter().map(|e| e.id).collect();
+                assert_eq!(listed.contains(&apache.credential_id), expected, "list: {state}");
+                assert!(listed.contains(&firewall.credential_id), "another source is not affected");
+                let otlp = repo.otlp_credential(&sha256_hex("a")).await.unwrap();
+                assert_eq!(otlp.is_some(), expected, "OTLP: {state}");
+                let source = repo.bindable_source(APACHE).await.unwrap().unwrap();
+                assert_eq!(source.may_receive, expected, "install token: {state}");
+            }
+        }
+    }
     drop_schema(&pool, &schema).await;
 }

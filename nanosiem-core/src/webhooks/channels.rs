@@ -244,6 +244,124 @@ fn slack_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Most characters of one value (an entity, a detail) shown on a card.
+const VALUE_MAX: usize = 300;
+/// Most characters of one auto-extracted matched-event fact value.
+const EVENT_FACT_VALUE_MAX: usize = 160;
+/// Most characters of an auto-extracted matched-event summary line.
+const EVENT_SUMMARY_MAX: usize = 300;
+/// Maximum auto-extracted facts per alert (Slack keeps up to 10 total section
+/// fields including Severity/Entity/Type/Events; Teams/PagerDuty/Email can
+/// display all extracted facts).
+const MAX_EVENT_FACTS: usize = 10;
+/// Most characters of a label or of a short code such as a severity.
+const LABEL_MAX: usize = 100;
+/// Most characters of a value and of a label once Slack's escaping is done.
+/// Slack counts those, and allows 2,000 for the two together in one field.
+const SLACK_VALUE_MAX: usize = 1500;
+const SLACK_LABEL_MAX: usize = 300;
+/// Most characters of one PagerDuty custom detail.
+const PD_DETAIL_MAX: usize = 4000;
+/// Largest PagerDuty event sent, in bytes, under PagerDuty's limit of 512 KB.
+const PD_EVENT_MAX: usize = 500 * 1000;
+/// Longest `dedup_key` PagerDuty accepts.
+const PD_DEDUP_KEY_MAX: usize = 255;
+/// Slack refuses a message with a longer button URL.
+const BUTTON_URL_MAX: usize = 3000;
+/// Largest Teams card sent, under Teams' limit of 28 KB for the message.
+const TEAMS_CARD_MAX: usize = 27 * 1024;
+
+/// Text for a Slack `mrkdwn` field, escaped and then at most `max` characters
+/// long. Slack counts the escaped text and refuses the whole message when one
+/// field is too long, so the alert itself would be lost.
+fn slack_text(text: &str, max: usize) -> String {
+    let escaped = slack_escape(text);
+    if escaped.chars().count() <= max {
+        return escaped;
+    }
+    let mut out = String::new();
+    let mut used = 1; // the ellipsis
+    for c in text.chars() {
+        let piece = slack_escape(c.encode_utf8(&mut [0; 4]));
+        used += piece.chars().count();
+        if used > max {
+            break;
+        }
+        out.push_str(&piece);
+    }
+    out.push('…');
+    out
+}
+
+/// A value from a log or a rule for a Slack `` `code` `` span: one line, no
+/// backtick that would end the span, escaped, and short enough for a section
+/// field even when every character is escaped.
+fn slack_code(text: &str) -> String {
+    let line = crate::text_bounds::single_line(text).replace('`', "'");
+    slack_text(&truncate(&line, VALUE_MAX), SLACK_VALUE_MAX)
+}
+
+/// The button link, when it is short enough to be accepted.
+fn button_link(payload: &WebhookPayload) -> Option<&str> {
+    payload.link_url.as_deref().filter(|s| !s.is_empty() && s.len() <= BUTTON_URL_MAX)
+}
+
+/// A label between `*` marks: one line, escaped and short.
+fn slack_label(text: &str) -> String {
+    let line = crate::text_bounds::single_line(text).replace(['*', '`'], "");
+    slack_text(&truncate(&line, LABEL_MAX), SLACK_LABEL_MAX)
+}
+
+/// A short code (`HIGH`, `feed_health`) as a Teams fact. Codes are unchanged;
+/// any other text is escaped like every other fact.
+fn teams_code(text: &str) -> String {
+    if text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        truncate(text, LABEL_MAX)
+    } else {
+        teams_fact_text(&truncate(text, LABEL_MAX))
+    }
+}
+
+/// PagerDuty's `source` for this event.
+fn pagerduty_source(payload: &WebhookPayload) -> String {
+    payload
+        .entity
+        .as_deref()
+        .map(crate::text_bounds::single_line)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "nano".to_string(), |s| truncate(&s, PD_SUMMARY_MAX))
+}
+
+/// A PagerDuty custom detail, cut to `1 / shrink` of its normal size.
+fn pagerduty_detail(text: &str, shrink: usize) -> Value {
+    json!(truncate(text, PD_DETAIL_MAX / shrink))
+}
+
+/// PagerDuty refuses an event over 512 KB, counted in bytes of JSON. One
+/// character can take six of those, so an oversized event is built again with
+/// less text. The last size always fits.
+fn pagerduty_event_that_fits(build: impl Fn(usize) -> Value) -> Value {
+    let mut event = Value::Null;
+    for shrink in [1, 2, 4, 8, 16] {
+        event = build(shrink);
+        if event.to_string().len() <= PD_EVENT_MAX {
+            break;
+        }
+    }
+    event
+}
+
+/// A `dedup_key` PagerDuty accepts. A longer one is replaced by its hash: cut
+/// short, two different incidents could end up with the same key.
+fn pagerduty_dedup_key(key: String) -> String {
+    use sha2::{Digest, Sha256};
+    if key.len() <= PD_DEDUP_KEY_MAX {
+        key
+    } else {
+        format!("nano-{}", hex::encode(Sha256::digest(key.as_bytes())))
+    }
+}
+
 /// A Teams Adaptive Card title. `TextBlock` text is parsed as Markdown (a
 /// title like `x](https://evil)` would render a link), so a title that holds
 /// any Markdown-significant text is a `RichTextBlock` / `TextRun`, which
@@ -491,6 +609,628 @@ fn pagerduty_severity(severity: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Universal matched-event context extraction (NAN-6366)
+// ---------------------------------------------------------------------------
+
+struct AlertEventContext {
+    facts: Vec<(String, String)>,
+    summary: Option<String>,
+}
+
+struct FactCollector {
+    facts: Vec<(String, String)>,
+    seen_values: Vec<String>,
+    consumed_keys: Vec<&'static str>,
+}
+
+impl FactCollector {
+    fn new(entity_norm: Option<&str>) -> Self {
+        let mut seen_values = Vec::new();
+        if let Some(ent) = entity_norm {
+            seen_values.push(ent.to_string());
+        }
+        Self {
+            facts: Vec::new(),
+            seen_values,
+            consumed_keys: Vec::new(),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.facts.len() >= MAX_EVENT_FACTS
+    }
+
+    fn mark_consumed(&mut self, keys: &[&'static str]) {
+        self.consumed_keys.extend_from_slice(keys);
+    }
+
+    fn is_consumed(&self, key: &str) -> bool {
+        self.consumed_keys
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(key))
+    }
+
+    fn push(&mut self, label: &str, raw_val: String, dedup_against_seen: bool) {
+        if self.is_full() {
+            return;
+        }
+        let cleaned = truncate(
+            &crate::text_bounds::single_line(&raw_val),
+            EVENT_FACT_VALUE_MAX,
+        );
+        if cleaned.is_empty() {
+            return;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if dedup_against_seen && self.seen_values.iter().any(|v| v == &lower) {
+            return;
+        }
+        if self
+            .facts
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(label))
+        {
+            return;
+        }
+        self.seen_values.push(lower);
+        self.facts.push((label.to_string(), cleaned));
+    }
+}
+
+/// Extract priority-ordered, bounded SOC context facts and an optional summary
+/// from the first matched event of a detection alert so every provider
+/// formatter (Slack, Teams, PagerDuty, Email) renders actionable detail without
+/// per-rule workarounds.
+///
+/// Security invariants:
+/// - Returns empty when `matched_events` is `None` (including when
+///   `origin_restricted` stripped `matched_events`), for reports, for
+///   system-health notices, or when `payload.details` already carries curated
+///   extension facts.
+/// - Excludes raw event blobs (`raw_data`, `_raw`, `event`, `unmapped`) and
+///   secret-like keys (`password`, `token`, `secret`, `cookie`, `authorization`,
+///   `api_key`, `credential`, `private_key`, `access_key`, `passphrase`, `jwt`).
+/// - Every returned string is single-line and strictly length-bounded before
+///   each channel formatter applies its own markup/escaping/size limits.
+fn extract_alert_context(payload: &WebhookPayload) -> AlertEventContext {
+    if is_report(payload) || payload.health_event_id.is_some() || payload.details.is_some() {
+        return AlertEventContext {
+            facts: Vec::new(),
+            summary: None,
+        };
+    }
+
+    let Some(first) = payload
+        .matched_events
+        .as_deref()
+        .and_then(|events| events.first())
+        .and_then(Value::as_object)
+    else {
+        return AlertEventContext {
+            facts: Vec::new(),
+            summary: None,
+        };
+    };
+
+    let entity_norm = payload
+        .entity
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let title_norm = payload
+        .rule_name
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut collector = FactCollector::new(entity_norm.as_deref());
+
+    // 1. Source endpoint (ip[:port] [(hostname)] or MAC fallback)
+    const SRC_KEYS: &[&str] = &[
+        "src_endpoint.ip",
+        "src_endpoint.port",
+        "src_endpoint.hostname",
+        "src_endpoint.mac",
+    ];
+    let src_ip = lookup_scalar(first, &["src_endpoint.ip"]);
+    let src_port = lookup_port(first, &["src_endpoint.port"]);
+    let src_host = lookup_scalar(first, &["src_endpoint.hostname"]);
+    if let Some(src) = format_endpoint(src_ip.as_deref(), src_port.as_deref(), src_host.as_deref()) {
+        // Keep Source even if Entity equals the bare IP when Source adds port or hostname.
+        let dedup = src_port.is_none() && src_host.is_none();
+        collector.push("Source", src, dedup);
+    } else if let Some(mac) = lookup_scalar(first, &["src_endpoint.mac"]) {
+        collector.push("Source", mac, true);
+    }
+    collector.mark_consumed(SRC_KEYS);
+
+    // 2. Destination endpoint (ip[:port] [(hostname)] or URL/DNS hostname)
+    const DST_KEYS: &[&str] = &[
+        "dst_endpoint.ip",
+        "dst_endpoint.port",
+        "dst_endpoint.hostname",
+        "http_request.url.hostname",
+        "query.hostname",
+    ];
+    let dst_ip = lookup_scalar(first, &["dst_endpoint.ip"]);
+    let dst_port = lookup_port(first, &["dst_endpoint.port"]);
+    let dst_host = lookup_scalar(
+        first,
+        &[
+            "dst_endpoint.hostname",
+            "http_request.url.hostname",
+            "query.hostname",
+        ],
+    );
+    if let Some(dst) = format_endpoint(dst_ip.as_deref(), dst_port.as_deref(), dst_host.as_deref()) {
+        let dedup = dst_port.is_none() && dst_host.is_none();
+        collector.push("Destination", dst, dedup);
+    }
+    collector.mark_consumed(DST_KEYS);
+
+    // 3. Protocol (+ optional direction)
+    const PROTO_KEYS: &[&str] = &[
+        "connection_info.protocol_name",
+        "connection_info.direction",
+    ];
+    if let Some(proto) = lookup_scalar(first, &["connection_info.protocol_name"]) {
+        let mut proto_fmt = if proto.len() <= 6 && proto.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            proto.to_ascii_uppercase()
+        } else {
+            proto
+        };
+        if let Some(dir) = lookup_scalar(first, &["connection_info.direction"]) {
+            if !dir.eq_ignore_ascii_case("unknown") && !dir.eq_ignore_ascii_case("other") {
+                proto_fmt = format!("{proto_fmt} ({dir})");
+            }
+        }
+        collector.push("Protocol", proto_fmt, false);
+    }
+    collector.mark_consumed(PROTO_KEYS);
+
+    // 4. Disposition / Operation / Action / Status
+    const OUTCOME_KEYS: &[&str] = &[
+        "disposition",
+        "disposition_id",
+        "api.operation",
+        "action",
+        "action_id",
+        "status",
+        "status_id",
+    ];
+    if let Some(disp) = lookup_disposition(first) {
+        collector.push("Disposition", disp, false);
+    } else if let Some(op) = lookup_scalar(first, &["api.operation"]) {
+        collector.push("Operation", op, false);
+    } else if let Some(act) = lookup_action(first) {
+        collector.push("Action", act, false);
+    } else if let Some(status) = lookup_status(first) {
+        collector.push("Status", status, false);
+    }
+    collector.mark_consumed(OUTCOME_KEYS);
+
+    // 5. User (OCSF Authentication user.name or Process/API actor.user.name)
+    const USER_KEYS: &[&str] = &["user.name", "actor.user.name"];
+    if let Some(user) = lookup_scalar(first, USER_KEYS) {
+        collector.push("User", user, true);
+    }
+    collector.mark_consumed(USER_KEYS);
+
+    // 6. Host (device.hostname/ip/mac if not already embedded in Source)
+    const HOST_KEYS: &[&str] = &["device.hostname", "device.ip", "device.mac"];
+    if let Some(host) = lookup_scalar(first, HOST_KEYS) {
+        let already_in_source = src_host
+            .as_deref()
+            .is_some_and(|sh| sh.eq_ignore_ascii_case(&host));
+        if !already_in_source {
+            collector.push("Host", host, true);
+        }
+    }
+    collector.mark_consumed(HOST_KEYS);
+
+    // 7. Process or File
+    const WORKLOAD_KEYS: &[&str] = &[
+        "process.name",
+        "actor.process.name",
+        "file.name",
+        "file.path",
+    ];
+    if let Some(proc_name) = lookup_scalar(first, &["process.name", "actor.process.name"]) {
+        collector.push("Process", proc_name, true);
+    } else if let Some(file_val) = lookup_scalar(first, &["file.name", "file.path"]) {
+        collector.push("File", file_val, true);
+    }
+    collector.mark_consumed(WORKLOAD_KEYS);
+
+    // 8. ASN (nested OCSF autonomous_system or flat enrichment column)
+    const ASN_KEYS: &[&str] = &[
+        "src_endpoint.autonomous_system.number",
+        "src_endpoint.autonomous_system.name",
+        "dst_endpoint.autonomous_system.number",
+        "dst_endpoint.autonomous_system.name",
+        "autonomous_system.number",
+        "autonomous_system.name",
+    ];
+    if let Some(asn) = lookup_asn(first) {
+        collector.push("ASN", asn, true);
+    }
+    collector.mark_consumed(ASN_KEYS);
+
+    // 9. Aggregated count / risk score from `| stats` or `| risk` rules
+    for (key, label) in [
+        ("count", "Count"),
+        ("event_count", "Event count"),
+        ("hits", "Hits"),
+        ("fails", "Failures"),
+        ("total", "Total"),
+        ("risk_score", "Risk score"),
+        ("total_risk", "Total risk"),
+    ] {
+        if let Some(v) = lookup_scalar(first, &[key]) {
+            collector.push(label, v, false);
+            collector.mark_consumed(&[key]);
+            break;
+        }
+    }
+
+    // 10. Log source
+    const LOG_SOURCE_KEYS: &[&str] = &["metadata.log_source", "metadata.product.name"];
+    if let Some(src) = lookup_scalar(first, LOG_SOURCE_KEYS) {
+        collector.push("Log source", src, true);
+    }
+    collector.mark_consumed(LOG_SOURCE_KEYS);
+
+    // Optional concise summary (finding_info.title / alert_summary / cmdline / message).
+    // When `payload.summary` is already populated (e.g. late-event note), surface
+    // `finding_info.title` as a card fact instead of overwriting `payload.summary`.
+    let candidate_summary = lookup_scalar(
+        first,
+        &[
+            "finding_info.title",
+            "alert_summary",
+            "process.cmd_line",
+            "http_request.url.url_string",
+            "message",
+        ],
+    )
+    .map(|s| truncate(&crate::text_bounds::single_line(&s), EVENT_SUMMARY_MAX))
+    .filter(|s| {
+        let lower = s.to_ascii_lowercase();
+        !s.is_empty()
+            && entity_norm.as_deref() != Some(lower.as_str())
+            && title_norm.as_deref() != Some(lower.as_str())
+    });
+
+    let summary = if payload.summary.as_deref().is_some_and(|s| !s.is_empty())
+        || payload.health_summary.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        if let Some(finding_title) = lookup_scalar(first, &["finding_info.title"]) {
+            let norm = finding_title.trim().to_ascii_lowercase();
+            if title_norm.as_deref() != Some(norm.as_str()) {
+                collector.push("Finding", finding_title, true);
+            }
+        }
+        None
+    } else {
+        candidate_summary
+    };
+
+    // Fill any remaining slots with clean, non-sensitive scalar fields emitted
+    // by custom `| stats` / `| eval` rules (deterministic key order).
+    if !collector.is_full() {
+        let mut extra_keys: Vec<&String> = first.keys().collect();
+        extra_keys.sort();
+        for key in extra_keys {
+            if collector.is_full() {
+                break;
+            }
+            if is_skipped_extra_key(key) || collector.is_consumed(key) {
+                continue;
+            }
+            let Some(val) = first.get(key).and_then(format_scalar_value) else {
+                continue;
+            };
+            let label = humanize_field_label(key);
+            collector.push(&label, val, true);
+        }
+    }
+
+    AlertEventContext {
+        facts: collector.facts,
+        summary,
+    }
+}
+
+fn lookup_path<'a>(obj: &'a serde_json::Map<String, Value>, path: &str) -> Option<&'a Value> {
+    if let Some(direct) = obj.get(path) {
+        return Some(direct);
+    }
+    let mut parts = path.split('.');
+    let first_seg = parts.next()?;
+    let mut cur = obj.get(first_seg)?;
+    for seg in parts {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn format_scalar_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Null | Value::Object(_) => None,
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed == "-"
+                || trimmed.eq_ignore_ascii_case("null")
+                || trimmed.eq_ignore_ascii_case("(empty)")
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Array(arr) => {
+            let items: Vec<String> = arr
+                .iter()
+                .take(3)
+                .filter_map(|item| match item {
+                    Value::String(_) | Value::Number(_) | Value::Bool(_) => format_scalar_value(item),
+                    _ => None,
+                })
+                .collect();
+            if items.is_empty() {
+                None
+            } else if arr.len() > 3 {
+                Some(format!("{} (+{} more)", items.join(", "), arr.len() - 3))
+            } else {
+                Some(items.join(", "))
+            }
+        }
+    }
+}
+
+fn lookup_scalar(obj: &serde_json::Map<String, Value>, paths: &[&str]) -> Option<String> {
+    for path in paths {
+        if let Some(val) = lookup_path(obj, path).and_then(format_scalar_value) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn lookup_port(obj: &serde_json::Map<String, Value>, paths: &[&str]) -> Option<String> {
+    lookup_scalar(obj, paths).filter(|p| p != "0")
+}
+
+fn format_endpoint(ip: Option<&str>, port: Option<&str>, host: Option<&str>) -> Option<String> {
+    let addr = match (ip, port) {
+        (Some(ip), Some(port)) => {
+            if ip.contains(':') && !ip.starts_with('[') {
+                Some(format!("[{ip}]:{port}"))
+            } else {
+                Some(format!("{ip}:{port}"))
+            }
+        }
+        (Some(ip), None) => Some(ip.to_string()),
+        (None, Some(port)) => host.map(|h| format!("{h}:{port}")),
+        (None, None) => None,
+    };
+    match (addr, host) {
+        (Some(a), Some(h))
+            if ip.is_some() && !h.eq_ignore_ascii_case(ip.unwrap_or_default()) =>
+        {
+            Some(format!("{a} ({h})"))
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(h)) => Some(h.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn lookup_disposition(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(s) = lookup_scalar(obj, &["disposition"]) {
+        if !s.eq_ignore_ascii_case("unknown") {
+            return Some(s);
+        }
+    }
+    let id = lookup_path(obj, "disposition_id").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })?;
+    let label = match id {
+        1 => "Allowed",
+        2 => "Blocked",
+        3 => "Quarantined",
+        4 => "Isolated",
+        5 => "Deleted",
+        6 => "Dropped",
+        15 => "Detected",
+        17 => "Logged",
+        19 => "Alert",
+        21 => "Reset",
+        24 => "Access Revoked",
+        25 => "Rejected",
+        26 => "Unauthorized",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+fn lookup_action(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(s) = lookup_scalar(obj, &["action"]) {
+        if !s.eq_ignore_ascii_case("unknown") {
+            return Some(s);
+        }
+    }
+    let id = lookup_path(obj, "action_id").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })?;
+    let label = match id {
+        1 => "Allowed",
+        2 => "Denied",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+fn lookup_status(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(s) = lookup_scalar(obj, &["status"]) {
+        if !s.eq_ignore_ascii_case("unknown") {
+            return Some(s);
+        }
+    }
+    let id = lookup_path(obj, "status_id").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })?;
+    let label = match id {
+        1 => "Success",
+        2 => "Failure",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+fn lookup_asn(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for (num_path, name_path) in [
+        (
+            "src_endpoint.autonomous_system.number",
+            "src_endpoint.autonomous_system.name",
+        ),
+        (
+            "dst_endpoint.autonomous_system.number",
+            "dst_endpoint.autonomous_system.name",
+        ),
+        ("autonomous_system.number", "autonomous_system.name"),
+    ] {
+        let num = lookup_scalar(obj, &[num_path]).filter(|n| n != "0");
+        let name = lookup_scalar(obj, &[name_path]);
+        match (num, name) {
+            (Some(n), Some(org)) => {
+                let tag = if n.to_ascii_uppercase().starts_with("AS") {
+                    n
+                } else {
+                    format!("AS{n}")
+                };
+                return Some(format!("{tag} ({org})"));
+            }
+            (Some(n), None) => {
+                return Some(if n.to_ascii_uppercase().starts_with("AS") {
+                    n
+                } else {
+                    format!("AS{n}")
+                });
+            }
+            (None, Some(org)) => return Some(org),
+            (None, None) => {}
+        }
+    }
+    None
+}
+
+fn is_skipped_extra_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower.starts_with('_') || lower.starts_with("metadata.") {
+        return true;
+    }
+    // Never surface raw event dumps, internal IDs/timestamps, or credential-like keys.
+    const EXACT_SKIP: &[&str] = &[
+        "id",
+        "event_id",
+        "canonical_event_id",
+        "tenant_id",
+        "organization_id",
+        "timestamp",
+        "time",
+        "created_at",
+        "updated_at",
+        "ingested_at",
+        "event_timestamp",
+        "raw",
+        "raw_data",
+        "event",
+        "unmapped",
+        "message",
+        "alert_summary",
+        "finding_info.title",
+        "process.cmd_line",
+        "http_request.url.url_string",
+        "class_uid",
+        "category_uid",
+        "type_uid",
+        "activity_id",
+        "activity_name",
+        "severity_id",
+        "severity",
+        "status_id",
+        "disposition_id",
+        "action_id",
+        "logon_type_id",
+        "schema_version",
+        "version",
+        "origin_source_type",
+    ];
+    if EXACT_SKIP.contains(&lower.as_str()) {
+        return true;
+    }
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "cookie",
+        "authorization",
+        "auth_header",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "privatekey",
+        "credential",
+        "bearer",
+        "session_id",
+        "sessionid",
+        "jwt",
+    ];
+    SENSITIVE_SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
+fn humanize_field_label(key: &str) -> String {
+    let tail = key.rsplit('.').next().unwrap_or(key);
+    let words: Vec<String> = tail
+        .split(['_', '-'])
+        .filter(|w| !w.is_empty())
+        .enumerate()
+        .map(|(idx, w)| {
+            let lower = w.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "ip" | "asn" | "url" | "dns" | "http" | "tls" | "ssh" | "mac" | "id" | "uid"
+            ) {
+                lower.to_ascii_uppercase()
+            } else if idx == 0 {
+                let mut chars = lower.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            } else {
+                lower
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        truncate(key, LABEL_MAX)
+    } else {
+        truncate(&words.join(" "), LABEL_MAX)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Slack (Block Kit)
 // ---------------------------------------------------------------------------
 
@@ -511,23 +1251,35 @@ impl ChannelFormatter for SlackFormatter {
         // match nano's visual language for IDs / severities / entities.
         let mut fields = vec![json!({
             "type": "mrkdwn",
-            "text": format!("*Severity*\n`{}`", severity.to_uppercase())
+            "text": format!("*Severity*\n`{}`", slack_code(&severity.to_uppercase()))
         })];
         if let Some(entity) = payload.entity.as_deref().filter(|s| !s.is_empty()) {
-            fields.push(json!({ "type": "mrkdwn", "text": format!("*Entity*\n`{entity}`") }));
+            fields.push(json!({ "type": "mrkdwn", "text": format!("*Entity*\n`{}`", slack_code(entity)) }));
         }
         if let Some(kind) = payload.kind.as_deref().filter(|s| !s.is_empty()) {
-            fields.push(json!({ "type": "mrkdwn", "text": format!("*Type*\n`{kind}`") }));
+            fields.push(json!({ "type": "mrkdwn", "text": format!("*Type*\n`{}`", slack_code(kind)) }));
         }
         if let Some(count) = payload.matched_event_count {
             fields.push(json!({ "type": "mrkdwn", "text": format!("*Events*\n`{count}`") }));
         }
-        // Extension events' facts (Slack allows at most 10 section fields).
-        for (label, value) in payload.details.iter().flatten() {
-            if fields.len() >= 10 {
-                break;
+        let event_ctx = extract_alert_context(payload);
+
+        // Extension events' facts or auto-extracted matched-event OCSF context
+        // (Slack allows at most 10 section fields).
+        if let Some(details) = payload.details.as_ref() {
+            for (label, value) in details {
+                if fields.len() >= 10 {
+                    break;
+                }
+                fields.push(json!({ "type": "mrkdwn", "text": format!("*{}*\n`{}`", slack_label(label), slack_code(value)) }));
             }
-            fields.push(json!({ "type": "mrkdwn", "text": format!("*{label}*\n`{}`", truncate(value, 300)) }));
+        } else {
+            for (label, value) in &event_ctx.facts {
+                if fields.len() >= 10 {
+                    break;
+                }
+                fields.push(json!({ "type": "mrkdwn", "text": format!("*{}*\n`{}`", slack_label(label), slack_code(value)) }));
+            }
         }
 
         let mut blocks = vec![
@@ -541,10 +1293,15 @@ impl ChannelFormatter for SlackFormatter {
         if let Some(summary) = payload.health_summary.as_deref().filter(|s| !s.is_empty()) {
             blocks.push(json!({
                 "type": "section",
-                "text": { "type": "mrkdwn", "text": truncate(summary, 2800) }
+                "text": { "type": "mrkdwn", "text": slack_text(summary, 2800) }
             }));
         }
-        if let Some(summary) = payload.summary.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(summary) = payload
+            .summary
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(event_ctx.summary.as_deref())
+        {
             blocks.push(json!({
                 "type": "section",
                 "text": { "type": "plain_text", "text": truncate(summary, 2800), "emoji": false }
@@ -557,7 +1314,7 @@ impl ChannelFormatter for SlackFormatter {
         {
             blocks.push(json!({
                 "type": "section",
-                "text": { "type": "mrkdwn", "text": format!("*Suggested action*\n{}", truncate(remediation, 2700)) }
+                "text": { "type": "mrkdwn", "text": format!("*Suggested action*\n{}", slack_text(remediation, 2700)) }
             }));
         }
         blocks.push(json!({
@@ -565,7 +1322,7 @@ impl ChannelFormatter for SlackFormatter {
             "elements": [ { "type": "mrkdwn", "text": format!("nano · {}", payload.created_at.to_rfc3339()) } ]
         }));
 
-        if let Some(link) = payload.link_url.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(link) = button_link(payload) {
             blocks.push(json!({
                 "type": "actions",
                 "elements": [ {
@@ -578,7 +1335,7 @@ impl ChannelFormatter for SlackFormatter {
         }
 
         json!({
-            "text": slack_escape(&format!("{} · {}", severity.to_uppercase(), title)),
+            "text": slack_text(&format!("{} · {}", severity.to_uppercase(), title), 1000),
             "attachments": [ { "color": severity_hex(severity), "blocks": blocks } ]
         })
     }
@@ -592,13 +1349,13 @@ fn slack_report_card(payload: &WebhookPayload) -> Value {
 
     let mut fields = vec![json!({
         "type": "mrkdwn",
-        "text": format!("*Status*\n`{}`", status.to_uppercase())
+        "text": format!("*Status*\n`{}`", slack_code(&status.to_uppercase()))
     })];
     if let Some(count) = payload.matched_event_count {
         fields.push(json!({ "type": "mrkdwn", "text": format!("*Rows*\n`{count}`") }));
     }
     if let Some(source) = payload.entity.as_deref().filter(|s| !s.is_empty()) {
-        fields.push(json!({ "type": "mrkdwn", "text": format!("*Source*\n`{source}`") }));
+        fields.push(json!({ "type": "mrkdwn", "text": format!("*Source*\n`{}`", slack_code(source)) }));
     }
 
     let mut blocks = vec![
@@ -613,7 +1370,7 @@ fn slack_report_card(payload: &WebhookPayload) -> Value {
         }),
     ];
 
-    if let Some(link) = payload.link_url.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(link) = button_link(payload) {
         blocks.push(json!({
             "type": "actions",
             "elements": [ {
@@ -626,7 +1383,7 @@ fn slack_report_card(payload: &WebhookPayload) -> Value {
     }
 
     json!({
-        "text": slack_escape(&title),
+        "text": slack_text(&title, 1000),
         "attachments": [ { "color": report_status_hex(status), "blocks": blocks } ]
     })
 }
@@ -645,67 +1402,98 @@ impl ChannelFormatter for TeamsFormatter {
             return teams_report_card(payload);
         }
 
-        let title = title_of(payload);
-        let severity = severity_of(payload);
+        // Teams refuses a card over 28 KB, and escaping can make short text
+        // long, so an oversized card is built again with less text. The last
+        // size always fits.
+        let event_ctx = extract_alert_context(payload);
+        let mut card = Value::Null;
+        for shrink in [1, 2, 4, 8] {
+            card = teams_alert_card(payload, &event_ctx, shrink);
+            if card.to_string().len() <= TEAMS_CARD_MAX {
+                break;
+            }
+        }
+        card
+    }
+}
 
-        let mut facts = vec![json!({ "title": "Severity", "value": severity.to_uppercase() })];
-        if let Some(entity) = payload.entity.as_deref().filter(|s| !s.is_empty()) {
-            facts.push(json!({ "title": "Entity", "value": teams_fact_text(entity) }));
-        }
-        if let Some(kind) = payload.kind.as_deref().filter(|s| !s.is_empty()) {
-            facts.push(json!({ "title": "Type", "value": kind }));
-        }
-        if let Some(count) = payload.matched_event_count {
-            facts.push(json!({ "title": "Events", "value": count.to_string() }));
-        }
-        for (label, value) in payload.details.iter().flatten() {
+/// The alert card with body text and details cut to `1 / shrink` of their
+/// normal size.
+fn teams_alert_card(payload: &WebhookPayload, event_ctx: &AlertEventContext, shrink: usize) -> Value {
+    let title = title_of(payload);
+    let severity = severity_of(payload);
+
+    let mut facts = vec![json!({ "title": "Severity", "value": teams_code(&severity.to_uppercase()) })];
+    if let Some(entity) = payload.entity.as_deref().filter(|s| !s.is_empty()) {
+        facts.push(json!({ "title": "Entity", "value": teams_fact_text(&truncate(entity, VALUE_MAX)) }));
+    }
+    if let Some(kind) = payload.kind.as_deref().filter(|s| !s.is_empty()) {
+        facts.push(json!({ "title": "Type", "value": teams_code(kind) }));
+    }
+    if let Some(count) = payload.matched_event_count {
+        facts.push(json!({ "title": "Events", "value": count.to_string() }));
+    }
+    if let Some(details) = payload.details.as_ref() {
+        for (label, value) in details.iter().take(20 / shrink) {
             facts.push(json!({
-                "title": teams_fact_text(label),
-                "value": teams_fact_text(&truncate(value, 300))
+                "title": teams_fact_text(&truncate(label, LABEL_MAX)),
+                "value": teams_fact_text(&truncate(value, VALUE_MAX))
             }));
         }
-        facts.push(json!({ "title": "Time", "value": payload.created_at.to_rfc3339() }));
-
-        let mut body = vec![
-            teams_title_block(&title, adaptive_color(severity)),
-            json!({ "type": "FactSet", "facts": facts }),
-        ];
-        if let Some(summary) = payload.health_summary.as_deref().filter(|s| !s.is_empty()) {
-            body.push(teams_text_block(&truncate(summary, 3000), false));
+    } else {
+        for (label, value) in event_ctx.facts.iter().take(20 / shrink) {
+            facts.push(json!({
+                "title": teams_fact_text(&truncate(label, LABEL_MAX)),
+                "value": teams_fact_text(&truncate(value, VALUE_MAX))
+            }));
         }
-        if let Some(summary) = payload.summary.as_deref().filter(|s| !s.is_empty()) {
-            body.push(teams_text_block(&truncate(summary, 3000), false));
-        }
-        if let Some(remediation) = payload
-            .health_remediation
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            body.push(teams_text_block(
-                &format!("Suggested action: {}", truncate(remediation, 2800)),
-                true,
-            ));
-        }
-
-        let mut actions = Vec::new();
-        if let Some(link) = payload.link_url.as_deref().filter(|s| !s.is_empty()) {
-            actions.push(json!({ "type": "Action.OpenUrl", "title": "View in nano", "url": link }));
-        }
-
-        json!({
-            "type": "message",
-            "attachments": [ {
-                "contentType": "application/vnd.microsoft.card.adaptive",
-                "content": {
-                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-                    "type": "AdaptiveCard",
-                    "version": "1.4",
-                    "body": body,
-                    "actions": actions
-                }
-            } ]
-        })
     }
+    facts.push(json!({ "title": "Time", "value": payload.created_at.to_rfc3339() }));
+
+    let mut body = vec![
+        teams_title_block(&truncate(&title, VALUE_MAX), adaptive_color(severity)),
+        json!({ "type": "FactSet", "facts": facts }),
+    ];
+    if let Some(summary) = payload.health_summary.as_deref().filter(|s| !s.is_empty()) {
+        body.push(teams_text_block(&truncate(summary, 3000 / shrink), false));
+    }
+    if let Some(summary) = payload
+        .summary
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(event_ctx.summary.as_deref())
+    {
+        body.push(teams_text_block(&truncate(summary, 3000 / shrink), false));
+    }
+    if let Some(remediation) = payload
+        .health_remediation
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        body.push(teams_text_block(
+            &format!("Suggested action: {}", truncate(remediation, 2800 / shrink)),
+            true,
+        ));
+    }
+
+    let mut actions = Vec::new();
+    if let Some(link) = button_link(payload) {
+        actions.push(json!({ "type": "Action.OpenUrl", "title": "View in nano", "url": link }));
+    }
+
+    json!({
+        "type": "message",
+        "attachments": [ {
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": body,
+                "actions": actions
+            }
+        } ]
+    })
 }
 
 /// Teams Adaptive Card for a `report_ready` event: "Report ready: <name>" with
@@ -714,22 +1502,22 @@ fn teams_report_card(payload: &WebhookPayload) -> Value {
     let title = report_title(payload);
     let status = report_status(payload);
 
-    let mut facts = vec![json!({ "title": "Status", "value": status.to_uppercase() })];
+    let mut facts = vec![json!({ "title": "Status", "value": teams_code(&status.to_uppercase()) })];
     if let Some(count) = payload.matched_event_count {
         facts.push(json!({ "title": "Rows", "value": count.to_string() }));
     }
     if let Some(source) = payload.entity.as_deref().filter(|s| !s.is_empty()) {
-        facts.push(json!({ "title": "Source", "value": teams_fact_text(source) }));
+        facts.push(json!({ "title": "Source", "value": teams_fact_text(&truncate(source, VALUE_MAX)) }));
     }
     facts.push(json!({ "title": "Time", "value": payload.created_at.to_rfc3339() }));
 
     let body = vec![
-        teams_title_block(&title, report_adaptive_color(status)),
+        teams_title_block(&truncate(&title, VALUE_MAX), report_adaptive_color(status)),
         json!({ "type": "FactSet", "facts": facts }),
     ];
 
     let mut actions = Vec::new();
-    if let Some(link) = payload.link_url.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(link) = button_link(payload) {
         actions.push(json!({ "type": "Action.OpenUrl", "title": "View in nano", "url": link }));
     }
 
@@ -759,145 +1547,167 @@ impl ChannelFormatter for PagerDutyFormatter {
         // A finished report is not a page-worthy incident — it maps to a fixed
         // `info` severity with a report-shaped summary. The alert rendering
         // below is unchanged (NAN-1796).
-        if is_report(payload) {
-            return pagerduty_report_event(payload, ctx);
-        }
-
-        let title = title_of(payload);
-        let severity = severity_of(payload);
-        let summary = truncate(
-            &format!("{} — {}", title, severity.to_uppercase()),
-            PD_SUMMARY_MAX,
-        );
-        let source = payload
-            .entity
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "nano".to_string());
-
-        let mut custom = serde_json::Map::new();
-        custom.insert("event_type".into(), json!(payload.event_type));
-        if let Some(kind) = &payload.kind {
-            custom.insert("kind".into(), json!(kind));
-        }
-        if let Some(rule) = &payload.rule_name {
-            custom.insert("rule".into(), json!(rule));
-        }
-        if let Some(entity) = &payload.entity {
-            custom.insert("entity".into(), json!(entity));
-        }
-        if let Some(count) = payload.matched_event_count {
-            custom.insert("matched_event_count".into(), json!(count));
-        }
-        custom.insert("created_at".into(), json!(payload.created_at.to_rfc3339()));
-        if let Some(link) = &payload.link_url {
-            custom.insert("link_url".into(), json!(link));
-        }
-        if let Some(category) = &payload.health_category {
-            custom.insert("health_category".into(), json!(category));
-        }
-        if let Some(status) = &payload.health_status {
-            custom.insert("health_status".into(), json!(status));
-        }
-        if let Some(summary) = &payload.health_summary {
-            custom.insert("health_summary".into(), json!(summary));
-        }
-        if let Some(resource_type) = &payload.health_resource_type {
-            custom.insert("health_resource_type".into(), json!(resource_type));
-        }
-        if let Some(resource_id) = &payload.health_resource_id {
-            custom.insert("health_resource_id".into(), json!(resource_id));
-        }
-        if let Some(remediation) = &payload.health_remediation {
-            custom.insert("health_remediation".into(), json!(remediation));
-        }
-        if let Some(summary) = &payload.summary {
-            custom.insert("summary".into(), json!(summary));
-        }
-        if let Some(details) = &payload.details {
-            custom.insert("details".into(), json!(details));
-        }
-
-        let mut event = json!({
-            "routing_key": ctx.routing_key.unwrap_or_default(),
-            "event_action": if payload.health_status.as_deref() == Some("resolved") { "resolve" } else { "trigger" },
-            "payload": {
-                "summary": summary,
-                "severity": pagerduty_severity(severity),
-                "source": source,
-                "component": title,
-                "custom_details": Value::Object(custom),
-            },
-            "client": "nano SIEM",
-        });
-
-        // dedup_key strategy:
-        //   - alert id (typeid) for real alerts — collapses repeats of the SAME
-        //     alert on the PagerDuty side and is the anchor a future
-        //     resolve-on-close would target.
-        //   - a fixed `nano-test` key for test sends so repeated tests collapse
-        //     into one incident instead of paging on-call N times.
-        //   - none for rule-less non-test events (e.g. case events): PagerDuty
-        //     auto-generates a unique key so each is its own incident, rather
-        //     than every case event collapsing into one.
-        let dedup_key = if let Some(health_event_id) = payload.health_event_id {
-            Some(format!("nano-health-{health_event_id}"))
-        } else if let Some(alert_id) = payload.alert_id {
-            Some(typeid::encode(typeid::alert::PREFIX, &alert_id))
-        } else if payload.event_type == "webhook.test" {
-            Some("nano-test".to_string())
-        } else if payload.details.is_some() {
-            // An extension event carries its own logical-delivery key (e.g.
-            // one escalation per finding): repeats collapse into one incident.
-            payload.idempotency_key.clone()
-        } else {
-            None
-        };
-        if let Some(key) = dedup_key {
-            event["dedup_key"] = json!(key);
-        }
-        if let Some(link) = payload.link_url.as_deref().filter(|s| !s.is_empty()) {
-            event["client_url"] = json!(link);
-            event["links"] = json!([ { "href": link, "text": "View in nano" } ]);
-        }
-
-        event
+        let event_ctx = extract_alert_context(payload);
+        pagerduty_event_that_fits(|shrink| {
+            if is_report(payload) {
+                pagerduty_report_event(payload, ctx, shrink)
+            } else {
+                pagerduty_alert_event(payload, ctx, &event_ctx, shrink)
+            }
+        })
     }
+}
+
+fn pagerduty_alert_event(
+    payload: &WebhookPayload,
+    ctx: &FormatContext,
+    event_ctx: &AlertEventContext,
+    shrink: usize,
+) -> Value {
+    let title = title_of(payload);
+    let severity = severity_of(payload);
+    let summary = truncate(
+        &format!("{} — {}", title, severity.to_uppercase()),
+        PD_SUMMARY_MAX,
+    );
+    let source = pagerduty_source(payload);
+
+    let mut custom = serde_json::Map::new();
+    custom.insert("event_type".into(), json!(payload.event_type));
+    if let Some(kind) = &payload.kind {
+        custom.insert("kind".into(), pagerduty_detail(kind, shrink));
+    }
+    if let Some(rule) = &payload.rule_name {
+        custom.insert("rule".into(), pagerduty_detail(rule, shrink));
+    }
+    if let Some(entity) = &payload.entity {
+        custom.insert("entity".into(), pagerduty_detail(entity, shrink));
+    }
+    if let Some(count) = payload.matched_event_count {
+        custom.insert("matched_event_count".into(), json!(count));
+    }
+    custom.insert("created_at".into(), json!(payload.created_at.to_rfc3339()));
+    if let Some(link) = button_link(payload) {
+        custom.insert("link_url".into(), json!(link));
+    }
+    if let Some(category) = &payload.health_category {
+        custom.insert("health_category".into(), pagerduty_detail(category, shrink));
+    }
+    if let Some(status) = &payload.health_status {
+        custom.insert("health_status".into(), pagerduty_detail(status, shrink));
+    }
+    if let Some(summary) = &payload.health_summary {
+        custom.insert("health_summary".into(), pagerduty_detail(summary, shrink));
+    }
+    if let Some(resource_type) = &payload.health_resource_type {
+        custom.insert("health_resource_type".into(), pagerduty_detail(resource_type, shrink));
+    }
+    if let Some(resource_id) = &payload.health_resource_id {
+        custom.insert("health_resource_id".into(), pagerduty_detail(resource_id, shrink));
+    }
+    if let Some(remediation) = &payload.health_remediation {
+        custom.insert("health_remediation".into(), pagerduty_detail(remediation, shrink));
+    }
+    if let Some(summary) = payload
+        .summary
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(event_ctx.summary.as_deref())
+    {
+        custom.insert("summary".into(), pagerduty_detail(summary, shrink));
+    }
+    if let Some(details) = &payload.details {
+        let details: serde_json::Map<String, Value> = details
+            .iter()
+            .take(50)
+            .map(|(label, value)| (truncate(label, LABEL_MAX), pagerduty_detail(value, shrink)))
+            .collect();
+        custom.insert("details".into(), Value::Object(details));
+    } else if !event_ctx.facts.is_empty() {
+        let details: serde_json::Map<String, Value> = event_ctx
+            .facts
+            .iter()
+            .take(50)
+            .map(|(label, value)| (truncate(label, LABEL_MAX), pagerduty_detail(value, shrink)))
+            .collect();
+        custom.insert("details".into(), Value::Object(details));
+    }
+
+    let mut event = json!({
+        "routing_key": ctx.routing_key.unwrap_or_default(),
+        "event_action": if payload.health_status.as_deref() == Some("resolved") { "resolve" } else { "trigger" },
+        "payload": {
+            "summary": summary,
+            "severity": pagerduty_severity(severity),
+            "source": source,
+            "component": truncate(&title, PD_SUMMARY_MAX),
+            "custom_details": Value::Object(custom),
+        },
+        "client": "nano SIEM",
+    });
+
+    // dedup_key strategy:
+    //   - alert id (typeid) for real alerts — collapses repeats of the SAME
+    //     alert on the PagerDuty side and is the anchor a future
+    //     resolve-on-close would target.
+    //   - a fixed `nano-test` key for test sends so repeated tests collapse
+    //     into one incident instead of paging on-call N times.
+    //   - none for rule-less non-test events (e.g. case events): PagerDuty
+    //     auto-generates a unique key so each is its own incident, rather
+    //     than every case event collapsing into one.
+    let dedup_key = if let Some(health_event_id) = payload.health_event_id {
+        Some(format!("nano-health-{health_event_id}"))
+    } else if let Some(alert_id) = payload.alert_id {
+        Some(typeid::encode(typeid::alert::PREFIX, &alert_id))
+    } else if payload.event_type == "webhook.test" {
+        Some("nano-test".to_string())
+    } else if payload.details.is_some() {
+        // An extension event carries its own logical-delivery key (e.g.
+        // one escalation per finding): repeats collapse into one incident.
+        payload.idempotency_key.clone()
+    } else {
+        None
+    };
+    if let Some(key) = dedup_key {
+        event["dedup_key"] = json!(pagerduty_dedup_key(key));
+    }
+    if let Some(link) = button_link(payload) {
+        event["client_url"] = json!(link);
+        event["links"] = json!([ { "href": link, "text": "View in nano" } ]);
+    }
+
+    event
 }
 
 /// PagerDuty event for a `report_ready` completion. Always `info` severity —
 /// the run status is NOT an alert severity and a report never pages on-call.
 /// No dedup_key: each run is its own (informational) event.
-fn pagerduty_report_event(payload: &WebhookPayload, ctx: &FormatContext) -> Value {
+fn pagerduty_report_event(payload: &WebhookPayload, ctx: &FormatContext, shrink: usize) -> Value {
     let title = report_title(payload);
     let status = report_status(payload);
     let summary = truncate(
         &format!("{} — {}", title, status.to_uppercase()),
         PD_SUMMARY_MAX,
     );
-    let source = payload
-        .entity
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nano".to_string());
+    let source = pagerduty_source(payload);
 
     let mut custom = serde_json::Map::new();
     custom.insert("event_type".into(), json!(payload.event_type));
     if let Some(kind) = &payload.kind {
-        custom.insert("kind".into(), json!(kind));
+        custom.insert("kind".into(), pagerduty_detail(kind, shrink));
     }
     if let Some(name) = &payload.rule_name {
-        custom.insert("report".into(), json!(name));
+        custom.insert("report".into(), pagerduty_detail(name, shrink));
     }
-    custom.insert("status".into(), json!(status));
+    custom.insert("status".into(), pagerduty_detail(status, shrink));
     if let Some(source_type) = &payload.entity {
-        custom.insert("source_type".into(), json!(source_type));
+        custom.insert("source_type".into(), pagerduty_detail(source_type, shrink));
     }
     if let Some(count) = payload.matched_event_count {
         custom.insert("row_count".into(), json!(count));
     }
     custom.insert("created_at".into(), json!(payload.created_at.to_rfc3339()));
-    if let Some(link) = &payload.link_url {
+    if let Some(link) = button_link(payload) {
         custom.insert("link_url".into(), json!(link));
     }
 
@@ -908,12 +1718,12 @@ fn pagerduty_report_event(payload: &WebhookPayload, ctx: &FormatContext) -> Valu
             "summary": summary,
             "severity": "info",
             "source": source,
-            "component": title,
+            "component": truncate(&title, PD_SUMMARY_MAX),
             "custom_details": Value::Object(custom),
         },
         "client": "nano SIEM",
     });
-    if let Some(link) = payload.link_url.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(link) = button_link(payload) {
         event["client_url"] = json!(link);
         event["links"] = json!([ { "href": link, "text": "View in nano" } ]);
     }
@@ -943,10 +1753,22 @@ impl ChannelFormatter for EmailFormatter {
         if let Some(count) = payload.matched_event_count {
             lines.push(format!("Events: {count}"));
         }
-        for (label, value) in payload.details.iter().flatten() {
-            lines.push(format!("{label}: {value}"));
+        let event_ctx = extract_alert_context(payload);
+        if let Some(details) = payload.details.as_ref() {
+            for (label, value) in details {
+                lines.push(format!("{label}: {value}"));
+            }
+        } else {
+            for (label, value) in &event_ctx.facts {
+                lines.push(format!("{label}: {value}"));
+            }
         }
-        if let Some(summary) = &payload.summary {
+        if let Some(summary) = payload
+            .summary
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(event_ctx.summary.as_deref())
+        {
             lines.push(format!("Summary: {summary}"));
         }
         lines.push(format!("Time: {}", payload.created_at.to_rfc3339()));

@@ -3366,6 +3366,7 @@ impl NanoOcsfBackend {
                         next_depth,
                         cancel,
                         Some(&sub_warnings),
+                        compiled.plan.prevalence_reference_ms,
                     )
                 };
                 let pp_ctx = PostPipeContext {
@@ -3379,6 +3380,7 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     },
+                    prevalence_reference_ms: compiled.plan.prevalence_reference_ms,
                     lookups: None,
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: Some(&sub_runner),
@@ -3647,6 +3649,7 @@ impl NanoOcsfBackend {
                     next_depth,
                     cancel,
                     Some(&sub_warnings),
+                    compiled.plan.prevalence_reference_ms,
                 )
             };
             let pp_ctx = PostPipeContext {
@@ -3660,6 +3663,7 @@ impl NanoOcsfBackend {
                 } else {
                     None
                 },
+                prevalence_reference_ms: compiled.plan.prevalence_reference_ms,
                 lookups: None,
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
@@ -3927,6 +3931,7 @@ impl NanoOcsfBackend {
                     search: plan.scan_filter.clone(),
                     stages,
                 });
+                exec_plan.prevalence_reference_ms = plan.prevalence_reference_ms;
                 ensure_identity_cols(&mut exec_plan);
                 super::backend::ensure_raw_event_identity_columns(&mut exec_plan);
                 if slim_rows {
@@ -4608,6 +4613,7 @@ impl NanoOcsfBackend {
                     search: plan.scan_filter.clone(),
                     stages,
                 });
+                exec_plan.prevalence_reference_ms = plan.prevalence_reference_ms;
                 ensure_identity_cols(&mut exec_plan);
                 if slim_rows {
                     super::backend::project_table_view_columns(&mut exec_plan);

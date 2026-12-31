@@ -61,6 +61,16 @@ pub(crate) fn verdict(kind: &str, src: &str, check: impl FnOnce() -> Verdict) ->
     GLOBAL.get_or_check(kind, src, check)
 }
 
+/// Whether `(kind, src)` is known to pass.
+pub(crate) fn passed(kind: &str, src: &str) -> bool {
+    GLOBAL.known(kind, src).is_some_and(|verdict| verdict.is_ok())
+}
+
+/// A worker process found that `(kind, src)` passes.
+pub(crate) fn record_pass(kind: &str, src: &str) {
+    let _ = verdict(kind, src, || Ok(()));
+}
+
 /// The kind of verdict "this exact text compiles as a parser program": the
 /// parser function set, nothing read-only. The deploy guard asks for it, and
 /// the validator records it when it has just run that same compile
@@ -108,19 +118,25 @@ impl VerdictMemo {
         hasher.finalize().into()
     }
 
+    /// The cached verdict for `(kind, src)`.
+    fn known(&self, kind: &str, src: &str) -> Option<Verdict> {
+        let key = self.key(kind, src);
+        let mut entries = self.inner.lock().ok()?;
+        entries.tick += 1;
+        let tick = entries.tick;
+        let (verdict, used) = entries.map.get_mut(&key)?;
+        *used = tick;
+        Some(verdict.clone())
+    }
+
     /// The cached verdict for `(kind, src)`, or run `check` and cache it. The
     /// lock is not held while `check` runs, so concurrent misses may both
     /// compile; they store the same verdict.
     pub(crate) fn get_or_check(&self, kind: &str, src: &str, check: impl FnOnce() -> Verdict) -> Verdict {
-        let key = self.key(kind, src);
-        if let Ok(mut entries) = self.inner.lock() {
-            entries.tick += 1;
-            let tick = entries.tick;
-            if let Some((verdict, used)) = entries.map.get_mut(&key) {
-                *used = tick;
-                return verdict.clone();
-            }
+        if let Some(verdict) = self.known(kind, src) {
+            return verdict;
         }
+        let key = self.key(kind, src);
         let verdict = check();
         if let Ok(mut entries) = self.inner.lock() {
             if entries.map.len() >= self.capacity && !entries.map.contains_key(&key) {

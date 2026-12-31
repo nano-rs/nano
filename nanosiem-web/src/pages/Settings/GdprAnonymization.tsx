@@ -208,7 +208,7 @@ export function GdprAnonymizationPage() {
     t === 'ip' ? '192.168.1.100' : t === 'email' ? 'user@example.com' : 'jdoe';
 
   return (
-    <div className="w-full px-6 pt-5 pb-6 space-y-7">
+    <div className="w-full px-3 sm:px-6 pt-5 pb-6 space-y-7">
       <PageHeader
         title="GDPR & Compliance"
         description={
@@ -362,6 +362,8 @@ export function GdprAnonymizationPage() {
                 </Button>
               </div>
             )}
+            <div className="overflow-x-auto">
+              <div className="min-w-[820px]">
             <div className="grid grid-cols-[100px_120px_100px_120px_minmax(140px,1fr)_minmax(160px,auto)] gap-3 px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
               <div>ID</div>
               <div>Type</div>
@@ -417,10 +419,21 @@ export function GdprAnonymizationPage() {
                         {r.error_message}
                       </span>
                     )}
+                    {/* A finished request can still have left something alone. */}
+                    {r.status === 'completed' && r.error_message && (
+                      <span
+                        className="font-mono text-[11px] text-warning truncate"
+                        title={r.error_message}
+                      >
+                        {r.error_message}
+                      </span>
+                    )}
                   </div>
                 </div>
               ))
             )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -485,7 +498,7 @@ export function GdprAnonymizationPage() {
                 ].map(({ label, value }) => (
                   <div
                     key={label}
-                    className="grid grid-cols-[180px_1fr] items-center gap-4 py-2 border-b border-border/60 last:border-b-0"
+                    className="grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[180px_1fr] items-center gap-4 py-2 border-b border-border/60 last:border-b-0"
                   >
                     <span className="text-[11.5px] text-muted-foreground">{label}</span>
                     <span className="font-mono text-[12px] text-foreground tabular-nums">

@@ -124,6 +124,50 @@ impl WebhookRepository {
         Ok(webhook)
     }
 
+    /// Read-only [`Self::get`] executed strictly on an existing connection or
+    /// open transaction (`&mut PgConnection`), with zero [`PgPool::acquire`]
+    /// calls and zero best-effort side writes (`NAN-6448`).
+    ///
+    /// Decrypts `url_encrypted` into `webhook.url` in memory (matching
+    /// `hydrate_delivery_url`) while skipping the legacy lazy-migration UPDATE
+    /// so an open caller transaction can never hit `25P02` or take extra pool
+    /// connections.
+    #[instrument(skip(self, conn))]
+    pub async fn get_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> Result<Webhook, WebhookRepositoryError> {
+        let mut webhook = sqlx::query_as::<_, Webhook>(
+            r#"
+            SELECT id, name, url, url_encrypted, url_host, headers_encrypted, secret_encrypted,
+                   severity_filter, event_types, channel_type, channel_config,
+                   rule_filter, health_category_filter, health_resource_filter,
+                   enabled, created_at, updated_at
+            FROM webhooks
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(WebhookRepositoryError::NotFound(id))?;
+
+        if let Some(enc) = webhook.url_encrypted.clone().filter(|e| !e.is_empty()) {
+            match self.decrypt_string(&enc) {
+                Ok(url) => webhook.url = url,
+                Err(e) => tracing::error!(
+                    webhook_id = %webhook.id,
+                    "F-39: url_encrypted could not be decrypted, falling back to stored plaintext: {e}"
+                ),
+            }
+        }
+        if webhook.url_host.is_none() && !webhook.url.is_empty() {
+            webhook.url_host = url_host(&webhook.url);
+        }
+        Ok(webhook)
+    }
+
     #[instrument(skip(self, request))]
     pub async fn create(
         &self,
@@ -345,9 +389,23 @@ impl WebhookRepository {
     /// `NANOSIEM_HOSTNAME` env var). Blank values are normalized to `None`.
     #[instrument(skip(self))]
     pub async fn notification_base_url(&self) -> Result<Option<String>, WebhookRepositoryError> {
+        self.notification_base_url_on(&self.pool).await
+    }
+
+    /// [`Self::notification_base_url`] executed on an existing PostgreSQL
+    /// executor (pool or open transaction) with zero secondary pool checkouts
+    /// (`NAN-6448`).
+    #[instrument(skip(self, executor))]
+    pub async fn notification_base_url_on<'e, E>(
+        &self,
+        executor: E,
+    ) -> Result<Option<String>, WebhookRepositoryError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT notification_base_url FROM system_settings WHERE id = 'default'")
-                .fetch_optional(&self.pool)
+                .fetch_optional(executor)
                 .await?;
         Ok(row
             .and_then(|(v,)| v)

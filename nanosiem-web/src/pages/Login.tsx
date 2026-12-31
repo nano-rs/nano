@@ -208,7 +208,9 @@ export function Login() {
   const [step, setStep] = useState<Step>('email');
   // Direction of the last step change: 1 forward, -1 back (slide direction).
   const [dir, setDir] = useState<1 | -1>(1);
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(
+    () => (location.state as { email?: string } | null)?.email ?? '',
+  );
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [code, setCode] = useState('');
@@ -237,9 +239,12 @@ export function Login() {
   const [remember, setRemember] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
-  // Session-expired notice survives clearing the location state below.
+  // Session-expired & invite-accepted notices survive clearing location state below.
   const [sessionExpired] = useState(
     () => !!(location.state as { sessionExpired?: boolean } | null)?.sessionExpired,
+  );
+  const [inviteAccepted] = useState(
+    () => !!(location.state as { inviteAccepted?: boolean } | null)?.inviteAccepted,
   );
 
   const emailRef = useRef<HTMLInputElement>(null);
@@ -272,7 +277,9 @@ export function Login() {
   const methodCount = (passwordPromptVisible ? 1 : 0) + ssoProviders.length;
   const hasChoice = methodCount > 1;
   const defaultValid =
-    hasChoice && (savedDefault === EMAIL_METHOD ? passwordPromptVisible : defaultProvider !== null);
+    !inviteAccepted &&
+    hasChoice &&
+    (savedDefault === EMAIL_METHOD ? passwordPromptVisible : defaultProvider !== null);
   const activeDefault = defaultValid ? savedDefault : null;
   // Remembered method while the provider list is still loading: wait rather
   // than flash the full list and then swap to the quick card. Applies to an
@@ -353,14 +360,15 @@ export function Login() {
     }
   }, [mfaSetupPending, challengeToken, navigate, returnTo]);
 
-  // Drop `sessionExpired` from history state so a refresh doesn't repeat the
-  // notice, but keep `from` so sign-in still returns to the original page.
+  // Drop `sessionExpired` / `inviteAccepted` from history state so a refresh
+  // doesn't repeat the notice, but keep `from` so sign-in still returns to the
+  // original page.
   useEffect(() => {
-    if (sessionExpired) {
+    if (sessionExpired || inviteAccepted) {
       navigate(location.pathname, { replace: true, state: returnTo ? { from: returnTo } : {} });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionExpired]);
+  }, [sessionExpired, inviteAccepted]);
 
   // SSO hand-off progress bar: start empty, then fill on the next frame.
   useEffect(() => {
@@ -544,6 +552,16 @@ export function Login() {
     </div>
   );
 
+  const inviteAcceptedNotice = inviteAccepted && (
+    <div
+      role="status"
+      className="flex items-center gap-2 rounded-lg border border-border bg-[var(--card-2)] px-3 py-2 text-[12px] text-[var(--success)]"
+    >
+      <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+      <span>Account activated. Sign in with your new password.</span>
+    </div>
+  );
+
   const emailForm = (submitLabel: string, isDefault: boolean) => (
     <form onSubmit={onEmailSubmit} className="flex flex-col gap-3">
       <div className="flex flex-col gap-1.5">
@@ -704,6 +722,7 @@ export function Login() {
         return (
           <div className="flex flex-col gap-5">
             <StepHeader title="Welcome back" subtitle={`You usually sign in with ${label}.`} />
+            {inviteAcceptedNotice}
             {sessionExpiredNotice}
             {ssoErrorBanner}
             {isEmail ? (
@@ -748,6 +767,7 @@ export function Login() {
         return (
           <div className="flex flex-col gap-5">
             <StepHeader title="Sign in to nano" subtitle={subtitle} />
+            {inviteAcceptedNotice}
             {sessionExpiredNotice}
             {ssoErrorBanner}
             {ssoSection}

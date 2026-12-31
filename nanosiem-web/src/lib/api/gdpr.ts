@@ -5,6 +5,7 @@
  * Handles data subject anonymization requests (right to erasure)
  */
 
+import { pathSegment } from './path-segment';
 import type {
   GdprSubmitRequest,
   GdprAnonymizationPreview,
@@ -33,11 +34,11 @@ export class GdprApi {
   }
 
   async getRequest(id: string): Promise<GdprAnonymizationRequest> {
-    return this.request(`/api/gdpr/anonymize/${id}`);
+    return this.request(`/api/gdpr/anonymize/${pathSegment(id)}`);
   }
 
   async executeRequest(id: string): Promise<GdprAnonymizationRequest> {
-    return this.request(`/api/gdpr/anonymize/${id}/execute`, {
+    return this.request(`/api/gdpr/anonymize/${pathSegment(id)}/execute`, {
       method: 'POST',
     });
   }

@@ -14,7 +14,9 @@ use sqlx::{PgPool, Row};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::{RuleVersion, VersionChangeReason};
+use super::{
+    build_rule_metadata_snapshot, RuleMetadataSnapshotInput, RuleVersion, VersionChangeReason,
+};
 
 // Enterprise AI-tuning rollbacks of a tuning log (plan, lock/validate, mark
 // reverted). A child module so the open-core mirror strip removes the source,
@@ -157,6 +159,26 @@ fn rule_row_matches_target(
         && severity == target.severity
 }
 
+fn row_to_rule_version(row: &sqlx::postgres::PgRow) -> RuleVersion {
+    RuleVersion {
+        id: row.get("id"),
+        rule_id: row.get("rule_id"),
+        version_number: row.get("version_number"),
+        query: row.get("query"),
+        name: row.get("name"),
+        description: row.get("description"),
+        severity: row.get("severity"),
+        enabled: row.get("enabled"),
+        is_active: row.get("is_active"),
+        created_at: row.get("created_at"),
+        created_by: row.get("created_by"),
+        change_reason: row.get("change_reason"),
+        tuning_proposal_id: row.get("tuning_proposal_id"),
+        reverted_from_version: row.get("reverted_from_version"),
+        metadata_snapshot: row.get("metadata_snapshot"),
+    }
+}
+
 /// Compact snapshot of a rule's pre-mutation state used to backfill `v1`
 /// (`initial_creation`) inside an already-locked version-write transaction.
 #[derive(Debug, Clone)]
@@ -167,6 +189,7 @@ pub(crate) struct RuleVersionBaseline {
     pub severity: String,
     pub enabled: bool,
     pub created_at: chrono::DateTime<Utc>,
+    pub metadata_snapshot: Option<serde_json::Value>,
 }
 
 impl RuleVersionBaseline {
@@ -178,6 +201,7 @@ impl RuleVersionBaseline {
             severity: version.severity.clone(),
             enabled: version.enabled,
             created_at: version.created_at,
+            metadata_snapshot: version.metadata_snapshot.clone(),
         }
     }
 }
@@ -225,8 +249,8 @@ impl RuleVersionManager {
                     "INSERT INTO detection_rule_versions (
                         rule_id, version_number, query, name, description, severity,
                         enabled, is_active, created_at, created_by, change_reason,
-                        tuning_proposal_id, reverted_from_version
-                    ) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, NULL, NULL)",
+                        tuning_proposal_id, reverted_from_version, metadata_snapshot
+                    ) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, NULL, NULL, $10)",
                 )
                 .bind(version.rule_id)
                 .bind(&base.query)
@@ -237,6 +261,7 @@ impl RuleVersionManager {
                 .bind(baseline_active)
                 .bind(base.created_at)
                 .bind(VersionChangeReason::InitialCreation.to_string())
+                .bind(&base.metadata_snapshot)
                 .execute(&mut **tx)
                 .await?;
                 2
@@ -265,8 +290,8 @@ impl RuleVersionManager {
             "INSERT INTO detection_rule_versions (
                 rule_id, version_number, query, name, description, severity,
                 enabled, is_active, created_by, change_reason,
-                tuning_proposal_id, reverted_from_version
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                tuning_proposal_id, reverted_from_version, metadata_snapshot
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING id",
         )
         .bind(version.rule_id)
@@ -281,6 +306,7 @@ impl RuleVersionManager {
         .bind(&version.change_reason)
         .bind(version.tuning_proposal_id)
         .bind(version.reverted_from_version)
+        .bind(&version.metadata_snapshot)
         .fetch_one(&mut **tx)
         .await
     }
@@ -379,8 +405,8 @@ impl RuleVersionManager {
             "INSERT INTO detection_rule_versions (
                 rule_id, version_number, query, name, description, severity,
                 enabled, is_active, created_at, created_by, change_reason,
-                tuning_proposal_id, reverted_from_version
-            ) VALUES ($1, 1, $2, $3, $4, $5, $6, true, $7, $8, $9, NULL, NULL)
+                tuning_proposal_id, reverted_from_version, metadata_snapshot
+            ) VALUES ($1, 1, $2, $3, $4, $5, $6, true, $7, $8, $9, NULL, NULL, $10)
             RETURNING id",
         )
         .bind(initial.rule_id)
@@ -392,6 +418,7 @@ impl RuleVersionManager {
         .bind(initial.created_at)
         .bind(initial.created_by)
         .bind(VersionChangeReason::InitialCreation.to_string())
+        .bind(&initial.metadata_snapshot)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -420,7 +447,7 @@ impl RuleVersionManager {
                 id, rule_id, version_number, query, name, description,
                 severity, enabled, is_active, created_at,
                 created_by, change_reason, tuning_proposal_id,
-                reverted_from_version
+                reverted_from_version, metadata_snapshot
             FROM detection_rule_versions
             WHERE rule_id = $1 AND is_active = true
             "#,
@@ -430,22 +457,7 @@ impl RuleVersionManager {
         .await?;
 
         match row {
-            Some(row) => Ok(RuleVersion {
-                id: row.get("id"),
-                rule_id: row.get("rule_id"),
-                version_number: row.get("version_number"),
-                query: row.get("query"),
-                name: row.get("name"),
-                description: row.get("description"),
-                severity: row.get("severity"),
-                enabled: row.get("enabled"),
-                is_active: row.get("is_active"),
-                created_at: row.get("created_at"),
-                created_by: row.get("created_by"),
-                change_reason: row.get("change_reason"),
-                tuning_proposal_id: row.get("tuning_proposal_id"),
-                reverted_from_version: row.get("reverted_from_version"),
-            }),
+            Some(row) => Ok(row_to_rule_version(&row)),
             None => Err(VersionManagerError::NoActiveVersion(rule_id)),
         }
     }
@@ -469,7 +481,7 @@ impl RuleVersionManager {
                 id, rule_id, version_number, query, name, description,
                 severity, enabled, is_active, created_at,
                 created_by, change_reason, tuning_proposal_id,
-                reverted_from_version
+                reverted_from_version, metadata_snapshot
             FROM detection_rule_versions
             WHERE rule_id = $1
             ORDER BY version_number DESC
@@ -479,25 +491,7 @@ impl RuleVersionManager {
         .fetch_all(&self.pg_pool)
         .await?;
 
-        let versions = rows
-            .into_iter()
-            .map(|row| RuleVersion {
-                id: row.get("id"),
-                rule_id: row.get("rule_id"),
-                version_number: row.get("version_number"),
-                query: row.get("query"),
-                name: row.get("name"),
-                description: row.get("description"),
-                severity: row.get("severity"),
-                enabled: row.get("enabled"),
-                is_active: row.get("is_active"),
-                created_at: row.get("created_at"),
-                created_by: row.get("created_by"),
-                change_reason: row.get("change_reason"),
-                tuning_proposal_id: row.get("tuning_proposal_id"),
-                reverted_from_version: row.get("reverted_from_version"),
-            })
-            .collect();
+        let versions = rows.iter().map(row_to_rule_version).collect();
 
         Ok(versions)
     }
@@ -541,7 +535,7 @@ impl RuleVersionManager {
                 id, rule_id, version_number, query, name, description,
                 severity, enabled, is_active, created_at,
                 created_by, change_reason, tuning_proposal_id,
-                reverted_from_version
+                reverted_from_version, metadata_snapshot
             FROM detection_rule_versions
             WHERE id = $1 AND rule_id = $2
             "#,
@@ -552,22 +546,7 @@ impl RuleVersionManager {
         .await?
         .ok_or(VersionManagerError::VersionNotFound(version_id))?;
 
-        let version = RuleVersion {
-            id: row.get("id"),
-            rule_id: row.get("rule_id"),
-            version_number: row.get("version_number"),
-            query: row.get("query"),
-            name: row.get("name"),
-            description: row.get("description"),
-            severity: row.get("severity"),
-            enabled: row.get("enabled"),
-            is_active: row.get("is_active"),
-            created_at: row.get("created_at"),
-            created_by: row.get("created_by"),
-            change_reason: row.get("change_reason"),
-            tuning_proposal_id: row.get("tuning_proposal_id"),
-            reverted_from_version: row.get("reverted_from_version"),
-        };
+        let version = row_to_rule_version(&row);
 
         // Deactivate all versions for this rule
         sqlx::query(
@@ -679,7 +658,16 @@ impl RuleVersionManager {
         // actual rule row is authoritative; version history can lag imports.
         let locked_rule = sqlx::query(
             r#"
-            SELECT query, name, description, severity, mode, detection_mode
+            SELECT
+                query, name, description, severity, mode, detection_mode,
+                author, dataset, baseline_version, folder,
+                COALESCE(alert_mode, 'grouped') AS alert_mode,
+                COALESCE(mitre_tactics, '{}'::text[]) AS mitre_tactics,
+                COALESCE(mitre_techniques, '{}'::text[]) AS mitre_techniques,
+                COALESCE(tags, '{}'::text[]) AS tags,
+                COALESCE(playbook_selector_mode, 'none') AS playbook_selector_mode,
+                playbook_id, schedule_cron, lookback_minutes, reference_url,
+                COALESCE(ai_triage_hints, '{}'::jsonb) AS ai_triage_hints
             FROM detection_rules
             -- A deleted (archived) rule is never rewritten (NAN-5672).
             WHERE id = $1 AND archived = FALSE
@@ -696,6 +684,38 @@ impl RuleVersionManager {
         let locked_severity: String = locked_rule.get("severity");
         let rule_mode: String = locked_rule.get("mode");
         let detection_mode: String = locked_rule.get("detection_mode");
+        let locked_author: Option<String> = locked_rule.get("author");
+        let locked_dataset: Option<String> = locked_rule.get("dataset");
+        let locked_baseline_version: Option<i32> = locked_rule.get("baseline_version");
+        let locked_folder: Option<String> = locked_rule.get("folder");
+        let locked_alert_mode: String = locked_rule.get("alert_mode");
+        let locked_mitre_tactics: Vec<String> = locked_rule.get("mitre_tactics");
+        let locked_mitre_techniques: Vec<String> = locked_rule.get("mitre_techniques");
+        let locked_tags: Vec<String> = locked_rule.get("tags");
+        let locked_playbook_selector_mode: String = locked_rule.get("playbook_selector_mode");
+        let locked_playbook_id: Option<Uuid> = locked_rule.get("playbook_id");
+        let locked_schedule_cron: Option<String> = locked_rule.get("schedule_cron");
+        let locked_lookback_minutes: Option<i32> = locked_rule.get("lookback_minutes");
+        let locked_reference_url: Option<String> = locked_rule.get("reference_url");
+        let locked_ai_triage_hints: serde_json::Value = locked_rule.get("ai_triage_hints");
+        let live_metadata_snapshot = build_rule_metadata_snapshot(RuleMetadataSnapshotInput {
+            author: locked_author.as_deref(),
+            mode: &rule_mode,
+            detection_mode: &detection_mode,
+            dataset: locked_dataset.as_deref(),
+            baseline_version: locked_baseline_version,
+            folder: locked_folder.as_deref(),
+            alert_mode: &locked_alert_mode,
+            mitre_tactics: &locked_mitre_tactics,
+            mitre_techniques: &locked_mitre_techniques,
+            tags: &locked_tags,
+            playbook_selector_mode: &locked_playbook_selector_mode,
+            playbook_id: locked_playbook_id,
+            schedule_cron: locked_schedule_cron.as_deref(),
+            lookback_minutes: locked_lookback_minutes,
+            reference_url: locked_reference_url.as_deref(),
+            ai_triage_hints: locked_ai_triage_hints,
+        });
         if let Some((expected_rule_mode, expected_detection_mode)) = expected_modes {
             if rule_mode != expected_rule_mode || detection_mode != expected_detection_mode {
                 return Err(VersionManagerError::VersionConflict(
@@ -730,7 +750,7 @@ impl RuleVersionManager {
                 id, rule_id, version_number, query, name, description,
                 severity, enabled, is_active, created_at,
                 created_by, change_reason, tuning_proposal_id,
-                reverted_from_version
+                reverted_from_version, metadata_snapshot
             FROM detection_rule_versions
             WHERE id = $1 AND rule_id = $2
             "#,
@@ -741,22 +761,7 @@ impl RuleVersionManager {
         .await?
         .ok_or(VersionManagerError::VersionNotFound(version_id))?;
 
-        let target_version = RuleVersion {
-            id: row.get("id"),
-            rule_id: row.get("rule_id"),
-            version_number: row.get("version_number"),
-            query: row.get("query"),
-            name: row.get("name"),
-            description: row.get("description"),
-            severity: row.get("severity"),
-            enabled: row.get("enabled"),
-            is_active: row.get("is_active"),
-            created_at: row.get("created_at"),
-            created_by: row.get("created_by"),
-            change_reason: row.get("change_reason"),
-            tuning_proposal_id: row.get("tuning_proposal_id"),
-            reverted_from_version: row.get("reverted_from_version"),
-        };
+        let target_version = row_to_rule_version(&row);
 
         // Get the current active version
         let current_version_row = sqlx::query(
@@ -765,7 +770,7 @@ impl RuleVersionManager {
                 id, rule_id, version_number, query, name, description,
                 severity, enabled, is_active, created_at,
                 created_by, change_reason, tuning_proposal_id,
-                reverted_from_version
+                reverted_from_version, metadata_snapshot
             FROM detection_rule_versions
             WHERE rule_id = $1 AND is_active = true
             ORDER BY version_number DESC
@@ -777,22 +782,7 @@ impl RuleVersionManager {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let current_version = current_version_row.map(|row| RuleVersion {
-            id: row.get("id"),
-            rule_id: row.get("rule_id"),
-            version_number: row.get("version_number"),
-            query: row.get("query"),
-            name: row.get("name"),
-            description: row.get("description"),
-            severity: row.get("severity"),
-            enabled: row.get("enabled"),
-            is_active: row.get("is_active"),
-            created_at: row.get("created_at"),
-            created_by: row.get("created_by"),
-            change_reason: row.get("change_reason"),
-            tuning_proposal_id: row.get("tuning_proposal_id"),
-            reverted_from_version: row.get("reverted_from_version"),
-        });
+        let current_version = current_version_row.as_ref().map(row_to_rule_version);
 
         let actual_matches_target = rule_row_matches_target(
             &locked_query,
@@ -821,8 +811,8 @@ impl RuleVersionManager {
                 "INSERT INTO detection_rule_versions (
                     rule_id, version_number, query, name, description, severity,
                     enabled, is_active, created_by, change_reason,
-                    tuning_proposal_id, reverted_from_version
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $9, $10, $11)
+                    tuning_proposal_id, reverted_from_version, metadata_snapshot
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $9, $10, $11, $12)
                 RETURNING id",
             )
             .bind(rule_id)
@@ -836,6 +826,7 @@ impl RuleVersionManager {
             .bind(VersionChangeReason::Revert.to_string())
             .bind(target_version.tuning_proposal_id)
             .bind(current_version.as_ref().map(|version| version.id))
+            .bind(&live_metadata_snapshot)
             .fetch_one(&mut *tx)
             .await?;
 
@@ -1273,7 +1264,7 @@ impl RuleVersionManager {
                 id, rule_id, version_number, query, name, description,
                 severity, enabled, is_active, created_at,
                 created_by, change_reason, tuning_proposal_id,
-                reverted_from_version
+                reverted_from_version, metadata_snapshot
             FROM detection_rule_versions
             WHERE id = $1
             "#,
@@ -1283,22 +1274,7 @@ impl RuleVersionManager {
         .await?;
 
         match row {
-            Some(row) => Ok(RuleVersion {
-                id: row.get("id"),
-                rule_id: row.get("rule_id"),
-                version_number: row.get("version_number"),
-                query: row.get("query"),
-                name: row.get("name"),
-                description: row.get("description"),
-                severity: row.get("severity"),
-                enabled: row.get("enabled"),
-                is_active: row.get("is_active"),
-                created_at: row.get("created_at"),
-                created_by: row.get("created_by"),
-                change_reason: row.get("change_reason"),
-                tuning_proposal_id: row.get("tuning_proposal_id"),
-                reverted_from_version: row.get("reverted_from_version"),
-            }),
+            Some(row) => Ok(row_to_rule_version(&row)),
             None => Err(VersionManagerError::VersionNotFound(version_id)),
         }
     }
@@ -1337,6 +1313,7 @@ mod tests {
             change_reason: "edit".to_string(),
             tuning_proposal_id: None,
             reverted_from_version: None,
+            metadata_snapshot: None,
         };
         let mut target = base.clone();
         target.id = 2;

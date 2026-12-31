@@ -109,31 +109,68 @@ pub enum LookupStorageBackend {
 }
 
 impl LookupStorageBackend {
-    /// Resolve the backend from the `LOOKUP_STORAGE_BACKEND` env var.
+    /// Resolve the backend from the `LOOKUP_STORAGE_BACKEND` env var for
+    /// dual/ClickHouse deployments (`nano_ocsf_mode = false`, defaulting to
+    /// `ClickHouse`).
     ///
-    /// Default (unset) is `ClickHouse`. Accepts `clickhouse`/`postgres`
-    /// (case-insensitive); `postgres` is the emergency rollback only. An
-    /// unrecognized value logs a warning and uses the `ClickHouse` default
+    /// For `nano/spool` services, call [`Self::from_env_for_mode(true)`] so an
+    /// unset/blank env var defaults to `Postgres` instead of `ClickHouse`.
+    /// An unrecognized value logs a warning and falls back to the mode default
     /// rather than failing boot.
     pub fn from_env() -> Self {
-        match std::env::var("LOOKUP_STORAGE_BACKEND") {
-            Ok(v) => Self::from_str(&v),
-            Err(_) => Self::ClickHouse,
-        }
+        Self::from_env_for_mode(false)
     }
 
-    /// Parse a backend name (case-insensitive); unknown → `ClickHouse` (default).
+    /// Resolve the backend from `LOOKUP_STORAGE_BACKEND` for either `nano/spool`
+    /// (`nano_ocsf_mode = true`, defaulting to `Postgres`) or dual/ClickHouse
+    /// mode (`nano_ocsf_mode = false`, defaulting to `ClickHouse`).
+    pub fn from_env_for_mode(nano_ocsf_mode: bool) -> Self {
+        let raw = std::env::var("LOOKUP_STORAGE_BACKEND").ok();
+        Self::from_str_for_mode(raw.as_deref(), nano_ocsf_mode)
+    }
+
+    /// Parse a backend name (case-insensitive) for ClickHouse mode; unknown → `ClickHouse`.
     pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "clickhouse" | "ch" => Self::ClickHouse,
-            "postgres" | "postgresql" | "pg" => Self::Postgres,
-            other => {
-                tracing::warn!(
-                    value = %other,
-                    "Unrecognized LOOKUP_STORAGE_BACKEND; defaulting to clickhouse"
-                );
-                Self::ClickHouse
-            }
+        Self::from_str_for_mode(Some(s), false)
+    }
+
+    /// Parse a backend name (case-insensitive) with a mode-appropriate fallback:
+    /// - `postgres` / `postgresql` / `pg` → `Postgres`
+    /// - `clickhouse` / `ch` → `ClickHouse`
+    /// - `nanostore` / `spool` / `nano-ocsf` / `nano_ocsf` (legacy aliases):
+    ///   when `nano_ocsf_mode == true`, logs a deprecation warning and resolves
+    ///   to `Postgres`; when `nano_ocsf_mode == false`, warns and falls back to
+    ///   `ClickHouse` so ClickHouse clusters are never silently diverted.
+    /// - unset / blank / unrecognized → `Postgres` when `nano_ocsf_mode` is true, else `ClickHouse`
+    pub fn from_str_for_mode(env_value: Option<&str>, nano_ocsf_mode: bool) -> Self {
+        let default_backend = if nano_ocsf_mode {
+            Self::Postgres
+        } else {
+            Self::ClickHouse
+        };
+
+        match env_value.map(str::trim).filter(|v| !v.is_empty()) {
+            None => default_backend,
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "clickhouse" | "ch" => Self::ClickHouse,
+                "postgres" | "postgresql" | "pg" => Self::Postgres,
+                "nanostore" | "spool" | "nano-ocsf" | "nano_ocsf" if nano_ocsf_mode => {
+                    tracing::warn!(
+                        value = %v,
+                        "Legacy LOOKUP_STORAGE_BACKEND alias in nano/spool mode; using postgres (set LOOKUP_STORAGE_BACKEND=postgres)"
+                    );
+                    Self::Postgres
+                }
+                _ => {
+                    tracing::warn!(
+                        value = %v,
+                        nano_ocsf_mode,
+                        ?default_backend,
+                        "Unrecognized LOOKUP_STORAGE_BACKEND; falling back to mode default"
+                    );
+                    default_backend
+                }
+            },
         }
     }
 }
@@ -355,6 +392,75 @@ mod idempotency_tests {
             idempotent_row_id(Uuid::now_v7(), 0)
         );
         assert_ne!(idempotent_row_id(key, 0) & (1u64 << 63), 0);
+    }
+}
+
+#[cfg(test)]
+mod lookup_storage_backend_tests {
+    use super::LookupStorageBackend;
+
+    #[test]
+    fn lookup_storage_backend_resolves_nano_ocsf_mode_to_postgres() {
+        for val in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("postgres"),
+            Some("  PostgreSQL  "),
+            Some("pg"),
+            Some("nanostore"),
+            Some("spool"),
+            Some("nano-ocsf"),
+            Some("nano_ocsf"),
+            Some("unknown"),
+        ] {
+            assert_eq!(
+                LookupStorageBackend::from_str_for_mode(val, true),
+                LookupStorageBackend::Postgres,
+                "nano_ocsf_mode=true with val={val:?}"
+            );
+        }
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("clickhouse"), true),
+            LookupStorageBackend::ClickHouse
+        );
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("  CH "), true),
+            LookupStorageBackend::ClickHouse
+        );
+    }
+
+    #[test]
+    fn lookup_storage_backend_preserves_clickhouse_in_dual_mode() {
+        for val in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("clickhouse"),
+            Some("CH"),
+            Some("nanostore"),
+            Some("spool"),
+            Some("nano-ocsf"),
+            Some("nano_ocsf"),
+            Some("unknown"),
+        ] {
+            assert_eq!(
+                LookupStorageBackend::from_str_for_mode(val, false),
+                LookupStorageBackend::ClickHouse,
+                "nano_ocsf_mode=false with val={val:?}"
+            );
+        }
+        for val in [Some("postgres"), Some("postgresql"), Some("  PostgreSQL "), Some("PG")] {
+            assert_eq!(
+                LookupStorageBackend::from_str_for_mode(val, false),
+                LookupStorageBackend::Postgres,
+                "nano_ocsf_mode=false explicit postgres val={val:?}"
+            );
+        }
+        assert_eq!(LookupStorageBackend::from_str(""), LookupStorageBackend::ClickHouse);
+        assert_eq!(LookupStorageBackend::from_str("  "), LookupStorageBackend::ClickHouse);
+        assert_eq!(LookupStorageBackend::from_str("postgresql"), LookupStorageBackend::Postgres);
+        assert_eq!(LookupStorageBackend::from_str("nanostore"), LookupStorageBackend::ClickHouse);
     }
 }
 

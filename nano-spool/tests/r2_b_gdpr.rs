@@ -61,7 +61,7 @@ fn mk_rec(ts: i64, seed: u64, variant: u8, class_uid: u32) -> OcsfRecord {
             "process": { "name": "sendmail", "cmd_line": format!("sendmail -f {EMAIL} -S {IP}") },
             "http_request": { "url": { "url_string": format!("https://app.example/reset?u={EMAIL}") } },
             "email": { "from": EMAIL, "to": ["ops@corp.example"] },
-            "src_endpoint": { "ip": "10.0.0.5", "hostname": format!("laptop-of-{EMAIL}") },
+            "src_endpoint": { "ip": "10.0.0.5", "hostname": EMAIL },
             "observables": [ { "name": "email", "type_id": 5, "value": EMAIL }, { "name": "ip", "type_id": 2, "value": IP } ],
             "raw_data": format!("seed={seed} opaque-binary-frame"),
             "metadata": { "version": "1.10.0", "uid": uuid::Uuid::from_bytes(id).to_string() }

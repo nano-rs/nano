@@ -111,9 +111,11 @@ pub async fn list_all_sessions(
     let (limit, offset) =
         nanosiem_api_lib::Pagination::new(query.limit, query.offset).resolved_capped(50, 100);
 
+    // NAN-6308: a tenant-limited caller gets its own tenant's accounts only.
+    let accounts = readable_accounts(&state, &auth).await?;
     let sessions = state
         .session_service
-        .get_all_sessions(limit, offset, auth.claims.sid)
+        .get_all_sessions(limit, offset, auth.claims.sid, accounts.as_deref())
         .await
         .map_err(|e| {
             let (status, err) = SessionApiError::from_service_error(&e);
@@ -122,7 +124,7 @@ pub async fn list_all_sessions(
 
     let total = state
         .session_service
-        .count_all_sessions()
+        .count_all_sessions(accounts.as_deref())
         .await
         .map_err(|e| {
             let (status, err) = SessionApiError::from_service_error(&e);
@@ -130,6 +132,17 @@ pub async fn list_all_sessions(
         })?;
 
     Ok(Json(SessionListResponse { sessions, total }))
+}
+
+async fn readable_accounts(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<Option<Vec<uuid::Uuid>>, (StatusCode, Json<SessionApiError>)> {
+    auth.readable_accounts(&state.pool).await.map_err(|e| {
+        let (status, err) =
+            SessionApiError::from_service_error(&SessionError::DatabaseError(e.to_string()));
+        (status, Json(err))
+    })
 }
 
 /// List current user's sessions
@@ -224,6 +237,13 @@ pub async fn get_session(
                 "Cannot view another user's session",
             )),
         ));
+    }
+
+    if !is_own_session
+        && readable_accounts(&state, &auth).await?.is_some_and(|a| !a.contains(&session.user_id))
+    {
+        let (status, err) = SessionApiError::from_service_error(&SessionError::NotFound);
+        return Err((status, Json(err)));
     }
 
     let is_current = auth.claims.sid == Some(*id);
@@ -448,9 +468,10 @@ pub async fn count_sessions(
     check_permission(&auth, permissions::USERS_VIEW)
         .map_err(|(s, j)| (s, Json(SessionApiError::new(&j.error, &j.message))))?;
 
+    let accounts = readable_accounts(&state, &auth).await?;
     let total = state
         .session_service
-        .count_all_sessions()
+        .count_all_sessions(accounts.as_deref())
         .await
         .map_err(|e| {
             let (status, err) = SessionApiError::from_service_error(&e);

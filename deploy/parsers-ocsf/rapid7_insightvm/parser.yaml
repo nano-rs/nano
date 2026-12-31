@@ -1,6 +1,6 @@
 name: rapid7_insightvm_ocsf
 display_name: Rapid7 InsightVM (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Rapid7 InsightVM (Nexpose) vulnerability findings, remediation events
@@ -71,10 +71,13 @@ parser_vrl: |
   if cv2 >= 0.0 { unmapped.cvss_v2_score = cv2 }
 
   cl = array(e.cves) ?? []
-  for_each(cl) -> |_i, c| {
+  rows = map_values(cl) -> |c| {
+      row = null
       cs = to_string(c) ?? ""
-      if cs != "" { cves = push(cves, cs) }
+      if cs != "" { row = cs }
+      row
   }
+  cves = filter(rows) -> |_ri, row| { row != null }
 
   if shape == "vulnerability" {
       types = ["Vulnerability"]
@@ -185,15 +188,17 @@ parser_vrl: |
       }
 
       if length(cves) > 0 {
-          vulns = []
-          for_each(cves) -> |_i, c| {
+          rows = map_values(cves) -> |c| {
+              row = null
               v = { "cve": { "uid": to_string(c) ?? "" } }
               if title != "" { v.title = title }
               if severity != "" { v.severity = severity }
               if solution != "" { v.remediation = { "desc": solution } }
               if shape == "remediation" { v.is_fix_available = true }
-              vulns = push(vulns, v)
+              row = v
+              row
           }
+          vulns = filter(rows) -> |_ri, row| { row != null }
           .vulnerabilities = vulns
       } else if solution != "" {
           .remediation = { "desc": solution }
@@ -202,11 +207,13 @@ parser_vrl: |
       # See the qualys parser: `evidences.*` and `vulnerabilities[].cve.uid`
       # are not addressable in nPL, so pivotable entities are ALSO emitted as
       # OCSF observables, which ARE promoted.
-      obs = []
-      for_each(cves) -> |_i, c| {
+      rows = map_values(cves) -> |c| {
+          row = null
           cv = to_string(c) ?? ""
-          if cv != "" { obs = push(obs, { "name": "vulnerabilities.cve.uid", "type": "CVE Object: uid", "type_id": 18, "value": cv }) }
+          if cv != "" { row = { "name": "vulnerabilities.cve.uid", "type": "CVE Object: uid", "type_id": 18, "value": cv } }
+          row
       }
+      obs = filter(rows) -> |_ri, row| { row != null }
       if match(host_ip, ip_re) { obs = push(obs, { "name": "resources.ip", "type": "IP Address", "type_id": 2, "value": host_ip }) }
       if host_name != "" { obs = push(obs, { "name": "resources.hostname", "type": "Hostname", "type_id": 1, "value": downcase(host_name) }) }
       if length(obs) > 0 { .observables = obs }

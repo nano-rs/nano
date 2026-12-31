@@ -72,25 +72,13 @@ impl AgyAdapter {
             serde_json::to_vec_pretty(mcp_config)?,
         )?;
 
-        // Explicitly empty allowlist in one-shot mode so no shell/file/MCP tool runs
-        let settings = if one_shot {
-            json!({
-                "permissions": {
-                    "allow": [],
-                    "deny": ["*"]
-                }
-            })
-        } else {
-            json!({
-                "permissions": {
-                    "allow": ["mcp(nano/*)", "mcp(hunt/*)"]
-                }
-            })
-        };
-        std::fs::write(
-            gemini_dir.join("settings.json"),
-            serde_json::to_vec_pretty(&settings)?,
-        )?;
+        for (rel, bytes) in Self::settings_files(one_shot)? {
+            let path = isolated.path().join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
+        }
 
         Ok(isolated)
     }
@@ -119,12 +107,24 @@ impl AgyAdapter {
         args
     }
 
-    fn build_home_files(mcp_config: &Value, one_shot: bool) -> Result<Vec<EphemeralFile>> {
+    /// Settings files for the isolated HOME, as (path under HOME, content).
+    ///
+    /// One-shot runs are text in, text out (NAN-6321). agy does not apply a bare `*`
+    /// rule, so every tool family is denied by name, and it reads settings from
+    /// `.gemini/antigravity-cli/`, not `.gemini/`.
+    fn settings_files(one_shot: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
         let settings = if one_shot {
             json!({
                 "permissions": {
                     "allow": [],
-                    "deny": ["*"]
+                    "deny": [
+                        "command(*)",
+                        "read_file(*)",
+                        "write_file(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "mcp(*)"
+                    ]
                 }
             })
         } else {
@@ -134,16 +134,23 @@ impl AgyAdapter {
                 }
             })
         };
-        Ok(vec![
-            EphemeralFile::from_bytes(
-                ".gemini/config/mcp_config.json",
-                &serde_json::to_vec_pretty(mcp_config)?,
-            ),
-            EphemeralFile::from_bytes(
-                ".gemini/settings.json",
-                &serde_json::to_vec_pretty(&settings)?,
-            ),
-        ])
+        let bytes = serde_json::to_vec_pretty(&settings)?;
+        let mut files = vec![(".gemini/settings.json", bytes.clone())];
+        if one_shot {
+            files.push((".gemini/antigravity-cli/settings.json", bytes));
+        }
+        Ok(files)
+    }
+
+    pub fn build_home_files(mcp_config: &Value, one_shot: bool) -> Result<Vec<EphemeralFile>> {
+        let mut files = vec![EphemeralFile::from_bytes(
+            ".gemini/config/mcp_config.json",
+            &serde_json::to_vec_pretty(mcp_config)?,
+        )];
+        for (rel, bytes) in Self::settings_files(one_shot)? {
+            files.push(EphemeralFile::from_bytes(rel, &bytes));
+        }
+        Ok(files)
     }
 
     async fn run_one_shot_via_exec_daemon(

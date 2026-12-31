@@ -451,3 +451,28 @@ fn deviations_provenance_derives_from_persisted_origins_and_fails_closed() {
         "companion query must never reference unmapped.deviation.*: {companion}"
     );
 }
+
+/// NAN-6308: a rule of one tenant must not read the findings of other rules.
+#[test]
+fn a_tenant_rule_that_reads_findings_is_refused_on_every_save_path_and_run() {
+    let refuse = DetectionService::refuse_findings_in_tenant_rule;
+    let tenant = ["tenant:acme".to_string()];
+    let error = refuse(&tenant, None, "class_uid=2004").unwrap_err();
+    assert!(matches!(&error, DetectionError::InvalidQuery(text) if text.contains("one tenant")), "{error}");
+    refuse(&tenant, None, "class_uid=1007").unwrap();
+    refuse(&[], None, "class_uid=2004").unwrap();
+    for (file, source) in [
+        ("rules.rs", include_str!("rules.rs")),
+        ("import.rs", include_str!("../../rule_repository/service/import.rs")),
+    ] {
+        let calls = |name: &str| source.matches(&format!("::{name}(")).count();
+        let saves = calls("validate_risk_dataset_rule");
+        assert!(saves > 0, "{file}");
+        assert_eq!(calls("refuse_findings_in_tenant_rule"), saves, "{file}");
+    }
+    assert!(include_str!("execution.rs").contains("Self::refuse_findings_in_tenant_rule(&rule.tags"));
+    // Every bounded run takes its scope from the rule.
+    let bounded = include_str!("run_bound.rs");
+    assert_eq!(bounded.matches("let scope = ").count(), 3);
+    assert_eq!(bounded.matches("tenant_findings::rule_run_scope(&rule.tags)").count(), 3);
+}

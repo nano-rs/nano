@@ -125,7 +125,7 @@ pub fn parse_rule_file(
 }
 
 /// Serialize an export in the requested format.
-pub fn render_rules_export(rules: &[DetectionRule], format: RuleTransferFormat) -> Result<Vec<u8>, String> {
+pub fn render_rules_export<R: Serialize>(rules: &[R], format: RuleTransferFormat) -> Result<Vec<u8>, String> {
     match format {
         RuleTransferFormat::Json => serde_json::to_vec(rules).map_err(|e| e.to_string()),
         RuleTransferFormat::Yaml => serde_yaml::to_string(rules).map(String::into_bytes).map_err(|e| e.to_string()),

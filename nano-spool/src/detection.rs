@@ -909,7 +909,7 @@ impl BucketPrefilter {
                 Some(PrefilterClause::Literals {
                     field,
                     literals,
-                    case_insensitive,
+                    unicode_fallback,
                 }) => {
                     let slot = intern_field(&field);
                     let builder = literal_maps.entry(slot).or_default();
@@ -920,7 +920,7 @@ impl BucketPrefilter {
                             list.push(rule_idx);
                         }
                     }
-                    if case_insensitive {
+                    if unicode_fallback {
                         builder.non_ascii_fallback_rules.push(rule_idx);
                     }
                     stats.literal_indexed_rules += 1;
@@ -1134,9 +1134,17 @@ impl BucketPrefilter {
             );
             let mut is_non_ascii = false;
             for val in vals {
-                let s = val.as_ref();
+                let mut s = val.as_ref();
                 if s.is_empty() {
                     continue;
+                }
+                // The filters compare the lowercased value, where `\u{212A}` (Kelvin) is `k`.
+                // Lowercase it once here instead of running every rule of this field.
+                let lowered;
+                if !s.is_ascii() {
+                    is_non_ascii = true;
+                    lowered = s.to_lowercase();
+                    s = &lowered;
                 }
                 for m in lit.ac.find_overlapping_iter(s) {
                     let pat_id = m.pattern().as_usize();
@@ -1148,9 +1156,6 @@ impl BucketPrefilter {
                             rule_idxs,
                         );
                     }
-                }
-                if !s.is_ascii() {
-                    is_non_ascii = true;
                 }
             }
             if is_non_ascii && !lit.non_ascii_fallback_rules.is_empty() {
@@ -1311,7 +1316,9 @@ enum PrefilterClause {
     Literals {
         field: String,
         literals: Vec<String>,
-        case_insensitive: bool,
+        /// The rule can match a value with non-ASCII text that holds no literal even once
+        /// lowercased: a regex also takes `\u{17F}` (long s) for `s`.
+        unicode_fallback: bool,
     },
     Keyword {
         literal: String,
@@ -1452,7 +1459,7 @@ fn extract_compare_clause(
             Some(PrefilterClause::Literals {
                 field: field.to_string(),
                 literals: vec![needle.clone()],
-                case_insensitive: false,
+                unicode_fallback: false,
             })
         }
         CompiledOp::ContainsIgnoreCase {
@@ -1462,14 +1469,14 @@ fn extract_compare_clause(
         } if !needle_lower.is_empty() => Some(PrefilterClause::Literals {
             field: field.to_string(),
             literals: vec![needle_lower.clone()],
-            case_insensitive: true,
+            unicode_fallback: false,
         }),
         CompiledOp::Regex(re) => {
             let lits = extract_regex_prefilter_literals(&re.pattern, re.case_insensitive)?;
             Some(PrefilterClause::Literals {
                 field: field.to_string(),
                 literals: lits,
-                case_insensitive: true,
+                unicode_fallback: !crate::query::npl::is_ascii_prefix_or_suffix(re),
             })
         }
         _ => None,
@@ -1532,7 +1539,6 @@ fn extract_or_clause(
     }
     let mut lit_field: Option<&str> = None;
     let mut lits: Vec<String> = Vec::with_capacity(children.len());
-    let mut any_ci = false;
     for child in children {
         let CompiledFilterNode::Compare { field, op } = child else {
             return None;
@@ -1556,7 +1562,6 @@ fn extract_or_clause(
                 is_ascii: true,
                 ..
             } if !needle_lower.is_empty() => {
-                any_ci = true;
                 lits.push(needle_lower.clone());
             }
             _ => return None,
@@ -1565,7 +1570,7 @@ fn extract_or_clause(
     lit_field.map(|f| PrefilterClause::Literals {
         field: f.to_string(),
         literals: lits,
-        case_insensitive: any_ci,
+        unicode_fallback: false,
     })
 }
 
@@ -2366,14 +2371,12 @@ const TIER0_BREAKER_MAX_PENDING_WARNINGS: usize = 256;
 
 /// Returns `true` when `sig` is a synthetic meta warning signal emitted by the Tier-0 flood
 /// circuit breaker rather than a normal OCSF rule match (`A4.6`).
+///
+/// Only the reserved `rule_uid` counts: `matched_event` is the sender's event, so a flag
+/// inside it proves nothing (NAN-6320 f213).
 #[inline]
 pub fn is_tier0_throttle_warning_signal(sig: &Tier0Signal) -> bool {
     sig.rule_uid == TIER0_THROTTLE_WARNING_RULE_UID
-        || sig
-            .matched_event
-            .get("_nano_tier0_throttle_warning")
-            .and_then(Value::as_bool)
-            == Some(true)
 }
 
 /// Prominent synthetic/meta warning recorded whenever [`Tier0RuleFloodBreaker`] soft-throttles a

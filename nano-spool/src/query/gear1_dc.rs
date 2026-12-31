@@ -1838,30 +1838,34 @@ mod tests {
         use std::sync::Barrier;
 
         // Global pool = 2 MiB, per-query cap = 1 MiB, 8 concurrent queries each trying to claim
-        // 768 KiB (total demand = 6 MiB >> 2 MiB global pool).
+        // 768 KiB (total demand = 6 MiB >> 2 MiB global pool). Two queries claim first and fit;
+        // the other six then compete for the last 512 KiB, which is enough for none of them. If all
+        // eight claimed at once, they could share the pool so evenly that none got its 768 KiB.
         let pool_limit = 2 * 1024 * 1024;
         let per_query_cap = 1024 * 1024;
         let query_demand = 768 * 1024;
         let num_queries = 8usize;
 
         let pool = Arc::new(Gear1GlobalHeapPool::new(pool_limit));
-        let start_barrier = Arc::new(Barrier::new(num_queries));
+        let first_done = Arc::new(Barrier::new(num_queries));
         let hold_barrier = Arc::new(Barrier::new(num_queries));
         let peak_observed = Arc::new(AtomicUsize::new(0));
         let succeeded = Arc::new(AtomicUsize::new(0));
         let tripped = Arc::new(AtomicUsize::new(0));
 
         let mut handles = Vec::with_capacity(num_queries);
-        for _ in 0..num_queries {
+        for query in 0..num_queries {
             let pool = Arc::clone(&pool);
-            let start_barrier = Arc::clone(&start_barrier);
+            let first_done = Arc::clone(&first_done);
             let hold_barrier = Arc::clone(&hold_barrier);
             let peak_observed = Arc::clone(&peak_observed);
             let succeeded = Arc::clone(&succeeded);
             let tripped = Arc::clone(&tripped);
             handles.push(std::thread::spawn(move || {
                 let budget = Gear1ByteBudget::with_global_pool(per_query_cap, Arc::clone(&pool));
-                start_barrier.wait();
+                if query >= 2 {
+                    first_done.wait();
+                }
                 let mut ok = true;
                 for _ in 0..(query_demand / 4096) {
                     if !budget.try_charge(4096) {
@@ -1881,6 +1885,9 @@ mod tests {
                     assert!(budget.is_exceeded());
                     tripped.fetch_add(1, Ordering::Relaxed);
                 }
+                if query < 2 {
+                    first_done.wait();
+                }
                 // Hold reservations until all threads have attempted so contention is real.
                 hold_barrier.wait();
                 drop(budget);
@@ -1890,12 +1897,14 @@ mod tests {
             h.join().expect("worker thread must not panic");
         }
 
-        assert!(
-            succeeded.load(Ordering::Relaxed) >= 2,
-            "at least 2 queries (2 * 768 KiB = 1.5 MiB <= 2 MiB) should fit in global pool"
+        assert_eq!(
+            succeeded.load(Ordering::Relaxed),
+            2,
+            "the two first queries (2 * 768 KiB = 1.5 MiB <= 2 MiB) must fit in the global pool"
         );
-        assert!(
-            tripped.load(Ordering::Relaxed) >= 5,
+        assert_eq!(
+            tripped.load(Ordering::Relaxed),
+            6,
             "excess concurrent queries must cleanly trip the global pool cap instead of stacking"
         );
         assert!(

@@ -39,6 +39,14 @@ import {
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { EasyModeParserEditor, buildStarterIr, sanitizeIrForCompile } from './EasyModeParserEditor';
 import { EtchRevisionsSheet } from './EtchRevisionsSheet';
 import { ForgeAgentBundleSheet } from './ForgeAgentBundleSheet';
@@ -820,7 +828,9 @@ export function OcsfForgePanel({
             : `Live in ${res.hotswap_us} µs (gen ${res.generation ?? '-'}).`;
         toast({
           title: `Published ${res.parser_name}${res.revision ? ` (v${res.revision})` : ''}`,
-          description: additiveSummary ? `${additiveSummary}. ${baseDesc}` : baseDesc,
+          description: [additiveSummary && `${additiveSummary}.`, baseDesc, res.log_source_message]
+            .filter(Boolean)
+            .join(' '),
           variant: failedCount > 0 ? 'destructive' : 'default',
         });
       } else if (vars.promote && !res.promoted) {
@@ -881,10 +891,14 @@ export function OcsfForgePanel({
         const failedCount = res.failed_nodes?.length ?? 0;
         toast({
           title: `Published ${res.parser_name}${res.revision ? ` (v${res.revision})` : ''}`,
-          description:
+          description: [
             failedCount > 0
               ? `Saved without LLM re-run; ${res.synced_nodes?.length ?? 0} node(s) synced, ${failedCount} failed.`
               : `Published in ${res.hotswap_us} µs (gen ${res.generation ?? '-'}).`,
+            res.log_source_message,
+          ]
+            .filter(Boolean)
+            .join(' '),
           variant: failedCount > 0 ? 'destructive' : 'default',
         });
       } else {
@@ -1571,72 +1585,73 @@ export function OcsfForgePanel({
             <h3 className="text-[12.5px] font-semibold text-foreground">Quarantined fingerprints</h3>
             <span className="text-[11.5px] text-muted-foreground">Load samples or 1-click Forge directly</span>
           </div>
-          <div className="min-w-0">
-            <table className="w-full table-fixed text-[11.5px] tabular-nums">
-              <thead>
-                <tr className="border-b border-border text-left text-[11.5px] text-muted-foreground">
-                  <th className="py-1.5 pr-3 font-medium w-[190px]">Fingerprint</th>
-                  <th className="py-1.5 pr-3 font-medium w-[90px]">Tenant</th>
-                  <th className="py-1.5 pr-3 font-medium text-right w-[74px]">Events</th>
-                  <th className="py-1.5 pr-3 font-medium">Sample preview</th>
-                  <th className="py-1.5 font-medium text-right w-[184px]">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {quarantinedEntries.map((entry) => {
-                  const firstSample = entry.sample_lines?.[0] ?? '';
-                  return (
-                  <tr key={entry.fingerprint} className="hover:bg-card/50">
-                    <td
-                      className="py-1.5 pr-3 font-mono text-[11.5px] text-foreground truncate"
-                      title={entry.fingerprint}
-                    >
-                      {entry.fingerprint}
-                    </td>
-                    <td
-                      className="py-1.5 pr-3 font-mono text-[11.5px] text-muted-foreground truncate"
-                      title={entry.tenant_id || 'default'}
-                    >
-                      {entry.tenant_id || 'default'}
-                    </td>
-                    <td className="py-1.5 pr-3 font-mono text-[11.5px] text-right">{entry.event_count.toLocaleString()}</td>
-                    <td
-                      className="py-1.5 pr-3 font-mono text-[11.5px] text-muted-foreground truncate"
-                      title={firstSample ? firstSample.slice(0, 1000) : undefined}
-                    >
-                      {firstSample ? truncatePreviewText(firstSample) : '-'}
-                    </td>
-                    <td className="py-1.5 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-7 px-2 text-[11px]"
-                          onClick={() => loadQuarantinedEntry(entry)}
-                        >
-                          Load in Forge
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          className="h-7 px-2 text-[11px]"
-                          aria-label={`Forge ${entry.fingerprint}`}
-                          disabled={!canCreate || synthMutation.isPending || !(entry.sample_lines && entry.sample_lines.length > 0)}
-                          title={!canCreate ? 'Requires parsers:create permission' : 'Load quarantined samples and synthesize draft parser'}
-                          onClick={() => forgeQuarantinedEntry(entry)}
-                        >
-                          <Hammer className="w-3 h-3 mr-1" strokeWidth={1.5} />
-                          Forge
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <Table density="compact" bleed tableClassName="table-fixed text-[11.5px]">
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-[190px]">Fingerprint</TableHead>
+                <TableHead className="w-[98px]">Tenant</TableHead>
+                <TableHead className="text-right w-[82px]">Events</TableHead>
+                <TableHead>Sample preview</TableHead>
+                <TableHead className="text-right w-[208px]">Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {quarantinedEntries.map((entry) => {
+                const firstSample = entry.sample_lines?.[0] ?? '';
+                return (
+                <TableRow key={entry.fingerprint}>
+                  <TableCell
+                    mono
+                    className="text-foreground truncate"
+                    title={entry.fingerprint}
+                  >
+                    {entry.fingerprint}
+                  </TableCell>
+                  <TableCell
+                    mono
+                    className="text-muted-foreground truncate"
+                    title={entry.tenant_id || 'default'}
+                  >
+                    {entry.tenant_id || 'default'}
+                  </TableCell>
+                  <TableCell mono className="text-right">{entry.event_count.toLocaleString()}</TableCell>
+                  <TableCell
+                    mono
+                    className="text-muted-foreground truncate"
+                    title={firstSample ? firstSample.slice(0, 1000) : undefined}
+                  >
+                    {firstSample ? truncatePreviewText(firstSample) : '-'}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="inline-flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => loadQuarantinedEntry(entry)}
+                      >
+                        Load in Forge
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        aria-label={`Forge ${entry.fingerprint}`}
+                        disabled={!canCreate || synthMutation.isPending || !(entry.sample_lines && entry.sample_lines.length > 0)}
+                        title={!canCreate ? 'Requires parsers:create permission' : 'Load quarantined samples and synthesize draft parser'}
+                        onClick={() => forgeQuarantinedEntry(entry)}
+                      >
+                        <Hammer className="w-3 h-3 mr-1" strokeWidth={1.5} />
+                        Forge
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
         </section>
       )}
 
@@ -2285,157 +2300,158 @@ export function OcsfForgePanel({
               : 'No schema drift recorded across active parsers.'}
           </div>
         ) : (
-          <div className="min-w-0">
-            <table className="w-full table-fixed text-[11.5px] tabular-nums">
-              <thead>
-                <tr className="border-b border-border text-left text-[11.5px] text-muted-foreground">
-                  <th className="py-1.5 pr-3 font-medium">Parser</th>
-                  <th className="py-1.5 pr-3 font-medium w-[84px]">
-                    <span className="inline-flex items-center gap-1">
-                      <span>State</span>
-                      <InfoTip variant="inline" label="About drift state">
-                        Healthy vs Drifted. A parser flips to Drifted when Fallback % or Unmapped Spike % exceeds the active drift policy thresholds.
-                      </InfoTip>
-                    </span>
-                  </th>
-                  <th className="py-1.5 pr-3 font-medium text-right w-[74px]">Events</th>
-                  <th className="py-1.5 pr-3 font-medium text-right w-[104px]">
-                    <span className="inline-flex items-center justify-end gap-1">
-                      <span>Fallback %</span>
-                      <InfoTip variant="inline" label="About fallback percentage">
-                        Share of recent events that fell back to generic/base parsing instead of matching the parser&apos;s structured OCSF mappings.
-                      </InfoTip>
-                    </span>
-                  </th>
-                  <th className="py-1.5 pr-3 font-medium text-right w-[140px]">
-                    <span className="inline-flex items-center justify-end gap-1">
-                      <span>Unmapped Spike %</span>
-                      <InfoTip variant="inline" label="About unmapped spike percentage">
-                        Share of recent events containing newly observed <Term nested id="unmapped-field">unmapped fields</Term> not seen in the parser&apos;s baseline schema.
-                      </InfoTip>
-                    </span>
-                  </th>
-                  <th className="py-1.5 pr-3 font-medium">
-                    <span className="inline-flex items-center gap-1">
-                      <span>Novel Unmapped Keys</span>
-                      <InfoTip variant="inline" label="About novel unmapped keys">
-                        New raw field paths showing up in live logs that the current parser does not map to OCSF yet (used as input to Preview repair and Repair &amp; publish).
-                      </InfoTip>
-                    </span>
-                  </th>
-                  <th className="py-1.5 font-medium text-right w-[224px]">Repair</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {visibleDriftTelemetry.map((snap) => {
-                  const drifted = isDrifted(snap, driftPolicy);
-                  const ratio = effectiveDriftRatio(snap);
-                  const busy = repairMutation.isPending && repairingParser === snap.parser_name;
-                  return (
-                    <tr key={snap.parser_name} className="hover:bg-card/50">
-                      <td className="py-1.5 pr-3 font-mono text-[11.5px] min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-foreground truncate" title={snap.parser_name}>
-                            {snap.parser_name}
+          <Table density="compact" bleed tableClassName="table-fixed text-[11.5px]">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Parser</TableHead>
+                <TableHead className="w-[92px]">
+                  <span className="inline-flex items-center gap-1">
+                    <span>State</span>
+                    <InfoTip variant="inline" label="About drift state">
+                      Healthy vs Drifted. A parser flips to Drifted when Fallback % or Unmapped Spike % exceeds the active drift policy thresholds.
+                    </InfoTip>
+                  </span>
+                </TableHead>
+                <TableHead className="text-right w-[82px]">Events</TableHead>
+                <TableHead className="text-right w-[116px]">
+                  <span className="inline-flex items-center justify-end gap-1">
+                    <span>Fallback %</span>
+                    <InfoTip variant="inline" label="About fallback percentage">
+                      Share of recent events that fell back to generic/base parsing instead of matching the parser&apos;s structured OCSF mappings.
+                    </InfoTip>
+                  </span>
+                </TableHead>
+                <TableHead className="text-right w-[152px]">
+                  <span className="inline-flex items-center justify-end gap-1">
+                    <span>Unmapped Spike %</span>
+                    <InfoTip variant="inline" label="About unmapped spike percentage">
+                      Share of recent events containing newly observed <Term nested id="unmapped-field">unmapped fields</Term> not seen in the parser&apos;s baseline schema.
+                    </InfoTip>
+                  </span>
+                </TableHead>
+                <TableHead>
+                  <span className="inline-flex items-center gap-1">
+                    <span>Novel Unmapped Keys</span>
+                    <InfoTip variant="inline" label="About novel unmapped keys">
+                      New raw field paths showing up in live logs that the current parser does not map to OCSF yet (used as input to Preview repair and Repair &amp; publish).
+                    </InfoTip>
+                  </span>
+                </TableHead>
+                <TableHead className="text-right w-[248px]">Repair</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {visibleDriftTelemetry.map((snap) => {
+                const drifted = isDrifted(snap, driftPolicy);
+                const ratio = effectiveDriftRatio(snap);
+                const busy = repairMutation.isPending && repairingParser === snap.parser_name;
+                return (
+                  <TableRow key={snap.parser_name}>
+                    <TableCell mono className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-foreground truncate" title={snap.parser_name}>
+                          {snap.parser_name}
+                        </span>
+                        {snap.auto_forged && (
+                          <span className="shrink-0 font-sans text-[11px] text-muted-foreground">
+                            auto
                           </span>
-                          {snap.auto_forged && (
-                            <span className="shrink-0 font-sans text-[11px] text-muted-foreground">
-                              auto
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-[11px]">
+                      <span
+                        data-testid={`drift-badge-${snap.parser_name}`}
+                        className={cn('font-medium', drifted ? 'text-destructive' : 'text-success')}
+                        title={`Effective drift ratio: ${pct(ratio)}`}
+                      >
+                        {drifted ? 'Drifted' : 'Healthy'}
+                      </span>
+                    </TableCell>
+                    <TableCell mono className="text-right">{snap.total_events.toLocaleString()}</TableCell>
+                    <TableCell
+                      mono
+                      className={cn(
+                        'text-[11px] text-right',
+                        snap.fallback_ratio > driftPolicy.max_fallback_ratio ? 'text-warning' : 'text-muted-foreground',
+                      )}
+                    >
+                      {pct(snap.fallback_ratio)}
+                    </TableCell>
+                    <TableCell
+                      mono
+                      className={cn(
+                        'text-[11px] text-right',
+                        snap.unmapped_spike_ratio > driftPolicy.max_unmapped_spike_ratio ? 'text-warning' : 'text-muted-foreground',
+                      )}
+                    >
+                      {pct(snap.unmapped_spike_ratio)}
+                    </TableCell>
+                    <TableCell
+                      mono
+                      className="text-[11px] text-muted-foreground min-w-0"
+                      title={snap.novel_unmapped_keys.length > 0 ? snap.novel_unmapped_keys.join(', ') : undefined}
+                    >
+                      {snap.novel_unmapped_keys.length > 0 ? (
+                        <div className="flex items-center gap-x-2 overflow-hidden">
+                          {snap.novel_unmapped_keys.slice(0, 3).map((k) => (
+                            <span
+                              key={k}
+                              className={cn('truncate max-w-[110px]', drifted ? 'text-warning' : 'text-muted-foreground')}
+                            >
+                              {k}
                             </span>
+                          ))}
+                          {snap.novel_unmapped_keys.length > 3 && (
+                            <span className="shrink-0 text-muted-foreground">+{snap.novel_unmapped_keys.length - 3}</span>
                           )}
                         </div>
-                      </td>
-                      <td className="py-1.5 pr-3 text-[11px]">
-                        <span
-                          data-testid={`drift-badge-${snap.parser_name}`}
-                          className={cn('font-medium', drifted ? 'text-destructive' : 'text-success')}
-                          title={`Effective drift ratio: ${pct(ratio)}`}
+                      ) : (
+                        '-'
+                      )}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={!canEdit || repairMutation.isPending || (!drifted && snap.unmapped_key_spike_samples.length === 0)}
+                          title={!canEdit ? 'Requires parsers:edit permission' : undefined}
+                          onClick={() =>
+                            repairMutation.mutate({
+                              parserName: snap.parser_name,
+                              driftedSamples: snap.unmapped_key_spike_samples,
+                              promote: false,
+                            })
+                          }
                         >
-                          {drifted ? 'Drifted' : 'Healthy'}
-                        </span>
-                      </td>
-                      <td className="py-1.5 pr-3 font-mono text-[11.5px] text-right">{snap.total_events.toLocaleString()}</td>
-                      <td
-                        className={cn(
-                          'py-1.5 pr-3 font-mono text-[11px] text-right',
-                          snap.fallback_ratio > driftPolicy.max_fallback_ratio ? 'text-warning' : 'text-muted-foreground',
-                        )}
-                      >
-                        {pct(snap.fallback_ratio)}
-                      </td>
-                      <td
-                        className={cn(
-                          'py-1.5 pr-3 font-mono text-[11px] text-right',
-                          snap.unmapped_spike_ratio > driftPolicy.max_unmapped_spike_ratio ? 'text-warning' : 'text-muted-foreground',
-                        )}
-                      >
-                        {pct(snap.unmapped_spike_ratio)}
-                      </td>
-                      <td
-                        className="py-1.5 pr-3 font-mono text-[11px] text-muted-foreground min-w-0"
-                        title={snap.novel_unmapped_keys.length > 0 ? snap.novel_unmapped_keys.join(', ') : undefined}
-                      >
-                        {snap.novel_unmapped_keys.length > 0 ? (
-                          <div className="flex items-center gap-x-2 overflow-hidden">
-                            {snap.novel_unmapped_keys.slice(0, 3).map((k) => (
-                              <span
-                                key={k}
-                                className={cn('truncate max-w-[110px]', drifted ? 'text-warning' : 'text-muted-foreground')}
-                              >
-                                {k}
-                              </span>
-                            ))}
-                            {snap.novel_unmapped_keys.length > 3 && (
-                              <span className="shrink-0 text-muted-foreground">+{snap.novel_unmapped_keys.length - 3}</span>
-                            )}
-                          </div>
-                        ) : (
-                          '-'
-                        )}
-                      </td>
-                      <td className="py-1.5 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-7 px-2 text-[11px]"
-                            disabled={!canEdit || repairMutation.isPending || (!drifted && snap.unmapped_key_spike_samples.length === 0)}
-                            title={!canEdit ? 'Requires parsers:edit permission' : undefined}
-                            onClick={() =>
-                              repairMutation.mutate({
-                                parserName: snap.parser_name,
-                                driftedSamples: snap.unmapped_key_spike_samples,
-                                promote: false,
-                              })
-                            }
-                          >
-                            {busy ? <LoadingIcon variant="parse" className="w-3 h-3" /> : 'Preview repair'}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            className="h-7 px-2 text-[11px]"
-                            disabled={!canEdit || repairMutation.isPending || (!drifted && snap.unmapped_key_spike_samples.length === 0)}
-                            title={!canEdit ? 'Requires parsers:edit permission' : undefined}
-                            onClick={() =>
-                              repairMutation.mutate({
-                                parserName: snap.parser_name,
-                                driftedSamples: snap.unmapped_key_spike_samples,
-                                promote: true,
-                              })
-                            }
-                          >
-                            Repair &amp; publish
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                          {busy ? <LoadingIcon variant="parse" className="w-3 h-3" /> : 'Preview repair'}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={!canEdit || repairMutation.isPending || (!drifted && snap.unmapped_key_spike_samples.length === 0)}
+                          title={!canEdit ? 'Requires parsers:edit permission' : undefined}
+                          onClick={() =>
+                            repairMutation.mutate({
+                              parserName: snap.parser_name,
+                              driftedSamples: snap.unmapped_key_spike_samples,
+                              promote: true,
+                            })
+                          }
+                        >
+                          Repair &amp; publish
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
         )}
       </section>
 
@@ -2452,156 +2468,158 @@ export function OcsfForgePanel({
               : 'No auto-built parsers published yet. Paste raw log samples above, click Build parser, then Publish.'}
           </div>
         ) : (
-          <div className="min-w-0">
-            <table className="w-full table-fixed text-[11.5px] tabular-nums">
-              <thead>
-                <tr className="border-b border-border text-left text-[11.5px] text-muted-foreground">
-                  <th className="py-1.5 pr-3 font-medium">Parser</th>
-                  <th className="py-1.5 pr-3 font-medium w-[70px]">Status</th>
-                  <th className="py-1.5 pr-3 font-medium w-[112px]">Source Type</th>
-                  <th className="py-1.5 pr-3 font-medium w-[44px]">Rev</th>
-                  <th className="py-1.5 pr-3 font-medium w-[96px]">Backend</th>
-                  <th className="py-1.5 pr-3 font-medium w-[124px]">Fingerprints</th>
-                  <th className="py-1.5 pr-3 font-medium w-[98px]">Updated</th>
-                  <th className="py-1.5 font-medium text-right w-[252px]">Manage</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {unifiedParsers.map((p) => {
-                  const isDisabled = p.status === 'disabled';
-                  const toggling = statusToggleMutation.isPending && togglingParser === p.parserName;
-                  const firstFp = p.fingerprints[0] ?? null;
-                  const extraFpCount = Math.max(0, p.fingerprints.length - 1);
-                  return (
-                    <tr key={p.parserName} className="hover:bg-card/50">
-                      <td className="py-1.5 pr-3 font-mono text-[11.5px] text-foreground min-w-0">
-                        <div className="truncate" title={p.parserName}>{p.parserName}</div>
-                        {p.lastDriftBlockedReason && (
-                          <div className="text-[11px] text-warning mt-0.5 truncate" title={p.lastDriftBlockedReason}>
-                            {p.lastDriftBlockedReason}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-1.5 pr-3 text-[11px]">
-                        <StatusText tone={isDisabled ? 'warning' : 'success'}>
-                          {isDisabled ? 'Disabled' : 'Active'}
-                        </StatusText>
-                      </td>
-                      <td
-                        className="py-1.5 pr-3 font-mono text-[11.5px] text-muted-foreground truncate"
-                        title={p.sourceType}
-                      >
-                        {p.sourceType}
-                      </td>
-                      <td className="py-1.5 pr-3 font-mono text-[11.5px]">v{p.revision}</td>
-                      <td
-                        className="py-1.5 pr-3 font-mono text-[11px] text-muted-foreground truncate"
-                        title={p.backendOrActor}
-                      >
-                        {p.backendOrActor}
-                      </td>
-                      <td
-                        className="py-1.5 pr-3 font-mono text-[11px] text-muted-foreground"
-                        title={p.fingerprints.length > 0 ? p.fingerprints.join(', ') : undefined}
-                      >
-                        {firstFp ? (
-                          <div className="flex items-center gap-1 min-w-0">
-                            <span className="truncate max-w-[92px]">{firstFp}</span>
-                            {extraFpCount > 0 && (
-                              <span className="shrink-0 text-muted-foreground/80">+{extraFpCount}</span>
-                            )}
-                          </div>
-                        ) : (
-                          '-'
-                        )}
-                      </td>
-                      <td
-                        className="py-1.5 pr-3 font-mono text-[11px] text-muted-foreground truncate"
-                        title={p.updatedTitle}
-                      >
-                        {p.updatedLabel}
-                      </td>
-                      <td className="py-1.5 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          {p.persistedInPg && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-7 px-1.5 text-[11px]"
-                              disabled={loadingEditParser === p.parserName}
-                              onClick={() => void editPersistedParser(p.parserName)}
-                              title={`Load latest revision of ${p.parserName} into Easy Mode`}
-                            >
-                              {loadingEditParser === p.parserName ? (
-                                <LoadingIcon variant="parse" className="w-3 h-3 mr-1" />
-                              ) : (
-                                <Pencil className="w-3 h-3 mr-1" strokeWidth={1.5} />
-                              )}
-                              Edit
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-7 px-1.5 text-[11px]"
-                            onClick={() => {
-                              setRevisionsAutoExpand(false);
-                              setRevisionsParser(p.parserName);
-                            }}
-                          >
-                            <History className="w-3 h-3 mr-1" strokeWidth={1.5} />
-                            Revisions
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-7 px-1.5 text-[11px]"
-                            disabled={!canEdit || toggling}
-                            title={!canEdit ? 'Requires parsers:edit permission' : undefined}
-                            onClick={() =>
-                              statusToggleMutation.mutate({
-                                parserName: p.parserName,
-                                nextStatus: isDisabled ? 'active' : 'disabled',
-                              })
-                            }
-                          >
-                            {toggling ? (
-                              <LoadingIcon variant="parse" className="w-3 h-3" />
-                            ) : isDisabled ? (
-                              <>
-                                <PlayCircle className="w-3 h-3 mr-1" strokeWidth={1.5} />
-                                Enable
-                              </>
-                            ) : (
-                              <>
-                                <PauseCircle className="w-3 h-3 mr-1" strokeWidth={1.5} />
-                                Disable
-                              </>
-                            )}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-7 px-1.5 text-[11px] text-destructive hover:text-destructive"
-                            disabled={!canEdit || deleteMutation.isPending}
-                            title={!canEdit ? 'Requires parsers:edit permission' : `Delete ${p.parserName}`}
-                            onClick={() => setDeleteTarget(p.parserName)}
-                          >
-                            <Trash2 className="w-3 h-3" strokeWidth={1.5} />
-                            <span className="sr-only">Delete {p.parserName}</span>
-                          </Button>
+          <Table density="compact" bleed tableClassName="table-fixed text-[11.5px]">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Parser</TableHead>
+                <TableHead className="w-[78px]">Status</TableHead>
+                <TableHead className="w-[120px]">Source Type</TableHead>
+                <TableHead className="w-[54px]">Rev</TableHead>
+                <TableHead className="w-[104px]">Backend</TableHead>
+                <TableHead className="w-[132px]">Fingerprints</TableHead>
+                <TableHead className="w-[106px]">Updated</TableHead>
+                <TableHead className="text-right w-[276px]">Manage</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {unifiedParsers.map((p) => {
+                const isDisabled = p.status === 'disabled';
+                const toggling = statusToggleMutation.isPending && togglingParser === p.parserName;
+                const firstFp = p.fingerprints[0] ?? null;
+                const extraFpCount = Math.max(0, p.fingerprints.length - 1);
+                return (
+                  <TableRow key={p.parserName}>
+                    <TableCell mono wrap className="text-foreground min-w-0">
+                      <div className="truncate" title={p.parserName}>{p.parserName}</div>
+                      {p.lastDriftBlockedReason && (
+                        <div className="font-sans text-[11px] text-warning mt-0.5 truncate" title={p.lastDriftBlockedReason}>
+                          {p.lastDriftBlockedReason}
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-[11px]">
+                      <StatusText tone={isDisabled ? 'warning' : 'success'}>
+                        {isDisabled ? 'Disabled' : 'Active'}
+                      </StatusText>
+                    </TableCell>
+                    <TableCell
+                      mono
+                      className="text-muted-foreground truncate"
+                      title={p.sourceType}
+                    >
+                      {p.sourceType}
+                    </TableCell>
+                    <TableCell mono>v{p.revision}</TableCell>
+                    <TableCell
+                      mono
+                      className="text-muted-foreground truncate"
+                      title={p.backendOrActor}
+                    >
+                      {p.backendOrActor}
+                    </TableCell>
+                    <TableCell
+                      mono
+                      className="text-[11px] text-muted-foreground"
+                      title={p.fingerprints.length > 0 ? p.fingerprints.join(', ') : undefined}
+                    >
+                      {firstFp ? (
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span className="truncate max-w-[92px]">{firstFp}</span>
+                          {extraFpCount > 0 && (
+                            <span className="shrink-0 text-muted-foreground/80">+{extraFpCount}</span>
+                          )}
+                        </div>
+                      ) : (
+                        '-'
+                      )}
+                    </TableCell>
+                    <TableCell
+                      mono
+                      className="text-[11px] text-muted-foreground truncate"
+                      title={p.updatedTitle}
+                    >
+                      {p.updatedLabel}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        {p.persistedInPg && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-1.5 text-[11px]"
+                            disabled={loadingEditParser === p.parserName}
+                            onClick={() => void editPersistedParser(p.parserName)}
+                            title={`Load latest revision of ${p.parserName} into Easy Mode`}
+                          >
+                            {loadingEditParser === p.parserName ? (
+                              <LoadingIcon variant="parse" className="w-3 h-3 mr-1" />
+                            ) : (
+                              <Pencil className="w-3 h-3 mr-1" strokeWidth={1.5} />
+                            )}
+                            Edit
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-1.5 text-[11px]"
+                          onClick={() => {
+                            setRevisionsAutoExpand(false);
+                            setRevisionsParser(p.parserName);
+                          }}
+                        >
+                          <History className="w-3 h-3 mr-1" strokeWidth={1.5} />
+                          Revisions
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-1.5 text-[11px]"
+                          disabled={!canEdit || toggling}
+                          title={!canEdit ? 'Requires parsers:edit permission' : undefined}
+                          onClick={() =>
+                            statusToggleMutation.mutate({
+                              parserName: p.parserName,
+                              nextStatus: isDisabled ? 'active' : 'disabled',
+                            })
+                          }
+                        >
+                          {toggling ? (
+                            <LoadingIcon variant="parse" className="w-3 h-3" />
+                          ) : isDisabled ? (
+                            <>
+                              <PlayCircle className="w-3 h-3 mr-1" strokeWidth={1.5} />
+                              Enable
+                            </>
+                          ) : (
+                            <>
+                              <PauseCircle className="w-3 h-3 mr-1" strokeWidth={1.5} />
+                              Disable
+                            </>
+                          )}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-1.5 text-[11px] text-destructive hover:text-destructive"
+                          disabled={!canEdit || deleteMutation.isPending}
+                          title={!canEdit ? 'Requires parsers:edit permission' : `Delete ${p.parserName}`}
+                          onClick={() => setDeleteTarget(p.parserName)}
+                        >
+                          <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+                          <span className="sr-only">Delete {p.parserName}</span>
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
         )}
       </section>
 

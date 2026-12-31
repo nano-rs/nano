@@ -500,55 +500,33 @@ pub fn is_nano_ocsf_env_set() -> bool {
 pub fn effective_lookup_storage_backend(
     nano_ocsf_mode: bool,
 ) -> nanosiem_core::lookup::LookupStorageBackend {
-    let raw = env::var("LOOKUP_STORAGE_BACKEND").ok();
-    resolve_lookup_storage_backend(raw.as_deref(), nano_ocsf_mode)
-}
-
-fn resolve_lookup_storage_backend(
-    env_value: Option<&str>,
-    nano_ocsf_mode: bool,
-) -> nanosiem_core::lookup::LookupStorageBackend {
-    use nanosiem_core::lookup::LookupStorageBackend;
-
-    let default_backend = if nano_ocsf_mode {
-        LookupStorageBackend::Postgres
-    } else {
-        LookupStorageBackend::ClickHouse
-    };
-
-    match env_value.map(str::trim).filter(|v| !v.is_empty()) {
-        None => default_backend,
-        Some(v) if v.eq_ignore_ascii_case("postgres") || v.eq_ignore_ascii_case("pg") => {
-            LookupStorageBackend::Postgres
-        }
-        Some(v) if v.eq_ignore_ascii_case("clickhouse") || v.eq_ignore_ascii_case("ch") => {
-            LookupStorageBackend::ClickHouse
-        }
-        Some(other) => {
-            tracing::warn!(
-                value = %other,
-                nano_ocsf_mode,
-                ?default_backend,
-                "Unrecognized LOOKUP_STORAGE_BACKEND value; falling back to mode default"
-            );
-            default_backend
-        }
-    }
+    nanosiem_core::lookup::LookupStorageBackend::from_env_for_mode(nano_ocsf_mode)
 }
 
 #[cfg(test)]
 mod lookup_backend_tests {
-    use super::resolve_lookup_storage_backend;
     use nanosiem_core::lookup::LookupStorageBackend;
 
     #[test]
     fn nanostore_mode_defaults_lookup_storage_backend_to_postgres() {
         assert_eq!(
-            resolve_lookup_storage_backend(None, true),
+            LookupStorageBackend::from_str_for_mode(None, true),
             LookupStorageBackend::Postgres
         );
         assert_eq!(
-            resolve_lookup_storage_backend(Some("   "), true),
+            LookupStorageBackend::from_str_for_mode(Some("   "), true),
+            LookupStorageBackend::Postgres
+        );
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("nanostore"), true),
+            LookupStorageBackend::Postgres
+        );
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("spool"), true),
+            LookupStorageBackend::Postgres
+        );
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("unknown_backend"), true),
             LookupStorageBackend::Postgres
         );
     }
@@ -556,11 +534,15 @@ mod lookup_backend_tests {
     #[test]
     fn dual_mode_defaults_lookup_storage_backend_to_clickhouse() {
         assert_eq!(
-            resolve_lookup_storage_backend(None, false),
+            LookupStorageBackend::from_str_for_mode(None, false),
             LookupStorageBackend::ClickHouse
         );
         assert_eq!(
-            resolve_lookup_storage_backend(Some(""), false),
+            LookupStorageBackend::from_str_for_mode(Some(""), false),
+            LookupStorageBackend::ClickHouse
+        );
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("nanostore"), false),
             LookupStorageBackend::ClickHouse
         );
     }
@@ -568,15 +550,19 @@ mod lookup_backend_tests {
     #[test]
     fn explicit_lookup_storage_backend_env_overrides_mode_default() {
         assert_eq!(
-            resolve_lookup_storage_backend(Some("clickhouse"), true),
+            LookupStorageBackend::from_str_for_mode(Some("clickhouse"), true),
             LookupStorageBackend::ClickHouse
         );
         assert_eq!(
-            resolve_lookup_storage_backend(Some("postgres"), false),
+            LookupStorageBackend::from_str_for_mode(Some("postgres"), false),
             LookupStorageBackend::Postgres
         );
         assert_eq!(
-            resolve_lookup_storage_backend(Some("pg"), false),
+            LookupStorageBackend::from_str_for_mode(Some("postgresql"), false),
+            LookupStorageBackend::Postgres
+        );
+        assert_eq!(
+            LookupStorageBackend::from_str_for_mode(Some("pg"), false),
             LookupStorageBackend::Postgres
         );
     }

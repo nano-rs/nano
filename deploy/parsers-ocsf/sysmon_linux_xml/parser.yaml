@@ -1,6 +1,6 @@
 name: sysmon_linux_xml_ocsf
 display_name: Microsoft Sysmon for Linux (XML, OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses raw Sysmon for Linux **XML** records into complete OCSF 1.10.0 events.
   Linux Sysmon emits a subset of the Windows EventIDs:
@@ -213,7 +213,8 @@ parser_vrl: |
       hashes = []
       hs = kv_hashes
       if hs != "-" && hs != "" && (eid == 1 || eid == 2 || eid == 11 || eid == 23 || eid == 26) {
-          for_each(split(hs, ",")) -> |_hi, htok| {
+          rows = map_values(split(hs, ",")) -> |htok| {
+              row = null
               htrim = strip_whitespace(htok)
               if contains(htrim, "=") {
                   hp = split(htrim, "=", limit: 2)
@@ -221,19 +222,21 @@ parser_vrl: |
                   hval = downcase(strip_whitespace(string(hp[1]) ?? ""))
                   if hval != "" && hval != "-" {
                       if halg == "MD5" {
-                          hashes = push(hashes, { "algorithm_id": 1, "algorithm": "MD5", "value": hval })
+                          row = { "algorithm_id": 1, "algorithm": "MD5", "value": hval }
                       } else if halg == "SHA1" || halg == "SHA-1" {
-                          hashes = push(hashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval })
+                          row = { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval }
                       } else if halg == "SHA256" || halg == "SHA-256" {
-                          hashes = push(hashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval })
+                          row = { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval }
                       } else if halg == "SHA512" || halg == "SHA-512" {
-                          hashes = push(hashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval })
+                          row = { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval }
                       } else if halg == "IMPHASH" {
-                          hashes = push(hashes, { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval })
+                          row = { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval }
                       }
                   }
               }
+              row
           }
+          hashes = filter(rows) -> |_ri, row| { row != null }
       }
 
       subject_file = { "name": proc_name, "path": img, "type_id": 1 }

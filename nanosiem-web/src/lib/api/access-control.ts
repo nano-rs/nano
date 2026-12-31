@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type {
   UserDetail,
   UserListResponse,
   CreateUserRequest,
+  InviteUserRequest,
+  InviteUserResponse,
   UpdateUserRequest,
   GroupDetail,
   GroupListResponse,
@@ -48,7 +51,7 @@ export class AccessControlApi {
   }
 
   async getUser(id: string): Promise<UserDetail> {
-    return this.request(`/api/users/${id}`);
+    return this.request(`/api/users/${pathSegment(id)}`);
   }
 
   async createUser(request: CreateUserRequest): Promise<UserDetail> {
@@ -58,33 +61,49 @@ export class AccessControlApi {
     });
   }
 
+  async inviteUser(request: InviteUserRequest): Promise<InviteUserResponse> {
+    return this.request('/api/users/invite', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  async regenerateUserInvite(id: string, expiresInHours?: number): Promise<InviteUserResponse> {
+    return this.request(`/api/users/${pathSegment(id)}/invite`, {
+      method: 'POST',
+      body: JSON.stringify(
+        expiresInHours !== undefined ? { expires_in_hours: expiresInHours } : {},
+      ),
+    });
+  }
+
   async updateUser(id: string, request: UpdateUserRequest): Promise<UserDetail> {
-    return this.request(`/api/users/${id}`, {
+    return this.request(`/api/users/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteUser(id: string): Promise<void> {
-    return this.request(`/api/users/${id}`, {
+    return this.request(`/api/users/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async unlockUser(id: string): Promise<UserDetail> {
-    return this.request(`/api/users/${id}/unlock`, {
+    return this.request(`/api/users/${pathSegment(id)}/unlock`, {
       method: 'POST',
     });
   }
 
   async disableUser(id: string): Promise<UserDetail> {
-    return this.request(`/api/users/${id}/disable`, {
+    return this.request(`/api/users/${pathSegment(id)}/disable`, {
       method: 'POST',
     });
   }
 
   async enableUser(id: string): Promise<UserDetail> {
-    return this.request(`/api/users/${id}/enable`, {
+    return this.request(`/api/users/${pathSegment(id)}/enable`, {
       method: 'POST',
     });
   }
@@ -95,7 +114,7 @@ export class AccessControlApi {
   }
 
   async getGroup(id: string): Promise<GroupDetail> {
-    return this.request(`/api/groups/${id}`);
+    return this.request(`/api/groups/${pathSegment(id)}`);
   }
 
   async createGroup(request: CreateGroupRequest): Promise<GroupDetail> {
@@ -106,14 +125,14 @@ export class AccessControlApi {
   }
 
   async updateGroup(id: string, request: UpdateGroupRequest): Promise<GroupDetail> {
-    return this.request(`/api/groups/${id}`, {
+    return this.request(`/api/groups/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteGroup(id: string): Promise<void> {
-    return this.request(`/api/groups/${id}`, {
+    return this.request(`/api/groups/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -124,7 +143,7 @@ export class AccessControlApi {
   }
 
   async getRole(id: string): Promise<RoleDetail> {
-    return this.request(`/api/roles/${id}`);
+    return this.request(`/api/roles/${pathSegment(id)}`);
   }
 
   async createRole(request: CreateRoleRequest): Promise<RoleDetail> {
@@ -135,14 +154,14 @@ export class AccessControlApi {
   }
 
   async updateRole(id: string, request: UpdateRoleRequest): Promise<RoleDetail> {
-    return this.request(`/api/roles/${id}`, {
+    return this.request(`/api/roles/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteRole(id: string): Promise<void> {
-    return this.request(`/api/roles/${id}`, {
+    return this.request(`/api/roles/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -165,11 +184,11 @@ export class AccessControlApi {
   }
 
   async getApiKey(id: string): Promise<ApiKeySummary> {
-    return this.request(`/api/api-keys/${id}`);
+    return this.request(`/api/api-keys/${pathSegment(id)}`);
   }
 
   async getApiKeyUsage(id: string, days = 14): Promise<ApiKeyUsageResponse> {
-    return this.request(`/api/api-keys/${id}/usage?days=${days}`);
+    return this.request(`/api/api-keys/${pathSegment(id)}/usage?days=${days}`);
   }
 
   async getApiKeyOwnerClamp(): Promise<ApiKeyOwnerClampSettings> {
@@ -184,32 +203,32 @@ export class AccessControlApi {
   }
 
   async updateApiKey(id: string, request: UpdateApiKeyRequest): Promise<ApiKeySummary> {
-    return this.request(`/api/api-keys/${id}`, {
+    return this.request(`/api/api-keys/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async resetApiKey(id: string): Promise<ApiKeyCreatedResponse> {
-    return this.request(`/api/api-keys/${id}/reset`, {
+    return this.request(`/api/api-keys/${pathSegment(id)}/reset`, {
       method: 'POST',
     });
   }
 
   async deleteApiKey(id: string): Promise<void> {
-    return this.request(`/api/api-keys/${id}`, {
+    return this.request(`/api/api-keys/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async enableApiKey(id: string): Promise<ApiKeySummary> {
-    return this.request(`/api/api-keys/${id}/enable`, {
+    return this.request(`/api/api-keys/${pathSegment(id)}/enable`, {
       method: 'POST',
     });
   }
 
   async disableApiKey(id: string): Promise<ApiKeySummary> {
-    return this.request(`/api/api-keys/${id}/disable`, {
+    return this.request(`/api/api-keys/${pathSegment(id)}/disable`, {
       method: 'POST',
     });
   }
@@ -228,7 +247,7 @@ export class AccessControlApi {
   }
 
   async terminateSession(id: string): Promise<void> {
-    return this.request(`/api/sessions/${id}`, {
+    return this.request(`/api/sessions/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -257,7 +276,7 @@ export class AccessControlApi {
   }
 
   async getOidcProvider(id: string): Promise<OidcProviderSummary> {
-    return this.request(`/api/settings/oidc/${id}`);
+    return this.request(`/api/settings/oidc/${pathSegment(id)}`);
   }
 
   async createOidcProvider(request: CreateOidcProviderRequest): Promise<OidcProviderSummary> {
@@ -268,42 +287,42 @@ export class AccessControlApi {
   }
 
   async updateOidcProvider(id: string, request: UpdateOidcProviderRequest): Promise<OidcProviderSummary> {
-    return this.request(`/api/settings/oidc/${id}`, {
+    return this.request(`/api/settings/oidc/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteOidcProvider(id: string): Promise<void> {
-    return this.request(`/api/settings/oidc/${id}`, {
+    return this.request(`/api/settings/oidc/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async enableOidcProvider(id: string): Promise<OidcProviderSummary> {
-    return this.request(`/api/settings/oidc/${id}/enable`, {
+    return this.request(`/api/settings/oidc/${pathSegment(id)}/enable`, {
       method: 'POST',
     });
   }
 
   async disableOidcProvider(id: string): Promise<OidcProviderSummary> {
-    return this.request(`/api/settings/oidc/${id}/disable`, {
+    return this.request(`/api/settings/oidc/${pathSegment(id)}/disable`, {
       method: 'POST',
     });
   }
 
   async getOidcGroupMappings(providerId: string): Promise<OidcGroupMappingsResponse> {
-    return this.request(`/api/settings/oidc/${providerId}/mappings`);
+    return this.request(`/api/settings/oidc/${pathSegment(providerId)}/mappings`);
   }
 
   async updateOidcGroupMappings(providerId: string, request: UpdateOidcGroupMappingsRequest): Promise<OidcGroupMappingsResponse> {
-    return this.request(`/api/settings/oidc/${providerId}/mappings`, {
+    return this.request(`/api/settings/oidc/${pathSegment(providerId)}/mappings`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async getOidcTokenGroups(providerId: string): Promise<OidcTokenGroupsResponse> {
-    return this.request(`/api/settings/oidc/${providerId}/token-groups`);
+    return this.request(`/api/settings/oidc/${pathSegment(providerId)}/token-groups`);
   }
 }

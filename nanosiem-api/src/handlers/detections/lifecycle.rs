@@ -20,6 +20,7 @@ use nanosiem_core::typeid::TypeIdParam;
 use nanosiem_core::{DetectionRule, RuleMode};
 use serde::{Deserialize, Serialize};
 
+use super::types::RuleForCaller;
 use super::AuditExt;
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{
@@ -121,7 +122,7 @@ pub async fn pause_detection(
     Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
     body: Bytes,
-) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
+) -> Result<(HeaderMap, Json<RuleForCaller>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
     let existing_rule = state.detection_service.get_rule(*id).await?;
     super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
@@ -159,7 +160,7 @@ pub async fn pause_detection(
 
     Ok((
         lifecycle_response_headers(legacy_bodyless, from_mode.is_none()),
-        Json(rule),
+        Json(RuleForCaller::new(&auth, rule)),
     ))
 }
 
@@ -195,7 +196,7 @@ pub async fn resume_detection(
     Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
     body: Bytes,
-) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
+) -> Result<(HeaderMap, Json<RuleForCaller>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
     let existing_rule = state.detection_service.get_rule(*id).await?;
     super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
@@ -235,7 +236,7 @@ pub async fn resume_detection(
 
     Ok((
         lifecycle_response_headers(legacy_bodyless, from_mode.is_none()),
-        Json(rule),
+        Json(RuleForCaller::new(&auth, rule)),
     ))
 }
 
@@ -271,7 +272,7 @@ pub async fn promote_detection(
     Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
     body: Bytes,
-) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
+) -> Result<(HeaderMap, Json<RuleForCaller>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
     let existing_rule = state.detection_service.get_rule(*id).await?;
     super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
@@ -309,7 +310,7 @@ pub async fn promote_detection(
 
     Ok((
         lifecycle_response_headers(legacy_bodyless, from_mode.is_none()),
-        Json(rule),
+        Json(RuleForCaller::new(&auth, rule)),
     ))
 }
 
@@ -345,7 +346,7 @@ pub async fn demote_detection(
     Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
     body: Bytes,
-) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
+) -> Result<(HeaderMap, Json<RuleForCaller>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
     let existing_rule = state.detection_service.get_rule(*id).await?;
     super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
@@ -381,7 +382,7 @@ pub async fn demote_detection(
 
     Ok((
         lifecycle_response_headers(legacy_bodyless, from_mode.is_none()),
-        Json(rule),
+        Json(RuleForCaller::new(&auth, rule)),
     ))
 }
 

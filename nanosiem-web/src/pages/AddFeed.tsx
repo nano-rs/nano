@@ -430,6 +430,9 @@ function AddFeedWizard({
   // ------------ Review / Deploy state ------------
   const [acceptWarnings, setAcceptWarnings] = useState(false);
   const [draftId, setDraftId] = useState<string | null>(null);
+  // The source known to be a draft that was never published. Only this one may be
+  // offered for deletion by "Start over"; a resumed live source never is.
+  const [unpublishedId, setUnpublishedId] = useState<string | null>(null);
   const connectDetail = useQuery({
     queryKey: connectDetailQueryKey(draftId ?? ''),
     queryFn: () => api.logSourceConnect.getStatus(draftId as string),
@@ -800,7 +803,8 @@ function AddFeedWizard({
           }
           toast({
             title: `etch promoted ${res.parser_name}`,
-            description: `OCSF ${res.ocsf_version} verification passed. Parser is now live.`,
+            description:
+              res.log_source_message ?? `OCSF ${res.ocsf_version} verification passed. Parser is now live.`,
           });
         } else if (promote && !res.promoted) {
           toast({
@@ -1265,6 +1269,7 @@ function AddFeedWizard({
         const created = await api.createLogSource({ ...payload, lifecycle_status: 'draft' as const });
         draftIdRef.current = created.id;
         setDraftId(created.id);
+        setUnpublishedId(created.id);
       }
       toast({ title: 'Draft saved', description: `Feed "${name}" saved as draft.` });
     } catch (err) {
@@ -1318,6 +1323,7 @@ function AddFeedWizard({
       draftIdRef.current = created.id;
       resumedSourceDeployedRef.current = false;
       setDraftId(created.id);
+      setUnpublishedId(created.id);
     } catch {
       /* best-effort; explicit Save draft surfaces errors */
     } finally {
@@ -1438,6 +1444,7 @@ function AddFeedWizard({
           // NAN-6201: When finishing the parser for an ALREADY deployed source (e.g. a
           // source with v1 active), publish creates a new active version (v2) + OCSF
           // attestation from the updated working copy instead of re-deploying stale v1.
+          setUnpublishedId(null);
           const deployed =
             existingId && resumedSourceDeployedRef.current && typeof api.publishLogSource === 'function'
               ? await api.publishLogSource(createdId, undefined, {
@@ -1538,6 +1545,7 @@ function AddFeedWizard({
       draftIdRef.current = created.id;
       resumedSourceDeployedRef.current = false;
       setDraftId(created.id);
+      setUnpublishedId(created.id);
       return created.id;
     } catch (err) {
       toast({
@@ -1646,6 +1654,7 @@ function AddFeedWizard({
         }
       }
       if (repositorySource && id && !repositoryDeployed) {
+        setUnpublishedId(null);
         const result = await api.deployLogSource(id, { ocsf: { unattestedSystemInstall: true } });
         if (result.success === false) {
           throw new Error(result.message || 'The repository source could not be deployed.');
@@ -2106,6 +2115,7 @@ function AddFeedWizard({
         draftIdRef.current = source.id;
         resumedSourceDeployedRef.current = Boolean(source.deployed);
         setDraftId(source.id);
+        setUnpublishedId(source.lifecycle_status === 'draft' && !source.deployed ? source.id : null);
         nameTouched.current = true;
         identifierTouched.current = true;
         setFeedId(source.match_values?.[0] ?? sanitizeFeedId(source.name));
@@ -2418,6 +2428,11 @@ function AddFeedWizard({
       }
       if (deleteDraftToo && target.draftId) {
         try {
+          // It may have been published since (another tab, a teammate).
+          const status = await api.logSourceConnect.getStatus(target.draftId);
+          if (status.lifecycle_status !== 'draft' || status.deployed) {
+            throw new Error('This source is published now, so it was kept. You can delete it from Log Sources.');
+          }
           await api.deleteLogSource(target.draftId);
           void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         } catch (err) {
@@ -2975,7 +2990,7 @@ function AddFeedWizard({
           onClick={() =>
             askStartOver({
               sessionId,
-              draftId: draftId && !repositorySource ? draftId : null,
+              draftId: draftId && draftId === unpublishedId && !repositorySource ? draftId : null,
               draftName: name || feedId,
               fromPrompt: false,
             })

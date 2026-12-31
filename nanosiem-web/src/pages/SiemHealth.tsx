@@ -462,12 +462,17 @@ function PipelineSpine({
   activeId: StageId;
   onSelect: (id: StageId) => void;
 }) {
+  const lgColsClass =
+    stages.length === 4
+      ? 'lg:grid-cols-4'
+      : stages.length === 6
+        ? 'lg:grid-cols-6'
+        : 'lg:grid-cols-5';
+  const smLastRowStart = stages.length - (stages.length % 2 === 0 ? 2 : 1);
+
   return (
     <div className="overflow-hidden rounded-md border border-border bg-card">
-      <div
-        className="grid"
-        style={{ gridTemplateColumns: `repeat(${stages.length}, minmax(0,1fr))` }}
-      >
+      <div className={cn('grid grid-cols-1 sm:grid-cols-2', lgColsClass)}>
         {stages.map((s, i) => {
           const Icon = s.icon;
           const isActive = activeId === s.id;
@@ -482,7 +487,11 @@ function PipelineSpine({
                 isActive
                   ? 'bg-foreground/[.03]'
                   : 'hover:bg-foreground/[.02]',
-                i < stages.length - 1 && 'border-r border-border',
+                i < stages.length - 1 && 'border-b border-border',
+                i >= smLastRowStart && 'sm:border-b-0',
+                'lg:border-b-0',
+                i % 2 === 0 && i < stages.length - 1 && 'sm:border-r sm:border-border',
+                i < stages.length - 1 ? 'lg:border-r lg:border-border' : 'lg:border-r-0',
               )}
             >
               {isActive && (
@@ -1742,13 +1751,15 @@ interface MetricSpec {
 
 function MetricsGrid({ items }: { items: MetricSpec[] }) {
   return (
-    <div className="grid grid-cols-4 border-b border-border">
+    <div className="grid grid-cols-2 sm:grid-cols-4 border-b border-border">
       {items.map((m, i) => (
         <div
           key={m.label}
           className={cn(
             'px-4 py-3.5',
-            i < items.length - 1 && 'border-r border-border',
+            i % 2 === 0 && 'border-r border-border',
+            i < items.length - 2 && 'border-b border-border sm:border-b-0',
+            i < items.length - 1 && 'sm:border-r sm:border-border',
           )}
         >
           <SectionLabel as="div">{m.label}</SectionLabel>
@@ -2098,7 +2109,7 @@ export function SiemHealth() {
   /* ---- Loading ---- */
   if (isLoading) {
     return (
-      <div className="flex w-full flex-col px-6 pt-5 pb-6">
+      <div className="flex w-full flex-col px-1 sm:px-6 pt-5 pb-6">
         <PageHeader
           breadcrumb="SIEM Health"
           title="Loading latest health report…"
@@ -2117,7 +2128,7 @@ export function SiemHealth() {
      failed refresh must not take away a report that is on screen. */
   if (reportError && !report) {
     return (
-      <div className="flex w-full flex-col px-6 pt-5 pb-6">
+      <div className="flex w-full flex-col px-1 sm:px-6 pt-5 pb-6">
         <PageHeader
           breadcrumb="SIEM Health"
           title="Health report unavailable"
@@ -2139,7 +2150,7 @@ export function SiemHealth() {
   /* ---- No report yet ---- */
   if (!report) {
     return (
-      <div className="flex w-full flex-col px-6 pt-5 pb-6">
+      <div className="flex w-full flex-col px-1 sm:px-6 pt-5 pb-6">
         <PageHeader
           breadcrumb="SIEM Health"
           title="No health reports yet"
@@ -2193,9 +2204,9 @@ export function SiemHealth() {
   const headline = headlineForHealth(overallStatus, stages);
 
   return (
-    <div className="flex w-full flex-col px-6 pt-5 pb-6">
+    <div className="flex w-full flex-col px-1 sm:px-6 pt-5 pb-6">
       {/* Header */}
-      <div className="flex items-center gap-4">
+      <div className="flex flex-wrap sm:flex-nowrap items-center gap-4">
         <ScoreDial value={report.overall_score} tone={overallTone} size={76} />
         <PageHeader
           className="min-w-0 flex-1 items-center"
@@ -2271,12 +2282,7 @@ export function SiemHealth() {
       </div>
 
       {/* Two-up: narrative + recommendations */}
-      <div
-        className="mt-4 grid gap-4"
-        style={{
-          gridTemplateColumns: 'minmax(0, 1.6fr) minmax(0, 1fr)',
-        }}
-      >
+      <div className="mt-4 grid grid-cols-1 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] gap-4">
         <Narrative summary={report.summary} />
         <Recommendations
           items={report.recommendations}

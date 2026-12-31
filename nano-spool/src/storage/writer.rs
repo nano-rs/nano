@@ -22,7 +22,7 @@
 use crate::storage::dremel::{
     compute_promoted_non_unmapped_paths, compute_shredded_unmapped_paths, encode_stripe,
     ColumnData, ColumnDtype, ColumnValues, PresenceBitmap, PromotedNonUnmapped, Xxh3BuildHasher,
-    COL_ID, UNMAPPED_TAIL_COLUMN,
+    COL_ID, MAX_ARRAY_DIR_COLS, UNMAPPED_TAIL_COLUMN,
 };
 use crate::storage::filter::{
     is_legacy_trigram_indexed_path, FuseFilter, StripeFilters, MAX_STRIPE_RAW_TOKEN_KEYS,
@@ -908,6 +908,21 @@ impl SegmentFooter {
             .count();
         let floor = crate::storage::MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
         non_unmapped_scalars.saturating_add(self.all_array_paths.len()) >= floor
+            || self.stripes.iter().any(StripeDirectory::has_arrays_as_json)
+    }
+}
+
+/// Set as `small_int_mask` of `unmapped_tail` in a stripe that keeps arrays as JSON. That
+/// statistic has no meaning for a text column, so older readers ignore it.
+const ARRAYS_AS_JSON_MARK: u64 = 1 << 63;
+
+impl StripeDirectory {
+    /// Whether an array of this stripe, or a field of one, was kept as JSON because the stripe had
+    /// too many array columns (f065). The array directory does not list such fields.
+    pub fn has_arrays_as_json(&self) -> bool {
+        self.columns
+            .get(UNMAPPED_TAIL_COLUMN)
+            .is_some_and(|m| m.small_int_mask == Some(ARRAYS_AS_JSON_MARK))
     }
 }
 
@@ -2505,6 +2520,8 @@ struct StripeWriteState<W: Write> {
     stripes: Vec<StripeDirectory>,
     all_scalar_cols: BTreeSet<String>,
     all_array_paths: BTreeSet<String>,
+    /// JSON size of all array directories so far, see [`max_array_dir_cols`].
+    array_dir_bytes: usize,
     stripe_filters_bufs: Vec<Vec<u8>>,
     buffered_stripe_filters_bytes: u64,
     seg_raw_keys: Vec<u64>,
@@ -2527,11 +2544,41 @@ impl<W: Write> StripeWriteState<W> {
             stripes: Vec::new(),
             all_scalar_cols: BTreeSet::new(),
             all_array_paths: BTreeSet::new(),
+            array_dir_bytes: 0,
             stripe_filters_bufs: Vec::new(),
             buffered_stripe_filters_bytes: 0,
             seg_raw_keys: Vec::new(),
             seg_raw_keys_overflowed: false,
         })
+    }
+}
+
+/// Footer bytes the array directories of one segment may use. A segment whose footer is above
+/// `MAX_DECOMPRESSED_CHUNK_BYTES` (64 MiB) cannot be opened; the rest is for the scalar columns.
+const ARRAY_DIR_BUDGET_BYTES: usize = 40 * 1024 * 1024;
+
+/// Array columns the next stripe may have. Each stripe can use about an eighth of what is left (at
+/// 1 KiB per column), so a segment of any length stays inside the budget (f065).
+fn max_array_dir_cols(array_dir_bytes: usize) -> usize {
+    (ARRAY_DIR_BUDGET_BYTES.saturating_sub(array_dir_bytes) / 8 / 1024).min(MAX_ARRAY_DIR_COLS)
+}
+
+/// Size of `value` as JSON, without building it.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
     }
 }
 
@@ -2574,6 +2621,7 @@ fn write_one_stripe<W: Write>(
             stripes,
             all_scalar_cols,
             all_array_paths,
+            array_dir_bytes,
             stripe_filters_bufs,
             buffered_stripe_filters_bytes,
             seg_raw_keys,
@@ -2623,6 +2671,7 @@ fn write_one_stripe<W: Write>(
         slice_refs,
         shredded_unmapped_set,
         promoted_non_unmapped,
+        max_array_dir_cols(*array_dir_bytes),
     );
 
     // 1-bit `msg_eq_raw` dedup (clears `message[i]` where `message[i] == raw_data[i]`).
@@ -4065,6 +4114,13 @@ fn write_one_stripe<W: Write>(
         }
     }
 
+    *array_dir_bytes = array_dir_bytes.saturating_add(json_len(&arr_dirs));
+    if encoded.arrays_as_json {
+        if let Some(tail) = col_dirs.get_mut(UNMAPPED_TAIL_COLUMN) {
+            tail.small_int_mask = Some(ARRAYS_AS_JSON_MARK);
+        }
+        all_array_paths.append(&mut encoded.json_array_paths);
+    }
     stripes.push(StripeDirectory {
         stripe_idx: s_idx as u32,
         row_start: start as u32,
@@ -4129,6 +4185,7 @@ fn finish_segment<W: Write>(
         mut stripes,
         all_scalar_cols,
         all_array_paths,
+        array_dir_bytes: _,
         stripe_filters_bufs,
         buffered_stripe_filters_bytes: _,
         mut seg_raw_keys,
@@ -4414,14 +4471,19 @@ const SRC_IP_OBSERVER_PATHS: [&[&str]; 7] = [
 /// Public `src_endpoint.ip` values are intentionally excluded so external internet clients in
 /// hostless cloud/WAF telemetry are never treated as internal endpoint observers.
 fn resolve_endpoint_observer_hash(root: &Map<String, Value>) -> Option<u64> {
-    if let Some(raw) = get_nested_str(root, &["device", "hostname"])
-        .or_else(|| get_nested_str(root, &["device", "uid"]))
-        .or_else(|| get_nested_str(root, &["src_endpoint", "hostname"]))
-    {
+    for path in [
+        &["device", "hostname"][..],
+        &["device", "uid"][..],
+        &["src_endpoint", "hostname"][..],
+    ] {
+        let Some(raw) = get_nested_str(root, path) else {
+            continue;
+        };
         let norm = raw.trim().to_ascii_lowercase();
-        if !norm.is_empty() {
-            return Some(xxh3_64(norm.as_bytes()));
+        if norm.is_empty() || crate::types::is_gdpr_redacted_placeholder(&norm) {
+            continue;
         }
+        return Some(xxh3_64(norm.as_bytes()));
     }
     if let Some(ip_s) = get_nested_str(root, &["src_endpoint", "ip"]) {
         if let Ok(parsed) = ip_s.trim().parse::<std::net::IpAddr>() {
@@ -4458,7 +4520,7 @@ fn resolve_src_ip_observer_hash(
 ) -> Option<u64> {
     let normalize_non_self = |raw: &str| -> Option<String> {
         let norm = raw.trim().to_ascii_lowercase();
-        if norm.is_empty() {
+        if norm.is_empty() || crate::types::is_gdpr_redacted_placeholder(&norm) {
             return None;
         }
         let canonical = match norm.parse::<std::net::IpAddr>() {
@@ -4496,6 +4558,38 @@ fn resolve_src_ip_observer_hash(
         }
     }
     None
+}
+
+/// Dotted columns [`prevalence_observer_hash`] reads.
+pub const PREVALENCE_OBSERVER_COLUMNS: &[&str] = &[
+    "device.hostname",
+    "device.uid",
+    "src_endpoint.hostname",
+    "src_endpoint.ip",
+    "dst_endpoint.hostname",
+    "dst_endpoint.ip",
+    "http_request.url.hostname",
+    "cloud.account.uid",
+    "cloud.account.name",
+    "actor.user.uid",
+    "actor.user.name",
+    "user.uid",
+    "user.name",
+];
+
+/// The observer ("host") that saw `value` in this event, by the same rule the prevalence sidecar
+/// uses. Lets a reader recompute host counts over a subset of events (an RBAC-restricted
+/// caller's) that agree with the fleet-wide ones.
+pub fn prevalence_observer_hash(
+    kind: PrevalenceEntityKind,
+    root: &Map<String, Value>,
+    value: &str,
+) -> Option<u64> {
+    match kind {
+        PrevalenceEntityKind::SrcIp => resolve_src_ip_observer_hash(root, value, true),
+        PrevalenceEntityKind::WebSrcIp => resolve_src_ip_observer_hash(root, value, false),
+        _ => resolve_endpoint_observer_hash(root),
+    }
 }
 
 /// Extract deduplicated prevalence observations AND (optionally) segment-local behavioral delta
@@ -4568,22 +4662,18 @@ pub(crate) fn collect_record_prevalence_and_behavior_observations(
 
     if let Some(host_hash) = endpoint_host_hash {
         // 1. FileHash: `file.hashes[].value`, `process.file.hashes[].value`,
-        //    `actor.process.file.hashes[].value` (len >= 32 hex; covers Sysmon EventID 23).
-        for hashes_arr in [
-            get_nested_array(root, &["file", "hashes"]),
-            get_nested_array(root, &["process", "file", "hashes"]),
-            get_nested_array(root, &["actor", "process", "file", "hashes"]),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for item in hashes_arr {
-                if let Some(h) = item.get("value").and_then(|v| v.as_str()) {
-                    if let Some(norm) = crate::types::normalize_prevalence_hex_hash(h) {
-                        record_obs(PrevalenceEntityKind::FileHash, norm, host_hash);
-                    }
+        //    `actor.process.file.hashes[].value` (OCSF Fingerprint array), plus flattened object
+        //    form `*.hashes.{sha256,sha1,md5,value}` (len >= 32 hex; covers Sysmon EventID 23).
+        for hashes_path in [
+            &["file", "hashes"][..],
+            &["process", "file", "hashes"][..],
+            &["actor", "process", "file", "hashes"][..],
+        ] {
+            visit_nested_file_hashes(root, hashes_path, |h| {
+                if let Some(norm) = crate::types::normalize_prevalence_hex_hash(h) {
+                    record_obs(PrevalenceEntityKind::FileHash, norm, host_hash);
                 }
-            }
+            });
         }
 
         // 2. Domain & 3. RegisteredDomain: `query.hostname`, `http_request.url.hostname`,
@@ -4692,12 +4782,38 @@ fn get_nested_str<'a>(root: &'a Map<String, Value>, path: &[&str]) -> Option<&'a
     cur.and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
 }
 
-fn get_nested_array<'a>(root: &'a Map<String, Value>, path: &[&str]) -> Option<&'a [Value]> {
+fn get_nested_value<'a>(root: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Value> {
     let mut cur: Option<&Value> = root.get(path[0]);
     for &seg in &path[1..] {
         cur = cur.and_then(|v| v.as_object()).and_then(|m| m.get(seg));
     }
-    cur.and_then(|v| v.as_array()).map(|v| v.as_slice())
+    cur
+}
+
+fn visit_nested_file_hashes(root: &Map<String, Value>, path: &[&str], mut visit: impl FnMut(&str)) {
+    match get_nested_value(root, path) {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item {
+                    Value::Object(m) => {
+                        if let Some(h) = m.get("value").and_then(Value::as_str) {
+                            visit(h);
+                        }
+                    }
+                    Value::String(s) => visit(s.as_str()),
+                    _ => {}
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for key in ["sha256", "sha1", "md5", "value"] {
+                if let Some(h) = map.get(key).and_then(Value::as_str) {
+                    visit(h);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Encode a `SegmentPrevalenceSidecar` into a compact grouped binary + Zstd-6 blob
@@ -5943,7 +6059,10 @@ fn write_presence(bm: &PresenceBitmap, out: &mut Vec<u8>) {
 /// Upper bound on row/element count accepted by any single decoded column chunk or presence bitmap.
 /// Prevents corrupt/adversarial 5-byte `PresenceBitmap` headers (`len = u32::MAX`) from triggering
 /// multi-GiB `Vec::with_capacity` OOM aborts before downstream length validation runs.
-pub(crate) const MAX_COLUMN_DECODE_ROWS: usize = 4_000_000;
+///
+/// v2.7.6 could write a 32 MiB stripe with up to 16 Mi array elements that it then refused to read
+/// (f065). The encoder stops at 4,000,000 elements; reading allows what may already be on disk.
+pub(crate) const MAX_COLUMN_DECODE_ROWS: usize = 16 << 20;
 
 pub(crate) fn read_presence(buf: &[u8], pos: &mut usize) -> Result<PresenceBitmap> {
     if pos.checked_add(5).is_none_or(|end| end > buf.len()) {
@@ -11631,5 +11750,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// f065: whatever the array shapes are, a long segment keeps its footer readable.
+    #[test]
+    fn f065_array_directories_stay_inside_the_footer_budget() {
+        let mut used = 0usize;
+        for _ in 0..10_000 {
+            // The worst entry: 1 KiB names and 32 mini-chunks.
+            used += max_array_dir_cols(used) * 6 * 1024;
+        }
+        assert!(used < ARRAY_DIR_BUDGET_BYTES + 8 * 1024 * 1024, "{used}");
+        // 128 full stripes with 60 array columns of 1 KiB each stay unlimited.
+        assert!(max_array_dir_cols(128 * 60 * 1024) > 3_000);
+        assert_eq!(json_len(&serde_json::json!({"a": [1, "b"]})), r#"{"a":[1,"b"]}"#.len());
     }
 }

@@ -58,6 +58,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_left
 
 TOOL_VERSION = "1"
 DEFAULT_SINCE = "24h"
@@ -85,20 +86,65 @@ NON_SECRET_SUFFIX_RE = re.compile(
 _KV_WORDS = (
     r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key"
     r"|client[_-]?secret|credential|cookie|session[_-]?id|licen[cs]e|signature|x-api-key"
+    r"|account[_-]?key|storage[_-]?key|shared[_-]?key|azure[_-]?key"
 )
+
+# Log text is written by whoever can reach the server, so redaction must take time proportional
+# to its size. PEM blocks and JWTs are matched by the two functions below: as one regex each,
+# they rescan the rest of the text from every unfinished start.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----")
+_PEM_END_RE = re.compile(r"-----END ([A-Z0-9 ]+)-----")
+_PEM_CUT_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\s*[A-Za-z0-9+/=]{8,})*")
+# A whole first segment (matched once, never retried from inside) followed by a second one.
+_JWT_HEAD_RE = re.compile(r"(?<![A-Za-z0-9_-])(?=([A-Za-z0-9_-]+))\1(?=\.[A-Za-z0-9_-]{5,}\.)")
+_JWT_START_RE = re.compile(r"\beyJ(?=[A-Za-z0-9_-]{5})")
+_JWT_TAIL_RE = re.compile(r"\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
+
+
+def redact_pem(text: str) -> tuple:
+    """(text, count): PEM blocks (keys, certificates, CSRs), and a private key cut off
+    before its END line."""
+    ends: dict = {}
+    for m in _PEM_END_RE.finditer(text):
+        starts, stops = ends.setdefault(m.group(1), ([], []))
+        starts.append(m.start())
+        stops.append(m.end())
+    out, pos, count = [], 0, 0
+    for m in _PEM_BEGIN_RE.finditer(text) if ends else ():
+        if m.start() < pos:
+            continue
+        starts, stops = ends.get(m.group(1), ((), ()))
+        i = bisect_left(starts, m.end())
+        if i < len(starts):
+            out += [text[pos:m.start()], f"[REDACTED:PEM {m.group(1)}]"]
+            pos = stops[i]
+            count += 1
+    text, cut = _PEM_CUT_KEY_RE.subn("[REDACTED:PEM PRIVATE KEY]", "".join(out) + text[pos:])
+    return text, count + cut
+
+
+def redact_jwt(text: str) -> tuple:
+    """(text, count): JSON Web Tokens."""
+    out, pos, count = [], 0, 0
+    for m in _JWT_HEAD_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        start = _JWT_START_RE.search(text, m.start(), m.end())
+        if start:
+            out += [text[pos:start.start()], "[REDACTED:JWT]"]
+            pos = _JWT_TAIL_RE.match(text, m.end()).end()
+            count += 1
+    return "".join(out) + text[pos:], count
+
+
 PATTERNS = [
-    # PEM blocks (keys, certificates, CSRs), and a private key cut off before its END line.
-    (re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----"), r"[REDACTED:PEM \1]"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\s*[A-Za-z0-9+/=]{8,})*"), "[REDACTED:PEM PRIVATE KEY]"),
-    # JSON Web Tokens.
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"), "[REDACTED:JWT]"),
     # Authorization / Proxy-Authorization headers with any scheme (Bearer, Basic, HEC schemes).
     (re.compile(r"(?i)(\b(?:proxy-)?authorization\b[\"']?\s*[:=]\s*[\"']?)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?(?!\[REDACTED)[^\s\"',;]+"),
      r"\1[REDACTED]"),
     (re.compile(r"(?i)\bbearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)(\b(?:set-)?cookie\b[\"']?\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
-    # Credentials in URLs: scheme://user:password@host.
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^:/@\s\"']*):(?!\[REDACTED)([^@/\s\"']+)@"), r"\1\2:[REDACTED]@"),
+    # Credentials in URLs: scheme://user:password@host (anchored on "://", not on the scheme).
+    (re.compile(r"(?i)(?<=[a-z0-9+.-])(://[^:/@\s\"']*):(?!\[REDACTED)([^@/\s\"']+)@"), r"\1:[REDACTED]@"),
     # Secrets in query strings.
     (re.compile(r"(?i)([?&](?:token|access_token|id_token|refresh_token|api_key|apikey|key|sig|signature"
                 r"|password|code|client_secret|x-amz-signature|x-amz-credential|sv|se)=)(?!\[REDACTED)[^&\s\"'#]+"),
@@ -110,11 +156,12 @@ PATTERNS = [
     #   a path segment followed by "::" (`ingest_tokens::cache: ...`);
     #   a Rust source location (`src/ingest_tokens.rs:42:9:`).
     # `foo::token=X`, `foo::token:X` and `{"foo::token": "X"}` stay key/value pairs.
+    # The key is taken whole (lookahead + backreference), so a long key-like run is read once.
     (re.compile(r"(?i)(?<![A-Za-z0-9_.-])"
                 r"(?!(?-i:(?<=::)[a-z0-9_]+:[ \t]))"
                 r"(?![A-Za-z0-9_.-]*::[A-Za-z0-9_])"
                 r"(?![A-Za-z0-9_.-]*\.rs:\d+(?::\d+)?(?::|\s|$))"
-                r"([A-Za-z0-9_.-]*(?:" + _KV_WORDS + r")[A-Za-z0-9_.-]*)"
+                r"(?=[A-Za-z0-9_.-]*(?:" + _KV_WORDS + r"))(?=([A-Za-z0-9_.-]+))\1"
                 r"([\"']?[ \t]*[:=][ \t]*)"
                 r"(\"(?:[^\"\\\r\n]|\\.)*\"?|'[^'\r\n]*'?|[^\s\"'][^\r\n\t&]*)"), None),
     # Well-known token shapes.
@@ -161,9 +208,20 @@ def _kv_sub(m) -> str:
     return f"{key}{sep}[REDACTED]"
 
 
+_FILE_PATH_RE = re.compile(
+    r"/(?:etc|var|opt|run|srv|home|root|tmp|usr|mnt|data|app|secrets|Users)/[^\s+=]*"
+    r"|/[^\s+=]*\.(?:key|pem|crt|cer|p12|pfx|jwt|json|txt|env|conf)")
+
+
+def is_file_path(value: str) -> bool:
+    """A path to a secret file, not the secret. A leading "/" is no proof: one base64
+    secret in 64 starts with one."""
+    return bool(_FILE_PATH_RE.fullmatch(value))
+
+
 def _scrubbable(value: str) -> bool:
     """A value long and random enough to replace verbatim wherever it appears."""
-    if len(value) < 8 or value.startswith("/"):
+    if len(value) < 8 or is_file_path(value):
         return False
     if re.fullmatch(r"[a-z]+|[0-9]+|true|false|null|none", value, re.I):
         return False
@@ -214,14 +272,15 @@ class Redactor:
         if not text:
             return text
         # PEM first: a key block must go whole, before value scrubbing splits it.
-        for rx, rep in PATTERNS[:2]:
-            text, n = rx.subn(rep, text)
-            self.count += n
+        text, n = redact_pem(text)
+        self.count += n
         for value in sorted(self.secrets, key=len, reverse=True):
             if value in text:
                 self.count += text.count(value)
                 text = text.replace(value, f"[REDACTED:{self.secrets[value]}]")
-        for rx, rep in PATTERNS[2:]:
+        text, n = redact_jwt(text)
+        self.count += n
+        for rx, rep in PATTERNS:
             if rep is None:          # key/value pairs: count only the ones actually redacted
                 text = rx.sub(self._kv_counted, text)
                 continue
@@ -329,11 +388,11 @@ def read_env(path: str) -> dict:
 
 
 def describe_env(env: dict) -> str:
-    """KEY=value lines; values of secret keys are replaced (absolute paths are shown)."""
+    """KEY=value lines; values of secret keys are replaced (paths to secret files are shown)."""
     lines = []
     for key in sorted(env):
         value = env[key]
-        if is_secret_key(key) and not (value.startswith("/") and " " not in value):
+        if is_secret_key(key) and not is_file_path(value):
             value = "[REDACTED]" if value else "[empty]"
         lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
@@ -2042,8 +2101,12 @@ def remote_cluster_health(host: dict, script_path: str, remote_install_dir: str)
 # Kubernetes (Helm) collection
 # --------------------------------------------------------------------------------------------
 
-_VALUES_SECRET_KEY = re.compile(r"(?i)(password|secret|token|apikey|api_key|privatekey|licen[cs]e|(^|[._-])key$)")
-_VALUES_EXEMPT_KEY = re.compile(r"(?i)(secretname|existingsecret|secretref|name|enabled|create)$")
+# Helm values are camelCase: `azureKey` ends in the word "Key", `monkey` does not.
+_VALUES_SECRET_KEY = re.compile(r"(?i:password|secret|token|apikey|api_key|privatekey|licen[cs]e|connectionstring"
+                                r"|accesskeyid|(^|[._-])key$)|[a-z0-9]Keys?$")
+# Names of things, not secrets: a Secret's name or data key, a Kubernetes topology key.
+_VALUES_EXEMPT_KEY = re.compile(r"(?i)(secretname|existingsecret|secretref|name|enabled|create"
+                                r"|dsnkey|topologykey|secretkeyref)$")
 _B64_RE = re.compile(r"^[A-Za-z0-9+/_-]{40,}={0,2}$")
 
 

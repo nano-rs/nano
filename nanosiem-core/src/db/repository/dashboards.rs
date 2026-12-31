@@ -115,7 +115,12 @@ impl DashboardRepository {
         Ok(result)
     }
 
-    /// Check if a user has access to a dashboard
+    /// Check if a user has access to a dashboard.
+    ///
+    /// Deleting a user clears `owner_id`. The dashboard keeps its visibility, so
+    /// a private one is then open to nobody until an administrator gives it a
+    /// new owner ([`Self::reassign_owner`]). Dashboards older than ownership
+    /// have no owner either, but were migrated as `public`.
     pub async fn check_user_access(
         &self,
         dashboard: &Dashboard,
@@ -123,11 +128,6 @@ impl DashboardRepository {
     ) -> Result<bool, DashboardRepositoryError> {
         // Owner always has access
         if dashboard.owner_id == Some(user_id) {
-            return Ok(true);
-        }
-
-        // Legacy dashboards (no owner) are accessible to all
-        if dashboard.owner_id.is_none() {
             return Ok(true);
         }
 
@@ -344,7 +344,6 @@ impl DashboardRepository {
             LEFT JOIN users u ON d.owner_id = u.id
             WHERE d.visibility = 'public'
                OR d.owner_id = $1
-               OR d.owner_id IS NULL
                OR (d.visibility = 'group' AND EXISTS (
                    SELECT 1 FROM dashboard_groups dg
                    JOIN user_groups ug ON ug.group_id = dg.group_id
@@ -361,6 +360,53 @@ impl DashboardRepository {
         .await?;
 
         Ok(results)
+    }
+
+    /// Dashboards whose owner was deleted and that are not public. For
+    /// administrators choosing a new owner; the caller authorizes.
+    pub async fn list_orphaned(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<DashboardWithOwner>, DashboardRepositoryError> {
+        let (limit, offset) = clamp_list_page(Some(limit), Some(offset));
+        Ok(sqlx::query_as::<_, DashboardWithOwner>(
+            r#"
+            SELECT d.*, NULL::text AS owner_name
+            FROM dashboards d
+            WHERE d.owner_id IS NULL AND d.visibility <> 'public'
+            ORDER BY d.created_at DESC, d.id DESC
+            LIMIT $1 OFFSET $2
+            "#,
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Give an owner-less dashboard to `new_owner`; its visibility is unchanged.
+    /// `Conflict` when it already has an owner. The caller authorizes.
+    pub async fn reassign_owner(
+        &self,
+        id: Uuid,
+        new_owner: Uuid,
+    ) -> Result<Dashboard, DashboardRepositoryError> {
+        let updated = sqlx::query_as::<_, Dashboard>(
+            "UPDATE dashboards SET owner_id = $2, updated_at = NOW() \
+              WHERE id = $1 AND owner_id IS NULL RETURNING *",
+        )
+        .bind(id)
+        .bind(new_owner)
+        .fetch_optional(&self.pool)
+        .await?;
+        match updated {
+            Some(dashboard) => Ok(dashboard),
+            None => {
+                self.find_by_id(id).await?;
+                Err(DashboardRepositoryError::Conflict(id))
+            }
+        }
     }
 
     /// List only the user's own dashboards ("My Dashboards"). Bounded like

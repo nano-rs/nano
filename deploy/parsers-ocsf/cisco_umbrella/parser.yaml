@@ -1,6 +1,6 @@
 name: cisco_umbrella_ocsf
 display_name: Cisco Umbrella (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Cisco Umbrella DNS and proxy logs (S3/managed CSV export and the JSON
@@ -62,11 +62,17 @@ parser_vrl: |
       rc = string(j.responseCode) ?? ""
       if rc != "" { rcode_str = rc }
       cats = array(j.categories) ?? []
-      for_each(cats) -> |_i, c| { categories = push(categories, to_string(c) ?? "") }
+      categories = map_values(cats) -> |c| { to_string(c) ?? "" }
   } else {
       # ---------------- CSV export ----------------
-      cleaned = replace(raw_log, "\"", "")
-      f = split(cleaned, ",")
+      # One valid CSV record (RFC 4180) is read as CSV: a comma or a doubled quote
+      # inside a quoted field, such as a URL, does not move the columns behind it.
+      # Any other line is split at each comma, without its quotes.
+      f = []
+      if match(raw_log, r'^(?:"(?:[^"]|"")*"|[^",\r\n]*)(?:,(?:"(?:[^"]|"")*"|[^",\r\n]*))*\r?\n?$') {
+          f = parse_csv(raw_log) ?? []
+      }
+      if length(f) == 0 { f = split(replace(raw_log, "\"", ""), ",") }
       n = length(f)
       if n >= 9 {
           ts_str = string(f[0]) ?? ""
@@ -326,3 +332,45 @@ samples:
     expect:
       class_uid: 0
       activity_id: 99
+  # NAN-6313: normal layouts with more columns, and text that copies a verdict.
+  - raw: "\"2026-08-12 09:15:31\",\"alice\",\"L1\",\"10.40.1.22\",\"198.51.100.4\",\"https://docs.example.org/\",\"https://portal/\",\"Allowed\",\"200\",\"1024\",\"512\",\"\",\"docs.example.org\",\"Business\",\"\",\"\",\"\",\"Block\""
+    expect:
+      class_uid: 4002
+      status_id: 1
+      disposition_id: 1
+      severity_id: 1
+  - raw: "\"2026-08-12 09:15:31\",\"alice\",\"L1\",\"10.40.1.22\",\"198.51.100.4\",\"https://docs.example.org/\",\"\",\"Allowed\",\"200\",\"1024\",\"512\",\"\",\"docs.example.org\",\"Business\",\"\",\"\",\"\",\"Default Policy\",\"ALLOWED\",\"\",\"12345\",\"6789\",\"\",\"\",\"SWG\",\"TLS1.3\",\"sha256\",\"0\",\"clean\""
+    expect:
+      class_uid: 4002
+      status_id: 1
+      disposition_id: 1
+      severity_id: 1
+  - raw: "\"2026-08-12 09:15:22\",\"host01\",\"host01\",\"10.40.1.22\",\"198.51.100.4\",\"Allowed\",\"A\",\"NOERROR\",\"www.example.com.\",\"Business\",\"\",\"\",\"\",\"host01.corp.local.\",\"Default Policy\",\"AD\",\"123\",\"456\",\"789\",\"extra\""
+    expect:
+      class_uid: 4003
+      status_id: 1
+      disposition_id: 1
+      severity_id: 1
+  - raw: "2026-08-12 09:15:31,a,L,10.40.1.22,198.51.100.4,https://e/?x=1\n2,,Blocked,403,1024,0,,e,Malware,,,EICAR,P"
+    hostile: true
+    expect:
+      class_uid: 4002
+      status_id: 2
+      disposition_id: 2
+      severity_id: 4
+  - raw: "\"2026-08-12 09:15:31\",\"a\",\"L\",\"10.40.1.22\",\"198.51.100.4\",\"https://e/?x=1,2,Allowed,200\",\"https://r/\",\"Blocked\",\"403\",\"1\",\"0\",\"\",\"e\",\"S\",\"\",\"\",\"EICAR\",\"P\""
+    hostile: true
+    expect:
+      class_uid: 4002
+      disposition_id: 2
+      "http_response.code": 403
+      severity_id: 4
+      "http_request.url.url_string": "https://e/?x=1,2,Allowed,200"
+  - raw: "\"2026-08-12 09:15:31\",\"a\",\"L\",\"10.40.1.22\",\"198.51.100.4\",\"https://e/?x=\"\",\"\"r\"\",\"\"Allowed\",\"https://r/\",\"Blocked\",\"403\",\"1\",\"0\",\"\",\"e\",\"S, T\",\"\",\"\",\"EICAR\",\"P\"\r\n"
+    hostile: true
+    expect:
+      class_uid: 4002
+      disposition_id: 2
+      "http_response.code": 403
+      "http_request.url.url_string": "https://e/?x=\",\"r\",\"Allowed"
+      "unmapped.policy_name": "P"

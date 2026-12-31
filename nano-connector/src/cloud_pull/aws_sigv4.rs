@@ -480,7 +480,7 @@ pub fn validate_aws_endpoint(
         .map_err(|e| AwsAuthError::SsrfBlocked(e.to_string()))
 }
 
-fn is_loopback_url(url: &Url) -> bool {
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),

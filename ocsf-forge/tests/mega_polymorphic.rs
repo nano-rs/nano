@@ -258,7 +258,7 @@ async fn offline_mega_polymorphic_32_event_types_sharded_synthesis_passes_5_gate
     let mut non_base_kinds: BTreeSet<String> = BTreeSet::new();
 
     for raw in &samples {
-        let out = execute_vrl_on_sample(&compiled.program, raw).expect("VRL exec");
+        let out = execute_vrl_on_sample(&compiled, raw).expect("VRL exec");
         let val = contract.validate_event(&out);
         assert!(
             val.valid,
@@ -368,7 +368,7 @@ async fn offline_mega_polymorphic_delta_drift_adds_10_new_types_onto_25_with_100
     let compiled = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile v2 VRL");
     let mut routed_kinds = BTreeSet::new();
     for raw in v1_samples.iter().chain(new_drift_samples.iter()) {
-        let out = execute_vrl_on_sample(&compiled.program, raw).expect("exec v2 VRL");
+        let out = execute_vrl_on_sample(&compiled, raw).expect("exec v2 VRL");
         let val = contract.validate_event(&out);
         assert!(val.valid, "v2 output invalid: {:?}", val.errors);
         assert_ne!(out["class_uid"], 0, "event fell back to Base Event: {raw}");
@@ -523,7 +523,7 @@ async fn live_mega_polymorphic_crowdstrike_scale_benchmark() {
     let exec_start = Instant::now();
     for _ in 0..5 {
         for raw in &samples {
-            let _ = execute_vrl_on_sample(&compiled.program, raw);
+            let _ = execute_vrl_on_sample(&compiled, raw);
         }
     }
     let exec_us_per_event =

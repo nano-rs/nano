@@ -28,6 +28,7 @@
 x-nanostore-engine-env: &nanostore-engine-env
   MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
   NANO_STORAGE_ENGINE: nanostore
+  LOOKUP_STORAGE_BACKEND: postgres
   NANO_OCSF_DATA_DIR: /var/lib/nanostore
   NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
   # Empty default lets nano-budget auto-size DuckDB temp spill to the scratch volume.
@@ -213,6 +214,9 @@ services:
       NANO_OCSF_MAX_HEAVY_DUCKDB: ${NANO_JOBS_OCSF_MAX_HEAVY_DUCKDB:-}
       NANO_OCSF_DUCKDB_MEMORY_LIMIT: ${NANO_JOBS_OCSF_DUCKDB_MEMORY_LIMIT:-}
       NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT: ${NANO_JOBS_OCSF_BG_DUCKDB_MEMORY_LIMIT:-}
+      NANO_TIER0_LATE_EVENTS: ${NANO_TIER0_LATE_EVENTS:-}
+      NANO_TIER0_LATE_ALERT_LIMIT: ${NANO_TIER0_LATE_ALERT_LIMIT:-}
+      NANO_OCSF_DETECTION_LATE_HOURS: ${NANO_OCSF_DETECTION_LATE_HOURS:-}
     volumes:
       - nanostore_data:/var/lib/nanostore:ro
       - nanostore_license_witness:/var/lib/nano-license

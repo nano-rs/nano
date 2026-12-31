@@ -22,6 +22,7 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
@@ -314,28 +315,28 @@ export function UnassignedSources({
           </span>
         )}
       </div>
-      <table className="w-full table-fixed text-[12px]">
-        <tbody className="divide-y divide-border/60">
+      <Table density="comfortable" bleed tableClassName="table-fixed">
+        <TableBody>
           {sources.map((s) => (
-            <tr key={`key:${s.route_key}`} className="h-8 hover:bg-card/50" data-testid="unassigned-key">
-              <td className="pr-2 w-[24px]">
+            <TableRow key={`key:${s.route_key}`} data-testid="unassigned-key">
+              <TableCell className="w-[34px] pr-1">
                 <Radio className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
-              </td>
-              <td className="py-1.5 pr-3 min-w-0">
+              </TableCell>
+              <TableCell className="min-w-0">
                 <div className="flex items-baseline gap-2 min-w-0">
                   <span className="font-mono text-[11.5px] text-foreground truncate" title={s.route_key}>
                     {s.route_key}
                   </span>
                   <span className="shrink-0 text-[11px] text-muted-foreground">arriving, no source</span>
                 </div>
-              </td>
-              <td className="py-1.5 pr-2 w-[96px] font-mono text-[11px] text-muted-foreground tabular-nums truncate">
+              </TableCell>
+              <TableCell mono className="w-[104px] text-[11px] text-muted-foreground truncate">
                 {compact(s.events_24h)} / 24h
-              </td>
-              <td className="py-1.5 pr-2 w-[78px] font-mono text-[11px] text-muted-foreground truncate">
+              </TableCell>
+              <TableCell mono className="w-[84px] text-[11px] text-muted-foreground truncate">
                 {relative(s.last_seen)}
-              </td>
-              <td className="py-1.5 w-[176px] text-right">
+              </TableCell>
+              <TableCell className="w-[188px] text-right">
                 {!s.convertible ? (
                   <span className="inline-flex items-center gap-1 text-[11px] text-warning" title="This name has characters a source key can't use. Fix the source type on the sender.">
                     <AlertTriangle className="w-3 h-3" strokeWidth={1.5} /> fix at sender
@@ -347,8 +348,8 @@ export function UnassignedSources({
                     </Button>
                   )
                 )}
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           ))}
           {quarantinedEntries.map((entry) => {
             const sample = entry.sample_preview ?? entry.sample_lines?.[0] ?? '';
@@ -359,15 +360,14 @@ export function UnassignedSources({
               (entry.sample_count ?? 0) > 0 ||
               Boolean(entry.sample_preview?.trim());
             return (
-              <tr
+              <TableRow
                 key={`quarantine:${entry.fingerprint}`}
-                className="hover:bg-card/50"
                 data-testid="unassigned-quarantine-row"
               >
-                <td className="pr-2 py-1.5 w-[24px] align-top">
+                <TableCell className="w-[34px] pr-1 align-top">
                   <Hammer className="w-3 h-3 mt-1 text-warning" strokeWidth={1.5} />
-                </td>
-                <td className="py-1.5 pr-3 min-w-0">
+                </TableCell>
+                <TableCell className="min-w-0">
                   <div className="flex items-baseline gap-2 min-w-0">
                     <span
                       className="font-mono text-[11.5px] text-foreground truncate max-w-[200px]"
@@ -402,14 +402,14 @@ export function UnassignedSources({
                       <span className="truncate">{forgeProgress}</span>
                     </div>
                   )}
-                </td>
-                <td className="py-1.5 pr-2 w-[96px] align-top font-mono text-[11px] text-muted-foreground tabular-nums truncate">
+                </TableCell>
+                <TableCell mono className="w-[104px] align-top text-[11px] text-muted-foreground truncate">
                   {compact(entry.event_count)} ev
-                </td>
-                <td className="py-1.5 pr-2 w-[78px] align-top font-mono text-[11px] text-muted-foreground truncate">
+                </TableCell>
+                <TableCell mono className="w-[84px] align-top text-[11px] text-muted-foreground truncate">
                   {entry.tenant_id || 'default'}
-                </td>
-                <td className="py-1.5 w-[176px] align-top text-right">
+                </TableCell>
+                <TableCell className="w-[188px] align-top text-right">
                   <div className="inline-flex items-center gap-1">
                     {canCreateParser && (
                       <Button
@@ -450,37 +450,37 @@ export function UnassignedSources({
                       </Button>
                     )}
                   </div>
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             );
           })}
           {removed.map((r) => (
-            <tr
+            <TableRow
               key={`removed:${r.route_key}`}
-              className="h-8 hover:bg-card/50 text-muted-foreground"
+              className="text-muted-foreground"
               data-testid="unassigned-removed"
               title={`Its source ${r.log_source_name} was deleted ${relative(r.deleted_at)}; no events since`}
             >
-              <td className="pr-2 w-[24px]">
+              <TableCell className="w-[34px] pr-1">
                 <Radio className="w-3 h-3 text-muted-foreground/60" strokeWidth={1.5} />
-              </td>
-              <td className="py-1.5 pr-3 min-w-0">
+              </TableCell>
+              <TableCell className="min-w-0">
                 <div className="flex items-baseline gap-2 min-w-0">
                   <span className="font-mono text-[11.5px] truncate" title={r.route_key}>{r.route_key}</span>
                   <span className="shrink-0 text-[11px]">removed, source deleted {relative(r.deleted_at)}</span>
                 </div>
-              </td>
-              <td className="py-1.5 pr-2 w-[96px] font-mono text-[11px] tabular-nums truncate">{compact(r.events_24h)} / 24h</td>
-              <td className="py-1.5 pr-2 w-[78px] font-mono text-[11px] truncate">{relative(r.last_seen)}</td>
-              <td className="py-1.5 w-[176px]" />
-            </tr>
+              </TableCell>
+              <TableCell mono className="w-[104px] text-[11px] truncate">{compact(r.events_24h)} / 24h</TableCell>
+              <TableCell mono className="w-[84px] text-[11px] truncate">{relative(r.last_seen)}</TableCell>
+              <TableCell className="w-[188px]" />
+            </TableRow>
           ))}
           {tokenRows.map((t) => (
-            <tr key={`token:${t.credential_id}`} className="h-8 hover:bg-card/50" data-testid="unassigned-token">
-              <td className="pr-2 w-[24px]">
+            <TableRow key={`token:${t.credential_id}`} data-testid="unassigned-token">
+              <TableCell className="w-[34px] pr-1">
                 <KeyRound className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
-              </td>
-              <td className="py-1.5 pr-3 min-w-0">
+              </TableCell>
+              <TableCell className="min-w-0">
                 <div className="flex items-baseline gap-2 min-w-0">
                   <span className="text-[11.5px] text-foreground truncate" title={t.name}>{t.name}</span>
                   <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{t.token_prefix}…</span>
@@ -488,26 +488,26 @@ export function UnassignedSources({
                     refused, source deleted{isUsedToken(t) ? ', traffic without a bound source' : ', no sampled traffic'}
                   </span>
                 </div>
-              </td>
-              <td className="py-1.5 pr-2 w-[96px] font-mono text-[11px] text-muted-foreground tabular-nums truncate">
+              </TableCell>
+              <TableCell mono className="w-[104px] text-[11px] text-muted-foreground truncate">
                 {compact(t.request_count ?? 0)} req
-              </td>
-              <td className="py-1.5 pr-2 w-[78px] font-mono text-[11px] text-muted-foreground truncate">{relative(t.last_used_at)}</td>
-              <td className="py-1.5 w-[176px] text-right">
+              </TableCell>
+              <TableCell mono className="w-[84px] text-[11px] text-muted-foreground truncate">{relative(t.last_used_at)}</TableCell>
+              <TableCell className="w-[188px] text-right">
                 {canBind && (
                   <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={() => setTarget({ kind: 'token', token: t })}>
                     Assign to new source
                   </Button>
                 )}
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           ))}
           {quiet.length > 0 && (
-            <tr className="h-8 hover:bg-card/50" data-testid="unassigned-quiet-tokens">
-              <td className="pr-2 w-[24px]">
+            <TableRow data-testid="unassigned-quiet-tokens">
+              <TableCell className="w-[34px] pr-1">
                 <KeyRound className="w-3 h-3 text-muted-foreground/60" strokeWidth={1.5} />
-              </td>
-              <td className="py-1.5 text-[11px] text-muted-foreground" colSpan={4}>
+              </TableCell>
+              <TableCell className="text-[11px] text-muted-foreground" colSpan={4}>
                 <button
                   type="button"
                   className="text-primary hover:underline"
@@ -521,12 +521,11 @@ export function UnassignedSources({
                 <Link to="/ingestion/log-sources/credentials" className="text-primary hover:underline">
                   <Term nested id="ingest-credential">Ingest tokens</Term>
                 </Link>
-              </td>
-              <td className="py-1.5 pr-3 w-[150px]" />
-            </tr>
+              </TableCell>
+            </TableRow>
           )}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
       <ConvertUnassignedDialog key={target ? (target.kind === 'key' ? target.source.route_key : target.token.credential_id) : 'none'} target={target} onClose={() => setTarget(null)} />
       <ConfirmDialog
         open={confirmForgeEntry !== null}

@@ -1,6 +1,6 @@
 name: zeek_ocsf
 display_name: Zeek Network Monitor (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Zeek (Bro) JSON logs into OCSF 1.10.0, routed per log type via `_path`:
@@ -130,6 +130,11 @@ parser_vrl: |
   severity = "Informational"
   status_id = 1
   status_str = "Success"
+  # A cut or broken JSON record says nothing about an outcome.
+  if perr != null && match(raw_log, r'^\s*\{') {
+      status_id = 0
+      status_str = "Unknown"
+  }
   action_id = 3
   action = "Observed"
   disposition_id = 17
@@ -356,18 +361,22 @@ parser_vrl: |
       if rcode_name != "" { .rcode = rcode_name }
       if txid > 0 { .transaction_id = txid }
       if is_array(ev.answers) {
-          answers = []
           ttls = []
           if is_array(ev.TTLs) { ttls = array!(ev.TTLs) }
-          for_each(array!(ev.answers)) -> |i, a| {
-              rd = to_string(a) ?? ""
+          ans_arr = array!(ev.answers)
+          # Pair each answer with its TTL up front; TTLs may be the shorter list.
+          pad = map_values(ans_arr) -> |_a| { null }
+          rows = map_values(zip(ans_arr, append(ttls, pad))) -> |at| {
+              row = null
+              rd = to_string(at[0]) ?? ""
               if rd != "" {
-                  ans = { "rdata": rd }
-                  tt2 = to_int(to_string(get(ttls, [i]) ?? "") ?? "") ?? 0
-                  if tt2 > 0 { ans.ttl = tt2 }
-                  answers = push(answers, ans)
+                  row = { "rdata": rd }
+                  tt2 = to_int(to_string(at[1]) ?? "") ?? 0
+                  if tt2 > 0 { row.ttl = tt2 }
               }
+              row
           }
+          answers = filter(rows) -> |_ri, row| { row != null }
           if length(answers) > 0 { .answers = answers }
       }
       if has_device { .device = device }
@@ -712,11 +721,13 @@ parser_vrl: |
       if efrom == "" { efrom = to_string(ev.mailfrom) ?? "" }
       if efrom != "" { email.from = efrom }
       if is_array(ev.rcptto) {
-          tos = []
-          for_each(array!(ev.rcptto)) -> |_i, t| {
+          rows = map_values(array!(ev.rcptto)) -> |t| {
+              row = null
               tv3 = to_string(t) ?? ""
-              if tv3 != "" { tos = push(tos, tv3) }
+              if tv3 != "" { row = tv3 }
+              row
           }
+          tos = filter(rows) -> |_ri, row| { row != null }
           if length(tos) > 0 { email.to = tos }
       }
       eto = to_string(ev.to) ?? ""
@@ -932,11 +943,13 @@ parser_vrl: |
       }
       isrc = ""
       if is_array(ev.sources) {
-          srcs = []
-          for_each(array!(ev.sources)) -> |_i, sv| {
+          rows = map_values(array!(ev.sources)) -> |sv| {
+              row = null
               sstr = to_string(sv) ?? ""
-              if sstr != "" { srcs = push(srcs, sstr) }
+              if sstr != "" { row = sstr }
+              row
           }
+          srcs = filter(rows) -> |_ri, row| { row != null }
           if length(srcs) > 0 { isrc = join!(srcs, ",") }
       } else {
           isrc = to_string(ev.sources) ?? ""
@@ -948,6 +961,11 @@ parser_vrl: |
   # unknown Zeek log type -> Base Event (0), nothing guessed
   # ============================================================
   } else {
+      # An unread record that talks about a failure or a block does not say Success.
+      if match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+          status_id = 0
+          status_str = "Unknown"
+      }
       class_uid = 0
       . = {
           "class_uid": class_uid,
@@ -1160,3 +1178,16 @@ samples:
     activity_id: 1
     finding_info.uid: bad_HTTP_request
     disposition_id: 15
+- raw: "{\"_path\":\"conn\",\"ts\":1785931260.0,\"id.orig_h\":\"10.0.0.1\",\"id.re"
+  hostile: true
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "{\"_path\":\"custom_log\",\"ts\":1785931260.0,\"note\":\"the request was blocked\"}"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "{\"_path\":\"custom_log\",\"ts\":1785931260.0,\"note\":\"the request is ready\"}"
+  hostile: true
+  expect:
+    status_id: 1

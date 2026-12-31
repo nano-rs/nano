@@ -267,7 +267,42 @@ struct Reader<'a> {
     ctx: &'a ConvertContext,
 }
 
+/// Most canonical text one query's aliases may expand to, summed over every
+/// place an alias is read (NAN-6307). Each alias is replaced by its whole
+/// definition, so a chain (`f(a, a) AS b, f(b, b) AS c, …`) doubles per link.
+const MAX_ALIAS_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+
+thread_local! {
+    /// Alias text expanded so far by the current [`signature_of_sql`].
+    static ALIAS_EXPANSION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Fails once the aliases of the current query expanded past the budget.
+fn check_alias_expansion() -> Result<(), String> {
+    if ALIAS_EXPANSION.with(|used| used.get()) > MAX_ALIAS_EXPANSION_BYTES {
+        return Err("its column aliases build on each other and expand to too much text".into());
+    }
+    Ok(())
+}
+
 impl Reader<'_> {
+    /// The definition a name stands for, or the name itself. Past the budget
+    /// it stays the name, so the text stops growing, and the caller's
+    /// [`check_alias_expansion`] refuses the query.
+    fn output(&self, name: &str) -> String {
+        let Some(definition) = self.outputs.get(name) else {
+            return name.to_string();
+        };
+        let used = ALIAS_EXPANSION.with(|used| {
+            used.set(used.get().saturating_add(definition.len()));
+            used.get()
+        });
+        if used > MAX_ALIAS_EXPANSION_BYTES {
+            return name.to_string();
+        }
+        definition.clone()
+    }
+
     /// A column reference, through `lower` / `toString` / `assumeNotNull`.
     /// An aggregate reads as its canonical text.
     fn column(&self, expr: &Expr) -> Option<(String, bool)> {
@@ -276,11 +311,15 @@ impl Reader<'_> {
                 if sentinel_of(expr).is_some() {
                     return None;
                 }
-                Some((self.outputs.get(&i.value).cloned().unwrap_or_else(|| i.value.clone()), false))
+                Some((self.output(&i.value), false))
             }
             Expr::CompoundIdentifier(parts) => {
                 let names: Vec<&str> = parts.iter().map(|p| p.value.as_str()).collect();
-                let qualified = names.len() > 1 && self.qualifiers.iter().any(|q| q == names[0]);
+                let qualified = names.len() > 1
+                    && self
+                        .qualifiers
+                        .iter()
+                        .any(|q| q != BASE_TABLE_MARK && q.eq_ignore_ascii_case(names[0]));
                 let names = if qualified { &names[1..] } else { &names[..] };
                 let name = names.join(".");
                 // `t.col` over a real table names its column, never a SELECT
@@ -288,7 +327,7 @@ impl Reader<'_> {
                 if qualified && self.qualifiers.iter().any(|q| q == BASE_TABLE_MARK) {
                     return Some((name, false));
                 }
-                Some((self.outputs.get(&name).cloned().unwrap_or(name), false))
+                Some((self.output(&name), false))
             }
             Expr::Nested(e) => self.column(e),
             Expr::Function(f) => {
@@ -1408,13 +1447,22 @@ impl Walk {
                     self.query(cte, ctes, ctx)?;
                     self.visiting.pop();
                 } else {
-                    let table = match table_kind(&base, ctx) {
-                        TableKind::Events => ctx.events_table().to_string(),
-                        TableKind::Signals => SIGNALS_SOURCE.to_string(),
-                        TableKind::SignalsTable => SIGNALS_TABLE.to_string(),
-                        TableKind::Other(t) => t,
+                    let (table, implicit_class_uid) = match table_kind(&base, ctx) {
+                        TableKind::Events => (ctx.events_table().to_string(), None),
+                        TableKind::OcsfClassView(uid) => (ctx.events_table().to_string(), Some(uid)),
+                        TableKind::Signals => (SIGNALS_SOURCE.to_string(), None),
+                        TableKind::SignalsTable => (SIGNALS_TABLE.to_string(), None),
+                        TableKind::Other(t) => (t, None),
                     };
                     self.sig.table = Some(table.clone());
+                    if let Some(uid) = implicit_class_uid {
+                        self.sig.filters.push(Canon::Cmp {
+                            col: "class_uid".to_string(),
+                            ci: false,
+                            op: "=",
+                            val: Lit::Num(uid.to_string()),
+                        });
+                    }
                     qualifiers.push(BASE_TABLE_MARK.to_string());
                     qualifiers.push(base.clone());
                     qualifiers.push(table);
@@ -1491,16 +1539,22 @@ impl Walk {
         let mut resolved: HashMap<String, String> = HashMap::new();
         for _ in 0..=aliased.len().min(MAX_DEPTH) {
             let mut next = HashMap::new();
+            let mut outs = self.outputs.clone();
+            outs.extend(resolved.iter().map(|(n, c)| (n.clone(), c.clone())));
             for (name, expr) in &aliased {
-                let mut outs = self.outputs.clone();
-                for (n, c) in &resolved {
-                    if n != name {
-                        outs.insert(n.clone(), c.clone());
-                    }
-                }
+                // Inside its own definition the name is the column below.
+                let own = match self.outputs.get(name) {
+                    Some(below) => outs.insert(name.clone(), below.clone()),
+                    None => outs.remove(name),
+                };
                 let c = Reader { qualifiers: &qualifiers, outputs: &outs, facts: self.facts(), ctx }.value(expr);
                 next.insert(name.clone(), c);
+                match own {
+                    Some(own) => outs.insert(name.clone(), own),
+                    None => outs.remove(name),
+                };
             }
+            check_alias_expansion()?;
             if next == resolved {
                 break;
             }
@@ -1724,8 +1778,10 @@ fn signature_of_sql_on_stack(sql: &str, ctx: &ConvertContext) -> Result<Signatur
     // sqlparser does not read; as a plain subcolumn it canonicalizes the same.
     let sql = sql.replace(".^\"", ".\"");
     let q = parse_one(&sql).map_err(|u| u.reason)?;
+    ALIAS_EXPANSION.with(|used| used.set(0));
     let mut walk = Walk::default();
     walk.query(&q, &HashMap::new(), ctx)?;
+    check_alias_expansion()?;
     let mut sig = walk.sig;
     // NAN-5614: an `IN (SELECT …)` over the query's own window runs over the
     // window an nPL subsearch runs over.

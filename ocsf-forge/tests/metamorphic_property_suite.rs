@@ -51,7 +51,7 @@ fn run_vrl_all(vrl: &str, samples: &[String]) -> Vec<Value> {
     let compiled = compile_vrl_safe(vrl).expect("VRL must compile cleanly");
     samples
         .iter()
-        .map(|s| execute_vrl_on_sample(&compiled.program, s).expect("VRL execution must succeed"))
+        .map(|s| execute_vrl_on_sample(&compiled, s).expect("VRL execution must succeed"))
         .collect()
 }
 

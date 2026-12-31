@@ -5,7 +5,7 @@
 // pivot to an OCSF Search query.
 
 import { describe, expect, it } from 'vitest';
-import { entitySearchQuery, epochToDate, eventWindow, fmtUtc, topEntities } from './alertHeroModel';
+import { entitySearchQuery, epochToDate, eventWindow, fmtUtc, lateEventNote, topEntities } from './alertHeroModel';
 
 describe('epochToDate', () => {
   const iso = '2026-12-01T10:00:00.000Z';
@@ -37,6 +37,25 @@ describe('eventWindow', () => {
   });
   it('is null when no event has a time', () => {
     expect(eventWindow([{ message: 'x' }])).toBeNull();
+  });
+});
+
+describe('lateEventNote', () => {
+  it('names the oldest event and when it reached nano', () => {
+    const late = [
+      { _nano_late_event_ms: 1_790_000_600_000, _nano_late_arrived_ms: 1_790_090_000_000 },
+      { _nano_late_event_ms: 1_790_000_000_000, _nano_late_arrived_ms: 1_790_086_400_000 },
+    ];
+    expect(lateEventNote(late)).toBe(
+      'Late event: its time stamp is 2026-09-21 14:13:20 UTC. It reached nano at 2026-09-22 14:13:20 UTC, and nano checked it later.',
+    );
+    expect(lateEventNote([{ _nano_late_event_ms: 1, _nano_late_arrived_after_ms: 1_790_000_000_000 }])).toContain(
+      'after 2026-09-21 14:13:20 UTC',
+    );
+  });
+  it('is null for every other alert', () => {
+    expect(lateEventNote([{ _nano_late_arrival_backcheck: true, time: 1_790_000_000_000 }])).toBeNull();
+    expect(lateEventNote([])).toBeNull();
   });
 });
 

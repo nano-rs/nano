@@ -11,9 +11,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use vrl::compiler::{runtime::Runtime, Function, Program, TargetValue, TimeZone};
+use vrl::compiler::{Function, Program};
 use vrl::diagnostic::Formatter;
-use vrl::value::{KeyString, ObjectMap, Secrets, Value as VrlValue};
+
+pub use crate::vrl_sandbox::CompileError;
+use crate::vrl_sandbox::{
+    execute_in_process, is_generated, isolation, IsolatedProgram, Isolation, SampleError, SAMPLE_BUDGET,
+};
 
 /// Synthetic malformed input injected at Gate 2 to prove safe Base Event fallback (`SEM005`).
 pub const GARBAGE_INJECTION_PAYLOAD: &str = "<<<OCSF_FORGE_GARBAGE_LINE_9f8a7b>>>";
@@ -234,8 +238,17 @@ fn vrl_ast_safety_check(
 
 /// Compiled VRL 0.38 program plus measured compile latency in microseconds.
 pub struct CompiledVrl {
-    pub program: Program,
     pub compile_us: u64,
+    code: Code,
+    /// The first sample that a limit stopped.
+    not_run: OnceLock<String>,
+}
+
+enum Code {
+    /// A program this process synthesized, compiled in it.
+    Here(Program),
+    /// Any other program: only a worker process holds it (NAN-6314).
+    Worker(IsolatedProgram),
 }
 
 /// Maximum VRL source size (512 KiB) accepted by `compile_vrl_safe` to support 100–256 branch
@@ -261,7 +274,7 @@ const VRL_ASSIGN_WEIGHT: usize = 4;
 /// scoped thread stack (matching `nano-spool/src/ingest/registry.rs`).
 const LARGE_VRL_STACK_THRESHOLD_BYTES: usize = 8 * 1024;
 /// Dedicated stack size (32 MiB) for large VRL parses & compiles.
-const VRL_COMPILE_STACK_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const VRL_COMPILE_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VrlScanPrev {
@@ -591,39 +604,68 @@ fn precheck_vrl_source_bounds(src: &str) -> Result<(), String> {
 /// Compile `parser_vrl` strictly under [`safe_vrl_functions`] (also blocking VRL `abort`
 /// expressions via AST inspection, bounding source size, expression depth & type-check work, and
 /// using a dedicated 32 MiB scoped stack for large programs > 8 KiB) and measure compile latency.
+///
+/// Only a program this process synthesized is compiled in it, see [`crate::vrl_sandbox`]. The
+/// error reads the same whether the program is invalid or was not checked; use
+/// [`compile_vrl_checked`] where that matters.
 pub fn compile_vrl_safe(parser_vrl: &str) -> Result<CompiledVrl, String> {
-    precheck_vrl_source_bounds(parser_vrl)?;
+    compile_vrl_checked(parser_vrl).map_err(|error| error.to_string())
+}
+
+/// [`compile_vrl_safe`], telling an invalid program from one that could not be checked.
+pub fn compile_vrl_checked(parser_vrl: &str) -> Result<CompiledVrl, CompileError> {
+    precheck_vrl_source_bounds(parser_vrl).map_err(CompileError::Rejected)?;
     #[cfg(test)]
     COMPILED_SOURCES.with_borrow_mut(|sources| sources.push(parser_vrl.to_string()));
-    let fns = cached_safe_vrl_functions();
-    let run_parse_and_compile = || -> Result<CompiledVrl, String> {
-        if let Ok(ast) = vrl::parser::parse(parser_vrl) {
-            vrl_ast_safety_check(ast, MAX_SAFE_VRL_IF_NESTING_DEPTH)?;
+    if !is_generated(parser_vrl) {
+        if let Isolation::Worker(executable) = isolation()? {
+            let program = IsolatedProgram::compile(executable, parser_vrl)?;
+            return Ok(CompiledVrl {
+                compile_us: program.compile_us(),
+                code: Code::Worker(program),
+                not_run: OnceLock::new(),
+            });
         }
-        let started = Instant::now();
-        let result = vrl::compiler::compile(parser_vrl, fns);
-        let compile_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        match result {
-            Ok(compiled) => Ok(CompiledVrl {
-                program: compiled.program,
-                compile_us,
-            }),
-            Err(diagnostics) => Err(Formatter::new(parser_vrl, diagnostics).to_string()),
-        }
-    };
-    if parser_vrl.len() > LARGE_VRL_STACK_THRESHOLD_BYTES {
-        std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .name("forge-vrl-compile".to_string())
-                .stack_size(VRL_COMPILE_STACK_BYTES)
-                .spawn_scoped(scope, run_parse_and_compile)
-                .map_err(|e| format!("spawn forge vrl compile thread failed: {e}"))?;
-            handle
-                .join()
-                .map_err(|_| "forge vrl compile thread panicked".to_string())?
-        })
-    } else {
-        run_parse_and_compile()
+    }
+    let (program, compile_us) = compile_in_process(parser_vrl).map_err(CompileError::Rejected)?;
+    Ok(CompiledVrl { compile_us, code: Code::Here(program), not_run: OnceLock::new() })
+}
+
+/// The source must be a program this process synthesized, or have compiled in a worker before.
+fn compile_in_process(parser_vrl: &str) -> Result<(Program, u64), String> {
+    if parser_vrl.len() <= LARGE_VRL_STACK_THRESHOLD_BYTES {
+        return compile_on_this_thread(parser_vrl);
+    }
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("forge-vrl-compile".to_string())
+            .stack_size(VRL_COMPILE_STACK_BYTES)
+            .spawn_scoped(scope, || compile_on_this_thread(parser_vrl))
+            .map_err(|e| format!("spawn forge vrl compile thread failed: {e}"))?;
+        handle
+            .join()
+            .map_err(|_| "forge vrl compile thread panicked".to_string())?
+    })
+}
+
+/// The compile itself, with its time in microseconds. A large program needs a stack of
+/// [`VRL_COMPILE_STACK_BYTES`].
+pub(crate) fn compile_on_this_thread(parser_vrl: &str) -> Result<(Program, u64), String> {
+    precheck_vrl_source_bounds(parser_vrl)?;
+    if let Ok(ast) = vrl::parser::parse(parser_vrl) {
+        vrl_ast_safety_check(ast, MAX_SAFE_VRL_IF_NESTING_DEPTH)?;
+    }
+    compile_as_installed(parser_vrl)
+}
+
+/// The compile without the bounds on the source, as the ingest node does it for a pipeline.
+pub(crate) fn compile_as_installed(parser_vrl: &str) -> Result<(Program, u64), String> {
+    let started = Instant::now();
+    let result = vrl::compiler::compile(parser_vrl, cached_safe_vrl_functions());
+    let compile_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    match result {
+        Ok(compiled) => Ok((compiled.program, compile_us)),
+        Err(diagnostics) => Err(Formatter::new(parser_vrl, diagnostics).to_string()),
     }
 }
 
@@ -650,6 +692,10 @@ pub(crate) fn compile_vrl_shared(parser_vrl: &str) -> Result<Arc<CompiledVrl>, S
         return Ok(compiled);
     }
     let compiled = Arc::new(compile_vrl_safe(parser_vrl)?);
+    // A submitted program owns a worker process that must end with its job.
+    if matches!(compiled.code, Code::Worker(_)) {
+        return Ok(compiled);
+    }
     let mut programs = shared_programs();
     programs.push_front((parser_vrl.to_string(), compiled.clone()));
     programs.truncate(SHARED_PROGRAMS);
@@ -668,40 +714,71 @@ thread_local! {
     pub(crate) static COMPILED_SOURCES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn utc_timezone() -> &'static TimeZone {
-    static TZ: OnceLock<TimeZone> = OnceLock::new();
-    TZ.get_or_init(|| TimeZone::parse("UTC").expect("UTC timezone"))
+impl CompiledVrl {
+    /// Set when a limit stopped the program on some sample, so that sample has no result. Code
+    /// that compares two programs must not read that as "this one parses nothing".
+    pub fn stopped(&self) -> Option<String> {
+        self.not_run.get().cloned()
+    }
+
+    /// Whether [`Self::into_program`] would accept the program, or why not.
+    pub fn installable(&self) -> Result<(), String> {
+        match &self.code {
+            Code::Here(_) => Ok(()),
+            Code::Worker(program) => program.installable(),
+        }
+    }
+
+    /// The program itself, for live ingest. For a submitted program this is the one compile in
+    /// this process: a worker compiled the same source before, and measured what it takes.
+    pub fn into_program(self) -> Result<Program, String> {
+        match self.code {
+            Code::Here(program) => Ok(program),
+            Code::Worker(program) => {
+                compile_in_process(&program.into_installable_source()?).map(|(program, _)| program)
+            }
+        }
+    }
 }
 
-/// Execute a compiled VRL 0.38 [`Program`] against one raw log line (placed in `.message`)
+/// Execute a compiled VRL 0.38 program against one raw log line (placed in `.message`)
 /// using UTC timezone, returning the resulting JSON value.
-pub fn execute_vrl_on_sample(program: &Program, raw_sample: &str) -> Result<Value, String> {
-    let mut obj = ObjectMap::new();
-    obj.insert(KeyString::from("message"), VrlValue::from(raw_sample));
-    let mut target = TargetValue {
-        value: VrlValue::Object(obj),
-        metadata: VrlValue::Object(ObjectMap::new()),
-        secrets: Secrets::new(),
+///
+/// Time and memory are bounded, see [`crate::vrl_sandbox`]. This blocks, possibly for seconds:
+/// call it from a blocking thread, never from an async task.
+pub fn execute_vrl_on_sample(compiled: &CompiledVrl, raw_sample: &str) -> Result<Value, String> {
+    let result = match &compiled.code {
+        Code::Here(program) => execute_in_process(program, raw_sample, SAMPLE_BUDGET),
+        Code::Worker(program) => program.execute(raw_sample),
     };
-    let mut runtime = Runtime::default();
-    runtime
-        .resolve(&mut target, program, utc_timezone())
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(target.value)
-        .map_err(|e| format!("failed to serialize VRL output value to JSON: {e}"))
+    result.map_err(|error| match error {
+        SampleError::Program(message) => message,
+        SampleError::NotRun(message) => {
+            let _ = compiled.not_run.set(message.clone());
+            message
+        }
+    })
 }
 
-/// Execute a compiled VRL 0.38 [`Program`] against one raw log line (placed in `.message`)
+/// For an ingest node that starts: treat a parser it installed before like one it made, so that a
+/// start does not need one worker process per parser. The parser passed the worker when it was
+/// installed, and the size limit for the IR's regular expressions applies here too. A `parser_vrl`
+/// that is not what `ir` compiles to stays a submitted program. Never call this for a request.
+pub fn recognize_installed(ir: &OcsfParserIr, contract: &OcsfContract) {
+    let _ = crate::vrl_compiler::compile_own_ir(ir, contract);
+}
+
+/// Execute a compiled VRL 0.38 program against one raw log line (placed in `.message`)
 /// using UTC timezone, optionally applying the Rust `ocsf_derive` + `ocsf_cast` + `unmapped`
 /// spill post-pass when `ocsf_auto_normalize` is enabled.
 pub fn execute_vrl_on_sample_normalized(
-    program: &Program,
+    compiled: &CompiledVrl,
     raw_sample: &str,
     contract: &OcsfContract,
     ocsf_auto_normalize: bool,
 ) -> Result<Value, String> {
     execute_vrl_on_sample_normalized_with_hints(
-        program,
+        compiled,
         raw_sample,
         contract,
         ocsf_auto_normalize,
@@ -712,13 +789,13 @@ pub fn execute_vrl_on_sample_normalized(
 /// Variant of [`execute_vrl_on_sample_normalized`] forwarding optional parser-header
 /// `vendor_name`/`product_name` hints so verification matches `nano-spool` runtime normalization.
 pub fn execute_vrl_on_sample_normalized_with_hints(
-    program: &vrl::compiler::Program,
+    compiled: &CompiledVrl,
     raw_sample: &str,
     contract: &OcsfContract,
     ocsf_auto_normalize: bool,
     hints: crate::ocsf_normalize::OcsfNormalizeHints<'_>,
 ) -> std::result::Result<Value, String> {
-    let mut out = execute_vrl_on_sample(program, raw_sample)?;
+    let mut out = execute_vrl_on_sample(compiled, raw_sample)?;
     if ocsf_auto_normalize {
         crate::ocsf_normalize::normalize_ocsf_event_in_place_with_hints(
             &mut out,
@@ -846,7 +923,7 @@ pub fn verify_parser_with_contract_and_compiled(
     contract: &OcsfContract,
     ocsf_auto_normalize: bool,
 ) -> (VerificationReport, Option<CompiledVrl>) {
-    let compiled = match compile_vrl_safe(parser_vrl) {
+    let compiled = match compile_vrl_safe(parser_vrl).and_then(|c| c.installable().map(|()| c)) {
         Ok(c) => c,
         Err(formatted) => {
             return (
@@ -1070,7 +1147,7 @@ fn apply_holdout_verification(
     let mut failing_pairs: Vec<(String, String)> = Vec::new();
 
     for raw in holdout_samples {
-        match execute_vrl_on_sample(&compiled.program, raw) {
+        match execute_vrl_on_sample(&compiled, raw) {
             Ok(out) => {
                 let is_obj = out.is_object();
                 let class_uid = extract_u32(&out, "class_uid");
@@ -1202,7 +1279,7 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs_opts(
 
     for (idx, raw) in samples.iter().enumerate() {
         match execute_vrl_on_sample_normalized_with_hints(
-            &compiled.program,
+            &compiled,
             raw,
             contract,
             ocsf_auto_normalize,
@@ -1351,7 +1428,7 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs_opts(
 
     // Execute injected garbage payload to verify Base Event fallback.
     let garbage_output = match execute_vrl_on_sample_normalized_with_hints(
-        &compiled.program,
+        &compiled,
         GARBAGE_INJECTION_PAYLOAD,
         contract,
         ocsf_auto_normalize,
@@ -3373,7 +3450,7 @@ fn branch_coverage_with(
     // samples do not: they travel with the (possibly hand-edited) IR, so one added golden would
     // unlock an injected branch. Drift repair passes v1's recorded goldens in `samples`.
     for raw in samples {
-        if let Ok(out) = execute_vrl_on_sample(&compiled.program, raw) {
+        if let Ok(out) = execute_vrl_on_sample(&compiled, raw) {
             if let Some(i) = out
                 .get(crate::vrl_compiler::BRANCH_MARKER_KEY)
                 .and_then(Value::as_u64)
@@ -4102,6 +4179,23 @@ raw_log = string!(.message)
         );
     }
 
+    /// NAN-6314 (f012): no allowed function reads a file. `parse_groks` did, through `alias_sources`.
+    #[test]
+    fn parse_groks_cannot_read_host_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("aliases.json");
+        std::fs::write(&file, r#"{"SECRET":"%{DATA:leaked}"}"#).unwrap();
+        let vrl = format!(
+            ".a = parse_groks!(string!(.message), patterns: [\"%{{SECRET}}\"], alias_sources: [\"{}\"])",
+            file.display()
+        );
+        let error = compile_vrl_safe(&vrl).err().expect("alias_sources must be refused");
+        assert!(error.contains("alias_sources is disabled"), "{error}");
+        let inline = r#". = parse_groks!(string!(.message), patterns: ["%{P}"], aliases: {"P": "%{WORD:x}"})"#;
+        let compiled = compile_vrl_safe(inline).expect("inline aliases keep working");
+        assert_eq!(execute_vrl_on_sample(&compiled, "hello").unwrap()["x"], "hello");
+    }
+
     #[test]
     fn b1_g1_compile_vrl_safe_blocks_assert_assert_eq_and_abort_expressions() {
         // Blocked functions: assert & assert_eq
@@ -4297,7 +4391,7 @@ raw_log = string!(.message)
                             continue;
                         };
                         total_samples_checked += 1;
-                        let out = match execute_vrl_on_sample(&compiled.program, raw_sample) {
+                        let out = match execute_vrl_on_sample(&compiled, raw_sample) {
                             Ok(v) => v,
                             Err(err) => {
                                 sample_failures.push(format!(
@@ -4407,7 +4501,7 @@ raw_log = string!(.message)
         let contract = OcsfContract::global();
 
         let assert_valid = |label: &str, raw: &str| -> Value {
-            let out = execute_vrl_on_sample(&compiled.program, raw)
+            let out = execute_vrl_on_sample(&compiled, raw)
                 .unwrap_or_else(|e| panic!("{label}: runtime error: {e}"));
             let val = contract.validate_event(&out);
             assert!(

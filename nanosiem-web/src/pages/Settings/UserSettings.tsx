@@ -152,7 +152,7 @@ function Row({
   last?: boolean;
 }) {
   return (
-    <div className={cn('flex items-start gap-6 py-3', !last && 'border-b border-border/60')}>
+    <div className={cn('flex flex-col sm:flex-row sm:items-start gap-2.5 sm:gap-6 py-3', !last && 'border-b border-border/60')}>
       <div className="flex-1 min-w-0">
         <div className="text-[12.5px] font-medium text-foreground">
           {label}
@@ -597,7 +597,7 @@ export function UserSettings() {
   const firstName = user?.name?.split(' ')[0] || 'You';
 
   return (
-    <div className="w-full px-6 pt-5 pb-6">
+    <div className="w-full px-3 sm:px-6 pt-5 pb-6">
       {/* Page header */}
       <PageHeader
         className="mb-6"

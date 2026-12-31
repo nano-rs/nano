@@ -233,75 +233,71 @@ pub fn suggest_similar_fields_in<'a>(
     candidates: impl IntoIterator<Item = &'a str>,
     max_suggestions: usize,
 ) -> Vec<String> {
+    // Suggest only reasonably close names
+    // (distance <= 3 or within 50% of the field name length).
+    let max_distance = std::cmp::max(3, field_name.chars().count() / 2);
     let needle = field_name.to_ascii_lowercase();
     let mut seen = HashSet::new();
     let mut scored_fields: Vec<(String, usize)> = candidates
         .into_iter()
         .filter(|field| seen.insert(*field))
-        .map(|field_str| {
-            let distance = levenshtein_distance(&needle, &field_str.to_ascii_lowercase());
-            (field_str.to_string(), distance)
+        .filter_map(|field_str| {
+            levenshtein_within(&needle, &field_str.to_ascii_lowercase(), max_distance)
+                .map(|distance| (field_str.to_string(), distance))
         })
         .collect();
 
     // Sort by distance (lower is better); stable, so ties keep candidate order.
     scored_fields.sort_by_key(|(_, distance)| *distance);
 
-    // Return top N suggestions, but only if they're reasonably close
-    // (distance <= 3 or within 50% of the field name length)
-    let max_distance = std::cmp::max(3, field_name.len() / 2);
     scored_fields
         .into_iter()
-        .filter(|(_, distance)| *distance <= max_distance)
         .take(max_suggestions)
         .map(|(field, _)| field)
         .collect()
 }
 
-/// Calculate Levenshtein distance between two strings
+/// Longest name compared for typos. No schema field comes near it, and the
+/// name is caller-supplied text of any length (NAN-6307).
+const MAX_TYPO_CHECK_CHARS: usize = 256;
+
+/// The Levenshtein distance between two strings (the fewest single-character
+/// insertions, deletions or substitutions that turn one into the other) when
+/// it is at most `max`, else `None`.
 ///
-/// This is the minimum number of single-character edits (insertions, deletions, or substitutions)
-/// required to change one string into the other.
-fn levenshtein_distance(s1: &str, s2: &str) -> usize {
-    // Carbon-12 P2-11: index by char count (not UTF-8 byte length) so multibyte inputs compute
-    // real edit distances instead of returning unfilled `matrix[byte_len1][byte_len2] == 0`.
-    let c1s: Vec<char> = s1.chars().collect();
+/// Stops as soon as the distance must exceed `max`, so a name far longer than
+/// any candidate costs nothing. Counts characters, not bytes (Carbon-12 P2-11).
+pub(crate) fn levenshtein_within(s1: &str, s2: &str, max: usize) -> Option<usize> {
+    let count = |s: &str| s.chars().take(MAX_TYPO_CHECK_CHARS + 1).count();
+    let (len1, len2) = (count(s1), count(s2));
+    if len1 > MAX_TYPO_CHECK_CHARS || len2 > MAX_TYPO_CHECK_CHARS || len1.abs_diff(len2) > max {
+        return None;
+    }
     let c2s: Vec<char> = s2.chars().collect();
-    let len1 = c1s.len();
-    let len2 = c2s.len();
-
-    if len1 == 0 {
-        return len2;
-    }
-    if len2 == 0 {
-        return len1;
-    }
-
-    let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
-
-    // Initialize first row and column
-    for (i, row) in matrix.iter_mut().enumerate().take(len1 + 1) {
-        row[0] = i;
-    }
-    for j in 0..=len2 {
-        matrix[0][j] = j;
-    }
-
-    // Fill in the rest of the matrix
-    for (i, &c1) in c1s.iter().enumerate() {
-        for (j, &c2) in c2s.iter().enumerate() {
-            let cost = if c1 == c2 { 0 } else { 1 };
-            matrix[i + 1][j + 1] = std::cmp::min(
-                std::cmp::min(
-                    matrix[i][j + 1] + 1, // deletion
-                    matrix[i + 1][j] + 1, // insertion
-                ),
-                matrix[i][j] + cost, // substitution
-            );
+    // `row[j]` is the distance between the first `i` chars of s1 and the
+    // first `j` chars of s2.
+    let mut row: Vec<usize> = (0..=len2).collect();
+    for (i, c1) in s1.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        let mut best = row[0];
+        for (j, c2) in c2s.iter().enumerate() {
+            let substitution = diagonal + usize::from(c1 != *c2);
+            diagonal = row[j + 1];
+            row[j + 1] = substitution.min(diagonal + 1).min(row[j] + 1);
+            best = best.min(row[j + 1]);
+        }
+        // No later row can hold a smaller value than this one's minimum.
+        if best > max {
+            return None;
         }
     }
+    (row[len2] <= max).then_some(row[len2])
+}
 
-    matrix[len1][len2]
+#[cfg(test)]
+fn levenshtein_distance(s1: &str, s2: &str) -> usize {
+    levenshtein_within(s1, s2, usize::MAX).expect("short test names")
 }
 
 /// True when `shorter` equals `longer` with a single `'_'` removed
@@ -616,13 +612,11 @@ fn is_valid_field(
             // (≤ 33% of name length, min 2) to catch likely typos while allowing
             // legitimate ext fields. The suggestion list uses a looser threshold
             // (max(3, len/2)) which would false-flag long ext field names.
-            let min_distance = UdmField::all()
+            let typo_threshold = std::cmp::max(2, field_name.chars().count() / 3);
+            let is_typo = UdmField::all()
                 .iter()
-                .map(|f| levenshtein_distance(&lower, f.column_name()))
-                .min()
-                .unwrap_or(usize::MAX);
-            let typo_threshold = std::cmp::max(2, field_name.len() / 3);
-            if min_distance <= typo_threshold {
+                .any(|f| levenshtein_within(&lower, f.column_name(), typo_threshold).is_some());
+            if is_typo {
                 Err(err)
             } else {
                 Ok(())

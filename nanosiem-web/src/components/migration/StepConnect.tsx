@@ -494,6 +494,8 @@ export interface StepConnectProps {
   hostedEnclave: boolean;
   allowInsecureTlsPermitted: boolean;
   privateNetworksPermitted: boolean;
+  /** Private addresses need an admin (`settings:system`). */
+  canPullFromPrivateNetwork: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
   motionClass: string;
   onPull: (request: PullMigrationRulesRequest) => void;
@@ -510,6 +512,7 @@ export function StepConnect({
   hostedEnclave,
   allowInsecureTlsPermitted,
   privateNetworksPermitted,
+  canPullFromPrivateNetwork,
   headingRef,
   motionClass,
   onPull,
@@ -1027,9 +1030,11 @@ export function StepConnect({
                             <p className="text-[11.5px] text-muted-foreground">
                               {hostedEnclave
                                 ? 'Hosted enclave: public HTTPS with valid TLS verification required. Private networks and self-signed TLS bypass are disabled.'
-                                : privateNetworksPermitted
-                                  ? 'Self-hosted: RFC 1918 private networks permitted for on-prem SIEMs. HTTPS required; loopback, link-local, and cloud metadata remain blocked.'
-                                  : 'Private RFC 1918 pulls are disabled by server policy.'}
+                                : privateNetworksPermitted && !canPullFromPrivateNetwork
+                                  ? 'You can pull from a public HTTPS address. If your SIEM is inside a private network, an admin with settings:system has to start the migration.'
+                                  : privateNetworksPermitted
+                                    ? 'Self-hosted: RFC 1918 private networks permitted for on-prem SIEMs. HTTPS required; loopback, link-local, and cloud metadata remain blocked.'
+                                    : 'Private RFC 1918 pulls are disabled by server policy.'}
                             </p>
 
                             <div className="flex flex-col gap-1.5">

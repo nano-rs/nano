@@ -12,6 +12,7 @@ mod health;
 mod helpers;
 mod status;
 
+pub(crate) use status::{ever_deployed_sql, may_receive_sql};
 pub use status::{ForgedOcsfAttestation, FORGED_VERSION_CHANGE_REASON};
 
 use clickhouse::Client as ClickHouseClient;

@@ -489,6 +489,7 @@ test('promotes an edited yamlDraft directly via POST /promote without re-invokin
   parsersForge.status.mockResolvedValue(baseStatus);
   parsersForge.promote.mockResolvedValue({
     promoted: true,
+    log_source_message: 'The log source is still a draft.',
     persisted: true,
     revision: 2,
     status: 'active',
@@ -522,6 +523,9 @@ test('promotes an edited yamlDraft directly via POST /promote without re-invokin
   expect(parsersForge.synth).not.toHaveBeenCalled();
   expect((await screen.findByTestId('forge-promote-result')).textContent).toContain('Direct promoted');
   expect(screen.getByTestId('forge-promote-result').textContent).toContain('synced 2/2');
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: expect.stringContaining('The log source is still a draft.') }),
+  );
 });
 
 test('quarantine 1-click Forge button loads entry samples and synthesizes draft', async () => {

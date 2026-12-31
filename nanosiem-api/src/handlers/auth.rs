@@ -14,7 +14,10 @@
 
 use axum::{
     extract::{ConnectInfo, State},
-    http::{header::SET_COOKIE, HeaderMap, StatusCode},
+    http::{
+        header::{CACHE_CONTROL, SET_COOKIE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
     Extension, Json,
 };
@@ -24,13 +27,14 @@ use uuid::Uuid;
 
 use crate::utils::{extract_client_ip, extract_user_agent};
 use nanosiem_core::audit::{
-    AuditEvent, AuditSource, ClientContext, LOGIN_FAILED, LOGIN_SUCCESS, LOGOUT,
-    MFA_CHALLENGE_ISSUED, PASSWORD_CHANGED, PASSWORD_RESET_COMPLETE, PASSWORD_RESET_REQUEST,
-    LOGIN_ACCOUNT_THROTTLED, TOKEN_REFRESH, USER_LOCKED,
+    AuditEvent, AuditSource, ClientContext, LOGIN_ACCOUNT_THROTTLED, LOGIN_FAILED, LOGIN_SUCCESS,
+    LOGOUT, MFA_CHALLENGE_ISSUED, PASSWORD_CHANGED, PASSWORD_RESET_COMPLETE,
+    PASSWORD_RESET_REQUEST, TOKEN_REFRESH, USER_INVITE_ACCEPTED, USER_LOCKED,
 };
 use nanosiem_core::auth::{
-    AuthError, AuthResponse, CurrentSessionLogout, LoginRequest, LoginResult, PasswordResetCompletion,
-    PasswordResetRequest, RefreshTokenRequest, UserRepository,
+    AcceptInviteRequest, AcceptInviteResponse, AuthError, AuthResponse, CurrentSessionLogout,
+    InvitePreviewRequest, InvitePreviewResponse, LoginRequest, LoginResult,
+    PasswordResetCompletion, PasswordResetRequest, RefreshTokenRequest, UserRepository,
 };
 
 use crate::handlers::AuditExt;
@@ -121,6 +125,17 @@ impl AuthApiError {
                 "reset_token_expired",
                 "Password reset token has expired",
             ),
+            AuthError::InvalidOrExpiredInvite => (
+                StatusCode::BAD_REQUEST,
+                "invalid_or_expired_invite",
+                "This invite link is invalid or has expired.",
+            ),
+            AuthError::InvalidInput(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Self::new("validation_error", msg),
+                );
+            }
             AuthError::DatabaseError(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -950,6 +965,110 @@ pub async fn reset_password(
     }))
 }
 
+/// Attach `Cache-Control: no-store` to an auth invite response (success or error).
+fn invite_no_store_response<T: Serialize>(status: StatusCode, body: T) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Preview a pending user invite link without consuming it (NAN-6301)
+///
+/// Accepts the raw single-use invite token strictly in the POST JSON body
+/// (never in URL query parameters) and returns minimal metadata (`email`,
+/// `name`, `expires_at`) when the invite is valid and unexpired. Unknown,
+/// malformed, expired, revoked, and already-consumed tokens all return a
+/// uniform `400 Bad Request` (`invalid_or_expired_invite`).
+///
+/// POST /api/auth/invite/preview
+#[utoipa::path(
+    post,
+    path = "/api/auth/invite/preview",
+    tag = "auth",
+    request_body = InvitePreviewRequest,
+    responses(
+        (status = 200, description = "Invite metadata for an unexpired pending invite (Cache-Control: no-store)", body = InvitePreviewResponse),
+        (status = 400, description = "Uniform invalid or expired invite error (invalid_or_expired_invite)", body = AuthApiError),
+        (status = 429, description = "Rate limit exceeded", body = AuthApiError),
+    ),
+    security(())
+)]
+pub async fn preview_invite(
+    State(state): State<AppState>,
+    Json(request): Json<InvitePreviewRequest>,
+) -> Response {
+    match state.auth_service.preview_invite(&request.token).await {
+        Ok(preview) => invite_no_store_response(StatusCode::OK, preview),
+        Err(e) => {
+            let (status, err) = AuthApiError::from_auth_error(&e);
+            invite_no_store_response(status, err)
+        }
+    }
+}
+
+/// Accept a single-use invite link and set the initial password (NAN-6301)
+///
+/// Atomically consumes the single-use invite token, validates and hashes the
+/// recipient's chosen password, and activates the account (`status = 'active'`).
+/// Deliberately does NOT mint a session or JWT — the user must sign in via
+/// `/login`, ensuring organization MFA enrollment and login policies are
+/// enforced on first sign-in.
+///
+/// POST /api/auth/invite/accept
+#[utoipa::path(
+    post,
+    path = "/api/auth/invite/accept",
+    tag = "auth",
+    request_body = AcceptInviteRequest,
+    responses(
+        (status = 200, description = "Account activated; sign in via /login (Cache-Control: no-store)", body = AcceptInviteResponse),
+        (status = 400, description = "Invalid/expired invite (invalid_or_expired_invite) or password complexity failure (password_requirements)", body = AuthApiError),
+        (status = 429, description = "Rate limit exceeded", body = AuthApiError),
+    ),
+    security(())
+)]
+pub async fn accept_invite(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<AcceptInviteRequest>,
+) -> Response {
+    let ip_address = extract_client_ip(&headers, Some(&addr));
+    let user_agent = extract_user_agent(&headers);
+    let client_ctx = ClientContext::new(ip_address, user_agent);
+
+    match state
+        .auth_service
+        .accept_invite(&request.token, &request.password, request.name.as_deref())
+        .await
+    {
+        Ok(accepted) => {
+            state
+                .emit_audit_durable(
+                    AuditEvent::builder(AuditSource::Auth, USER_INVITE_ACCEPTED)
+                        .actor(Some(accepted.id), Some(accepted.email.clone()))
+                        .resource("user", Some(accepted.id), Some(accepted.email.clone()))
+                        .client_context(&client_ctx)
+                        .build(),
+                )
+                .await;
+
+            invite_no_store_response(
+                StatusCode::OK,
+                AcceptInviteResponse {
+                    message: "Account activated. You can now sign in.".to_string(),
+                    email: accepted.email,
+                },
+            )
+        }
+        Err(e) => {
+            let (status, err) = AuthApiError::from_auth_error(&e);
+            invite_no_store_response(status, err)
+        }
+    }
+}
+
 /// Change password request
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ChangePasswordRequest {
@@ -1077,6 +1196,14 @@ pub struct CurrentUserResponse {
     /// `audit:view`). Lets an empty search say rows may be hidden by scope.
     /// Only a boolean: the denied source names are not disclosed.
     pub data_scope_restricted: bool,
+    /// NAN-6318: true when the caller's roles hide any log source. Such a
+    /// caller cannot create or change hunts. Unlike `data_scope_restricted`,
+    /// a missing `audit:view` does not count.
+    pub source_restricted: bool,
+    /// True when the caller belongs to one tenant of this deployment. The
+    /// deployment's own settings, health, hunts and shared content are not
+    /// available to them, so the web app leaves those out (NAN-6308).
+    pub tenant_limited: bool,
 }
 
 /// NAN-5328: whether the caller's effective live-data scope denies any source.
@@ -1120,6 +1247,8 @@ pub async fn get_current_user(
             preferred_query_mode: None,
             landing_page: None,
             data_scope_restricted: data_scope_restricted(&auth),
+            source_restricted: crate::handlers::repository_target_authz::is_source_restricted(&auth),
+            tenant_limited: auth.is_limited_to_one_tenant(),
         }));
     }
 
@@ -1157,6 +1286,8 @@ pub async fn get_current_user(
             preferred_query_mode: None,
             landing_page: None,
             data_scope_restricted: data_scope_restricted(&auth),
+            source_restricted: crate::handlers::repository_target_authz::is_source_restricted(&auth),
+            tenant_limited: auth.is_limited_to_one_tenant(),
         }));
     }
 
@@ -1186,6 +1317,8 @@ async fn local_user_profile(
         preferred_query_mode: prefs.as_ref().map(|p| p.preferred_query_mode.to_string()),
         landing_page: prefs.as_ref().map(|p| p.landing_page.to_string()),
         data_scope_restricted: data_scope_restricted(auth),
+        source_restricted: crate::handlers::repository_target_authz::is_source_restricted(auth),
+        tenant_limited: auth.is_limited_to_one_tenant(),
     }
 }
 
@@ -1281,6 +1414,8 @@ pub async fn get_auth_methods(
         refresh_token,
         request_password_reset,
         reset_password,
+        preview_invite,
+        accept_invite,
         change_password,
         get_current_user,
         validate_token,
@@ -1292,6 +1427,10 @@ pub async fn get_auth_methods(
         RefreshTokenResponse,
         PasswordResetResponse,
         PasswordResetCompleteResponse,
+        InvitePreviewRequest,
+        InvitePreviewResponse,
+        AcceptInviteRequest,
+        AcceptInviteResponse,
         ChangePasswordRequest,
         ChangePasswordResponse,
         CurrentUserResponse,
@@ -1344,5 +1483,57 @@ mod tests {
             .map_err(|(s, j)| (s, Json(AuthApiError::new(&j.error, &j.message))))
             .expect_err("api-key principal must be rejected on change_password");
         assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    /// NAN-6301: uniform error mapping for all invalid/expired/used/malformed invites
+    /// and 400 validation mapping for invalid display names (e.g. NUL/control bytes).
+    #[test]
+    fn invalid_or_expired_invite_maps_uniformly_to_400() {
+        let (status, body) = AuthApiError::from_auth_error(&AuthError::InvalidOrExpiredInvite);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, "invalid_or_expired_invite");
+        assert_eq!(body.message, "This invite link is invalid or has expired.");
+
+        let (status, body) = AuthApiError::from_auth_error(&AuthError::InvalidInput(
+            "Display name cannot contain control characters.".to_string(),
+        ));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, "validation_error");
+        assert!(body.message.contains("control characters"));
+    }
+
+    /// NAN-6301: invite endpoints always emit `Cache-Control: no-store` and never
+    /// mint session cookies (forcing `/login` so MFA policies are enforced).
+    #[test]
+    fn invite_no_store_response_sets_cache_control_and_no_cookies() {
+        let ok = invite_no_store_response(
+            StatusCode::OK,
+            AcceptInviteResponse {
+                message: "Account activated. You can now sign in.".to_string(),
+                email: "alice@example.com".to_string(),
+            },
+        );
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(
+            ok.headers().get(SET_COOKIE).is_none(),
+            "accept_invite must never set session cookies (no MFA bypass)"
+        );
+
+        let err = invite_no_store_response(
+            StatusCode::BAD_REQUEST,
+            AuthApiError::new(
+                "invalid_or_expired_invite",
+                "This invite link is invalid or has expired.",
+            ),
+        );
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
     }
 }

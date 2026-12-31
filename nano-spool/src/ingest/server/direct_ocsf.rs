@@ -9,6 +9,7 @@
 //! the same path as every other event ([`finalize_batch`]: quota, WAL, detections, live store).
 
 use super::*;
+use crate::ingest::registry::is_pipeline_failure_record;
 use axum::extract::{FromRequest, Request};
 use serde::de::IgnoredAny;
 use std::sync::atomic::AtomicI64;
@@ -315,6 +316,15 @@ fn plain_response(status: StatusCode, text: &str, code: u32) -> axum::response::
     (status, Json(IngestResponse::standard(text, code, 0, 0, 0, 0))).into_response()
 }
 
+/// Validate a token's authoritative source binding. `None` means the binding is unusable, which is
+/// a refusal and never "unbound".
+pub(super) fn canonical_bound_source(raw: &str) -> Option<String> {
+    crate::storage::behavior_sequence_signals::canonicalize_strict_source_name(raw).filter(|s| {
+        s.len() <= MAX_SOURCE_BYTES
+            && !crate::storage::behavior_sequence_signals::ocsf_outcome::is_reserved_source_name(s)
+    })
+}
+
 /// Extract and strictly validate the sender-declared source header (`x-nano-source-type`,
 /// falling back to raw untrimmed `x-source-type` / `x-splunk-sourcetype`) BEFORE any
 /// trimming (`Fable P0-2`).
@@ -338,13 +348,14 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
         return ingest_unauthorized_response().into_response();
     };
     let policy = match &auth.principal {
-        IngestPrincipal::DynamicToken { policy, .. } if policy.mode == IngestMode::DirectOcsf => *policy,
+        IngestPrincipal::DynamicToken { policy, .. } if policy.mode.allows_direct_ocsf() => *policy,
         // Open test/dev mode has no token to carry the permission.
         IngestPrincipal::Unauthenticated => return ingest_unauthorized_response().into_response(),
         IngestPrincipal::DynamicToken { .. } | IngestPrincipal::StaticKey => {
             return plain_response(
                 StatusCode::FORBIDDEN,
-                "Forbidden: this token's ingest_mode is not direct_ocsf",
+                "Forbidden: this token's ingest_mode is not direct_ocsf; \
+                 create an ingest token with ingest_mode direct_ocsf and use it for /v1/direct-ocsf",
                 4,
             );
         }
@@ -355,13 +366,7 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
     let bound_source = match auth.bound_source_type() {
         None => None,
         Some(raw) => {
-            let Some(canon) =
-                crate::storage::behavior_sequence_signals::canonicalize_strict_source_name(raw)
-                    .filter(|s| {
-                        s.len() <= MAX_SOURCE_BYTES
-                            && !crate::storage::behavior_sequence_signals::ocsf_outcome::is_reserved_source_name(s)
-                    })
-            else {
+            let Some(canon) = canonical_bound_source(raw) else {
                 tracing::warn!(
                     credential_id = ?auth.credential_id(),
                     "rejecting direct-OCSF request: token has invalid authoritative source_type binding"
@@ -632,7 +637,7 @@ fn process_batch(
                     continue;
                 }
             };
-            if rec.id != pre_pipeline_id && is_pipeline_quarantined_record(&rec) {
+            if rec.id != pre_pipeline_id && is_pipeline_failure_record(&rec) {
                 quarantined += 1;
             }
         }
@@ -686,6 +691,7 @@ fn process_batch(
 pub(super) fn parse_wal_direct_ocsf_records(
     registry: &ParserRegistry,
     tenant_id: &str,
+    bound_source: Option<&str>,
     header_source: Option<&str>,
     body: &[u8],
     ingest_time_ms: i64,
@@ -740,8 +746,8 @@ pub(super) fn parse_wal_direct_ocsf_records(
     }
     let mut records = Vec::with_capacity(parsed.len());
     for event in parsed {
-        let source = resolve_source(None, safe_header_source.as_deref(), &event.payload);
-        let rec = registry.accept_direct_ocsf(
+        let source = resolve_source(bound_source, safe_header_source.as_deref(), &event.payload);
+        let mut rec = registry.accept_direct_ocsf(
             tenant_id,
             source,
             event.class_uid,
@@ -750,6 +756,11 @@ pub(super) fn parse_wal_direct_ocsf_records(
             ingest_time_ms,
             shard_id,
         );
+        if let Some(bound) = bound_source {
+            // The bound source must be final before it selects the pipeline.
+            let one = std::slice::from_mut(&mut rec);
+            pin_records_with_claim(one, registry, bound, safe_header_source.as_deref());
+        }
         match registry.apply_tenant_pipeline_to_record(tenant_id, rec, shard_id) {
             PipelineParseOutcome::Record(rec) => records.push(rec),
             PipelineParseOutcome::Dropped => {}
@@ -806,28 +817,6 @@ fn parse_event(raw: &[u8], max_event_bytes: usize) -> Result<DirectEvent<'_>, Re
     }
     move_reserved_keys(obj);
     Ok(DirectEvent { class_uid, payload, raw })
-}
-
-/// True only when `apply_tenant_pipeline_to_record` genuinely failed and emitted a fail-closed
-/// pipeline-failure quarantine record, so legitimate OCSF Base Events (`class_uid == 0`) — even
-/// those carrying a vendor `unmapped._fingerprint` — are never falsely flagged as quarantined.
-fn is_pipeline_quarantined_record(rec: &OcsfRecord) -> bool {
-    is_quarantined_record(rec)
-        && rec
-            .payload
-            .pointer("/unmapped/_fingerprint")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|fp| fp.starts_with("pipefail:"))
-        && rec
-            .payload
-            .pointer("/unmapped/_vrl_error")
-            .and_then(JsonValue::as_str)
-            .is_some()
-        && rec
-            .payload
-            .pointer("/unmapped/_pipeline")
-            .and_then(JsonValue::as_str)
-            .is_some()
 }
 
 /// OCSF Base Event (`0`), core schema classes (`1001..=8099`), and Windows extension classes

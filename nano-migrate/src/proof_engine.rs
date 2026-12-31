@@ -45,6 +45,10 @@ use super::{ConversionClassification, VendorKind, VendorRule};
 /// Maximum CEGIS auto-repair iterations per rule.
 pub const MAX_CEGIS_ROUNDS: usize = 3;
 
+/// Longest field value built to satisfy a rule's `len(field) > n`. Windows
+/// caps a command line at 32,767 characters.
+const MAX_SYNTHETIC_FIELD_LEN: usize = 64 * 1024;
+
 /// Async LLM backend abstraction so the proof engine works identically for
 /// self-hosted BYO AI, hosted AI (`state.melod`), and offline unit tests.
 #[async_trait]
@@ -1183,7 +1187,7 @@ fn inspect_where_thresholds(
             };
             if let Some(n) = num {
                 let raw_needed = match op {
-                    Comparator::Gt => (n.floor() as isize + 1).max(1) as usize,
+                    Comparator::Gt => (n.floor() as isize).saturating_add(1).max(1) as usize,
                     Comparator::Gte => (n.ceil() as isize).max(1) as usize,
                     Comparator::Eq => (n.round() as isize).max(1) as usize,
                     _ => return,
@@ -1367,11 +1371,18 @@ fn satisfy_pipe_eval_and_rex_constraints(base: &mut Value, cmds: &[&Command]) {
                     if let Some((func, src_field)) = eval_lineage.get(&fl) {
                         match func.as_str() {
                             "len" | "length" => {
-                                let target_len = match val {
-                                    AstValue::Number(n) => (n as usize) + 24,
-                                    AstValue::String(s) => s.parse::<usize>().unwrap_or(120) + 24,
-                                    _ => 140,
+                                // The rule picks this number: a sample that
+                                // long is not built past a sane length, and
+                                // the rule then stays unproven (NAN-6307).
+                                let threshold = match val {
+                                    AstValue::Number(n) => n as usize,
+                                    AstValue::String(s) => s.parse::<usize>().unwrap_or(120),
+                                    _ => 116,
                                 };
+                                if threshold > MAX_SYNTHETIC_FIELD_LEN {
+                                    continue;
+                                }
+                                let target_len = threshold + 24;
                                 let cur = get_nested_json(base, src_field)
                                     .and_then(Value::as_str)
                                     .unwrap_or("powershell.exe -NoP -enc ")
@@ -2085,50 +2096,11 @@ fn mechanical_repair_npl(
     (updated, changed)
 }
 
-fn replace_field_token(query: &str, old_field: &str, new_field: &str) -> String {
-    // Only replace outside double-quoted string literals on identifier boundaries.
-    let mut out = String::with_capacity(query.len());
-    let mut in_quotes = false;
-    let bytes = query.as_bytes();
-    let old_bytes = old_field.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            in_quotes = !in_quotes;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if !in_quotes
-            && i + old_bytes.len() <= bytes.len()
-            && query[i..i + old_bytes.len()].eq_ignore_ascii_case(old_field)
-        {
-            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-            let after_idx = i + old_bytes.len();
-            let after_ok = old_field.ends_with('.')
-                || after_idx >= bytes.len()
-                || !is_ident_byte(bytes[after_idx]);
-            if before_ok && after_ok {
-                out.push_str(new_field);
-                i = after_idx;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
-}
-
 // ---------------------------------------------------------------------------
 // Deterministic Vendor-to-nPL Fast-Path Translators (delegated to `translators`)
 // ---------------------------------------------------------------------------
 
-use crate::translators::{infer_classes_from_fields, normalize_severity};
+use crate::translators::{infer_classes_from_fields, normalize_severity, replace_field_token};
 
 fn deterministic_translate(rule: &VendorRule, skill: &NanoDetectionSkill) -> CandidateDraft {
     let translated = crate::translators::deterministic_translate(rule, skill);

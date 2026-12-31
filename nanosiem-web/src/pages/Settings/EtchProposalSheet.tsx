@@ -23,6 +23,7 @@ import {
   type EtchApproveProposalResponse,
   type EtchChangeProposal,
   type EtchFieldDiff,
+  type EtchHuntLeftUnchanged,
   type EtchImpactItem,
   type EtchMigrateProposalResponse,
   type EtchMigrateSurface,
@@ -180,6 +181,13 @@ function formatApplyStatus(status: EtchImpactItem['apply_status']): {
     default:
       return null;
   }
+}
+
+/** What to tell someone whose role hides log sources about the hunts a parser change skipped. */
+function huntsLeftText(hunts: EtchHuntLeftUnchanged[] | undefined): string {
+  if (!hunts?.length) return '';
+  const names = hunts.map((h) => h.name).join(', ');
+  return ` Not updated: ${hunts.length === 1 ? 'hunt' : 'hunts'} ${names}. Ask someone with access to every log source to update ${hunts.length === 1 ? 'it' : 'them'}.`;
 }
 
 function ValidationCheckPill({ label, ok }: { label: string; ok: boolean }) {
@@ -346,7 +354,7 @@ export function EtchProposalSheet({
   pivtCanRun,
 }: EtchProposalSheetProps) {
   const { toast } = useToast();
-  const { hasPermission } = useAuth();
+  const { user, hasPermission } = useAuth();
   const canViewParsers = hasPermission('parsers:view');
   const queryClient = useQueryClient();
 
@@ -438,9 +446,11 @@ export function EtchProposalSheet({
         title: res.all_breaking_validated
           ? 'Migrations generated and validated'
           : 'Migration validation finished with issues',
-        description: res.all_breaking_validated
-          ? 'All breaking items passed validation and are ready to promote.'
-          : 'One or more breaking items still need review or manual editing.',
+        description:
+          (res.all_breaking_validated
+            ? 'All breaking items passed validation and are ready to promote.'
+            : 'One or more breaking items still need review or manual editing.') +
+          huntsLeftText(res.hunts_left_unchanged),
       });
     },
     onError: (err) => {
@@ -522,9 +532,9 @@ export function EtchProposalSheet({
       toast({
         title: res.promoted ? 'Proposal approved and promoted' : 'Proposal updated',
         description:
-          res.promoted_revision != null
+          (res.promoted_revision != null
             ? `${res.proposal.parser_name} is now live at rev ${res.promoted_revision}.`
-            : `${res.proposal.parser_name} promotion recorded.`,
+            : `${res.proposal.parser_name} promotion recorded.`) + huntsLeftText(res.hunts_left_unchanged),
       });
     },
     onError: (err) => {
@@ -591,7 +601,14 @@ export function EtchProposalSheet({
             }`
           : '';
 
-      if (res.parser_rolled_back && failedItems === 0) {
+      if (res.parser_rolled_back && res.hunts_left_unchanged?.length) {
+        toast({
+          title: 'Parser rolled back, hunts not restored',
+          description: `${res.proposal.parser_name} reverted${
+            restoredClause ? ` and ${restoredClause}` : ''
+          }.${huntsLeftText(res.hunts_left_unchanged)}`,
+        });
+      } else if (res.parser_rolled_back && failedItems === 0) {
         toast({
           title: 'Proposal rolled back',
           description: `${res.proposal.parser_name} reverted${
@@ -645,7 +662,10 @@ export function EtchProposalSheet({
   const isPendingReview = proposal?.status === 'pending_review';
   const canRollback = proposal != null && isRollbackableStatus(proposal.status);
 
-  const breakingItems = items.filter((i) => i.impact_severity === 'breaking');
+  // The server skips these for someone whose role hides log sources, so they do not block approval.
+  const skipsHunts = user?.source_restricted === true && (hasPermission('hunts:manage') || hasPermission('settings:system'));
+  const isSkippedHunt = (i: EtchImpactItem) => skipsHunts && i.object_type === 'hunt';
+  const breakingItems = items.filter((i) => i.impact_severity === 'breaking' && !isSkippedHunt(i));
   const validatedBreaking = breakingItems.filter(
     (i) => i.validation_status === 'passed' && Boolean(i.proposed_query?.trim()),
   );
@@ -985,7 +1005,12 @@ export function EtchProposalSheet({
                                 )}
                               </div>
 
-                              {isPendingReview && canManageProposals && !isEditing && (
+                              {isPendingReview && isSkippedHunt(item) && (
+                                <span className="text-[11px] text-muted-foreground">
+                                  Someone with access to every log source needs to update this hunt.
+                                </span>
+                              )}
+                              {isPendingReview && canManageProposals && !isEditing && !isSkippedHunt(item) && (
                                 <div className="flex shrink-0 items-center gap-1.5">
                                   <Button
                                     type="button"
@@ -1084,7 +1109,7 @@ export function EtchProposalSheet({
 
                             {item.apply_error && (
                               <div className="rounded-sm border border-destructive/25 bg-destructive/5 px-2.5 py-1.5 font-mono text-[11px] text-destructive">
-                                Apply error: {item.apply_error}
+                                {item.apply_status === 'skipped' ? 'Skipped' : 'Apply error'}: {item.apply_error}
                               </div>
                             )}
 

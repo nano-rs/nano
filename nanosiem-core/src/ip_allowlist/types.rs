@@ -107,7 +107,7 @@ pub struct TestIpResponse {
     pub allowed: bool,
     /// Which rules matched (if allowed)
     pub matched_rules: Vec<MatchedRule>,
-    /// Whether the allowlist is active (has any enabled rules for this scope)
+    /// Whether the allowlist is enforced: it has rules for this scope and is not turned off
     pub allowlist_active: bool,
 }
 
@@ -125,8 +125,12 @@ pub struct MatchedRule {
 /// Summary of the allowlist state
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct IpAllowlistStatus {
+    /// Whether the rules are enforced. False without rules, and while the allowlist is turned off.
     pub active: bool,
     pub total_rules: usize,
     pub enabled_rules: usize,
     pub rules_by_scope: std::collections::HashMap<String, usize>,
+    /// Why the allowlist does not limit anyone although it has rules. Absent when all is well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }

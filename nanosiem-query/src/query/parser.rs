@@ -24,7 +24,9 @@ mod error;
 mod eval_expr;
 mod search_expr;
 mod values;
-pub(crate) use values::is_valid_quoted_search_field_name;
+pub(crate) use values::{
+    field_name, field_name_with_wildcard, filter_value, is_valid_quoted_search_field_name,
+};
 
 #[cfg(test)]
 mod tests;
@@ -105,6 +107,16 @@ fn reset_parse_budgets() {
     FOLD_STEPS.with(|d| d.set(0));
     QUERY_PARSES.with(|d| d.set(0));
     LIMIT_MESSAGE.with(|m| *m.borrow_mut() = None);
+}
+
+/// Read text a second time without charging it to the budgets again. The
+/// limits still hold while it runs.
+fn uncharged<T>(read: impl FnOnce() -> T) -> T {
+    let (steps, parses) = (FOLD_STEPS.get(), QUERY_PARSES.get());
+    let result = read();
+    FOLD_STEPS.set(steps);
+    QUERY_PARSES.set(parses);
+    result
 }
 
 /// Raise a non-backtracking limit failure carrying `message`.
@@ -193,13 +205,28 @@ fn check_chain_len(input: &str, len: usize) -> Result<(), nom::Err<nom::error::E
 /// literal (`/a\//`) are query text, not comments (lane A review, P2-6).
 pub fn strip_comments(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    let mut chars = input.char_indices().peekable();
     let mut in_string = false;
     let mut string_char = '"';
     // Last source character seen (None at the start of the input).
     let mut prev: Option<char> = None;
+    // The end of the last `unmapped."…\"…"` key, which is copied whole.
+    let mut key_end = 0usize;
 
-    while let Some(c) = chars.next() {
+    while let Some((at, c)) = chars.next() {
+        if at < key_end {
+            result.push(c);
+            prev = Some(c);
+            continue;
+        }
+        if !in_string {
+            if let Some(len) = escaped_key_len(&input[at..], prev) {
+                key_end = at + len;
+                result.push(c);
+                prev = Some(c);
+                continue;
+            }
+        }
         let at_boundary = prev.is_none_or(char::is_whitespace);
         prev = Some(c);
         // Track string state to avoid stripping "comments" inside strings
@@ -224,10 +251,10 @@ pub fn strip_comments(input: &str) -> String {
         // Check for comments
         if c == '/' && at_boundary {
             match chars.peek() {
-                Some(&'/') => {
+                Some(&(_, '/')) => {
                     // Single-line comment: skip to end of line
                     chars.next(); // consume second /
-                    while let Some(&next) = chars.peek() {
+                    while let Some(&(_, next)) = chars.peek() {
                         if next == '\n' || next == '\r' {
                             break;
                         }
@@ -236,12 +263,12 @@ pub fn strip_comments(input: &str) -> String {
                     // Add a space to separate tokens that were around the comment
                     result.push(' ');
                 }
-                Some(&'*') => {
+                Some(&(_, '*')) => {
                     // Block comment: skip to */
                     chars.next(); // consume *
-                    while let Some(next) = chars.next() {
+                    while let Some((_, next)) = chars.next() {
                         if next == '*' {
-                            if chars.peek() == Some(&'/') {
+                            if matches!(chars.peek(), Some((_, '/'))) {
                                 chars.next(); // consume /
                                 break;
                             }
@@ -261,6 +288,50 @@ pub fn strip_comments(input: &str) -> String {
     }
 
     result
+}
+
+/// Length of an `unmapped."…"` field at the start of `rest` whose key holds a
+/// backslash escape, or `None`.
+///
+/// Such a key is the one place where `\"` does not end a quoted text, so the
+/// scanners that run before the parser (comments, time modifiers, subsearch
+/// brackets) must step over it whole. Reading its `\"` as a closing quote
+/// turned the rest of the query inside out (NAN-6307). The parser's own
+/// `field_name` decides where the field ends.
+fn escaped_key_len(rest: &str, prev: Option<char>) -> Option<usize> {
+    /// No event key comes near this; it keeps the scan linear.
+    const LONGEST_KEY: usize = 1024;
+    if !rest.starts_with("unmapped.")
+        || prev.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '~'))
+    {
+        return None;
+    }
+    let mut end = rest.len().min(LONGEST_KEY);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (after, _) = values::field_name(&rest[..end]).ok()?;
+    let field = &rest[..end - after.len()];
+    (field.contains('"') && field.contains('\\')).then_some(field.len())
+}
+
+/// Parse one `where` filter that is the whole of `input`.
+///
+/// The printer calls this between parses, so it has budgets of its own: what an
+/// earlier query used up must not change how this one is spelled.
+pub(crate) fn where_filter(input: &str) -> Option<SearchExpr> {
+    let (depth, steps, parses) = (NESTING_DEPTH.get(), FOLD_STEPS.get(), QUERY_PARSES.get());
+    let message = LIMIT_MESSAGE.take();
+    reset_parse_budgets();
+    let filter = match search_expr::where_expr(input) {
+        Ok(("", expr)) => Some(expr),
+        _ => None,
+    };
+    NESTING_DEPTH.set(depth);
+    FOLD_STEPS.set(steps);
+    QUERY_PARSES.set(parses);
+    LIMIT_MESSAGE.set(message);
+    filter
 }
 
 /// Strip earliest/latest time modifiers from query input.
@@ -367,6 +438,14 @@ pub(crate) fn subsearch_depths(input: &str) -> Vec<u32> {
             i = end;
             continue;
         }
+        if b == b'u' {
+            let prev = input[..i].chars().next_back();
+            if let Some(len) = escaped_key_len(&input[i..], prev) {
+                depths[i..i + len].fill(depth);
+                i += len;
+                continue;
+            }
+        }
         // Outside quotes, a backslash escapes the next byte (`\[`, `\"`).
         if b == b'\\' && i + 1 < bytes.len() {
             depths[i] = depth;
@@ -438,6 +517,12 @@ pub fn split_time_modifiers(input: &str) -> (String, Vec<String>, Vec<String>) {
             };
             result.push_str(&remaining[..end]);
             remaining = &remaining[end..];
+            continue;
+        }
+
+        if let Some(len) = escaped_key_len(remaining, result.chars().next_back()) {
+            result.push_str(&remaining[..len]);
+            remaining = &remaining[len..];
             continue;
         }
 

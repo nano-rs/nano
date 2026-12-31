@@ -330,7 +330,9 @@ def mock_vendor(stack: Stack) -> Iterator[MockVendor]:
 # that turns {"message", "user", "ip", "host"} into an OCSF Authentication
 # event (class 3002): actor.user.name, src_endpoint.ip, device.hostname,
 # metadata.log_source. Scenarios filter by their own marker.
+# nano/spool hands a parser the raw event in .message only, so read the JSON first.
 OCSF_AUTH_PARSER = """
+. = merge(., object(parse_json(string(.message) ?? "") ?? {{}}) ?? {{}})
 .class_uid = 3002
 .category_uid = 3
 .activity_id = 1

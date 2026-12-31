@@ -1504,7 +1504,9 @@ fn eval_date_trunc_utc(unit: &str, dt: DateTime<Utc>) -> Option<String> {
         "day" => dt.date_naive().and_hms_opt(0, 0, 0)?,
         "week" => {
             let days_from_mon = dt.weekday().num_days_from_monday() as i64;
-            let mon = dt.date_naive() - chrono::Duration::days(days_from_mon);
+            let mon = dt
+                .date_naive()
+                .checked_sub_signed(chrono::Duration::days(days_from_mon))?;
             mon.and_hms_opt(0, 0, 0)?
         }
         "month" => NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)?.and_hms_opt(0, 0, 0)?,
@@ -1816,9 +1818,7 @@ fn extract_regex_simd_prefilter(
                                 best = Some(s);
                             }
                         } else if best.is_none() {
-                            if let Ok(ac) = AhoCorasick::builder()
-                                .ascii_case_insensitive(true)
-                                .build(&strs)
+                            if let Ok(ac) = crate::query::filter_eval::build_literal_matcher(true, &strs)
                             {
                                 return (None, Some(Arc::new(ac)));
                             }
@@ -1833,9 +1833,7 @@ fn extract_regex_simd_prefilter(
             }
         }
         if let Some(lit) = best {
-            if let Ok(ac) = AhoCorasick::builder()
-                .ascii_case_insensitive(true)
-                .build([lit.as_str()])
+            if let Ok(ac) = crate::query::filter_eval::build_literal_matcher(true, &[lit.as_str()])
             {
                 return (None, Some(Arc::new(ac)));
             }
@@ -1996,6 +1994,16 @@ fn try_lower_regex_to_fast_ci_op(re: &crate::query::filter_eval::CompiledRegex) 
         }
     }
     None
+}
+
+/// True for a pattern that only asks if the lowercased value starts or ends with ASCII text
+/// (`STARTSWITH`, `ENDSWITH`, `foo*`): every value it matches holds that text once lowercased.
+pub(crate) fn is_ascii_prefix_or_suffix(re: &crate::query::filter_eval::CompiledRegex) -> bool {
+    re.pattern.is_ascii()
+        && matches!(
+            try_lower_regex_to_fast_ci_op(re),
+            Some(CiOp::PrefixCi { .. } | CiOp::SuffixCi { .. })
+        )
 }
 
 /// Borrowed typed scalar/array cell reference for zero-allocation post-agg `Where` evaluation.
@@ -5055,9 +5063,19 @@ pub fn is_native_eval_function(name: &str) -> bool {
             | "to_string"
             | "tonumber"
             | "to_number"
+            | "tofloat"
+            | "to_float"
+            | "tofloatorzero"
+            | "tofloat64orzero"
+            | "to_float_or_zero"
             | "tolong"
             | "toint"
             | "to_int"
+            | "tointorzero"
+            | "to_int_or_zero"
+            | "toint64orzero"
+            | "toint32orzero"
+            | "to_int32_or_zero"
             | "typeof"
             | "type"
             // Math
@@ -5145,6 +5163,7 @@ pub fn is_native_eval_function(name: &str) -> bool {
             | "date_part"
             | "datepart"
             | "strftime"
+            | "to_char"
             | "strptime"
     )
 }
@@ -5739,7 +5758,8 @@ impl EvalExpr {
                             .unwrap_or_default();
                         EvalVal::Str(s)
                     }
-                    "tonumber" | "to_number" => {
+                    "tonumber" | "to_number" | "tofloat" | "to_float" | "tofloatorzero"
+                    | "tofloat64orzero" | "to_float_or_zero" => {
                         let n = args
                             .first()
                             .map(|a| a.eval_val_depth(lookup, next_depth).as_num())
@@ -5754,6 +5774,46 @@ impl EvalExpr {
                             Some(n) => EvalVal::Num(n.trunc()),
                             None => EvalVal::Null,
                         }
+                    }
+                    "tointorzero" | "to_int_or_zero" | "toint64orzero" => {
+                        let val = args
+                            .first()
+                            .map(|a| a.eval_val_depth(lookup, next_depth))
+                            .unwrap_or(EvalVal::Null);
+                        let out: i64 = match val {
+                            EvalVal::Num(n) if n.is_finite() => {
+                                let t = n.trunc();
+                                if t >= i64::MIN as f64 && t < 9_223_372_036_854_775_808.0 {
+                                    t as i64
+                                } else {
+                                    0
+                                }
+                            }
+                            EvalVal::Bool(b) => i64::from(b),
+                            EvalVal::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
+                            _ => 0,
+                        };
+                        EvalVal::Num(out as f64)
+                    }
+                    "toint32orzero" | "to_int32_or_zero" => {
+                        let val = args
+                            .first()
+                            .map(|a| a.eval_val_depth(lookup, next_depth))
+                            .unwrap_or(EvalVal::Null);
+                        let out: i32 = match val {
+                            EvalVal::Num(n) if n.is_finite() => {
+                                let t = n.trunc();
+                                if t >= i32::MIN as f64 && t <= i32::MAX as f64 {
+                                    t as i32
+                                } else {
+                                    0
+                                }
+                            }
+                            EvalVal::Bool(b) => i32::from(b),
+                            EvalVal::Str(s) => s.trim().parse::<i32>().unwrap_or(0),
+                            _ => 0,
+                        };
+                        EvalVal::Num(out as f64)
                     }
                     "typeof" | "type" => {
                         let ty = match args.first().map(|a| a.eval_val_depth(lookup, next_depth)) {
@@ -6029,7 +6089,7 @@ impl EvalExpr {
                             None => EvalVal::Null,
                         }
                     }
-                    "strftime" => {
+                    "strftime" | "to_char" => {
                         let ts_val = args
                             .first()
                             .map(|a| a.eval_val_depth(lookup, next_depth))
@@ -6514,9 +6574,21 @@ pub struct OptimizedNplPlan {
     pub gear: ExecutionGear,
     /// Number of `where` predicates successfully pushed down into `scan_filter`.
     pub pushed_down_predicates: usize,
+    /// Optional reference timestamp (UTC epoch milliseconds) used in place of wall-clock
+    /// `now()` when evaluating `| prevalence *_first_seen` conditions (NAN-6428).
+    ///
+    /// Defaults to `None` (wall-clock now) so live search and scheduled detections are
+    /// unaffected; historical stepped backtests anchor each window to `window.end`.
+    pub prevalence_reference_ms: Option<i64>,
 }
 
 impl OptimizedNplPlan {
+    /// Set [`Self::prevalence_reference_ms`] fluently (e.g., for stepped backtest windows).
+    pub fn with_prevalence_reference_ms(mut self, reference_ms: Option<i64>) -> Self {
+        self.prevalence_reference_ms = reference_ms;
+        self
+    }
+
     /// Validate that every `PipeStage::Eval` and expression aggregation uses only native functions.
     pub fn validate_eval_functions(&self) -> Result<()> {
         for stage in &self.stages {
@@ -6622,6 +6694,27 @@ pub fn parse_npl(input: &str) -> Result<NplPlan> {
         }
     }
     Ok(NplPlan { search, stages })
+}
+
+/// The fields that the `| risk` stages of `query` write, read by the splitter and the stage parser
+/// that run them. Other stages are not looked at, so this also answers for a query with stages
+/// that nano handles elsewhere (`| sequence`). `None` when the text cannot be read.
+pub fn risk_stage_fields(query: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut has_prior_risk = false;
+    for segment in split_pipes(query).ok()?.iter().skip(1) {
+        let (cmd, rest) = split_first_word(segment.trim());
+        if !cmd.eq_ignore_ascii_case("risk") {
+            continue;
+        }
+        for stage in parse_risk_stages(rest, has_prior_risk).ok()? {
+            if let PipeStage::Eval { target, .. } = stage {
+                fields.push(target);
+            }
+        }
+        has_prior_risk = true;
+    }
+    Some(fields)
 }
 
 /// f019: bound the expanded pipeline, not just the `|`-separated segments.
@@ -7671,6 +7764,7 @@ pub fn optimize_plan(plan: NplPlan) -> OptimizedNplPlan {
         early_limit,
         gear,
         pushed_down_predicates,
+        prevalence_reference_ms: None,
     }
 }
 
@@ -8283,7 +8377,20 @@ pub(crate) fn add_prevalence_required_columns(
         use crate::types::PrevalenceEntityKind;
         match kind {
             PrevalenceEntityKind::FileHash => {
-                scalars.insert("file.hash".to_string());
+                for col in [
+                    "file.hash",
+                    "file.hashes.sha256",
+                    "file.hashes.sha1",
+                    "file.hashes.md5",
+                    "process.file.hashes.sha256",
+                    "process.file.hashes.sha1",
+                    "process.file.hashes.md5",
+                    "actor.process.file.hashes.sha256",
+                    "actor.process.file.hashes.sha1",
+                    "actor.process.file.hashes.md5",
+                ] {
+                    scalars.insert(col.to_string());
+                }
                 arrays.insert("file.hashes".to_string());
                 arrays.insert("process.file.hashes".to_string());
                 arrays.insert("actor.process.file.hashes".to_string());
@@ -9699,7 +9806,12 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                     });
                 }
             }
-            '/' if looks_like_regex_literal_at_chars(&chars, i) => {
+            // `"a b">/x/y` is text: an ordering has no regex.
+            '/' if !matches!(
+                toks[..],
+                [.., Tok::Str { .. }, Tok::Gt | Tok::Gte | Tok::Lt | Tok::Lte]
+            ) && looks_like_regex_literal_at_chars(&chars, i) =>
+            {
                 i += 1;
                 let mut pat = String::new();
                 while i < chars.len() && chars[i] != '/' {
@@ -10080,6 +10192,39 @@ impl<'a> FilterParser<'a> {
         }
     }
 
+    /// `where "a b"=("/x")`: the spelling the nPL printer uses for a filter on a quoted
+    /// name, because `"a b"="/x"` compares two strings there (NAN-6307). It is the filter
+    /// `field="/x"`, wildcards included. As in `nanosiem-query`, the name may have either
+    /// kind of quotes, and `search` does not take this form.
+    fn where_value_in_parentheses(&self, field: &str) -> Option<FilterExpr> {
+        if self.quoted_lhs_mode != QuotedLhsMode::Where || field.is_empty() {
+            return None;
+        }
+        let [op, Tok::LParen, Tok::Str { value, .. }, Tok::RParen] =
+            self.toks.get(self.pos + 1..self.pos + 5)?
+        else {
+            return None;
+        };
+        let op = match op {
+            Tok::Eq => return Some(wildcard_to_filter(field.to_string(), value, false)),
+            Tok::Neq => return Some(wildcard_to_filter(field.to_string(), value, true)),
+            Tok::Gt => CmpOp::Gt,
+            Tok::Gte => CmpOp::Gte,
+            Tok::Lt => CmpOp::Lt,
+            Tok::Lte => CmpOp::Lte,
+            _ => return None,
+        };
+        Some(FilterExpr::Compare { field: field.to_string(), op, value: value.clone() })
+    }
+
+    /// `where 'a "b"'=x`: a value without quotes, so the quoted text before it is a name
+    /// whichever quotes it has. A name that holds `"` can only be printed in `'…'`.
+    fn where_value_is_bare(&self) -> bool {
+        self.quoted_lhs_mode == QuotedLhsMode::Where
+            && self.toks.get(self.pos + 1).is_some_and(is_comparison_tok)
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Word(_)))
+    }
+
     fn next_token_starts_field_predicate(&self) -> bool {
         if matches!(self.toks.get(self.pos + 1), Some(Tok::Word(ow)) if ow.eq_ignore_ascii_case("IN"))
             && matches!(self.toks.get(self.pos + 2), Some(Tok::LParen))
@@ -10151,11 +10296,13 @@ impl<'a> FilterParser<'a> {
             let (op, val) = self.parse_op_and_rhs()?;
             return Ok(FilterExpr::Not(Box::new(FilterExpr::Compare {
                 field,
-                op,
+                op: ignoring_case(op),
                 value: val,
             })));
         }
 
+        // After a quoted name `>/x` and `>a*` are text, as in `nanosiem-query`.
+        let quoted_name = matches!(self.peek(), Some(Tok::Str { .. }));
         self.next(); // consume field
         // R3-a4-6: `a > b` with an unquoted identifier compares two fields.
         let cmp_op = match self.peek() {
@@ -10169,7 +10316,7 @@ impl<'a> FilterParser<'a> {
             let followed_by_arith = matches!(
                 self.toks.get(self.pos + 2),
                 Some(Tok::Word(w)) if matches!(w.as_str(), "+" | "-" | "*" | "/" | "%")
-            ) || other.contains(['+', '*', '/', '%']);
+            ) || (!quoted_name && other.contains(['+', '*', '/', '%']));
             if followed_by_arith {
                 bail!("arithmetic right-hand expression requires eval parser");
             }
@@ -10230,7 +10377,7 @@ impl<'a> FilterParser<'a> {
         let (op, val) = self.parse_op_and_rhs()?;
         Ok(FilterExpr::Compare {
             field,
-            op,
+            op: ignoring_case(op),
             value: val,
         })
     }
@@ -10249,7 +10396,13 @@ impl<'a> FilterParser<'a> {
                 value: s,
                 double_quoted,
             }) => {
-                if *double_quoted && self.quoted_lhs_starts_field_predicate(s) {
+                if let Some(filter) = self.where_value_in_parentheses(s) {
+                    self.pos += 5;
+                    return Ok(filter);
+                }
+                if (*double_quoted || self.where_value_is_bare())
+                    && self.quoted_lhs_starts_field_predicate(s)
+                {
                     let field = s.clone();
                     return self.parse_field_predicate(field);
                 }
@@ -10526,6 +10679,22 @@ fn wildcard_to_filter(field: String, raw: &str, negated: bool) -> FilterExpr {
     } else {
         positive
     }
+}
+
+/// `CONTAINS`, `STARTSWITH` and `ENDSWITH` ignore case, as they do in a search
+/// (`nanosiem-search` `adapter.rs`), so a real-time rule finds what the same search finds
+/// (NAN-6343). [`FilterParser::parse_op_and_rhs`] gives `Contains` and `Regex` for these three only.
+/// Inside `elem(...)` they still look at case, in rules and in searches.
+fn ignoring_case(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Contains => CmpOp::ContainsIgnoreCase,
+        CmpOp::Regex => CmpOp::RegexIgnoreCase,
+        other => other,
+    }
+}
+
+fn is_comparison_tok(tok: &Tok) -> bool {
+    matches!(tok, Tok::Eq | Tok::Neq | Tok::Gt | Tok::Gte | Tok::Lt | Tok::Lte)
 }
 
 fn is_word_cmp_op(word: &str) -> bool {
@@ -15194,5 +15363,65 @@ mod tests {
             "expected arithmetic bytes/div > 10 to lower to Eval, got {:?}",
             p_arith.stages
         );
+    }
+
+    /// NAN-6307: `nanosiem-query` prints a `where` filter on a quoted name as
+    /// `"a b"=("/x")`. It must be the filter `field="/x"`, wildcards included.
+    #[test]
+    fn where_takes_a_quoted_name_with_the_value_in_parentheses() {
+        for value in ["/x", "/api/v1", "/x*", "*/x*", "/x?", "*", "", "a b", "a|b", "5"] {
+            for op in ["=", "!=", "<>", ">", ">=", "<", "<="] {
+                for name in [r#""zz""#, "'zz'"] {
+                    let got = parse_npl(&format!(r#"* | where {name}{op}("{value}")"#)).unwrap();
+                    let want = parse_npl(&format!(r#"* | where zz{op}"{value}""#)).unwrap();
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"), "{name}{op}({value})");
+                }
+            }
+        }
+        let spaced = parse_npl(r#"* | where "a b" = ( "/x" ) OR NOT ("c d"!=('/y"z') status_id=1)"#).unwrap();
+        let [PipeStage::Where(filter)] = &spaced.stages[..] else {
+            panic!("{:?}", spaced.stages)
+        };
+        let filter = CiCompiledFilter::compile(filter).unwrap();
+        assert!(filter.eval_json(&serde_json::json!({"a b": "/x", "c d": "n", "status_id": 1})));
+        assert!(filter.eval_json(&serde_json::json!({"a b": "n", "c d": "/y\"z", "status_id": 1})));
+        assert!(!filter.eval_json(&serde_json::json!({"a b": "n", "c d": "n", "status_id": 1})));
+
+        // Only this form: two quoted strings still compare as text, and a base search has no such value.
+        let text = parse_npl(r#"* | where "a b"="/x""#).unwrap();
+        assert!(matches!(text.stages.first(), Some(PipeStage::Eval { .. })), "{:?}", text.stages);
+        for refused in [
+            r#""a b"=("/x")"#,
+            r#"* | where ab=("/x" OR "/y") AND "#,
+            r#"* | where "a b"=("/x""#,
+        ] {
+            assert!(parse_npl(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn nan6432_npl_eval_or_zero_conversions_and_to_char_parity() {
+        let q = r#"* | eval i1=toIntOrZero("42"), i2=toInt64OrZero("9999999999"), i3=toInt32OrZero("9999999999"), i4=to_int_or_zero(missing_f), i5=toIntOrZero("NaN"), f1=toFloatOrZero("3.5"), f2=toFloat64OrZero("NaN"), f3=to_float_or_zero("inf"), f4=toFloat(missing_f), tc=to_char(1700003661, "%Y-%m-%d %H:%M")"#;
+        let parsed = parse_npl(q).expect("parse npl");
+        assert_eq!(parsed.stages.len(), 10);
+        let lookup = |_: &str| String::new();
+        let vals: Vec<serde_json::Value> = parsed
+            .stages
+            .iter()
+            .map(|stage| match stage {
+                PipeStage::Eval { expr, .. } => expr.eval_val(&lookup).into_json_value(),
+                other => panic!("expected PipeStage::Eval, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(vals[0], serde_json::json!(42));
+        assert_eq!(vals[1], serde_json::json!(9_999_999_999i64));
+        assert_eq!(vals[2], serde_json::json!(0));
+        assert_eq!(vals[3], serde_json::json!(0));
+        assert_eq!(vals[4], serde_json::json!(0));
+        assert_eq!(vals[5], serde_json::json!(3.5));
+        assert_eq!(vals[6], serde_json::json!(0));
+        assert_eq!(vals[7], serde_json::json!(0));
+        assert_eq!(vals[8], serde_json::json!(0));
+        assert_eq!(vals[9], serde_json::json!("2023-11-14 23:14"));
     }
 }

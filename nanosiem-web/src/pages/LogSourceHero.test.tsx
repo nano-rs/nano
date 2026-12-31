@@ -6,6 +6,26 @@ import { cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { LogSourceHero } from './LogSourceDetail';
 import type { LogSource } from '@/lib/api';
+import type { LogSourceConnectDetail } from '@/lib/api/log-source-connect';
+
+function makeConnectDetail(
+  overrides: Partial<LogSourceConnectDetail> = {},
+): LogSourceConnectDetail {
+  return {
+    source_id: 'ls-1',
+    route_key: 'mikrotik_routeros',
+    state: 'receiving',
+    health_state: 'receiving',
+    enabled: true,
+    deployed: true,
+    lifecycle_status: 'active',
+    push_capable: true,
+    events_24h: 120,
+    active_tokens: 1,
+    tokens: [],
+    ...overrides,
+  };
+}
 
 function makeSource(overrides: Partial<LogSource> = {}): LogSource {
   return {
@@ -32,6 +52,7 @@ describe('LogSourceHero Screen 5 header clarity (NAN-6192)', () => {
       <MemoryRouter>
         <LogSourceHero
           source={makeSource({ deployed: true, validated: true })}
+          connectDetail={makeConnectDetail()}
           dirty={false}
           hasDraft={false}
           activeVersion={2}
@@ -60,6 +81,30 @@ describe('LogSourceHero Screen 5 header clarity (NAN-6192)', () => {
     expect(searchBtn.textContent).toBe('Search these events');
     expect(searchBtn.className).toContain('bg-primary');
     expect(screen.queryByTestId('source-deploy-btn')).toBeNull();
+  });
+
+  it('shows neutral Deployed status rather than false-green Receiving when connectDetail is absent', () => {
+    render(
+      <MemoryRouter>
+        <LogSourceHero
+          source={makeSource({ deployed: true, validated: true })}
+          dirty={false}
+          hasDraft={false}
+          activeVersion={2}
+          health={{ last_event_at: new Date().toISOString() }}
+          deploying={false}
+          undeploying={false}
+          onToggleEnabled={vi.fn()}
+          onDeploy={vi.fn()}
+          onUndeploy={vi.fn()}
+          onClone={vi.fn()}
+          onViewLogs={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId('source-status-summary').textContent).toContain('Deployed.');
+    expect(screen.getByTestId('source-status-summary').textContent).not.toContain('Receiving.');
   });
 
   it('shows primary Deploy and Not deployed yet status when source is undeployed', () => {

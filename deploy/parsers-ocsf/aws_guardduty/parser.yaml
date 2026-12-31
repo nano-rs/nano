@@ -1,6 +1,6 @@
 name: aws_guardduty_ocsf
 display_name: AWS GuardDuty (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses AWS GuardDuty findings into complete OCSF 1.10.0 "Detection Finding"
@@ -188,11 +188,12 @@ parser_vrl: |
 
       # ---- resource: S3 buckets ----
       buckets = array(resource.s3BucketDetails) ?? []
-      for_each(buckets) -> |_i, b| {
+      bucket_resources = map_values(buckets) -> |b| {
           bname = to_string(get(b, ["name"]) ?? "") ?? ""
           barn = to_string(get(b, ["arn"]) ?? "") ?? ""
-          resources = push(resources, { "type": "AWS::S3::Bucket", "uid": barn, "name": bname })
+          { "type": "AWS::S3::Bucket", "uid": barn, "name": bname }
       }
+      resources = append(resources, bucket_resources)
 
       # ---- service.action: four shapes ----
       action_type = to_string(action.actionType) ?? ""

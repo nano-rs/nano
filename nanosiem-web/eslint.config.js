@@ -112,5 +112,22 @@ export default tseslint.config(
     rules: {
       'nano/no-raw-button': ['error', { maxPerFile: UI_RATCHET['no-raw-button'] }],
     },
+  },
+  {
+    // NAN-6290: new tables use the shared <Table> from @/components/ui/table.
+    // Legacy counts are capped per file and only fall; ui/table.tsx and
+    // components/search/** are exempt. See eslint-rules/ui-ratchet.mjs.
+    files: ['src/**/*.tsx'],
+    ignores: [
+      'src/components/ui/table.tsx',
+      'src/components/search/**',
+      '**/*.test.tsx',
+      '**/*.spec.tsx',
+      '**/__tests__/**',
+    ],
+    plugins: { nano: nanoPlugin },
+    rules: {
+      'nano/no-raw-table': ['error', { maxPerFile: UI_RATCHET['no-raw-table'] }],
+    },
   }
 );

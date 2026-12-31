@@ -42,7 +42,23 @@ pub fn parse_datetime_flexible(s: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Compare two JSON values for sorting
+/// Order of the JSON types among each other, for [`compare_json_values`].
+fn json_type_rank(value: &serde_json::Value) -> u8 {
+    match value {
+        serde_json::Value::Null => 0,
+        serde_json::Value::Bool(_) => 1,
+        serde_json::Value::Number(_) => 2,
+        serde_json::Value::String(_) => 3,
+        serde_json::Value::Array(_) => 4,
+        serde_json::Value::Object(_) => 5,
+    }
+}
+
+/// Compare two JSON values for sorting: a missing value, null, booleans, numbers, text, arrays,
+/// objects.
+///
+/// This must be a total order. `sort_by` may panic when it is not, and "different types are
+/// equal" is not: 1 = "a" and "a" = 2, but 1 < 2 (NAN-6312).
 pub fn compare_json_values(
     a: Option<&serde_json::Value>,
     b: Option<&serde_json::Value>,
@@ -59,7 +75,7 @@ pub fn compare_json_values(
             }
             (serde_json::Value::String(a), serde_json::Value::String(b)) => a.cmp(b),
             (serde_json::Value::Bool(a), serde_json::Value::Bool(b)) => a.cmp(b),
-            _ => Ordering::Equal,
+            _ => json_type_rank(a).cmp(&json_type_rank(b)),
         },
     }
 }
@@ -560,5 +576,34 @@ mod ext_flatten_tests {
             flatten_ext_field_in_place(&mut o);
             assert!(!o.contains_key("ext"));
         }
+    }
+
+    /// NAN-6312: `sort_by` may panic when the comparison is not a total order.
+    #[test]
+    fn mixed_values_have_one_consistent_order() {
+        let values = [
+            None,
+            Some(json!(null)),
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(json!(-1)),
+            Some(json!(2)),
+            Some(json!(10.5)),
+            Some(json!(u64::MAX)),
+            Some(json!("")),
+            Some(json!("10")),
+            Some(json!("a")),
+            Some(json!([1])),
+            Some(json!({ "a": 1 })),
+        ];
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                let got = compare_json_values(a.as_ref(), b.as_ref());
+                assert_eq!(got, i.cmp(&j), "{a:?} {b:?}");
+            }
+        }
+        let mut rows: Vec<_> = (0..2_000).map(|i| values[(i * 7 + i / 5) % values.len()].clone()).collect();
+        rows.sort_by(|a, b| compare_json_values(a.as_ref(), b.as_ref()));
+        assert!(rows.is_sorted_by(|a, b| compare_json_values(a.as_ref(), b.as_ref()).is_le()));
     }
 }

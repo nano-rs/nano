@@ -675,9 +675,9 @@ impl SourceConfigService {
 
         // NAN-5232: compared against the merged (real-secret) payload, so a
         // read-modify-write that echoes redacted values back is not a change.
-        if existing.deployed
-            && !deploy_authorized
+        if !deploy_authorized
             && Self::update_changes_rendered_config(&existing, &request)
+            && self.change_needs_deploy(&existing).await?
         {
             return Err(SourceConfigServiceError::DeployPermissionRequired);
         }
@@ -893,7 +893,8 @@ impl SourceConfigService {
         if deploy_authorized {
             return Ok(());
         }
-        if self.repository.get(source_configuration_id).await?.deployed {
+        let parent = self.repository.get(source_configuration_id).await?;
+        if self.change_needs_deploy(&parent).await? {
             return Err(SourceConfigServiceError::DeployPermissionRequired);
         }
         Ok(())
@@ -1077,6 +1078,10 @@ impl SourceConfigService {
         Self::expect_string_if_present(conn, "project")?;
         Self::expect_string_if_present(conn, "subscription")?;
         Self::expect_string_if_present(conn, "endpoint")?;
+        if let Some(endpoint) = Self::optional_trimmed_str(conn, "endpoint") {
+            nanosiem_core::credentials::gcp_credentials::check_pubsub_endpoint(endpoint)
+                .map_err(SourceConfigServiceError::InvalidConfig)?;
+        }
         if let Some(d) = conn.get("ack_deadline_secs") {
             if !d.is_u64() && !d.is_null() {
                 return Err(SourceConfigServiceError::InvalidConfig(
@@ -1249,7 +1254,7 @@ impl SourceConfigService {
         // Reject an unknown match type before the parent lookup.
         Self::validate_match_type(&request.match_type)?;
         let parent = self.repository.get(source_configuration_id).await?;
-        if parent.deployed && !deploy_authorized {
+        if !deploy_authorized && self.change_needs_deploy(&parent).await? {
             return Err(SourceConfigServiceError::DeployPermissionRequired);
         }
         Self::validate_new_routing_rule(&parent.config_type, &mut request)?;
@@ -1929,11 +1934,6 @@ impl SourceConfigService {
                         "gcp_pubsub connection_config.subscription is required".to_string(),
                     ));
                 }
-                if let Some(endpoint) =
-                    Self::optional_trimmed_str(&config.connection_config, "endpoint")
-                {
-                    Self::validate_nanostore_endpoint_url("gcp_pubsub", "endpoint", endpoint)?;
-                }
                 if let Some(c) = creds {
                     let kind = crate::parsers::gcp_credentials::validate_gcp_pubsub_payload(c)
                         .map_err(|reason| {
@@ -2585,10 +2585,14 @@ impl SourceConfigService {
         &self,
         credential_use: CredentialUseGrant,
     ) -> Result<Vec<DeploymentResult>, SourceConfigServiceError> {
-        self.deploy_all_with(credential_use, true).await
+        let configs = self.repository.list_enabled().await?;
+        self.deploy_all_with(configs, credential_use, true).await
     }
 
-    /// API boot reconciliation only: re-render every enabled config without
+    /// API boot reconciliation only: re-render every enabled config that
+    /// somebody deployed ([`Self::is_approved`]; NAN-6314: one that is only
+    /// enabled needs `source_configs:deploy`, which a boot does not have),
+    /// without
     /// waiting for Vector per source (Vector is often not up yet at api boot,
     /// and a 10-45s wait per source would stall startup). Isolation and
     /// quarantine still apply; the publication reconciler and the Vector
@@ -2597,15 +2601,52 @@ impl SourceConfigService {
         &self,
         credential_use: CredentialUseGrant,
     ) -> Result<Vec<DeploymentResult>, SourceConfigServiceError> {
-        self.deploy_all_with(credential_use, false).await
+        let enabled = self.repository.list_enabled().await?;
+        let ids: Vec<Uuid> = enabled.iter().map(|config| config.id).collect();
+        let last = self.repository.latest_deployment_status(&ids).await?;
+        let (configs, waiting): (Vec<_>, Vec<_>) = enabled
+            .into_iter()
+            .partition(|config| Self::is_approved(config, last.get(&config.id)));
+        if !waiting.is_empty() {
+            let names: Vec<&str> = waiting.iter().map(|config| config.name.as_str()).collect();
+            tracing::info!(
+                source_configs = ?names,
+                "enabled source configurations that were never deployed stay off until somebody deploys them"
+            );
+        }
+        self.deploy_all_with(configs, credential_use, false).await
+    }
+
+    /// Whether somebody with `source_configs:deploy` put this configuration
+    /// live: it is deployed, or a check took it out (quarantine) and every
+    /// start tries it again.
+    fn is_approved(config: &SourceConfiguration, last: Option<&nanosiem_core::source_configs::types::SourceDeployStatus>) -> bool {
+        config.deployed
+            || last.is_some_and(|last| {
+                [QUARANTINED_STATUS, activation::QUARANTINE_UNCONFIRMED_STATUS].contains(&last.status.as_str())
+            })
+    }
+
+    /// Whether a change to this configuration is a deploy (NAN-5232). A
+    /// quarantined one counts: the next start would run the change (NAN-6314).
+    async fn change_needs_deploy(
+        &self,
+        config: &SourceConfiguration,
+    ) -> Result<bool, SourceConfigServiceError> {
+        if config.deployed {
+            return Ok(true);
+        }
+        let last = self.repository.latest_deployment_status(&[config.id]).await?;
+        Ok(Self::is_approved(config, last.get(&config.id)))
     }
 
     async fn deploy_all_with(
         &self,
+        configs: Vec<SourceConfiguration>,
         credential_use: CredentialUseGrant,
         confirm_activation: bool,
     ) -> Result<Vec<DeploymentResult>, SourceConfigServiceError> {
-        let results = self.deploy_all_batch(credential_use, confirm_activation).await;
+        let results = self.deploy_all_batch(configs, credential_use, confirm_activation).await;
         // NAN-5789: every configuration this batch could deploy is on disk
         // now, so this is the one point that knows which live fetch sources
         // are really left out. Run whatever the batch did, including when
@@ -2621,11 +2662,10 @@ impl SourceConfigService {
 
     async fn deploy_all_batch(
         &self,
+        configs: Vec<SourceConfiguration>,
         credential_use: CredentialUseGrant,
         confirm_activation: bool,
     ) -> Result<Vec<DeploymentResult>, SourceConfigServiceError> {
-        let configs = self.repository.list_enabled().await?;
-
         // Fail closed for the current set before deploying anything. Each
         // individual deploy checks again so a credential attached after this
         // preflight still cannot be decrypted without authorization.
@@ -2759,7 +2799,8 @@ impl SourceConfigService {
             None => self.generate_vector_config(&with_rules).await?,
         };
         let now = normalize_for_secret_compare(&redact_config_snapshot(&rendered), Some(new));
-        let then = normalize_for_secret_compare(&snapshot, previous);
+        // Stored by an older version, it may have been redacted by other rules.
+        let then = normalize_for_secret_compare(&redact_config_snapshot(&snapshot), previous);
         Ok(if now == then { SecretOnly::Yes } else { SecretOnly::PendingEdits })
     }
 
@@ -4797,6 +4838,31 @@ mod nanostore_deploy_tests {
                 SourceConfigService::validate_nanostore_deploy_payload(&gcp_ep, None).is_err(),
                 "gcp_pubsub endpoint must reject {bad}"
             );
+        }
+    }
+
+    /// A Pub/Sub endpoint that is not Google's is refused when it is saved,
+    /// in both modes, and again at deploy, with a message for the admin.
+    #[test]
+    fn gcp_pubsub_endpoint_is_refused_at_save_and_deploy() {
+        for (endpoint, ok) in [
+            ("", true),
+            ("https://us-central1-pubsub.googleapis.com", true),
+            ("https://storage.googleapis.com", false),
+            ("https://attacker.example", false),
+        ] {
+            let conn = serde_json::json!({"project": "p", "subscription": "s", "endpoint": endpoint});
+            for nanostore in [true, false] {
+                let saved =
+                    SourceConfigService::validate_connection_config_for_mode("gcp_pubsub", &conn, nanostore);
+                assert_eq!(saved.is_ok(), ok, "save {endpoint}");
+                if let Err(e) = saved {
+                    assert!(e.to_string().contains("Pub/Sub endpoint"), "{e}");
+                }
+            }
+            let cfg = sample_cfg("gcp_pubsub", conn, vec![]);
+            let deployed = SourceConfigService::validate_nanostore_deploy_payload(&cfg, None);
+            assert_eq!(deployed.is_ok(), ok, "deploy {endpoint}");
         }
     }
 

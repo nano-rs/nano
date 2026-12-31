@@ -23,7 +23,9 @@ import { CrossAccountTimeline } from './CrossAccountTimeline';
 import { AnomalyFeed } from './AnomalyFeed';
 import { ServiceHealth } from './ServiceHealth';
 import { TopChanges } from './TopChanges';
-import { nplQuotedBody } from '@/lib/npl-quote';
+import { addSearchFilter, nplSearchFieldRef, removeStage, setCloudArgs, unsearchableFieldMessage } from '@/lib/npl-pipeline';
+import { toast } from 'sonner';
+import { nplExactEquals } from '@/lib/npl-quote';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 
 interface CloudOverviewViewProps {
@@ -163,7 +165,7 @@ export function CloudOverviewView({
   const handlePickAccount = (account: CloudOverviewAccount) => {
     // Account scope goes through the `| cloud` command's `account=` arg so the
     // resulting overview is scoped server-side (same page, narrower data).
-    const rewritten = appendCloudArg(query, { account: account.id });
+    const rewritten = setCloudArgs(query, { account: account.id });
     if (rewritten && onSetQuery) onSetQuery(rewritten);
     else onAddToQuery?.(fieldMap.field('cloudAccountId'), account.id, false);
   };
@@ -171,13 +173,13 @@ export function CloudOverviewView({
     // Principal click pivots to the dossier — append `principal="..."` to the
     // `| cloud` command so the backend emits `_cloud_principal` and the
     // frontend dispatcher renders CloudPrincipalDossier.
-    const rewritten = appendCloudArg(query, { principal: principal.id });
+    const rewritten = setCloudArgs(query, { principal: principal.id });
     if (rewritten && onSetQuery) onSetQuery(rewritten);
     else onAddToQuery?.(actorField, principal.id, false);
   };
   const handleOpenAnomaly = (anomaly: CloudOverviewAnomaly) => {
     if (!anomaly.principal) return;
-    const rewritten = appendCloudArg(query, { principal: anomaly.principal });
+    const rewritten = setCloudArgs(query, { principal: anomaly.principal });
     if (rewritten && onSetQuery) onSetQuery(rewritten);
     else onAddToQuery?.(actorField, anomaly.principal, false);
   };
@@ -190,11 +192,13 @@ export function CloudOverviewView({
       onAddToQuery?.(field, value, false);
       return;
     }
-    const withoutCloud = (query ?? '').replace(/\s*\|\s*cloud\b[^|]*/i, '').trim();
-    const escaped = nplQuotedBody(value);
-    const filter = `${field}="${escaped}"`;
-    const rewritten = withoutCloud ? `${withoutCloud} ${filter}` : filter;
-    onSetQuery(rewritten);
+    const fieldRef = nplSearchFieldRef(field);
+    if (!fieldRef) {
+      toast.warning(unsearchableFieldMessage(field));
+      return;
+    }
+    const filter = nplExactEquals(fieldRef, value);
+    onSetQuery(addSearchFilter(removeStage(query ?? '', 'cloud'), filter));
   };
 
   const headerQuery = query && query.trim().length > 0 ? query.trim() : '| cloud';
@@ -297,52 +301,4 @@ function SectionPending({ name, status }: { name: string; status: SectionStatus 
       {name}: {status === 'loading' ? 'loading for the requested window…' : `unavailable for the requested window: ${status}`}
     </div>
   );
-}
-
-/**
- * Rewrite the `| cloud` segment of a query to add / update `principal="..."`
- * and/or `account="..."` args. Returns null if the query doesn't contain a
- * `| cloud` command at all (caller falls back to `onAddToQuery`).
- *
- * Keeps existing args on the command (e.g. `show_mfa=true`) — we only replace
- * the specific keys passed in.
- */
-export function appendCloudArg(
-  query: string | undefined,
-  args: { principal?: string; account?: string }
-): string | null {
-  if (!query) return null;
-  const match = query.match(/\|\s*cloud\b([^|]*)/i);
-  if (!match) return null;
-  const fullMatch = match[0];
-  const argsStr = match[1] ?? '';
-
-  const existing: Record<string, string> = {};
-  const kvRe = /(\w+)\s*=\s*("([^"\\]|\\.)*"|\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = kvRe.exec(argsStr)) !== null) {
-    const key = m[1].toLowerCase();
-    let value = m[2];
-    if (value.startsWith('"') && value.endsWith('"')) {
-      value = value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    }
-    existing[key] = value;
-  }
-
-  if (args.principal !== undefined) existing.principal = args.principal;
-  if (args.account !== undefined) existing.account = args.account;
-
-  const parts: string[] = ['| cloud'];
-  for (const [k, v] of Object.entries(existing)) {
-    if (v === '' || v === undefined) continue;
-    // Only quote values that aren't simple identifiers — keeps args like
-    // `by=service` and `show_mfa=true` readable while making quoting
-    // unambiguous for ids with `.`, `@`, `-`, etc.
-    const simple = /^[A-Za-z0-9_]+$/.test(v);
-    const escaped = nplQuotedBody(v);
-    parts.push(`${k}=${simple ? escaped : `"${escaped}"`}`);
-  }
-  const rewritten = parts.join(' ');
-
-  return query.replace(fullMatch, rewritten);
 }

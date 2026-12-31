@@ -38,7 +38,7 @@ async fn forge_and_execute(samples: &[String], hint: &str) -> (ocsf_forge::Forge
         .unwrap_or_else(|e| panic!("[{hint}] VRL compile failed: {e}"));
     let mut outs = Vec::with_capacity(samples.len());
     for (idx, raw) in samples.iter().enumerate() {
-        let out = execute_vrl_on_sample(&compiled.program, raw)
+        let out = execute_vrl_on_sample(&compiled, raw)
             .unwrap_or_else(|e| panic!("[{hint}] sample[{idx}] exec failed: {e}"));
         outs.push(out);
     }
@@ -466,7 +466,7 @@ async fn p1_4_constant_burst_timestamp_not_replaced_by_account_created_at() {
         outs[0]
     );
     let compiled = compile_vrl_safe(&art.parser_vrl).expect("compile VRL");
-    let out_hold = execute_vrl_on_sample(&compiled.program, holdout).expect("exec holdout");
+    let out_hold = execute_vrl_on_sample(&compiled, holdout).expect("exec holdout");
     assert_eq!(
         out_hold["time"].as_i64(),
         Some(expected_holdout_ms),
@@ -490,7 +490,7 @@ async fn p1_4_constant_burst_timestamp_not_replaced_by_account_created_at() {
         n_outs[0]
     );
     let n_compiled = compile_vrl_safe(&n_art.parser_vrl).expect("compile nested VRL");
-    let n_out_hold = execute_vrl_on_sample(&n_compiled.program, nested_hold).expect("exec nested holdout");
+    let n_out_hold = execute_vrl_on_sample(&n_compiled, nested_hold).expect("exec nested holdout");
     assert_eq!(
         n_out_hold["time"].as_i64(),
         Some(expected_holdout_ms),

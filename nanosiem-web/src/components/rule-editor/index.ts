@@ -8,6 +8,11 @@ export { FormLens } from './FormLens';
 export { FlowLens } from './FlowLens';
 export { BottomTray, type RuleVersionSummary } from './BottomTray';
 export { InspectorDrawer } from './InspectorDrawer';
+export {
+  RuleVersionDiffPane,
+  type CompareTarget,
+  type DiffLayout,
+} from './RuleVersionDiffPane';
 export { TestDrawer } from './TestDrawer';
 export { ValidationDetailsDialog } from './ValidationDetailsDialog';
 // NewRuleAiPanel (lifted to enterprise in NAN-745) was removed in NAN-4595: drafting runs in pivt (`@detection`).

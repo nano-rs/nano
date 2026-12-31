@@ -84,42 +84,42 @@ const SNAPSHOT_SCALAR_SECRET_KEYS: &[&str] = &[
 
 /// Array-of-string TOML keys whose values are bearer secrets and must not
 /// appear in any persisted Vector config snapshot.
-///
-/// NOTE: redaction assumes a single-line array (`key = ["a", "b"]`). The HEC
-/// generators today emit exactly that shape; if a future change switches to a
-/// multi-line array (`key = [\n  "a",\n  "b",\n]`), only the opening line would
-/// be rewritten, so keep generator-shape regression tests alongside any change.
 const SNAPSHOT_ARRAY_SECRET_KEYS: &[&str] = &["valid_tokens"];
 
-/// Return a copy of a rendered Vector TOML with secret-bearing key/value lines
-/// scrubbed. Idempotent — safe to call on already-redacted output.
-pub fn redact_config_snapshot(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for line in input.split_inclusive('\n') {
-        if !line.contains('=') {
-            out.push_str(line);
-            continue;
-        }
+/// Further TOML keys Vector reads a secret from, on top of
+/// [`SECRET_CONFIG_KEYS`]: the HEC sink's token and a TLS key's passphrase.
+const SNAPSHOT_EXTRA_SECRET_KEYS: &[&str] = &["default_token", "key_pass"];
 
+/// True when the decoded TOML key `key` names a secret.
+fn is_snapshot_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let key = key.as_str();
+    SNAPSHOT_SCALAR_SECRET_KEYS.contains(&key)
+        || SNAPSHOT_ARRAY_SECRET_KEYS.contains(&key)
+        || SNAPSHOT_EXTRA_SECRET_KEYS.contains(&key)
+        || is_secret_config_key(key)
+        || is_secret_config_subtree(key)
+}
+
+/// The masked value for `key`, in the shape the key normally has.
+fn masked_toml_value(key: &str) -> String {
+    if SNAPSHOT_ARRAY_SECRET_KEYS.contains(&key) {
+        format!("[\"{REDACTED_PLACEHOLDER}\"]")
+    } else {
+        format!("\"{REDACTED_PLACEHOLDER}\"")
+    }
+}
+
+/// Mask `key = value` lines inside a string, which may be a program (VRL) and
+/// not TOML: only the unmistakable keys, each up to its line end.
+fn redact_embedded_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-        let key = trimmed.split('=').next().map(str::trim).unwrap_or("");
-
-        if SNAPSHOT_SCALAR_SECRET_KEYS.contains(&key) {
-            out.push_str(indent);
-            out.push_str(key);
-            out.push_str(" = \"");
-            out.push_str(REDACTED_PLACEHOLDER);
-            out.push('"');
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
-        } else if SNAPSHOT_ARRAY_SECRET_KEYS.contains(&key) {
-            out.push_str(indent);
-            out.push_str(key);
-            out.push_str(" = [\"");
-            out.push_str(REDACTED_PLACEHOLDER);
-            out.push_str("\"]");
+        let key = trimmed.split_once('=').map_or("", |(key, _)| key.trim());
+        if SNAPSHOT_SCALAR_SECRET_KEYS.contains(&key) || SNAPSHOT_ARRAY_SECRET_KEYS.contains(&key) {
+            out.push_str(&line[..line.len() - trimmed.len()]);
+            out.push_str(&format!("{key} = {}", masked_toml_value(key)));
             if line.ends_with('\n') {
                 out.push('\n');
             }
@@ -128,6 +128,144 @@ pub fn redact_config_snapshot(input: &str) -> String {
         }
     }
     out
+}
+
+/// What a snapshot becomes when it cannot be redacted safely.
+fn hidden_snapshot() -> String {
+    format!("# {REDACTED_PLACEHOLDER}: this configuration is hidden because it is not valid TOML\n")
+}
+
+/// Text to put in place of `input[range]`.
+type Replacement = (std::ops::Range<usize>, String);
+
+/// Collect what to replace in `value`, which the parser found at `span` under
+/// the decoded key `key`. `secret` is true below a key that names a secret.
+fn collect_redactions(
+    input: &str,
+    key: &str,
+    secret: bool,
+    value: &toml::Spanned<toml::de::DeValue<'_>>,
+    out: &mut Vec<Replacement>,
+) {
+    use toml::de::DeValue;
+    let span = value.span();
+    if secret {
+        // `key = value` in one place is replaced whole. The value of a table
+        // header or of a dotted key is spread out: mask each part of it.
+        let written_after_equals =
+            input[..span.start].trim_end_matches([' ', '\t']).ends_with('=');
+        if written_after_equals || !matches!(value.get_ref(), DeValue::Table(_) | DeValue::Array(_)) {
+            // A comment behind the value goes too: it may repeat the secret.
+            let line_end = input[span.end..].find('\n').map_or(input.len(), |i| span.end + i);
+            let end = if input[span.end..line_end].trim_start().starts_with('#') {
+                line_end
+            } else {
+                span.end
+            };
+            out.push((span.start..end, masked_toml_value(key)));
+            return;
+        }
+    }
+    match value.get_ref() {
+        DeValue::Table(table) => {
+            for (k, v) in table.iter() {
+                let k = k.get_ref();
+                collect_redactions(input, k, secret || is_snapshot_secret_key(k), v, out);
+            }
+        }
+        DeValue::Array(items) => {
+            for item in items.iter() {
+                collect_redactions(input, key, secret, item, out);
+            }
+        }
+        DeValue::String(text) => {
+            let redacted = redact_embedded_lines(text);
+            if redacted != **text {
+                let literal = format!("'''\n{redacted}'''");
+                let keeps_text = toml::de::DeValue::parse(&literal)
+                    .is_ok_and(|v| v.get_ref().as_str() == Some(redacted.as_str()));
+                let written = if keeps_text { literal } else { toml::Value::String(redacted).to_string() };
+                out.push((span, written));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True when `after` is `before` with nothing changed but the secrets, and
+/// every value under a key that names a secret is masked.
+fn is_redacted_copy(before: &toml::Value, after: &toml::Value, secret: bool) -> bool {
+    use toml::Value as V;
+    match (before, after) {
+        (V::Table(before), V::Table(after)) => {
+            before.len() == after.len()
+                && before.iter().all(|(k, v)| {
+                    after
+                        .get(k)
+                        .is_some_and(|a| is_redacted_copy(v, a, secret || is_snapshot_secret_key(k)))
+                })
+        }
+        (_, V::String(after)) if secret => after == REDACTED_PLACEHOLDER,
+        (_, V::Array(after)) if secret => after.iter().all(|a| {
+            // Tables of an array of tables; what they hold must be masked.
+            is_redacted_copy(a, a, true)
+        }),
+        (V::Array(before), V::Array(after)) if !secret => {
+            before.len() == after.len()
+                && before.iter().zip(after).all(|(b, a)| is_redacted_copy(b, a, false))
+        }
+        (V::String(before), V::String(after)) if !secret => *after == redact_embedded_lines(before),
+        // As text, so that `nan` equals itself.
+        (before, after) => !secret && before.to_string() == after.to_string(),
+    }
+}
+
+/// Return a copy of a rendered Vector TOML with every secret value masked. The
+/// text is read by the real TOML parser, so it does not matter how a key is
+/// written (quoted, escaped, dotted, in a header or an inline table) or how
+/// many lines its value covers. Layout and comments are kept.
+///
+/// Fails closed: text that is not valid TOML is hidden as a whole. Idempotent,
+/// safe to call on already-redacted output.
+pub fn redact_config_snapshot(input: &str) -> String {
+    if !input.contains('=') {
+        // No key has a value, so there is nothing to hide.
+        return input.to_string();
+    }
+    let Ok(document) = toml::de::DeTable::parse(input) else {
+        return hidden_snapshot();
+    };
+    let mut redactions = Vec::new();
+    for (key, value) in document.get_ref().iter() {
+        let key = key.get_ref();
+        collect_redactions(input, key, is_snapshot_secret_key(key), value, &mut redactions);
+    }
+    redactions.sort_by_key(|(range, _)| range.start);
+
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (range, text) in redactions {
+        if range.start < copied {
+            return hidden_snapshot();
+        }
+        out.push_str(&input[copied..range.start]);
+        out.push_str(&text);
+        copied = range.end;
+    }
+    out.push_str(&input[copied..]);
+
+    // Do not trust the edits above: read the result back and check it.
+    let checked = match (toml::from_str(input), toml::from_str(&out)) {
+        (Ok(before), Ok(after)) => {
+            is_redacted_copy(&toml::Value::Table(before), &toml::Value::Table(after), false)
+        }
+        _ => false,
+    };
+    if checked {
+        out
+    } else {
+        hidden_snapshot()
+    }
 }
 
 /// Object keys whose values are bearer secrets and must never reach an API
@@ -872,5 +1010,298 @@ mod tests {
             redact_config_snapshot("password = \"x\""),
             "password = \"***REDACTED***\""
         );
+    }
+
+    /// Parses `redacted` and returns the string at `path`.
+    fn toml_at(redacted: &str, path: &[&str]) -> String {
+        let mut value: toml::Value = toml::from_str(redacted)
+            .unwrap_or_else(|e| panic!("still valid TOML: {e}\n{redacted}"));
+        for key in path {
+            value = value[*key].clone();
+        }
+        value.to_string()
+    }
+
+    #[test]
+    fn snapshot_redacts_whole_multi_line_values() {
+        let toml = r#"[sources.a]
+connection_string = """
+Endpoint=sb://x/;SharedAccessKey=LEAK1
+second LEAK2 "" quote
+"""
+valid_tokens = [
+  "LEAK3", # note ] LEAK4
+  'LEAK5]',
+]
+password = '''
+LEAK6
+'''
+after = "kept"
+"#;
+        let once = redact_config_snapshot(toml);
+        assert!(!once.contains("LEAK"), "{once}");
+        assert_eq!(toml_at(&once, &["sources", "a", "after"]), "\"kept\"");
+        assert_eq!(toml_at(&once, &["sources", "a", "valid_tokens"]), "[\"***REDACTED***\"]");
+        assert_eq!(redact_config_snapshot(&once), once);
+    }
+
+    #[test]
+    fn snapshot_redacts_quoted_dotted_and_inline_keys() {
+        let toml = r#"auth.password = "LEAK1"
+"secret_access_key" = "LEAK2"
+sasl."password" = "LEAK3"
+sinks.hec.default_token = "LEAK4"
+tls.key_pass = "LEAK5"
+basic = { strategy = "basic", user = "svc", password = "LEAK6, } LEAK7", x = 1 }
+nested = [ { token = "LEAK8" }, { a = { "api_key" = 'LEAK9' }, b = "ok" } ]
+"odd=key" = "kept"
+headers = { Accept = "a=b, password = c" }
+"#;
+        let once = redact_config_snapshot(toml);
+        assert!(!once.contains("LEAK"), "{once}");
+        assert_eq!(toml_at(&once, &["auth", "password"]), "\"***REDACTED***\"");
+        for kept in ["user = \"svc\"", "x = 1", "b = \"ok\"", "\"odd=key\" = \"kept\"", "\"a=b, password = c\""] {
+            assert!(once.contains(kept), "{kept}: {once}");
+        }
+        assert_eq!(redact_config_snapshot(&once), once);
+    }
+
+    #[test]
+    fn snapshot_that_is_not_valid_toml_is_hidden() {
+        for toml in [
+            "a = 1\npassword = \"\"\"LEAK\nLEAK\n",
+            "a = 1\nvalid_tokens = [\"LEAK\",\n\"LEAK\"\n",
+            "password = \"LEAK\nb = 2\n",
+            "password = LEAK LEAK\nb = 2\n",
+            "password = \"LEAK\"\npassword = \"LEAK\"\n",
+        ] {
+            let once = redact_config_snapshot(toml);
+            assert_eq!(once, hidden_snapshot(), "{toml}");
+            assert_eq!(redact_config_snapshot(&once), once);
+        }
+    }
+
+    #[test]
+    fn snapshot_reads_keys_the_way_toml_does() {
+        let toml = r#""a\"b".password = "LEAK1"
+"\u0070assword" = "LEAK2"
+auth."pass\u0077ord" = "LEAK3" # was LEAK4
+'x' . "secret_access_key"='LEAK5'
+[sources."p.q" . token]
+name = "LEAK6"
+list = [ "LEAK7", { deep = "LEAK8" } ]
+[[_credentials]]
+any = "LEAK9"
+[[_credentials]]
+any = 12345
+[other]
+program = "x = 1\npassword = \"LEAK10\"\ny = 2"
+last = """
+valid_tokens = ["LEAK11"]"""
+kept = "a # b" # why
+"#;
+        let once = redact_config_snapshot(toml);
+        assert!(!once.contains("LEAK") && !once.contains("12345"), "{once}");
+        assert_ne!(once, hidden_snapshot());
+        assert!(once.contains("kept = \"a # b\" # why\n"), "{once}");
+        assert_eq!(
+            toml_at(&once, &["other", "program"]).matches("***REDACTED***").count(),
+            1,
+            "{once}"
+        );
+        assert_eq!(redact_config_snapshot(&once), once);
+    }
+
+    mod fuzz {
+        use super::super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Node {
+            /// A string value, and how to write it.
+            Text(String, u8),
+            Number(i64),
+            List(Vec<Node>),
+            Table(Vec<(String, u8, Node)>, u8),
+        }
+
+        fn unicode_escaped(text: &str) -> String {
+            text.chars().map(|c| format!("\\u{:04x}", c as u32)).collect()
+        }
+
+        /// One spelling of `key`; all of them decode to the same key.
+        fn written_key(key: &str, style: u8) -> String {
+            let bare = key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            match style % 5 {
+                0 if bare => key.to_string(),
+                1 if !key.contains('\'') => format!("'{key}'"),
+                2 => format!("\"{}\"", unicode_escaped(key)),
+                3 => {
+                    let mut chars = key.chars();
+                    let first = chars.next().unwrap();
+                    format!("\"{}{}\"", unicode_escaped(&first.to_string()), chars.as_str().replace('"', "\\\""))
+                }
+                _ => format!("\"{}\"", key.replace('"', "\\\"")),
+            }
+        }
+
+        fn written_text(text: &str, style: u8) -> String {
+            match style % 6 {
+                0 => format!("'{text}'"),
+                1 => format!("'''\n{text}\n]}} # \"\n'''"),
+                2 => format!("\"\"\"{text}\\\n   \" ]}} = {text}\"\"\""),
+                3 => format!("\"{}\"", unicode_escaped(text)),
+                4 => format!("'''{text}''''"),
+                _ => format!("\"{text}, }} ] # \\\" = \""),
+            }
+        }
+
+        fn written_inline(node: &Node) -> String {
+            match node {
+                Node::Text(text, style) => written_text(text, *style),
+                Node::Number(n) => n.to_string(),
+                Node::List(items) => {
+                    let items: Vec<_> = items.iter().map(written_inline).collect();
+                    format!("[ # ] =\n {} ]", items.join(" ,\n"))
+                }
+                Node::Table(entries, _) => {
+                    let entries: Vec<_> = entries
+                        .iter()
+                        .map(|(k, style, v)| format!("{} = {}", written_key(k, *style), written_inline(v)))
+                        .collect();
+                    format!("{{ {} }}", entries.join(", "))
+                }
+            }
+        }
+
+        /// Write `entries` at `path`: as lines, dotted keys, inline tables,
+        /// `[headers]` or `[[arrays of tables]]`.
+        fn write_table(path: &[String], entries: &[(String, u8, Node)], out: &mut String) {
+            let mut later = Vec::new();
+            for (key, style, node) in entries {
+                let written = written_key(key, *style);
+                match node {
+                    Node::Table(inner, how) if how % 4 == 1 && !inner.is_empty() => {
+                        for (k, s, v) in inner {
+                            out.push_str(&format!(
+                                "{written} . {} = {}\n",
+                                written_key(k, *s),
+                                written_inline(v)
+                            ));
+                        }
+                    }
+                    Node::Table(inner, how) if how % 4 >= 2 => later.push((written, inner, how % 4 == 3)),
+                    _ => out.push_str(&format!("{written} = {} # c\n", written_inline(node))),
+                }
+            }
+            for (written, inner, array) in later {
+                let mut path = path.to_vec();
+                path.push(written);
+                let name = path.join(".");
+                out.push_str(&if array { format!("[[{name}]]\n") } else { format!("[{name}]\n") });
+                write_table(&path, inner, out);
+            }
+        }
+
+        /// Put `LEAK` in every value below a secret key, and nowhere else.
+        fn mark_secrets(entries: &mut Vec<(String, u8, Node)>, secret: bool) {
+            let mut seen = std::collections::HashSet::new();
+            entries.retain(|(k, ..)| seen.insert(k.clone()));
+            for (key, _, node) in entries {
+                mark_node(node, secret || is_snapshot_secret_key(key));
+            }
+        }
+
+        fn mark_node(node: &mut Node, secret: bool) {
+            match node {
+                Node::Text(text, _) if secret => *text = format!("LEAK{text}"),
+                Node::Number(n) if secret => *n = 777_777_777,
+                Node::List(items) => items.iter_mut().for_each(|i| mark_node(i, secret)),
+                Node::Table(entries, _) => mark_secrets(entries, secret),
+                _ => {}
+            }
+        }
+
+        fn key() -> impl Strategy<Value = String> {
+            let secret: Vec<String> = SECRET_CONFIG_KEYS
+                .iter()
+                .chain(SECRET_CONFIG_SUBTREES)
+                .chain(SNAPSHOT_EXTRA_SECRET_KEYS)
+                .map(|k| k.to_string())
+                .collect();
+            prop_oneof![
+                2 => proptest::sample::select(secret),
+                3 => "[a-z]{1,4}",
+                1 => proptest::sample::select(vec!["a.b".to_string(), "x\"y".into(), "k=v".into(), "[t]".into(), "# n".into()]),
+            ]
+        }
+
+        fn node() -> impl Strategy<Value = Node> {
+            let leaf = prop_oneof![
+                4 => ("[a-z =,]{0,6}", any::<u8>()).prop_map(|(t, s)| Node::Text(t, s)),
+                1 => (0i64..1000).prop_map(Node::Number),
+            ];
+            leaf.prop_recursive(4, 40, 4, |inner| {
+                prop_oneof![
+                    1 => proptest::collection::vec(inner.clone(), 0..4).prop_map(Node::List),
+                    3 => (proptest::collection::vec((key(), any::<u8>(), inner), 0..5), any::<u8>())
+                        .prop_map(|(e, how)| Node::Table(e, how)),
+                ]
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
+            #[test]
+            fn no_secret_survives_in_any_valid_toml(
+                mut entries in proptest::collection::vec((key(), any::<u8>(), node()), 1..6)
+            ) {
+                mark_secrets(&mut entries, false);
+                let mut input = String::new();
+                write_table(&[], &entries, &mut input);
+                // Also proves that the generator writes valid TOML.
+                let parsed: Result<toml::Table, _> = toml::from_str(&input);
+                prop_assert!(parsed.is_ok(), "{:?}\n{}", parsed, input);
+
+                let once = redact_config_snapshot(&input);
+                prop_assert!(once != hidden_snapshot() || !input.contains('='), "hidden:\n{}", input);
+                let decoded = format!("{:?}", toml::from_str::<toml::Table>(&once).unwrap());
+                for text in [&once, &decoded] {
+                    prop_assert!(!text.contains("LEAK") && !text.contains("777777777"), "{}\n->\n{}", input, once);
+                }
+                prop_assert!(!once.contains(&unicode_escaped("LEAK")), "{}", once);
+                prop_assert_eq!(redact_config_snapshot(&once), once);
+            }
+
+            #[test]
+            fn arbitrary_text_never_panics(input in "[a-z=\"'\\[\\]{}#.,\\\\\n é]{0,80}") {
+                let once = redact_config_snapshot(&input);
+                prop_assert_eq!(redact_config_snapshot(&once), once);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_leaves_embedded_programs_and_plain_config_alone() {
+        let toml = r#"[transforms.parse]
+type = "remap"
+inputs = ["a", "b"]
+source = '''
+token = parse_json!(.message)
+.auth.token = del(.token)
+if .x == "y" { .password = "gone" }
+api_key = "in a program"
+'''
+[sinks.out]
+encoding = { codec = "json" }
+condition = """
+.a == "b"
+"""
+"#;
+        assert_eq!(redact_config_snapshot(toml), toml);
+        // The keys that were masked inside programs before still are.
+        let embedded = "source = '''\npassword = \"LEAK\"\nx = 1\n'''\n";
+        let once = redact_config_snapshot(embedded);
+        assert!(!once.contains("LEAK") && once.contains("x = 1\n'''\n"), "{once}");
     }
 }

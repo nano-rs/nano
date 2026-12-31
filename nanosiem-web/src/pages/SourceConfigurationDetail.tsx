@@ -733,7 +733,7 @@ export default function SourceConfigurationDetail() {
 
   return (
     <TooltipProvider delayDuration={200}>
-      <div className="flex h-full min-h-0 w-full flex-col gap-4 overflow-hidden px-6 pt-5 pb-6 [contain:layout]">
+      <div className="flex h-full min-h-0 w-full flex-col gap-4 overflow-y-auto lg:overflow-hidden px-1 sm:px-6 pt-5 pb-6 [contain:layout]">
         {/* NAN-4941: a source configuration opens inside Log Sources; push
             listeners belong to the Credentials tab, pull transports to Cloud pull. */}
         <LogSourcesTabs active={isListenerConfigType(config.config_type) ? 'credentials' : 'cloud-pull'} />
@@ -844,7 +844,7 @@ export default function SourceConfigurationDetail() {
           </div>
         ) : (
           /* Rules pane (left rail) + editor + test panel (right pane) */
-          <div className="flex-1 min-h-0 grid grid-cols-[340px_1fr] grid-rows-[1fr] min-w-0 border-t border-border">
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] lg:grid-rows-[1fr] min-w-0 border-t border-border">
             <RulesList
               config={config}
               selectedRuleId={selectedRuleId}
@@ -1747,7 +1747,7 @@ function RulesList({
     sourceTypeSet.has(rule.target_source_type) || matchValueSet.has(rule.target_source_type);
 
   return (
-    <div className="flex flex-col min-h-0 border-r border-border">
+    <div className="flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-border">
       <div className="flex items-center justify-between pr-3 pt-3 shrink-0">
         <div className="flex items-baseline gap-2">
           <h2 className="text-[12.5px] font-semibold text-foreground">Routing rules</h2>
@@ -1957,7 +1957,7 @@ function RuleEditor({
 
       {/* Match section */}
       <SectionCard title="Match">
-        <div className="grid grid-cols-[1fr_140px_1fr] gap-2">
+        <div className="grid grid-cols-[minmax(0,1fr)_110px_minmax(0,1fr)] sm:grid-cols-[1fr_140px_1fr] gap-2">
           <NanoLabel>Field</NanoLabel>
           <NanoLabel>Operator</NanoLabel>
           <NanoLabel>Value</NanoLabel>

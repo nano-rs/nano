@@ -1148,8 +1148,21 @@ pub fn ai_request_cost(model_id: &str) -> i32 {
     let model_lower = model_id.to_lowercase();
     // "glm" (Zhipu GLM family) is very cheap — bill it as lite. Insurance for
     // custom GLM entries that aren't in the upstream catalog with a tier.
-    let economy_models = ["haiku", "flash-lite", "claude-haiku", "gemini-flash", "glm"];
-    if economy_models.iter().any(|m| model_lower.contains(m)) {
+    let economy_models = [
+        "haiku",
+        "flash-lite",
+        "claude-haiku",
+        "gemini-flash",
+        "gemini-decision",
+        "glm",
+    ];
+    // "clef" and "decider" are compact single-pass Tier-1 Decision AI models
+    // (NAN-6297) — match on identifier segment boundaries so unrelated names
+    // like "oraclefoundry" never accidentally match "clef".
+    let is_decision_model = model_lower
+        .split(['/', '-', '_', '.', ':'])
+        .any(|seg| matches!(seg, "clef" | "decider"));
+    if is_decision_model || economy_models.iter().any(|m| model_lower.contains(m)) {
         AI_CREDIT_LITE
     } else {
         AI_CREDIT_FULL
@@ -1600,6 +1613,49 @@ mod tests {
         assert_eq!(ai_request_cost("z-ai/GLM-4-Flash"), AI_CREDIT_LITE);
         assert_eq!(ai_request_cost("claude-sonnet-4-6"), AI_CREDIT_FULL);
         assert_eq!(ai_request_cost("claude-opus-4-8"), AI_CREDIT_FULL);
+    }
+
+    #[test]
+    fn decision_ai_models_classify_as_lite_and_self_hosted_remains_zero() {
+        assert_eq!(ai_request_cost("@cf/cloudflare/clef"), AI_CREDIT_LITE);
+        assert_eq!(ai_request_cost("@cf/cloudflare/clef-flash"), AI_CREDIT_LITE);
+        assert_eq!(ai_request_cost("gemini-decision-2"), AI_CREDIT_LITE);
+        assert_eq!(ai_request_cost("gemini-decision-1"), AI_CREDIT_LITE);
+        assert_eq!(ai_request_cost("perplexity/guardian-1-decider"), AI_CREDIT_LITE);
+        assert_eq!(ai_request_cost("perplexity/pplx-decider-v1.3"), AI_CREDIT_LITE);
+        assert_eq!(ai_request_cost("self-hosted/qwen2.5:7b"), AI_CREDIT_NONE);
+        // Segment-boundary matching prevents substring false positives like "oraclefoundry".
+        assert_eq!(ai_request_cost("oraclefoundry/pro-1"), AI_CREDIT_FULL);
+        assert_eq!(ai_request_cost("my-oraclefoundry-70b"), AI_CREDIT_FULL);
+
+        assert_eq!(
+            credits_for_cost_tier(None, "@cf/cloudflare/clef"),
+            AI_CREDIT_LITE
+        );
+        assert_eq!(
+            credits_for_cost_tier(None, "@cf/cloudflare/clef-flash"),
+            AI_CREDIT_LITE
+        );
+        assert_eq!(
+            credits_for_cost_tier(None, "perplexity/guardian-1-decider"),
+            AI_CREDIT_LITE
+        );
+        assert_eq!(
+            credits_for_cost_tier(None, "self-hosted/qwen2.5:7b"),
+            AI_CREDIT_NONE
+        );
+        assert_eq!(
+            credits_for_cost_tier(Some("full"), "self-hosted/qwen2.5:7b"),
+            AI_CREDIT_NONE
+        );
+        assert_eq!(
+            credits_for_cost_tier(Some("economy"), "@cf/cloudflare/clef"),
+            AI_CREDIT_LITE
+        );
+        assert_eq!(
+            credits_for_cost_tier(Some("full"), "claude-sonnet-4-6"),
+            AI_CREDIT_FULL
+        );
     }
 
     #[test]

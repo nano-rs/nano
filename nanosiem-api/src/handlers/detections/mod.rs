@@ -16,6 +16,7 @@ pub(crate) mod crud;
 mod dispositions;
 mod import_export;
 mod lifecycle;
+mod nano_dataset_origins;
 mod predicates;
 mod retro_hunt;
 mod reviews;
@@ -30,6 +31,9 @@ pub use crud::*;
 pub use dispositions::*;
 pub use import_export::*;
 pub use lifecycle::*;
+pub(crate) use nano_dataset_origins::{
+    report_unknown_alert_sources, resolve_quiet_hidden_alert_notices,
+};
 pub use predicates::*;
 pub use retro_hunt::*;
 pub use reviews::*;

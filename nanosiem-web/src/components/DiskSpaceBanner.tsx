@@ -83,7 +83,7 @@ export function DiskSpaceBanner() {
       data-testid="disk-banner"
       data-level={alert.level}
       className={cn(
-        'mx-6 mt-3 flex items-start justify-between gap-3 rounded-md border px-3 py-2 text-[12px]',
+        'mx-2 sm:mx-6 mt-3 flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5 rounded-md border px-3 py-2 text-[12px]',
         imminent
           ? 'border-destructive/30 bg-destructive/10 text-destructive'
           : 'border-warning/30 bg-warning/10',

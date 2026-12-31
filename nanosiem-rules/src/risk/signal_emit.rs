@@ -2428,17 +2428,21 @@ fn find_risk_dataset_totals(entity: &str, rows: &[Value]) -> Option<RiskDatasetT
 /// derived signals can NEVER self-trigger correlator boosts or AI triage
 /// anti-suppression (P1-1). If the `dataset=signals` breakdown lookup fails or
 /// times out, returns `None` rather than falling back to unfiltered total risk.
-pub async fn lookup_live_entity_risk_context(
+/// Look up an entity's live non-derived accumulated risk summary while distinguishing
+/// confirmed zero/low risk (`Ok(None)` / `Ok(Some(ctx))`) from lookup errors or timeouts
+/// (`Err(reason)`). Callers enforcing fail-closed automation gates (e.g. Baselines 0-LLM
+/// short-circuit, `NAN-6443`) MUST treat `Err(_)` as risk-unverified and refuse early suppression.
+pub async fn lookup_live_entity_risk_context_checked(
     search_service: &SearchService,
     pool: &PgPool,
     tenant_id: &str,
     entity: &str,
     denied_sources: Option<&BTreeSet<String>>,
     timeout: StdDuration,
-) -> Option<LiveEntityRiskContext> {
+) -> Result<Option<LiveEntityRiskContext>, &'static str> {
     let trimmed = entity.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
-        return None;
+        return Err("invalid_or_unknown_entity");
     }
     let norm_tenant = {
         let t = tenant_id.trim().to_ascii_lowercase();
@@ -2451,7 +2455,7 @@ pub async fn lookup_live_entity_risk_context(
         }
     };
     let explicit_tenant = explicit_risk_tenant_from_str(&norm_tenant);
-    let exact_lit = format_npl_quoted_literal(trimmed)?;
+    let exact_lit = format_npl_quoted_literal(trimmed).ok_or("unquotable_entity_literal")?;
     let lower = trimmed.to_ascii_lowercase();
     let where_clause = if lower != trimmed {
         if let Some(lower_lit) = format_npl_quoted_literal(&lower) {
@@ -2496,22 +2500,25 @@ pub async fn lookup_live_entity_risk_context(
         Ok(Err(err)) => {
             tracing::debug!(
                 entity = %trimmed,
-                error = %err,
-                "risk_signal: live entity risk lookup failed; continuing fail-open"
+                error = ?err,
+                "risk_signal: live entity risk lookup failed"
             );
-            return None;
+            return Err("risk_dataset_query_error");
         }
         Err(_) => {
             tracing::debug!(
                 entity = %trimmed,
                 timeout_ms = timeout.as_millis(),
-                "risk_signal: live entity risk lookup timed out; continuing fail-open"
+                "risk_signal: live entity risk lookup timed out"
             );
-            return None;
+            return Err("risk_dataset_timeout");
         }
     };
 
-    let totals = find_risk_dataset_totals(trimmed, &resp.results)?;
+    let Some(totals) = find_risk_dataset_totals(trimmed, &resp.results) else {
+        // Confirmed: the live `risk` dataset query succeeded and returned zero risk rows for this entity.
+        return Ok(None);
+    };
 
     // Query `dataset=signals` with the exact entity (plus canonical casing from
     // `dataset=risk`) so we compute strictly non-derived detection-rule risk on
@@ -2556,17 +2563,17 @@ pub async fn lookup_live_entity_risk_context(
         Ok(Err(err)) => {
             tracing::debug!(
                 entity = %trimmed,
-                error = %err,
+                error = ?err,
                 "risk_signal: non-derived signals lookup failed; refusing unfiltered total risk fallback"
             );
-            return None;
+            return Err("signals_dataset_query_error");
         }
         Err(_) => {
             tracing::debug!(
                 entity = %trimmed,
                 "risk_signal: non-derived signals lookup timed out; refusing unfiltered total risk fallback"
             );
-            return None;
+            return Err("signals_dataset_timeout");
         }
     };
 
@@ -2598,7 +2605,7 @@ pub async fn lookup_live_entity_risk_context(
         }
     );
 
-    compute_non_derived_entity_risk_context(
+    Ok(compute_non_derived_entity_risk_context(
         &totals.entity,
         totals.entity_type.as_deref(),
         &sig_resp.results,
@@ -2608,7 +2615,28 @@ pub async fn lookup_live_entity_risk_context(
         watch_weight,
         Some(totals.score_24h),
         Some(totals.score_7d),
+    ))
+}
+
+pub async fn lookup_live_entity_risk_context(
+    search_service: &SearchService,
+    pool: &PgPool,
+    tenant_id: &str,
+    entity: &str,
+    denied_sources: Option<&BTreeSet<String>>,
+    timeout: StdDuration,
+) -> Option<LiveEntityRiskContext> {
+    lookup_live_entity_risk_context_checked(
+        search_service,
+        pool,
+        tenant_id,
+        entity,
+        denied_sources,
+        timeout,
     )
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

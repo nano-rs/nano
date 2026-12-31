@@ -19,9 +19,19 @@ export function Where() {
 }
 
 export function renderAt(path: string, element: ReactElement, routePath: string, state?: unknown) {
-  const [pathname, search] = path.split('?');
+  const [beforeHash, hash] = path.split('#');
+  const [pathname, search] = beforeHash.split('?');
   return render(
-    <MemoryRouter initialEntries={[{ pathname, search: search ? `?${search}` : '', state }]}>
+    <MemoryRouter
+      initialEntries={[
+        {
+          pathname,
+          search: search ? `?${search}` : '',
+          hash: hash ? `#${hash}` : '',
+          state,
+        },
+      ]}
+    >
       <Routes>
         <Route path={routePath} element={element} />
         <Route path="*" element={<Where />} />

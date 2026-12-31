@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::detection::match_payload::bound_match_events;
 
+use super::evaluator::NanoDetectionAlert;
 use super::hooks::{prepare_review_row, PreparedAlertRow, PreparedReviewRow};
 use super::scope::severity_label;
 
@@ -137,6 +138,38 @@ fn build_batch_review_rows_insert(
     });
     qb.push(" ON CONFLICT (rule_id, event_hash) DO NOTHING");
     qb
+}
+
+/// Store each match of a scheduled rule in live mode once, under the key its alert would have, and
+/// return the indexes of the new ones (NAN-6345). A live rule has no row in `alerts`, so without
+/// this its findings and counts repeat in every run that reads the same window.
+pub(crate) async fn claim_live_matches(
+    pool: &PgPool,
+    matches: &[(usize, &DetectionRule, &NanoDetectionAlert)],
+) -> Result<HashSet<usize>, sqlx::Error> {
+    let mut rows: Vec<PreparedReviewRow> = Vec::with_capacity(matches.len());
+    let mut by_key: HashMap<(Uuid, &str), usize> = HashMap::with_capacity(matches.len());
+    let mut new: HashSet<usize> = HashSet::new();
+    for (idx, rule, alert) in matches {
+        let Value::Array(events) = alert.to_matched_events_json() else { continue };
+        let Some(mut row) = prepare_review_row(rule, &events) else {
+            // Nothing to store it with: count it as new.
+            new.insert(*idx);
+            continue;
+        };
+        row.event_hash = alert.dedup_hash.clone();
+        row.event_count = i32::try_from(alert.match_count.max(1)).unwrap_or(i32::MAX);
+        if by_key.insert((rule.id, alert.dedup_hash.as_str()), *idx).is_none() {
+            rows.push(row);
+        }
+    }
+    for chunk in rows.chunks(REVIEW_ROW_BATCH_CHUNK_SIZE) {
+        let mut qb = build_batch_review_rows_insert(chunk);
+        qb.push(" RETURNING rule_id, event_hash");
+        let stored: Vec<(Uuid, String)> = qb.build_query_as().fetch_all(pool).await?;
+        new.extend(stored.iter().filter_map(|(rule, key)| by_key.get(&(*rule, key.as_str()))));
+    }
+    Ok(new)
 }
 
 pub(crate) async fn flush_review_rows(pool: &PgPool, rows: Vec<(DetectionRule, Vec<Value>)>) {

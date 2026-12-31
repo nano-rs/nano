@@ -5807,6 +5807,42 @@ check_required_stops() {
 }
 check_required_stops
 
+# NAN-6339: tell the operator what this upgrade changes for this installation,
+# before the confirmation below. It only reads. It stops the run only when nano
+# would lose the text of events, and never when the check itself could not run.
+PRE_UPGRADE_REPORT=""
+if [[ -n "$PRE_RUN_NANO_VERSION" && "$PRE_RUN_NANO_VERSION" != "$NANO_VERSION" && -r scripts/lib/pre-upgrade-check.sh ]]; then
+    # It stops itself after 90 seconds.
+    PRE_UPGRADE_REPORT=$(bash scripts/lib/pre-upgrade-check.sh --install-dir "$PWD" </dev/null) || echo "The pre-upgrade check did not finish. The upgrade goes on." >&2
+    if [[ -n "$PRE_UPGRADE_REPORT" ]]; then printf '%s\n' "$PRE_UPGRADE_REPORT"; fi
+    if [[ "$PRE_UPGRADE_REPORT" == "Pre-upgrade check: DO NOT UPGRADE YET."* ]]; then
+        if [[ "${NANO_ACK_EVENT_TEXT_LOSS:-0}" == 1 ]]; then
+            warn "NANO_ACK_EVENT_TEXT_LOSS=1: upgrading. nano will not keep the text of the events of the log sources in item 1 above."
+        elif [[ "${NANO_CHECK_ONLY:-0}" == 1 ]]; then
+            warn "NANO_CHECK_ONLY=1: a real run stops here, because nano would lose the text of some events (item 1 above)."
+        else
+            fail "Not upgraded: nano would lose the text of some events. Item 1 above names the log sources and the fix. Correct them and run this again. To upgrade anyway and lose that text, set NANO_ACK_EVENT_TEXT_LOSS=1."
+        fi
+    fi
+fi
+
+# NAN-6347: a setting that switches the IP allowlist off. Up to v2.7.6 it did
+# nothing on Compose. Said here, before anything changes, and again at the end.
+# No .env means a first install, so then only the shell variable counts.
+ALLOWLIST_NOTICE=""
+if [[ -r scripts/lib/allowlist-switch.sh ]]; then
+    # shellcheck source=scripts/lib/allowlist-switch.sh
+    . scripts/lib/allowlist-switch.sh
+    allowlist_env=.env
+    [[ -e .env ]] || allowlist_env=/dev/null
+    ALLOWLIST_NOTICE=$(nano_ip_allowlist_notice "$allowlist_env")
+    # Once is enough: the report above can already have this line of .env. The title
+    # of the item does not count: it is also in the list of what could not be checked.
+    if [[ -n "$ALLOWLIST_NOTICE" ]] && ! [[ "$ALLOWLIST_NOTICE" == *"because .env has"* && "$PRE_UPGRADE_REPORT" == *$'\n     - The .env file has NANO_IP_ALLOWLIST_DISABLED'* ]]; then
+        warn "$ALLOWLIST_NOTICE"
+    fi
+fi
+
 if [[ "${UPGRADE_CONFIRMED:-0}" != 1 ]]; then
     if [[ -e .git ]]; then
         confirm_upgrade "$PRE_RUN_NANO_VERSION" "$NANO_VERSION" "To restart without upgrading, re-run with NANO_SKIP_GIT_UPDATE=1 ./install.sh." check-only-ok
@@ -7570,6 +7606,20 @@ vector_native_pki_step() {
     done <<< "$expiring"
 }
 vector_native_pki_step
+# NAN-6340: nano-spool (uid 999) reads the listener key through a bind mount.
+# The one-shot spool-key-access service gives it group read on every `up`. A
+# key re-issued under a running nano-spool gets it now as well, so a restart
+# during the image pull below cannot meet a key it may not read. The new
+# release's image may not be here yet; the previous one does the same.
+if [[ "$STORAGE_ENGINE" == "nanostore" && "$VECTOR_NATIVE_RESTART" == "1" ]]; then
+    for spool_version in "$NANO_VERSION" "$PRE_RUN_NANO_VERSION"; do
+        [[ -n "$spool_version" ]] || continue
+        docker image inspect "${NANO_IMAGE_PREFIX}-ocsf:$spool_version" >/dev/null 2>&1 </dev/null || continue
+        NANO_VERSION="$spool_version" docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps \
+            --pull never -T spool-key-access </dev/null >/dev/null 2>&1 || true
+        break
+    done
+fi
 if [[ "$STORAGE_ENGINE" == "nanostore" && -s "$VECTOR_NATIVE_TLS_DIR/server.crt" ]] \
     && [[ -z "${NANO_VECTOR_NATIVE_ADDRESS+set}" ]] \
     && ! grep -q '^NANO_VECTOR_NATIVE_ADDRESS=' .env 2>/dev/null; then
@@ -8239,6 +8289,55 @@ if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" ]]; then
     stop_vector_for_pipeline_change
 fi
 
+# NAN-6340: a nano-spool that keeps crashing (it could not read its key in the
+# last run, for example) has the same definition as the new one, so `up` keeps
+# the container, sees it unhealthy and gives up on every service that waits for
+# it, although the cause is gone. Remove it, so `up` starts a new one. Its data
+# is in named volumes.
+#
+# spool_container_crashed <status> <exit code> <restarts> <health> <started at> <recent since>
+# is true only for a container that is down with an error now, or that Docker
+# restarted a short time ago and that is unhealthy. One that is healthy, still
+# starting (after a host reboot, for example) or has no health check stays.
+spool_container_crashed() {
+    case "$1" in
+        restarting) return 0 ;;
+        exited) [[ "$2" != 0 ]] ;;
+        running) [[ "$3" != 0 && "$4" == unhealthy && "$5" > "$6" ]] ;;
+        *) return 1 ;;
+    esac
+}
+if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+    spool_cid=$(docker compose "${COMPOSE_ARGS[@]}" ps -aq nano-spool </dev/null 2>/dev/null | awk 'NR == 1') || spool_cid=""
+    # UTC, as Docker prints it, so the two compare as text. Within 20 minutes
+    # after a host boot every start is recent, so none counts as a crash.
+    spool_since=$(date -u -d "@$(($(date +%s) - 600))" +%Y-%m-%dT%H:%M:%S 2>/dev/null \
+        || date -u -r "$(($(date +%s) - 600))" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || spool_since=9999
+    if [[ -r /proc/uptime ]] && (($(cut -d. -f1 /proc/uptime) < 1200)); then spool_since=9999; fi
+    # In a crash loop each try runs for about 10 s before it fails, and looks like
+    # a normal start. Give one that has restarted before up to 40 s to decide. A
+    # try of 10 s or more is followed by a new one at once, so "restarting" is
+    # hardly ever seen: a restart count that goes up says the same.
+    spool_first=""
+    for ((spool_try = 1; spool_try <= 20; spool_try++)); do
+        [[ -n "$spool_cid" ]] || break
+        read -r spool_status spool_exit spool_restarts spool_health spool_started < <(docker inspect --format \
+            '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' \
+            "$spool_cid" </dev/null 2>/dev/null) || break
+        spool_first=${spool_first:-$spool_restarts}
+        if spool_container_crashed "$spool_status" "$spool_exit" "$spool_restarts" "$spool_health" "$spool_started" "$spool_since" \
+            || [[ "$spool_health" == starting && "$spool_restarts" != "$spool_first" ]]; then
+            log "Replacing the nano-spool container that kept crashing (its data is kept)"
+            docker compose "${COMPOSE_ARGS[@]}" rm --stop --force nano-spool </dev/null >/dev/null \
+                || warn "Could not remove the crashed nano-spool container; starting it as it is."
+            break
+        fi
+        [[ "$spool_status $spool_health" == "running starting" && "$spool_restarts" != 0 && "$spool_try" != 20 ]] || break
+        [[ "$spool_try" != 1 ]] || log "Checking if nano-spool is starting or keeps crashing (up to 40 s)"
+        sleep 2
+    done
+fi
+
 log "Starting services"
 compose_up_args=(up -d)
 if [[ "$MULTI_NODE" == "1" && "${ROLE_CONFIG_WAS_PUBLISHED:-0}" == "1" ]]; then
@@ -8311,7 +8410,7 @@ compose_up_hint() {
             *) [[ "$health" == unhealthy ]] && extra+=" $name" ;;
         esac
     done <<< "$listing"
-    for service in clickhouse-migrate nanosiem-migrator postgres-ha postgres clickhouse keeper nano-spool nano-ocsf-poc nanosiem-search nanosiem-api nanosiem-jobs nano-api lb nginx vector $extra; do
+    for service in clickhouse-migrate nanosiem-migrator spool-key-access postgres-ha postgres clickhouse keeper nano-spool nano-ocsf-poc nanosiem-search nanosiem-api nanosiem-jobs nano-api lb nginx vector $extra; do
         [[ "$shown" == *" $service "* ]] && continue
         shown+="$service "
         docker compose "${COMPOSE_ARGS[@]}" ps -a --format '{{.Service}}' "$service" </dev/null 2>/dev/null \
@@ -8992,6 +9091,7 @@ if [[ -n "${AGENTLANE_NOTICES:-}" ]]; then
         if [[ -n "$agentlane_notice" ]]; then warn "$agentlane_notice"; fi
     done <<<"$AGENTLANE_NOTICES"
 fi
+if [[ -n "${ALLOWLIST_NOTICE:-}" ]]; then warn "$ALLOWLIST_NOTICE"; fi
 # NAN-6135: the backup recovery key must not stay on this server. Said last,
 # on every run while it is here, so it is the final thing the operator reads.
 # Never deleted for them: it may be their only copy.

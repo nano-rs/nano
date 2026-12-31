@@ -24,7 +24,7 @@ use nanosiem_core::audit::{actions as audit_actions, AuditEvent, AuditSource, Cl
 use nanosiem_core::auth::{
     mfa, permissions, AuthError, MfaChallengeRequest, MfaDisableRequest,
     MfaRegenerateBackupCodesRequest, MfaSetupCompleteResponse, MfaSetupRequest, MfaSetupResponse,
-    MfaStatusResponse, MfaVerifySetupRequest,
+    MfaStatusResponse, MfaVerifySetupRequest, TokenClaims, UserStatusResolver,
 };
 use nanosiem_core::typeid::TypeIdParam;
 
@@ -99,11 +99,35 @@ async fn resolve_setup_actor(
     headers: &HeaderMap,
     challenge_token: Option<&str>,
 ) -> Result<SetupActor, (StatusCode, Json<MfaApiError>)> {
-    resolve_setup_actor_with_tokens(&state.token_service, headers, challenge_token).await
+    let users = UserStatusResolver::new(state.pool.clone());
+    resolve_setup_actor_with_tokens(&state.token_service, Some(&users), headers, challenge_token)
+        .await
+}
+
+/// These routes are public (a user forced to enrol has no session yet), so the
+/// auth middleware never ran: apply its account, session and revocation check
+/// here (NAN-6308). `None` skips it, for unit tests without a database.
+async fn token_is_current(
+    users: Option<&UserStatusResolver>,
+    claims: &mut TokenClaims,
+) -> Result<bool, (StatusCode, Json<MfaApiError>)> {
+    let Some(users) = users else { return Ok(true) };
+    match users.admit_token(claims).await {
+        Ok(admitted) => Ok(admitted.is_some()),
+        Err(_) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(MfaApiError {
+                error: "user_status_unavailable".to_string(),
+                message: "Account status is temporarily unavailable. Please retry shortly."
+                    .to_string(),
+            }),
+        )),
+    }
 }
 
 async fn resolve_setup_actor_with_tokens(
     token_service: &nanosiem_core::auth::TokenService,
+    users: Option<&UserStatusResolver>,
     headers: &HeaderMap,
     challenge_token: Option<&str>,
 ) -> Result<SetupActor, (StatusCode, Json<MfaApiError>)> {
@@ -120,11 +144,16 @@ async fn resolve_setup_actor_with_tokens(
                 }),
             ));
         }
-        if let Ok(claims) = validated {
-            return Ok(SetupActor {
-                user_id: claims.sub,
-                challenge_jti: None,
-            });
+        if let Ok(mut claims) = validated {
+            // A brokered MSSP session has no local account to enrol.
+            if !nanosiem_core::auth::has_mssp_role(&claims.roles)
+                && token_is_current(users, &mut claims).await?
+            {
+                return Ok(SetupActor {
+                    user_id: claims.sub,
+                    challenge_jti: None,
+                });
+            }
         }
     }
     // Fall back to a challenge_token explicitly passed in the body.
@@ -132,11 +161,13 @@ async fn resolve_setup_actor_with_tokens(
     // single-use revocations are enforced across replicas.
     if let Some(token) = challenge_token.filter(|s| !s.is_empty()) {
         match token_service.validate_mfa_challenge_token_async(token).await {
-            Ok(claims) => {
-                return Ok(SetupActor {
-                    user_id: claims.sub,
-                    challenge_jti: Some((claims.jti, claims.exp)),
-                });
+            Ok(mut claims) => {
+                if token_is_current(users, &mut claims).await? {
+                    return Ok(SetupActor {
+                        user_id: claims.sub,
+                        challenge_jti: Some((claims.jti, claims.exp)),
+                    });
+                }
             }
             Err(nanosiem_core::auth::TokenError::RevocationUnavailable) => {
                 return Err((
@@ -1330,6 +1361,60 @@ mod tests {
         assert!(!viewer.claims.has_permission(ADMIN_RESET_MFA_PERMISSION));
     }
 
+    /// NAN-6308 (f151): the enrolment routes are public, so they must refuse a
+    /// token whose account or session no longer stands.
+    #[tokio::test]
+    #[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+    async fn enrolment_refuses_tokens_of_disabled_or_signed_out_users() {
+        use nanosiem_core::auth::{TokenConfig, TokenService};
+
+        let pool = nanosiem_test_db::require_pg_pool(4).await;
+        nanosiem_core::db::run_postgres_migrations(&pool).await.unwrap();
+        let tokens = TokenService::new(TokenConfig::new("mfa-enrolment-test-secret-32-bytes!!".into()));
+        let users = UserStatusResolver::new(pool.clone());
+        let (user, session) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO users (id, email, name, password_hash, status) VALUES ($1, $2, 'm', 'x', 'active')")
+            .bind(user)
+            .bind(format!("mfa-{user}@example.invalid"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at) VALUES ($1, $2, $3, NOW() + INTERVAL '1 day')")
+            .bind(session)
+            .bind(user)
+            .bind(session.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let access = tokens.create_access_token_for_session(user, vec![], session).unwrap();
+        let mut signed_in = HeaderMap::new();
+        signed_in.insert("authorization", format!("Bearer {access}").parse().unwrap());
+        let challenge = tokens.create_mfa_challenge_token(user).unwrap();
+        let none = HeaderMap::new();
+        let actor = |headers: HeaderMap, challenge: Option<String>| {
+            let (tokens, users) = (&tokens, &users);
+            async move {
+                resolve_setup_actor_with_tokens(tokens, Some(users), &headers, challenge.as_deref())
+                    .await
+                    .map(|a| a.user_id)
+                    .map_err(|e| e.0)
+            }
+        };
+
+        assert_eq!(actor(signed_in.clone(), None).await, Ok(user));
+        assert_eq!(actor(none.clone(), Some(challenge.clone())).await, Ok(user));
+
+        sqlx::query("DELETE FROM sessions WHERE id = $1").bind(session).execute(&pool).await.unwrap();
+        assert_eq!(actor(signed_in.clone(), None).await, Err(StatusCode::UNAUTHORIZED));
+
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(actor(none, Some(challenge)).await, Err(StatusCode::UNAUTHORIZED));
+    }
+
     #[tokio::test]
     async fn resolve_setup_actor_uses_async_distributed_revocation_check() {
         use nanosiem_core::auth::{TokenConfig, TokenService};
@@ -1344,7 +1429,7 @@ mod tests {
         let headers = HeaderMap::new();
 
         // 1. Unrevoked challenge token resolves the actor and captures its JTI.
-        let actor = resolve_setup_actor_with_tokens(&token_service, &headers, Some(&challenge))
+        let actor = resolve_setup_actor_with_tokens(&token_service, None, &headers, Some(&challenge))
             .await
             .expect("valid challenge token should succeed");
         assert_eq!(actor.user_id, user_id);
@@ -1353,7 +1438,7 @@ mod tests {
         // 2. In HA fail-closed mode without Valkey connected, `validate_mfa_challenge_token_async`
         //    returns `RevocationUnavailable` -> 503 (the old sync check bypassed this!).
         token_service.set_revocation_fail_closed(true);
-        let err = resolve_setup_actor_with_tokens(&token_service, &headers, Some(&challenge))
+        let err = resolve_setup_actor_with_tokens(&token_service, None, &headers, Some(&challenge))
             .await
             .expect_err("HA fail-closed denylist unavailability must reject challenge token");
         assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
@@ -1362,7 +1447,7 @@ mod tests {
         // 3. Once revoked, the challenge token is rejected with 401.
         token_service.set_revocation_fail_closed(false);
         token_service.revoke_token(jti, exp).await;
-        let err = resolve_setup_actor_with_tokens(&token_service, &headers, Some(&challenge))
+        let err = resolve_setup_actor_with_tokens(&token_service, None, &headers, Some(&challenge))
             .await
             .expect_err("revoked challenge token must be rejected");
         assert_eq!(err.0, StatusCode::UNAUTHORIZED);

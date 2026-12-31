@@ -816,6 +816,73 @@ fn estimate_row_map_bytes(row: &BTreeMap<String, Value>) -> usize {
     total
 }
 
+/// Budget charges for cells that `fillnull` and `table` write into every row without reading them
+/// from the data (f091). Query text is multiplied by the row count here, so a 200 KiB fill value
+/// or thousands of invented columns must count.
+///
+/// The first 8 columns of a QUERY are free, up to 64 bytes of text per cell: they cost no more
+/// than the row itself, and an ordinary `fillnull value="N/A" a, b, c` over a million groups must
+/// keep working. Create one per query, next to its byte budget, never one per stage.
+pub(crate) struct SyntheticCells {
+    free_columns: usize,
+}
+
+impl SyntheticCells {
+    const FREE_VALUE_BYTES: usize = 64;
+
+    pub(crate) fn per_query() -> Self {
+        Self { free_columns: 8 }
+    }
+
+    /// Use up to `columns` of the free columns that are left; returns how many are free.
+    pub(crate) fn take_free(&mut self, columns: usize) -> usize {
+        let free = columns.min(self.free_columns);
+        self.free_columns -= free;
+        free
+    }
+
+    /// Bytes for the empty slots of `columns` added columns.
+    pub(crate) fn slot_bytes(rows: usize, columns: usize) -> usize {
+        rows.saturating_mul(columns).saturating_mul(std::mem::size_of::<TypedCell>())
+    }
+
+    /// Bytes for the text of one cell.
+    pub(crate) fn text_bytes(free: bool, value_bytes: usize) -> usize {
+        if free {
+            value_bytes.saturating_sub(Self::FREE_VALUE_BYTES)
+        } else {
+            value_bytes
+        }
+    }
+
+    /// Bytes for a `table` stage. A repeated column clones the whole cell again, so the text of
+    /// every repeat is charged in full.
+    pub(crate) fn table_stage_bytes<'a>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = &'a Vec<TypedCell>>,
+        col_indices: &[Option<usize>],
+    ) -> usize {
+        let mut seen = HashSet::new();
+        let repeated: Vec<usize> = col_indices
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|i| !seen.insert(*i))
+            .collect();
+        let added = col_indices.iter().filter(|c| c.is_none()).count() + repeated.len();
+        let free = self.take_free(added);
+        let mut bytes = Self::slot_bytes(rows.len(), added - free);
+        if !repeated.is_empty() {
+            for row in rows {
+                for &i in &repeated {
+                    bytes = bytes.saturating_add(typed_cell_heap_bytes(&row[i]));
+                }
+            }
+        }
+        bytes
+    }
+}
+
 #[inline]
 pub(crate) fn typed_cell_heap_bytes(cell: &TypedCell) -> usize {
     match cell {
@@ -1505,7 +1572,7 @@ enum SegmentBatchSource<'a> {
 
 /// Read-only segment schema summary implemented for both already-open [`SegmentReader`]s and
 /// lightweight [`LiveSegment`] handles (interned `LiveSegmentSchema` — zero `.seg` file opens!).
-trait SegmentSchemaSummary {
+trait SegmentSchemaSummary: Send + Sync {
     fn summary_ocsf_version(&self) -> OcsfVersion;
     fn summary_class_uid(&self) -> u32;
     fn summary_scalar_columns(&self) -> &[String];
@@ -1513,14 +1580,123 @@ trait SegmentSchemaSummary {
     fn summary_col_dtype_masks(&self) -> &HashMap<String, u8>;
     fn summary_array_leaf_dtype_masks(&self) -> &HashMap<String, HashMap<String, u8>>;
     fn summary_time_bounds(&self) -> (i64, i64, u64);
-    fn summary_segment_id(&self) -> &str;
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]);
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String>;
+    /// Columns that a restricted caller may see, `None` if that is all of them.
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>>;
     /// Whether this segment's column schema is already resident in RAM without issuing remote I/O.
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
         true
     }
+}
+
+/// Column names and array paths of `seg` that a caller with this scope may see, or `None` if the
+/// scope hides no row of the segment.
+///
+/// Segments hold several source types, and the footer lists the columns of all of them. Any code
+/// that offers column names from a footer must filter them with this, or a source-restricted user
+/// learns the field names of denied sources (f239).
+pub fn visible_columns_for_scope(
+    seg: &SegmentReader,
+    rbac: &RbacScope,
+) -> Option<Arc<HashSet<String>>> {
+    visible_columns_with(seg.meta(), seg.file_len(), seg.expected_sha256(), rbac, || {
+        Some(scoped_visible_columns(seg, rbac))
+    })
+}
+
+/// Visible columns by segment content and allowed sources. Segments are immutable, so an entry
+/// never goes stale. A segment whose metadata does not name its sources has no such key and is
+/// never cached.
+#[derive(Default)]
+struct VisibleColumnsCache {
+    entries: HashMap<([u8; 32], Vec<u16>), Arc<HashSet<String>>>,
+    bytes: usize,
+}
+
+static VISIBLE_COLUMNS_CACHE: LazyLock<std::sync::Mutex<VisibleColumnsCache>> =
+    LazyLock::new(Default::default);
+const VISIBLE_COLUMNS_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// `compute` returns `None` if the segment cannot be read; then nothing is visible.
+fn visible_columns_with(
+    meta: &SegmentMeta,
+    file_len: u64,
+    sha256: [u8; 32],
+    rbac: &RbacScope,
+    compute: impl FnOnce() -> Option<HashSet<String>>,
+) -> Option<Arc<HashSet<String>>> {
+    if !rbac.allows_tenant(&meta.tenant_id) {
+        return Some(Arc::default());
+    }
+    let row_mask = rbac.segment_row_mask(&meta.segment_id, file_len, sha256);
+    let hides_source = rbac.is_source_restricted()
+        && (meta.source_type_ids.is_empty()
+            || !meta.source_type_ids.iter().all(|&id| rbac.allows(id)));
+    if !hides_source {
+        let mask = row_mask?;
+        if let Some(cols) = &mask.visible_columns {
+            return Some(Arc::clone(cols));
+        }
+    }
+    if row_mask.is_some() || sha256 == [0u8; 32] || meta.source_type_ids.is_empty() {
+        return Some(Arc::new(compute().unwrap_or_default()));
+    }
+    let mut allowed: Vec<u16> = meta
+        .source_type_ids
+        .iter()
+        .copied()
+        .filter(|&id| rbac.allows(id))
+        .collect();
+    allowed.sort_unstable();
+    let key = (sha256, allowed);
+    let lock = || VISIBLE_COLUMNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cols) = lock().entries.get(&key) {
+        return Some(Arc::clone(cols));
+    }
+    let Some(cols) = compute() else {
+        return Some(Arc::default());
+    };
+    let cols = Arc::new(cols);
+    let bytes = 128 + cols.iter().map(|c| c.len() + 48).sum::<usize>();
+    let mut cache = lock();
+    if cache.bytes + bytes > VISIBLE_COLUMNS_CACHE_MAX_BYTES {
+        *cache = VisibleColumnsCache::default();
+    }
+    if cache.entries.insert(key, Arc::clone(&cols)).is_none() {
+        cache.bytes += bytes;
+    }
+    Some(cols)
+}
+
+fn scoped_visible_columns(seg: &SegmentReader, rbac: &RbacScope) -> HashSet<String> {
+    // The rows a scan with this scope would read, so columns and rows cannot disagree.
+    let mut visible_rows = 0u64;
+    let stripes = seg
+        .footer()
+        .stripes
+        .iter()
+        .map(|s_dir| match compute_allowed_stripe_rows(seg, s_dir, rbac, None).0 {
+            None => {
+                visible_rows += u64::from(s_dir.row_count);
+                StripeRowMask::AllVisible
+            }
+            Some(rows) => {
+                visible_rows += rows.len() as u64;
+                let mut bits = vec![false; s_dir.row_count as usize];
+                for r in rows {
+                    if let Some(bit) = bits.get_mut(r as usize) {
+                        *bit = true;
+                    }
+                }
+                StripeRowMask::from_bools(&bits)
+            }
+        })
+        .collect();
+    seg.compute_visible_columns_for_row_mask(&SegmentRowMask {
+        stripes,
+        visible_rows,
+        visible_columns: None,
+    })
 }
 
 impl SegmentSchemaSummary for SegmentReader {
@@ -1553,19 +1729,8 @@ impl SegmentSchemaSummary for SegmentReader {
         let m = self.meta();
         (m.min_event_time_ms, m.max_event_time_ms, m.row_count)
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        &self.meta().segment_id
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (&self.meta().segment_id, self.file_len(), self.expected_sha256())
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        if let Some(ref cols) = mask.visible_columns {
-            return cols.as_ref().clone();
-        }
-        self.compute_visible_columns_for_row_mask(mask)
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        visible_columns_for_scope(self, rbac)
     }
 }
 
@@ -1599,22 +1764,15 @@ impl SegmentSchemaSummary for LiveSegment {
         let m = self.meta();
         (m.min_event_time_ms, m.max_event_time_ms, m.row_count)
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        &self.meta().segment_id
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (&self.meta().segment_id, self.file_len(), self.expected_sha256())
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        if let Some(ref cols) = mask.visible_columns {
-            return cols.as_ref().clone();
-        }
-        match self.open_uncached() {
-            Ok(reader) => reader.compute_visible_columns_for_row_mask(mask),
-            Err(_) => HashSet::new(), // Fail closed: never leak unverified columns on open failure.
-        }
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        visible_columns_with(
+            self.meta(),
+            self.file_len(),
+            self.expected_sha256(),
+            rbac,
+            // Fail closed: never leak unverified columns on open failure.
+            || Some(scoped_visible_columns(&*self.open_uncached().ok()?, rbac)),
+        )
     }
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
@@ -1651,16 +1809,8 @@ impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for Arc<T> {
     fn summary_time_bounds(&self) -> (i64, i64, u64) {
         (**self).summary_time_bounds()
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        (**self).summary_segment_id()
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (**self).summary_mask_identity()
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        (**self).summary_visible_columns_for_mask(mask)
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        (**self).summary_visible_columns(rbac)
     }
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
@@ -1697,16 +1847,8 @@ impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for &T {
     fn summary_time_bounds(&self) -> (i64, i64, u64) {
         (**self).summary_time_bounds()
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        (**self).summary_segment_id()
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (**self).summary_mask_identity()
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        (**self).summary_visible_columns_for_mask(mask)
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        (**self).summary_visible_columns(rbac)
     }
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
@@ -2267,6 +2409,19 @@ impl QueryEngine {
         PrevalenceRuntimeSettings::unpack(self.prevalence_settings.load(Ordering::Acquire))
     }
 
+    #[inline]
+    fn prevalence_eval_ctx<'a>(
+        &self,
+        snap: Option<&'a PrevalenceSnapshot>,
+        plan: &OptimizedNplPlan,
+    ) -> PrevalenceEvalContext<'a> {
+        PrevalenceEvalContext {
+            snap,
+            settings: self.prevalence_settings(),
+            reference_now_ms: plan.prevalence_reference_ms,
+        }
+    }
+
     /// Cap maximum materialized result rows returned to Rust heap (default `DEFAULT_RESULT_LIMIT`).
     pub fn with_result_limit(mut self, limit: usize) -> Self {
         self.result_limit = limit.max(1);
@@ -2458,10 +2613,7 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
         let right_cols = self.collect_registered_right_columns(plan);
         let mut guard = self.acquire_duckdb_with_cancel(cancel, rbac.tenant_id.as_deref())?;
@@ -2548,10 +2700,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
 
         // Tier A: Header-Only Instant Stats (< 1 ms, 0 B column decompression, 100% RBAC-safe!)
@@ -2731,10 +2880,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
 
         let mut hybrid_tier_a: Option<HeaderOnlyHybridPartition> = None;
@@ -2975,10 +3121,7 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
         let mut open_failures = LiveSegmentOpenFailures::default();
 
@@ -3068,10 +3211,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
         let mut open_failures = LiveSegmentOpenFailures::default();
 
@@ -3543,10 +3683,7 @@ impl QueryEngine {
 
         // 4. Scan ONLY the surviving stripes (skipping redundant segment-level filter GETs!).
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         if plan.gear == ExecutionGear::Gear1PureRust {
             if is_tier_b_fast_agg_plan(plan) {
                 let saved_stats = stats.clone();
@@ -4960,6 +5097,17 @@ enum CompiledPrefixOp {
 struct PrevalenceEvalContext<'a> {
     snap: Option<&'a PrevalenceSnapshot>,
     settings: PrevalenceRuntimeSettings,
+    /// Optional reference timestamp (UTC epoch ms) anchoring `*_first_seen` comparisons
+    /// in place of wall-clock `now()` (e.g., stepped historical backtest windows, NAN-6428).
+    reference_now_ms: Option<i64>,
+}
+
+impl<'a> PrevalenceEvalContext<'a> {
+    #[inline]
+    fn effective_now_ms(&self) -> i64 {
+        self.reference_now_ms
+            .unwrap_or_else(prevalence_query_now_ms)
+    }
 }
 
 impl PrevalenceEvalContext<'static> {
@@ -4969,6 +5117,7 @@ impl PrevalenceEvalContext<'static> {
             rarity_threshold: crate::types::DEFAULT_PREVALENCE_RARITY_THRESHOLD,
             tracking: PrevalenceTrackingFlags::ALL,
         },
+        reference_now_ms: None,
     };
 }
 
@@ -5953,10 +6102,7 @@ impl CompiledPreAggPrefix {
                         Some(ctx) => (ctx.tenant_id, ctx.prevalence, ctx.now_ms),
                         None => (
                             "default",
-                            PrevalenceEvalContext {
-                                snap: None,
-                                settings: PrevalenceRuntimeSettings::default(),
-                            },
+                            PrevalenceEvalContext::NONE,
                             prevalence_query_now_ms(),
                         ),
                     };
@@ -6739,7 +6885,7 @@ impl<'a> SegmentStripeView<'a> {
             .column(UNMAPPED_TAIL_COLUMN)
             .and_then(|c| c.as_str(row_idx))
             .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok());
         let mut cache = self.unmapped_tail_row_cache.borrow_mut();
         *cache = Some((row_idx, parsed));
         cache
@@ -8566,7 +8712,7 @@ fn json_meta_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
         return false;
     }
     let json_slice = raw.strip_prefix("__json__").unwrap_or(raw);
-    if let Ok(doc) = serde_json::from_str::<Value>(json_slice) {
+    if let Ok(doc) = crate::storage::json_depth::from_stored_str::<Value>(json_slice) {
         json_any_string_leaf_matches(&doc, pred)
     } else {
         pred(json_slice)
@@ -8575,7 +8721,7 @@ fn json_meta_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
 
 #[inline]
 fn jtype_json_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
-    if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+    if let Ok(doc) = crate::storage::json_depth::from_stored_str::<Value>(raw) {
         json_any_string_leaf_matches(&doc, pred)
     } else {
         pred(raw)
@@ -9264,7 +9410,7 @@ fn scan_segments_gear1_inner(
         || plan.stages.iter().any(|s| {
             matches!(s, PipeStage::Prevalence { conditions, .. } if !conditions.is_empty())
         });
-    let prevalence_now_ms = prevalence_query_now_ms();
+    let prevalence_now_ms = prevalence_snap.effective_now_ms();
 
     let table_cols: Option<Vec<String>> = plan
         .stages
@@ -9535,7 +9681,7 @@ fn scan_segments_gear1_inner(
             // Phase B (Late Materialization): Load ONLY remaining projection columns + array leaves on hit stripes!
             // Canonicalize OCSF 2.0 column names on `SELECT *` so mixed 1.x + 2.0 windows emit consistent
             // canonical fields (`src_endpoint.ip`, `device.hostname`, `process.cmd_line`, etc.).
-            // When this segment carries a `SegmentRowMask`, restrict `SELECT *` schema discovery
+            // When the scope hides rows of this segment (source type or `SegmentRowMask`), restrict `SELECT *` schema discovery
             // strictly to columns present on visible rows BEFORE `row_map` / `FillNull` / `Eval` so
             // denied-only field names never leak even under `| fillnull` while preserving empty
             // user-synthesized `| eval` / `| rename` columns!
@@ -9544,13 +9690,7 @@ fn scan_segments_gear1_inner(
                 cs.insert("event_time_ms".into());
                 cs.insert("class_uid".into());
                 cs.insert("source_type".into());
-                let masked_allowed_cols: Option<HashSet<String>> = rbac
-                    .segment_row_mask(
-                        &seg.meta().segment_id,
-                        seg.file_len(),
-                        seg.expected_sha256(),
-                    )
-                    .map(|m| seg.summary_visible_columns_for_mask(m));
+                let masked_allowed_cols = visible_columns_for_scope(seg, rbac);
                 let is_v2 = CompatAdapter::is_v2(seg.ocsf_version());
                 for c in s_dir.columns.keys() {
                     if c != "raw_data" && c != UNMAPPED_TAIL_COLUMN && !c.starts_with('_') {
@@ -12335,6 +12475,8 @@ pub(crate) fn apply_post_duckdb_prevalence_tail_pub(
     tail_stages: &[PipeStage],
     tenant_id: &str,
     prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_settings: PrevalenceRuntimeSettings,
+    prevalence_reference_ms: Option<i64>,
     result_limit: usize,
 ) -> Result<()> {
     apply_post_duckdb_prevalence_tail(
@@ -12343,7 +12485,8 @@ pub(crate) fn apply_post_duckdb_prevalence_tail_pub(
         tenant_id,
         PrevalenceEvalContext {
             snap: prevalence_snap,
-            settings: PrevalenceRuntimeSettings::default(),
+            settings: prevalence_settings,
+            reference_now_ms: prevalence_reference_ms,
         },
         result_limit,
     )
@@ -13063,7 +13206,7 @@ fn scan_column_data_for_keyword(
                         continue;
                     }
                 }
-                if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+                if let Ok(doc) = crate::storage::json_depth::from_stored_str::<Value>(raw) {
                     if json_any_string_leaf_matches(&doc, &pred) {
                         matched[r] = true;
                         any_hit = true;
@@ -13921,9 +14064,7 @@ fn eval_keyword_expr_stripe_streaming(
                 if flat_needles.len() == 1 {
                     let needle = flat_needles[0];
                     let ac = if needle.is_ascii() {
-                        AhoCorasick::builder()
-                            .ascii_case_insensitive(true)
-                            .build([needle])
+                        crate::query::filter_eval::build_literal_matcher(true, &[needle])
                             .ok()
                     } else {
                         None
@@ -13942,9 +14083,7 @@ fn eval_keyword_expr_stripe_streaming(
                 }
                 let all_ascii = flat_needles.iter().all(|n| n.is_ascii());
                 let multi_ac = if all_ascii {
-                    AhoCorasick::builder()
-                        .ascii_case_insensitive(true)
-                        .build(&flat_needles)
+                    crate::query::filter_eval::build_literal_matcher(true, &flat_needles)
                         .ok()
                 } else {
                     None
@@ -16213,7 +16352,7 @@ fn json_fallback_reconstruct_array_elements(
                 continue;
             }
             if let Some(raw_json) = m.strip_prefix("__json__") {
-                if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+                if let Ok(v) = crate::storage::json_depth::from_stored_str::<Value>(raw_json) {
                     items.push(v);
                     continue;
                 }
@@ -16230,7 +16369,7 @@ fn json_fallback_reconstruct_array_elements(
         let mut obj = meta_col
             .and_then(|mc| mc.as_str(elem_idx))
             .filter(|s| !s.is_empty() && *s != "__null__" && !s.starts_with("__json__"))
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok())
             .and_then(|v| match v {
                 Value::Object(m) => Some(m),
                 _ => None,
@@ -16536,12 +16675,15 @@ pub fn eval_stripe_json_fallback_row_by_row(
             }
         })
         .collect();
-    array_paths.sort_by_key(|k| (k.matches("[]").count(), *k));
-    let mut full_arrays: Vec<(&str, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
+    array_paths.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), *k));
+    let mut full_arrays: Vec<(Vec<&str>, ArrayStructStripe)> =
+        Vec::with_capacity(array_paths.len());
     for arr_path in array_paths {
         check_cancel_ctx(cancel)?;
         let arr = seg.read_array_struct_stripe(s_dir.stripe_idx, arr_path)?;
-        full_arrays.push((arr_path, arr));
+        if let Some(parts) = crate::storage::reader::readable_array_parts(s_dir, arr_path)? {
+            full_arrays.push((parts, arr));
+        }
     }
 
     let payload_cols: Vec<(&str, &ColumnData)> = full_batch
@@ -16592,7 +16734,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
         if let Some(mc) = json_meta_col {
             if let Some(s) = mc.as_str(r) {
                 if !s.is_empty() {
-                    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                    if let Ok(Value::Object(m)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                         json_fallback_deep_merge_objects(&mut root_map, m);
                     }
                 }
@@ -16606,7 +16748,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
         if let Some(tc) = unmapped_tail_col {
             if let Some(tail_json) = tc.as_str(r) {
                 if !tail_json.is_empty() {
-                    if let Ok(Value::Object(mut tmap)) = serde_json::from_str::<Value>(tail_json) {
+                    if let Ok(Value::Object(mut tmap)) = crate::storage::json_depth::from_stored_str::<Value>(tail_json) {
                         if let Some(Value::Object(spilled)) =
                             tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
                         {
@@ -16625,7 +16767,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
                 }
             }
         }
-        for (arr_path, arr) in &full_arrays {
+        for (parts, arr) in &full_arrays {
             if arr.level_offsets.is_empty() {
                 continue;
             }
@@ -16634,7 +16776,6 @@ pub fn eval_stripe_json_fallback_row_by_row(
             if leaf_start == leaf_end {
                 continue;
             }
-            let parts: Vec<&str> = arr_path.split("[].").collect();
             if parts.len() == 1 {
                 crate::storage::dremel::insert_dotted(
                     &mut root_map,
@@ -16642,7 +16783,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
                     arr.reconstruct_row(r),
                 );
             } else {
-                json_fallback_attach_nested_array(&mut root_map, &parts, arr, 0, r);
+                json_fallback_attach_nested_array(&mut root_map, parts, arr, 0, r);
             }
         }
         let rec = crate::types::OcsfRecord {
@@ -16746,11 +16887,14 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
                 .any(|p| json_fallback_path_overlaps(&norm, p))
         })
         .collect();
-    array_paths.sort_by_key(|k| (k.matches("[]").count(), *k));
-    let mut full_arrays: Vec<(&str, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
+    array_paths.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), *k));
+    let mut full_arrays: Vec<(Vec<&str>, ArrayStructStripe)> =
+        Vec::with_capacity(array_paths.len());
     for arr_path in array_paths {
         let arr = seg.read_array_struct_stripe(s_dir.stripe_idx, arr_path)?;
-        full_arrays.push((arr_path, arr));
+        if let Some(parts) = crate::storage::reader::readable_array_parts(s_dir, arr_path)? {
+            full_arrays.push((parts, arr));
+        }
     }
 
     let payload_cols: Vec<(&str, &ColumnData)> = full_batch
@@ -16790,7 +16934,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
         if let Some(mc) = json_meta_col {
             if let Some(s) = mc.as_str(r) {
                 if !s.is_empty() {
-                    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                    if let Ok(Value::Object(m)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                         json_fallback_deep_merge_objects(&mut root_map, m);
                     }
                 }
@@ -16804,7 +16948,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
         if let Some(tc) = unmapped_tail_col {
             if let Some(tail_json) = tc.as_str(r) {
                 if !tail_json.is_empty() {
-                    if let Ok(Value::Object(mut tmap)) = serde_json::from_str::<Value>(tail_json) {
+                    if let Ok(Value::Object(mut tmap)) = crate::storage::json_depth::from_stored_str::<Value>(tail_json) {
                         if let Some(Value::Object(spilled)) =
                             tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
                         {
@@ -16823,7 +16967,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
                 }
             }
         }
-        for (arr_path, arr) in &full_arrays {
+        for (parts, arr) in &full_arrays {
             if arr.level_offsets.is_empty() {
                 continue;
             }
@@ -16832,7 +16976,6 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
             if leaf_start == leaf_end {
                 continue;
             }
-            let parts: Vec<&str> = arr_path.split("[].").collect();
             if parts.len() == 1 {
                 crate::storage::dremel::insert_dotted(
                     &mut root_map,
@@ -16840,7 +16983,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
                     arr.reconstruct_row(r),
                 );
             } else {
-                json_fallback_attach_nested_array(&mut root_map, &parts, arr, 0, r);
+                json_fallback_attach_nested_array(&mut root_map, parts, arr, 0, r);
             }
         }
         let doc = Value::Object(root_map);
@@ -17353,9 +17496,18 @@ fn ci_node_needs_json_eval(
         CiFilterNode::ArrayElemMatch { array_path, .. } => {
             let norm = normalize_array_path(array_path);
             let nested = format!("{norm}[].");
-            s_dir.arrays.keys().any(|k| k.starts_with(&nested))
+            s_dir.has_arrays_as_json() || s_dir.arrays.keys().any(|k| k.starts_with(&nested))
         }
         CiFilterNode::Compare { field, op } => {
+            // The field can be in an array that this stripe keeps as JSON, wholly or for some
+            // rows. Only the rebuilt record has all of its values.
+            if s_dir.has_arrays_as_json()
+                && field != "metadata.uid"
+                && system_col_for_logical(field).is_none()
+                && !s_dir.columns.get(field).is_some_and(|m| m.null_count == Some(0))
+            {
+                return true;
+            }
             if let Some((arr, sub)) = split_array_bracket_path(field) {
                 let nested = format!("{}[].{}", normalize_array_path(arr), sub);
                 return s_dir.arrays.keys().any(|k| k == &nested || k.starts_with(&format!("{nested}[]")));
@@ -20460,18 +20612,19 @@ fn expand_select_all_logical_cols<S: SegmentSchemaSummary>(
         out.insert("event_time_ms".to_string());
         out.insert("class_uid".to_string());
         out.insert("source_type".to_string());
-        for seg in segments {
-            let masked_allowed_cols: Option<HashSet<String>> = if rbac
-                .segment_row_masks
-                .as_deref()
-                .is_some_and(|m| m.contains_key(seg.summary_segment_id()))
-            {
-                let (seg_id, file_len, sha256) = seg.summary_mask_identity();
-                rbac.segment_row_mask(seg_id, file_len, sha256)
-                    .map(|m| seg.summary_visible_columns_for_mask(m))
+        // Segments with hidden rows may have to be opened, so check them in parallel.
+        let visible: Vec<Option<Arc<HashSet<String>>>> =
+            if rbac.is_source_restricted() || rbac.segment_row_masks.is_some() {
+                query_cpu_pool().install(|| {
+                    segments
+                        .par_iter()
+                        .map(|seg| seg.summary_visible_columns(rbac))
+                        .collect()
+                })
             } else {
-                None
+                vec![None; segments.len()]
             };
+        for (seg, masked_allowed_cols) in segments.iter().zip(visible) {
             let is_v2 = CompatAdapter::is_v2(seg.summary_ocsf_version());
             for c in seg.summary_scalar_columns() {
                 if c == "raw_data" || c == UNMAPPED_TAIL_COLUMN || c.starts_with('_') {
@@ -20833,6 +20986,7 @@ fn apply_post_agg_stages_columnar(
         .map(|row| (row, EvalStringBudget::per_row()))
         .collect();
     let post_budget = Gear1ByteBudget::new(configured_post_agg_budget_bytes());
+    let mut synthetic = SyntheticCells::per_query();
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
     let max_groups = configured_gear1_max_groups();
     let mut post_truncated = false;
@@ -20941,6 +21095,11 @@ fn apply_post_agg_stages_columnar(
                     .ok()
                     .map(TypedCell::I64)
                     .or_else(|| parse_finite_f64(value).map(TypedCell::F64));
+                let free = synthetic.take_free(if fields.is_empty() { cols.len() } else { fields.len() });
+                let new_cols = fields.iter().skip(free).filter(|f| !cols.contains(f)).count();
+                if !post_budget.charge(SyntheticCells::slot_bytes(rows.len(), new_cols)) {
+                    return Ok(None);
+                }
                 let target_indices: Vec<usize> = if fields.is_empty() {
                     cols.iter()
                         .enumerate()
@@ -20962,7 +21121,7 @@ fn apply_post_agg_stages_columnar(
                     }
                     idxs
                 };
-                for ci in target_indices {
+                for (n, ci) in target_indices.into_iter().enumerate() {
                     let saw_non_num = rows.iter().any(|(r, _)| {
                         let c = &r[ci];
                         !c.is_null_or_empty_str()
@@ -20978,8 +21137,13 @@ fn apply_post_agg_stages_columnar(
                     } else {
                         TypedCell::Str(value.clone())
                     };
+                    let fill_bytes =
+                        SyntheticCells::text_bytes(n < free, typed_cell_heap_bytes(&fill_cell));
                     for (row, _) in &mut rows {
                         if row[ci].is_null_or_empty_str() {
+                            if !post_budget.charge(fill_bytes) {
+                                return Ok(None);
+                            }
                             row[ci] = fill_cell.clone();
                         }
                     }
@@ -21520,6 +21684,11 @@ fn apply_post_agg_stages_columnar(
                     .iter()
                     .map(|tc| cols.iter().position(|c| c == tc))
                     .collect();
+                if !post_budget
+                    .charge(synthetic.table_stage_bytes(rows.iter().map(|(r, _)| r), &col_indices))
+                {
+                    return Ok(None);
+                }
                 rows = rows
                     .into_iter()
                     .map(|(row, budget)| {
@@ -21538,7 +21707,7 @@ fn apply_post_agg_stages_columnar(
                 cols = target_cols.clone();
             }
             PipeStage::Prevalence { field, conditions } => {
-                let prevalence_now_ms = prevalence_query_now_ms();
+                let prevalence_now_ms = prevalence_snap.effective_now_ms();
                 let mut prev_indices: [Option<usize>; 8] = [None; 8];
                 for (k, &cname) in PREVALENCE_OUTPUT_COLS.iter().enumerate() {
                     if let Some(pos) = cols.iter().position(|c| c == cname) {
@@ -24795,7 +24964,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
 
     let top_count_agg = [AggSpec {
@@ -28741,7 +28910,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
 
@@ -31174,7 +31343,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
     let prefix_has_where = compiled_prefix.has_where();
 
@@ -33329,7 +33498,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
     let max_groups = configured_gear1_max_groups();
@@ -34566,12 +34735,14 @@ fn eval_prevalence_stage_conditions(
     per_kind: &[Option<PerKindPrevalence>; PrevalenceEntityKind::COUNT],
     conditions: &[PrevalenceStageCondition],
     now_ms: i64,
+    anchored_ref_ms: Option<i64>,
 ) -> bool {
     conditions.iter().all(|c| {
         let Some(hit) = per_kind[c.field.entity_kind().wire_tag() as usize] else {
             return false;
         };
-        let lhs: i64 = if c.field.is_first_seen() {
+        let is_first_seen = c.field.is_first_seen();
+        let lhs: i64 = if is_first_seen {
             // Novel artifact extracted on the row (`record_first_seen_ms == None`): treat effective
             // `first_seen_ms` as `now_ms` so brand-new unseen artifacts match `*_first_seen > now() - 24h`.
             hit.record_first_seen_ms.unwrap_or(now_ms)
@@ -34585,8 +34756,18 @@ fn eval_prevalence_stage_conditions(
         match c.op {
             PrevalenceStageOp::Lt => lhs < rhs,
             PrevalenceStageOp::Lte => lhs <= rhs,
-            PrevalenceStageOp::Gt => lhs > rhs,
-            PrevalenceStageOp::Gte => lhs >= rhs,
+            // NAN-6428 (Fable P1-1): When anchored to a historical backtest window's `ref_ms`,
+            // any artifact observed at or before `ref_ms` has `first_seen_ms <= ref_ms`; a record
+            // with `first_seen_ms > ref_ms` indicates snapshot history began after `ref_ms` (or a
+            // rolling-window eviction) and must NOT spuriously satisfy `*_first_seen > now() - dur`
+            // across every earlier window. Live queries (`anchored_ref_ms == None`) stay unchanged
+            // so slight positive host clock skew on live sightings still matches.
+            PrevalenceStageOp::Gt => {
+                lhs > rhs && (!is_first_seen || anchored_ref_ms.is_none_or(|ref_ms| lhs <= ref_ms))
+            }
+            PrevalenceStageOp::Gte => {
+                lhs >= rhs && (!is_first_seen || anchored_ref_ms.is_none_or(|ref_ms| lhs <= ref_ms))
+            }
             PrevalenceStageOp::Eq => lhs == rhs,
             PrevalenceStageOp::Ne => lhs != rhs,
         }
@@ -34823,8 +35004,17 @@ fn eval_prevalence_per_kind_and_filter<'a>(
         for col in [
             "file.hash",
             "file.hashes.value",
+            "file.hashes.sha256",
+            "file.hashes.sha1",
+            "file.hashes.md5",
             "process.file.hashes.value",
+            "process.file.hashes.sha256",
+            "process.file.hashes.sha1",
+            "process.file.hashes.md5",
             "actor.process.file.hashes.value",
+            "actor.process.file.hashes.sha256",
+            "actor.process.file.hashes.sha1",
+            "actor.process.file.hashes.md5",
         ] {
             let sv = get_scalar(col);
             if !sv.is_empty() {
@@ -35027,7 +35217,12 @@ fn eval_prevalence_per_kind_and_filter<'a>(
     let passes = if conditions.is_empty() {
         true
     } else {
-        eval_prevalence_stage_conditions(&per_kind, conditions, now_ms)
+        eval_prevalence_stage_conditions(
+            &per_kind,
+            conditions,
+            now_ms,
+            prevalence.reference_now_ms,
+        )
     };
     (best.unwrap_or(PrevalenceEval::UNKNOWN), passes)
 }
@@ -35111,6 +35306,11 @@ fn pre_prevalence_row_cap(result_limit: usize) -> usize {
         50_000usize
     };
     result_limit.min(cgroup_cap)
+}
+
+/// Bytes that a new column takes in one JSON row map, without its value.
+fn json_named_cell_bytes(name: &str) -> usize {
+    std::mem::size_of::<Value>().saturating_add(name.len())
 }
 
 fn json_value_heap_bytes(v: &Value) -> usize {
@@ -35312,13 +35512,14 @@ fn apply_post_duckdb_prevalence_tail(
         .collect();
     res.arrow_batches.clear();
     let post_budget = Gear1ByteBudget::new(configured_post_agg_budget_bytes());
+    let mut synthetic = SyntheticCells::per_query();
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
     let max_groups = configured_gear1_max_groups();
 
     for stage in tail_stages {
         match stage {
             PipeStage::Prevalence { field, conditions } => {
-                let prevalence_now_ms = prevalence_query_now_ms();
+                let prevalence_now_ms = prevalence_snap.effective_now_ms();
                 for &cname in PREVALENCE_OUTPUT_COLS {
                     if !cols.iter().any(|c| c == cname) {
                         cols.push(cname.to_string());
@@ -35426,7 +35627,8 @@ fn apply_post_duckdb_prevalence_tail(
                     }
                     fields.clone()
                 };
-                for c in target_cols {
+                let free = synthetic.take_free(target_cols.len());
+                for (n, c) in target_cols.into_iter().enumerate() {
                     let saw_non_num = rows.iter().any(|(r, _)| {
                         matches!(
                             r.get(&c),
@@ -35440,10 +35642,20 @@ fn apply_post_duckdb_prevalence_tail(
                     } else {
                         Value::String(value.clone())
                     };
+                    let value_bytes = json_value_heap_bytes(&fill_v);
                     for (row, _) in &mut rows {
-                        let is_empty = matches!(row.get(&c), None | Some(Value::Null))
-                            || matches!(row.get(&c), Some(Value::String(s)) if s.is_empty());
-                        if is_empty {
+                        // A row map also holds the name of each of its columns.
+                        let name_bytes = match row.get(&c) {
+                            None => Some(json_named_cell_bytes(&c)),
+                            Some(Value::Null) => Some(0),
+                            Some(Value::String(s)) if s.is_empty() => Some(0),
+                            Some(_) => None,
+                        };
+                        if let Some(name_bytes) = name_bytes {
+                            let bytes = SyntheticCells::text_bytes(n < free, name_bytes + value_bytes);
+                            if !post_budget.charge(bytes) {
+                                bail!("post-prevalence fillnull stage exceeded memory budget");
+                            }
                             row.insert(c.clone(), fill_v.clone());
                         }
                     }
@@ -35907,6 +36119,17 @@ fn apply_post_duckdb_prevalence_tail(
                 rows.truncate(*n);
             }
             PipeStage::Table(target_cols) => {
+                let missing: Vec<&String> =
+                    target_cols.iter().filter(|c| !cols.contains(c)).collect();
+                let free = synthetic.take_free(missing.len());
+                let row_bytes = missing
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| SyntheticCells::text_bytes(n < free, json_named_cell_bytes(c)))
+                    .fold(0usize, usize::saturating_add);
+                if !post_budget.charge(rows.len().saturating_mul(row_bytes)) {
+                    bail!("post-prevalence table stage exceeded memory budget");
+                }
                 for (row, _) in &mut rows {
                     let mut proj = BTreeMap::new();
                     for c in target_cols {
@@ -36054,7 +36277,7 @@ fn empty_result_columns_and_rows(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::packfile::PackfileBuilder;
     use crate::storage::reader::{MemoryByteReader, SimulatedS3Reader};
@@ -52208,6 +52431,366 @@ mod tests {
     }
 
     #[test]
+    fn nan_6428_eval_prevalence_stage_conditions_honors_reference_ms_all_ops() {
+        use crate::query::npl::{
+            PrevalenceStageCondition, PrevalenceStageField, PrevalenceStageOp,
+            PrevalenceStageThreshold,
+        };
+        use crate::types::PrevalenceEntityKind;
+
+        let t0 = 1_750_000_000_000i64;
+        let sixty_five_min = 65 * 60 * 1_000i64;
+        let ref_recent = t0 + 30 * 60 * 1_000; // t0 is 30m before ref_recent -> within 65m
+        let ref_exact = t0 + sixty_five_min; // t0 == ref_exact - 65m
+        let ref_later = t0 + 120 * 60 * 1_000; // t0 is 120m before ref_later -> outside 65m
+        let ref_before_first_seen = t0 - 2 * 86_400_000; // snapshot history began AFTER this window!
+
+        let mut per_kind: [Option<PerKindPrevalence>; PrevalenceEntityKind::COUNT] =
+            [None; PrevalenceEntityKind::COUNT];
+        per_kind[PrevalenceEntityKind::RegisteredDomain.wire_tag() as usize] =
+            Some(PerKindPrevalence {
+                eval: PrevalenceEval {
+                    host_count: 1,
+                    is_exact: true,
+                    first_seen_ms: t0,
+                    last_seen_ms: t0,
+                    event_count: 1,
+                    rarity: "rare",
+                    has_artifact: true,
+                    is_rare: true,
+                },
+                record_first_seen_ms: Some(t0),
+            });
+
+        let eval_anchored = |op: PrevalenceStageOp, ref_ms: i64| {
+            eval_prevalence_stage_conditions(
+                &per_kind,
+                &[PrevalenceStageCondition {
+                    field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                    op,
+                    threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min),
+                }],
+                ref_ms,
+                Some(ref_ms),
+            )
+        };
+        let eval_live = |op: PrevalenceStageOp, now_ms: i64| {
+            eval_prevalence_stage_conditions(
+                &per_kind,
+                &[PrevalenceStageCondition {
+                    field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                    op,
+                    threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min),
+                }],
+                now_ms,
+                None,
+            )
+        };
+
+        // Recent window: t0 in (ref_recent - 65m, ref_recent]
+        assert!(eval_anchored(PrevalenceStageOp::Gt, ref_recent));
+        assert!(eval_anchored(PrevalenceStageOp::Gte, ref_recent));
+        assert!(!eval_anchored(PrevalenceStageOp::Lt, ref_recent));
+        assert!(!eval_anchored(PrevalenceStageOp::Lte, ref_recent));
+        assert!(!eval_anchored(PrevalenceStageOp::Eq, ref_recent));
+        assert!(eval_anchored(PrevalenceStageOp::Ne, ref_recent));
+
+        // Exact lower boundary: t0 == ref_exact - 65m
+        assert!(!eval_anchored(PrevalenceStageOp::Gt, ref_exact));
+        assert!(eval_anchored(PrevalenceStageOp::Gte, ref_exact));
+        assert!(!eval_anchored(PrevalenceStageOp::Lt, ref_exact));
+        assert!(eval_anchored(PrevalenceStageOp::Lte, ref_exact));
+        assert!(eval_anchored(PrevalenceStageOp::Eq, ref_exact));
+        assert!(!eval_anchored(PrevalenceStageOp::Ne, ref_exact));
+
+        // Exact upper boundary: t0 == ref_ms (passes Gt & Gte when dur > 0)
+        assert!(eval_anchored(PrevalenceStageOp::Gt, t0));
+        assert!(eval_anchored(PrevalenceStageOp::Gte, t0));
+
+        // Later window: t0 < ref_later - 65m
+        assert!(!eval_anchored(PrevalenceStageOp::Gt, ref_later));
+        assert!(!eval_anchored(PrevalenceStageOp::Gte, ref_later));
+        assert!(eval_anchored(PrevalenceStageOp::Lt, ref_later));
+        assert!(eval_anchored(PrevalenceStageOp::Lte, ref_later));
+        assert!(!eval_anchored(PrevalenceStageOp::Eq, ref_later));
+        assert!(eval_anchored(PrevalenceStageOp::Ne, ref_later));
+
+        // Fable P1-1: Earlier window BEFORE snapshot's `first_seen_ms` (`t0 > ref_before_first_seen`):
+        // Anchored mode MUST reject Gt/Gte (preventing false matches across D-7..D-3 when history
+        // started at D-3), while live mode (`None`) keeps tolerating slight positive clock skew!
+        assert!(!eval_anchored(PrevalenceStageOp::Gt, ref_before_first_seen));
+        assert!(!eval_anchored(PrevalenceStageOp::Gte, ref_before_first_seen));
+        assert!(eval_live(PrevalenceStageOp::Gt, t0 - 5_000));
+        assert!(eval_live(PrevalenceStageOp::Gte, t0 - 5_000));
+    }
+
+    #[test]
+    fn nan_6428_gear1_and_gear2_prevalence_first_seen_anchors_to_prevalence_reference_ms() {
+        use crate::query::npl::{
+            optimize_plan, AggFunc, AggSpec, NplPlan, PipeStage, PrevalenceStageCondition,
+            PrevalenceStageField, PrevalenceStageOp, PrevalenceStageThreshold, SortKey,
+        };
+        use crate::storage::{MemoryByteReader, SegmentReader, SegmentWriter, WriterConfig};
+        use crate::types::{
+            mint_uuidv8, CmpOp, FilterExpr, OcsfRecord, OcsfVersion, PrevalenceEntityKind,
+            PrevalenceRecord, PrevalenceSnapshot,
+        };
+        use serde_json::json;
+
+        let wall_now_ms = prevalence_query_now_ms();
+        let t0 = wall_now_ms - 3 * 86_400_000i64; // 3 days ago
+        let sixty_five_min_ms = 65 * 60 * 1_000i64;
+        let historical_tick_match_ms = t0 + 30 * 60 * 1_000; // 30m after first sighting
+        let historical_tick_stale_ms = t0 + 120 * 60 * 1_000; // 2h after first sighting
+
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                "default".into(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "newly-seen-3d-ago.example".into(),
+            ),
+            PrevalenceRecord {
+                host_count: 1,
+                is_exact: true,
+                first_seen_ms: t0,
+                last_seen_ms: t0 + 60_000,
+                event_count: 2,
+            },
+        );
+        tenant_entries.insert(
+            (
+                "default".into(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "ancient-baseline.example".into(),
+            ),
+            PrevalenceRecord {
+                host_count: 50,
+                is_exact: true,
+                first_seen_ms: t0 - 10 * 86_400_000i64,
+                last_seen_ms: wall_now_ms,
+                event_count: 5_000,
+            },
+        );
+
+        let snap = Arc::new(PrevalenceSnapshot {
+            snapshot_sha256: "nan-6428-ref-ms".into(),
+            revision: "v1".into(),
+            built_at_ms: wall_now_ms,
+            window_days: 30,
+            tenant_entries,
+            ..Default::default()
+        });
+        let engine = QueryEngine::new(DuckDbConfig::default()).with_prevalence_snapshot(snap);
+        let rbac = RbacScope::unrestricted();
+
+        let recs = vec![
+            OcsfRecord {
+                id: mint_uuidv8(t0 + 5_000, 4003, 1, 1),
+                event_time_ms: t0 + 5_000,
+                ingest_time_ms: t0 + 5_050,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "dns".into(),
+                wire_bytes: 140,
+                payload: json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "wkstn-hist-01" },
+                    "query": { "hostname": "c2.newly-seen-3d-ago.example" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: mint_uuidv8(t0 + 10_000, 4003, 1, 2),
+                event_time_ms: t0 + 10_000,
+                ingest_time_ms: t0 + 10_050,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "dns".into(),
+                wire_bytes: 140,
+                payload: json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "wkstn-hist-02" },
+                    "query": { "hostname": "www.ancient-baseline.example" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+        let (bytes, _) = SegmentWriter::write_to_vec(
+            recs,
+            WriterConfig {
+                segment_id: "seg_nan_6428".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap(),
+        );
+
+        let prev_stage = PipeStage::Prevalence {
+            field: None,
+            conditions: vec![PrevalenceStageCondition {
+                field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                op: PrevalenceStageOp::Gt,
+                threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min_ms),
+            }],
+        };
+
+        // 1. Raw scan Gear-1 path: `class_uid=4003 | prevalence registered_domain_first_seen > now()-65m`
+        let dns_filter = FilterExpr::Compare {
+            field: "class_uid".into(),
+            op: CmpOp::Eq,
+            value: "4003".into(),
+        };
+        let base_raw = optimize_plan(NplPlan {
+            search: dns_filter.clone(),
+            stages: vec![prev_stage.clone()],
+        });
+        assert_eq!(base_raw.gear, ExecutionGear::Gear1PureRust);
+        assert_eq!(base_raw.prevalence_reference_ms, None);
+
+        // (a) Default `prevalence_reference_ms = None` preserves wall-clock now: 3d-old domain does NOT match.
+        let (res_none, _) = engine
+            .execute_plan(&base_raw, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(
+            res_none.rows.is_empty(),
+            "default None must preserve wall-clock now() behavior (3d-old domain is not > now-65m)"
+        );
+
+        // (b) Explicit wall-clock `Some(wall_now_ms)`: still 0 matches.
+        let (res_wall, _) = engine
+            .execute_plan(
+                &base_raw.clone().with_prevalence_reference_ms(Some(wall_now_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert!(res_wall.rows.is_empty());
+
+        // (c) Historical window `ref_ms = t0 + 30m`: matches ONLY `newly-seen-3d-ago.example`!
+        let (res_hist, _) = engine
+            .execute_plan(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_hist.rows.len(), 1);
+        assert_eq!(res_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+
+        // (d) Later historical window `ref_ms = t0 + 120m` (> 65m past t0): 0 matches!
+        let (res_stale, _) = engine
+            .execute_plan(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_stale_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert!(res_stale.rows.is_empty());
+
+        // (e) Fable P1-1: Earlier historical window `ref_ms = t0 - 2d` BEFORE snapshot's `first_seen_ms`:
+        //     `t0 > ref_ms` MUST NOT match `registered_domain_first_seen > now() - 65m`!
+        let (res_pre_history, _) = engine
+            .execute_plan(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(t0 - 2 * 86_400_000)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert!(
+            res_pre_history.rows.is_empty(),
+            "anchored ref_ms before record first_seen_ms must not falsely match Gt"
+        );
+
+        // 2. Bounded Sort+Head Gear-1 path (matches NanoOcsfBackend raw search execution shape!)
+        let sort_head_plan = optimize_plan(NplPlan {
+            search: dns_filter.clone(),
+            stages: vec![
+                prev_stage.clone(),
+                PipeStage::Sort(vec![SortKey {
+                    field: "event_time_ms".into(),
+                    descending: true,
+                }]),
+                PipeStage::Head(100),
+            ],
+        });
+        let (res_sh_hist, _) = engine
+            .execute_plan(
+                &sort_head_plan
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_sh_hist.rows.len(), 1);
+        assert_eq!(res_sh_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+        let (res_sh_none, _) = engine
+            .execute_plan(&sort_head_plan, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(res_sh_none.rows.is_empty());
+
+        // 3. Pre-agg Gear-1 grouped stats path (`| prevalence ... | stats count by device.hostname`)
+        let stats_plan = optimize_plan(NplPlan {
+            search: dns_filter,
+            stages: vec![
+                prev_stage.clone(),
+                PipeStage::Stats {
+                    aggs: vec![AggSpec {
+                        func: AggFunc::Count,
+                        alias: "count".into(),
+                    }],
+                    by: vec!["device.hostname".into()],
+                },
+            ],
+        });
+        let (res_stats_hist, _) = engine
+            .execute_plan(
+                &stats_plan
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_stats_hist.rows.len(), 1);
+        assert_eq!(res_stats_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+        assert_eq!(res_stats_hist.rows[0]["count"], json!(1));
+        let (res_stats_none, _) = engine
+            .execute_plan(&stats_plan, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(res_stats_none.rows.is_empty());
+
+        // 4. Forced Gear-2 DuckDB + post-DuckDB prevalence tail path
+        let (res_g2_hist, _) = engine
+            .execute_plan_forced_gear2(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_g2_hist.rows.len(), 1);
+        assert_eq!(res_g2_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+        let (res_g2_none, _) = engine
+            .execute_plan_forced_gear2(&base_raw, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(res_g2_none.rows.is_empty());
+    }
+
+    #[test]
     fn fable_r2_prevalence_pre_agg_prefix_stats_over_60k_rows() {
         use crate::ingest::enrich::PrevalenceBuilder;
         use crate::query::npl::{
@@ -55698,6 +56281,128 @@ mod tests {
                     g1.rows
                 );
             }
+        }
+    }
+
+    /// f091: 62 `fillnull` stages of 8 new columns each. Every stage alone looks small.
+    pub(crate) fn f091_chained_fillnull() -> String {
+        let fill = "a".repeat(40);
+        (0..62usize).fold("* | stats count by k".to_string(), |q, s| {
+            let cols: Vec<String> = (s * 8..s * 8 + 8).map(|c| format!("c{c}")).collect();
+            format!(r#"{q} | fillnull value="{fill}" {}"#, cols.join(", "))
+        })
+    }
+
+    /// The stages of `q` after `stats`.
+    pub(crate) fn f091_tail(q: &str) -> Vec<PipeStage> {
+        crate::query::npl::parse_npl(q).unwrap().stages[1..].to_vec()
+    }
+
+    pub(crate) fn f091_rows(n: usize) -> (Vec<String>, Vec<Vec<TypedCell>>) {
+        let rows = (0..n).map(|i| vec![TypedCell::Str(format!("key{i}")), TypedCell::I64(1)]);
+        (vec!["k".into(), "count".into()], rows.collect())
+    }
+
+    pub(crate) const F091_NORMAL: [&str; 3] = [
+        r#"* | stats count by k | fillnull value="N/A" owner, team, severity"#,
+        r#"* | stats count by k | fillnull value="N/A" owner | fillnull value=0 score | table k, owner, score, note"#,
+        r#"* | stats count by k | fillnull value="N/A""#,
+    ];
+
+    #[test]
+    fn f091_free_cells_are_counted_per_query_hot_and_after_prevalence() {
+        let hot = |q: &str, n: usize| {
+            let (cols, rows) = f091_rows(n);
+            let none = PrevalenceEvalContext::NONE;
+            apply_post_agg_stages_columnar(cols, rows, &f091_tail(q), 1_000_000, "default", none).unwrap()
+        };
+        let tail = |q: &str, n: usize| {
+            let (columns, rows) = f091_rows(n);
+            let mut res = QueryResult {
+                rows: rows
+                    .into_iter()
+                    .map(|r| columns.iter().cloned().zip(r.iter().map(TypedCell::to_json_value)).collect())
+                    .collect(),
+                columns,
+                arrow_batches: Vec::new(),
+                gear: ExecutionGear::Gear2DuckDb,
+                executed_gear: EXECUTED_GEAR_GEAR2_DUCKDB.to_string(),
+                rows_scanned: 0,
+                elapsed_ms: 0.0,
+                generated_sql: None,
+                truncated: false,
+            };
+            apply_post_duckdb_prevalence_tail(
+                &mut res,
+                &f091_tail(q),
+                "default",
+                PrevalenceEvalContext::NONE,
+                1_000_000,
+            )
+            .map(|()| res.rows)
+        };
+        // 4,000 rows would become about 200 MB.
+        let chained = f091_chained_fillnull();
+        assert!(hot(&chained, 4_000).is_none(), "must go to Gear-2");
+        let err = tail(&chained, 4_000).unwrap_err().to_string();
+        assert!(err.contains("memory budget"), "{err}");
+        // One column whose name is long is copied into every row map.
+        let long = format!("* | stats count by k | fillnull value=0 {}", "n".repeat(100_000));
+        assert!(tail(&long, 4_000).is_err());
+
+        for q in F091_NORMAL {
+            let (table, _) = hot(q, GEAR1_MAX_GROUPS).unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(table.rows.len(), GEAR1_MAX_GROUPS, "{q}");
+            let rows = tail(q, GEAR1_MAX_GROUPS).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert_eq!(rows.len(), GEAR1_MAX_GROUPS, "{q}");
+            if q.contains("owner") {
+                let owner = table.columns.iter().position(|c| c == "owner").unwrap();
+                assert!(table.rows.iter().all(|r| r[owner].to_json_value() == json!("N/A")), "{q}");
+                assert!(rows.iter().all(|r| r["owner"] == json!("N/A")), "{q}");
+            }
+        }
+    }
+
+    /// f239: metadata without source IDs says nothing about which sources a caller may see, so
+    /// the visible columns of one caller must not be kept for the next.
+    #[test]
+    fn f239_visible_columns_are_not_shared_when_the_sources_are_unknown() {
+        let meta = SegmentMeta {
+            segment_id: "f239-no-sources".to_string(),
+            path: String::new(),
+            tenant_id: "tenant-a".to_string(),
+            class_uid: 1007,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            min_event_time_ms: 0,
+            max_event_time_ms: 1,
+            row_count: 2,
+            stripe_count: 1,
+            raw_wire_bytes: 0,
+            segment_file_bytes: 0,
+            source_type_ids: Vec::new(),
+            section_bytes: BTreeMap::new(),
+            enrichment_provenance: Vec::new(),
+            source_type_counts: BTreeMap::new(),
+            source_type_names: BTreeMap::new(),
+        };
+        let ids = |ids: &[u16]| RbacScope::for_tenant_allowlist("tenant-a", ids.to_vec());
+        let callers = [(ids(&[]), None), (ids(&[10]), Some("edr_only")), (ids(&[20]), Some("payroll"))];
+        // Each order gets its own segment hash, so the process-wide cache starts empty.
+        for (n, order) in [[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 1, 0]].into_iter().enumerate() {
+            for i in order {
+                let (rbac, own) = &callers[i];
+                let want: HashSet<String> = own.iter().map(|c| c.to_string()).collect();
+                let got = visible_columns_with(&meta, 1, [0xf0 + n as u8; 32], rbac, || Some(want.clone()));
+                assert_eq!(*got.unwrap(), want, "order {order:?}, caller {i}");
+            }
+        }
+        // Another tenant sees nothing, with or without a source restriction.
+        for rbac in [
+            RbacScope::for_tenant_allowlist("tenant-b", vec![10]),
+            RbacScope { tenant_id: Some("tenant-b".into()), ..RbacScope::unrestricted() },
+        ] {
+            let got = visible_columns_with(&meta, 1, [0xef; 32], &rbac, || panic!("must not read"));
+            assert!(got.unwrap().is_empty());
         }
     }
 }

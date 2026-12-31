@@ -17,9 +17,12 @@
 
 mod calculator;
 mod defaults;
+mod trusted_fields;
 
 pub use calculator::{RiskResult, ScoreCalculator};
 pub use defaults::default_score_for_severity;
+pub(crate) use trusted_fields::without_event_supplied_risk_fields;
+pub use trusted_fields::RiskStageReader;
 pub use nanosiem_core::detection::risk::{RiskError, RiskModifier};
 
 /// Score one rule match through the single scoring engine

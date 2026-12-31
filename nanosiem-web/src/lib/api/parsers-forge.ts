@@ -346,10 +346,18 @@ export interface EtchMigrateProposalRequest {
   use_pivt?: boolean;
 }
 
+/** A hunt a parser change skipped: only someone with access to every log source may change it. */
+export interface EtchHuntLeftUnchanged {
+  hunt_id: string;
+  name: string;
+  reason: string;
+}
+
 export interface EtchMigrateProposalResponse {
   proposal: EtchChangeProposal;
   items: EtchImpactItem[];
   all_breaking_validated: boolean;
+  hunts_left_unchanged?: EtchHuntLeftUnchanged[];
 }
 
 export interface EtchUpdateImpactItemQueryRequest {
@@ -371,6 +379,7 @@ export interface EtchApproveProposalResponse {
   items: EtchImpactItem[];
   promoted: boolean;
   promoted_revision: number | null;
+  hunts_left_unchanged?: EtchHuntLeftUnchanged[];
 }
 
 export interface EtchRejectProposalRequest {
@@ -391,6 +400,7 @@ export interface EtchRollbackProposalResponse {
   rolled_back_items: number;
   items_failed?: number;
   parser_rolled_back: boolean;
+  hunts_left_unchanged?: EtchHuntLeftUnchanged[];
 }
 
 export interface ForgeStatusResponse {
@@ -511,6 +521,8 @@ export interface ForgePromoteResponse {
   vrl_code?: string | null;
   log_source_activated?: boolean;
   log_source_id?: string | null;
+  /** Why the parser is live but its log source did not change. */
+  log_source_message?: string | null;
   backparse?: ForgeBackparseSummary | null;
 }
 
@@ -690,6 +702,8 @@ export interface ForgeSynthResponse {
   vrl_code?: string | null;
   log_source_activated?: boolean;
   log_source_id?: string | null;
+  /** Why the parser is live but its log source did not change. */
+  log_source_message?: string | null;
   backparse?: ForgeBackparseSummary | null;
   /** Additive evolution telemetry (`'create' | 'additive' | 'replace'`). */
   evolution_mode?: 'create' | 'additive' | 'replace' | string;

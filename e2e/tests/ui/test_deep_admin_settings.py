@@ -4,7 +4,8 @@ The acting admin is a throwaway user holding the built-in Admin role (never
 the install's own admin). Every step asserts what the product persisted, and
 the never-real credentials are dummy values:
 
-- users: Invite user (temporary password shown once, and it signs in),
+- users: Invite user (single-use invite link shown once, invitee activates
+  their account on /invite and sets their own password, signs in),
   Disable (sign-in refused), Enable (sign-in works), Delete (404);
 - the users drawer hides actions the viewer cannot take, and offers no
   Disable/Delete on the viewer's own account;
@@ -35,6 +36,7 @@ import struct
 import time
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -110,32 +112,68 @@ def _drawer_action(page: uilib.UiPage, label: str, confirm: str, toast: str) -> 
     page.wait_text(toast, exact=False, timeout_ms=30_000)
 
 
-def test_users_invite_disable_enable_delete(stack: Stack, nano: Nano, admin, ui: uilib.Driver, timeline) -> None:
+def test_users_invite_disable_enable_delete(
+    stack: Stack, nano: Nano, admin, ui: uilib.Driver, artifact_dir, timeline
+) -> None:
     page, client, _ = admin
     email = f"deep-invite-{secrets.token_hex(3)}@e2e.invalid"
+    chosen_password = f"InvitePass-{secrets.token_hex(6)}!1A"
+    ui.register_secret(chosen_password)
+
     page.goto("/settings/access-control?tab=users")
     page.click({"role": "button", "name": "Invite user", "exact": True})
     page.fill(uilib.field({"placeholder": "person@acme.io"}, email))
-    page.click({"role": "button", "name": "Create user", "exact": True})
-    page.wait_text("User created", exact=False, timeout_ms=30_000)
-    temp = page.texts({"testid": "invite-temp-password"})[0].strip()
-    ui.register_secret(temp)
+    page.click({"role": "button", "name": "Create invite link", "exact": True})
+    page.wait_text("Invite link created", exact=False, timeout_ms=30_000)
+    invite_link = page.texts({"testid": "invite-link"})[0].strip()
+    ui.register_secret(invite_link)
+    fragment = urlsplit(invite_link).fragment
+    assert fragment.startswith("token="), f"unexpected invite link format: {invite_link}"
+    ui.register_secret(fragment.removeprefix("token="))
+
     created = next((u for u in _users(client) if u.get("email") == email), None)
     assert created is not None, "the invited user is not in the users API"
+    assert created["status"] == "disabled", created
+    assert created.get("invite_pending") is True, created
     uid = str(created["id"])
     try:
-        assert _login_status(stack, email, temp).status_code == 200, "the temporary password does not sign in"
+        # Pending user cannot sign in before accepting their invite.
+        assert _login_status(stack, email, chosen_password).status_code in (401, 403)
         page.click({"role": "button", "name": "Close", "exact": True})
         timeline.step("invited", user=uid)
+
+        # Invitee opens the single-use invite link in a clean unauthenticated page.
+        ipage = uilib.UiPage.open(ui, artifact_dir / "ui-invite", name="invite-accept")
+        invite_failed = True
+        try:
+            ipage.goto(f"/invite#{fragment}")
+            ipage.wait_text("Set up your account", exact=False, timeout_ms=30_000)
+            assert "token=" not in ipage.url, "invite token must be scrubbed from browser URL"
+            ipage.fill(
+                uilib.field({"css": "#invite-password"}, chosen_password),
+                uilib.field({"css": "#invite-confirm-password"}, chosen_password),
+            )
+            ipage.click({"role": "button", "name": "Activate account", "exact": True})
+            ipage.wait_url(r"/login", timeout_ms=30_000)
+            ipage.wait_text("Account activated", exact=False, timeout_ms=30_000)
+            invite_failed = False
+        finally:
+            ipage.finish(invite_failed)
+
+        activated = expect(client.api.get(f"/api/users/{uid}"), 200)
+        assert activated["status"] == "active", activated
+        assert activated.get("invite_pending") is False, activated
+        assert _login_status(stack, email, chosen_password).status_code == 200, "accepted invite password does not sign in"
+        timeline.step("accepted", user=uid)
 
         _open_user(page, email)
         _drawer_action(page, "Disable", "Disable", "User disabled")
         assert expect(client.api.get(f"/api/users/{uid}"), 200)["status"] == "disabled"
-        refused = _login_status(stack, email, temp)
+        refused = _login_status(stack, email, chosen_password)
         assert refused.status_code in (401, 403), refused.text[:300]
         _drawer_action(page, "Enable", "Enable", "User enabled")
         assert expect(client.api.get(f"/api/users/{uid}"), 200)["status"] == "active"
-        assert _login_status(stack, email, temp).status_code == 200
+        assert _login_status(stack, email, chosen_password).status_code == 200
         _drawer_action(page, "Delete", "Delete", "User deleted")
         eventually(lambda: client.api.get(f"/api/users/{uid}").status_code, timeout=15, desc="user gone",
                    ok=lambda s: s == 404)

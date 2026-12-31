@@ -365,7 +365,7 @@ pub fn enforce_source_scope(
     query: &str,
     deny_set: &BTreeSet<String>,
 ) -> Result<String, crate::SearchError> {
-    use crate::query::{extract_time_modifier_tokens, parse_query, PrettyPrint};
+    use crate::query::{extract_time_modifier_tokens, parse_query, strip_comments, PrettyPrint};
 
     // Zero restricted sources → nothing to enforce. Return the input verbatim
     // (no parse/pretty-print round-trip, so formatting and time modifiers are
@@ -408,7 +408,11 @@ pub fn enforce_source_scope(
             e
         ))
     })?;
-    if !all_scans_gated(&reparsed, deny_set) {
+    // NAN-6307: the dataset permission (`check_dataset_access`) was decided on
+    // the text the caller sent, so the rewrite must read the same datasets
+    // through the same stages. A name that printed as nPL syntax could add a
+    // `[dataset=signals ...]` subsearch, gated by source but never checked.
+    if !all_scans_gated(&reparsed, deny_set) || query_stages(&reparsed) != query_stages(&injected) {
         return Err(crate::SearchError::SqlValidationError(
             "source-scope enforcement could not be verified for this query; \
              refusing to run it (NAN-2006)"
@@ -423,7 +427,8 @@ pub fn enforce_source_scope(
     // `earliest=` silently no-ops and their results/timeline come back
     // empty. Append position is safe: that consumer strips modifiers by regex
     // anywhere in the string, regardless of pipe placement.
-    for token in extract_time_modifier_tokens(query) {
+    // A modifier in a comment is not one (`base // earliest=-30d was too slow`).
+    for token in extract_time_modifier_tokens(&strip_comments(query)) {
         enforced.push(' ');
         enforced.push_str(&token);
     }
@@ -701,6 +706,60 @@ fn all_scans_gated(query: &Query, deny_set: &BTreeSet<String>) -> bool {
     }
 }
 
+/// One entry of [`query_stages`].
+#[derive(Debug, PartialEq)]
+enum QueryStage {
+    Command(std::mem::Discriminant<Command>),
+    /// The start of a subsearch, with the dataset it selects.
+    Subsearch(Option<crate::query::Dataset>),
+    SubsearchEnd,
+}
+
+/// Every command and subsearch of `query`, in order and at any depth.
+fn query_stages(query: &Query) -> Vec<QueryStage> {
+    fn subsearch(query: &Query, dataset: Option<crate::query::Dataset>, out: &mut Vec<QueryStage>) {
+        out.push(QueryStage::Subsearch(dataset));
+        walk(query, out);
+        out.push(QueryStage::SubsearchEnd);
+    }
+    // The carriers are those of `expr_subsearches_gated` and
+    // `command_subsearches_gated`; a new one is a compile error there.
+    fn expr(e: &SearchExpr, out: &mut Vec<QueryStage>) {
+        match e {
+            SearchExpr::InSubsearch { subsearch: q, subsearch_dataset, .. } => subsearch(q, *subsearch_dataset, out),
+            SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+                expr(l, out);
+                expr(r, out);
+            }
+            SearchExpr::Not(inner) | SearchExpr::Group(inner) => expr(inner, out),
+            _ => {}
+        }
+    }
+    fn walk(query: &Query, out: &mut Vec<QueryStage>) {
+        match query {
+            Query::Search(e) => expr(e, out),
+            Query::Piped { source, command } => {
+                walk(source, out);
+                out.push(QueryStage::Command(std::mem::discriminant(command)));
+                match command {
+                    Command::Join { subsearch: q, subsearch_dataset, .. } => subsearch(q, *subsearch_dataset, out),
+                    Command::Append { subsearch: q, .. } => subsearch(q, None, out),
+                    Command::Where { condition } => expr(condition, out),
+                    Command::Transaction { startswith, endswith, .. } => {
+                        startswith.iter().chain(endswith).for_each(|e| expr(e, out));
+                    }
+                    Command::Sequence { conditions, .. } => conditions.iter().for_each(|e| expr(e, out)),
+                    Command::Funnel { steps, .. } => steps.iter().for_each(|(_, e)| expr(e, out)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(query, &mut out);
+    out
+}
+
 /// A deny value no real source can carry: probing the gate check with it
 /// answers "does this node carry ANY subsearch?" (an absent subsearch is
 /// vacuously gated; a present one never carries this exclusion).
@@ -916,3 +975,7 @@ mod viewer_scope_tests;
 #[cfg(test)]
 #[path = "query_manipulation/scope_gate_spelling_tests.rs"]
 mod scope_gate_spelling_tests;
+
+#[cfg(test)]
+#[path = "query_manipulation/scope_equivalence_tests.rs"]
+mod scope_equivalence_tests;

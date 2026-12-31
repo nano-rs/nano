@@ -1,6 +1,9 @@
 import { Container } from "@cloudflare/containers";
 import {
+  CLIENT_IP_HEADER,
+  CLIENT_IP_PROOF_HEADER,
   INTERNAL_DO_SECRET_HEADER,
+  clientIpProof,
   constantTimeEqual,
   isValidContainerInstanceType,
   normalizeSleepPolicy,
@@ -317,6 +320,34 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     this.notifyWalContainerState(cfg, false, false, true);
   }
 
+  /** Known to this object and its container only. The container's nginx compares it. */
+  private containerIpProofToken(): string {
+    let token = this.getMeta("client_ip_proof_token");
+    if (!token) {
+      token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+        b.toString(16).padStart(2, "0"),
+      ).join("");
+      this.setMeta("client_ip_proof_token", token);
+    }
+    return token;
+  }
+
+  /**
+   * Tells the container whether the client address is one the Worker measured. Without that (a
+   * request from an older Worker) the container ignores the address and does what it did before.
+   */
+  private async vouchForClientIp(request: Request, enclaveId: string): Promise<void> {
+    const got = request.headers.get(CLIENT_IP_PROOF_HEADER) ?? "";
+    const clientIp = request.headers.get(CLIENT_IP_HEADER) ?? "";
+    const want = await clientIpProof(this.env.CF_EDGE_DRIVER_TOKEN, enclaveId, clientIp);
+    if (want && constantTimeEqual(got, want)) {
+      request.headers.set(CLIENT_IP_PROOF_HEADER, this.containerIpProofToken());
+    } else {
+      request.headers.delete(CLIENT_IP_PROOF_HEADER);
+      request.headers.delete(CLIENT_IP_HEADER);
+    }
+  }
+
   private buildContainerEnvVars(cfg: PersistedContainerConfig): Record<string, string> {
     const envVars: Record<string, string> = {
       API_HOST: "0.0.0.0",
@@ -427,6 +458,8 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     if (typeof cfg.require_customer_mfa === "boolean") {
       envVars.NANO_ENCLAVE_REQUIRE_MFA = cfg.require_customer_mfa ? "true" : "false";
     }
+    if (cfg.ip_allowlist_disabled) envVars.NANO_IP_ALLOWLIST_DISABLED = "true";
+    envVars.NANO_CLIENT_IP_PROOF_TOKEN = this.containerIpProofToken();
     if (cfg.child_lease_jwt) {
       envVars.NANO_CHILD_LEASE_JWT = cfg.child_lease_jwt;
       envVars.NANO_CHILD_LEASE_FILE = "/tmp/nano-secrets/child-lease.jwt";
@@ -815,6 +848,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           bytes_per_sec_cap: body.bytes_per_sec_cap ?? existing?.bytes_per_sec_cap,
           ai_credits_per_month: body.ai_credits_per_month ?? existing?.ai_credits_per_month,
           require_customer_mfa: body.require_customer_mfa ?? existing?.require_customer_mfa,
+          ip_allowlist_disabled: body.ip_allowlist_disabled ?? existing?.ip_allowlist_disabled,
           wal_flush_port: body.wal_flush_port ?? existing?.wal_flush_port,
           sleep_policy: sleepPolicy,
           edge_public_url: body.edge_public_url ?? existing?.edge_public_url,
@@ -1295,6 +1329,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       forwardUrl.hostname = "container";
       forwardUrl.port = String(this.defaultPort);
       const proxiedReq = new Request(forwardUrl.toString(), request);
+      await this.vouchForClientIp(proxiedReq, cfg.enclave_id);
       const resp = await this.containerFetch(proxiedReq, this.defaultPort);
       // During a Cloudflare Containers rolling image swap or scale-to-zero race, the runtime
       // can tear down the VM right between `getState()` and `containerFetch()`, returning a
@@ -1723,6 +1758,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       last_console_activity_ms: this.lastConsoleActivityMs,
       r2_bucket: cfg.r2_bucket,
       r2_upload_mode: cfg.r2_upload_mode,
+      ip_allowlist_disabled: cfg.ip_allowlist_disabled === true,
     };
   }
 }

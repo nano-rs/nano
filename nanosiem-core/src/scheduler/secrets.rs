@@ -108,6 +108,239 @@ pub fn redact_url_for_audit(raw: &str) -> String {
     }
 }
 
+/// Query parameters whose value is a credential. Compared in lower case with
+/// `-` read as `_`.
+const SECRET_QUERY_PARAMS: &[&str] = &[
+    "access_key",
+    "access_token",
+    "accesskey",
+    "api_key",
+    "api_token",
+    "apikey",
+    "auth",
+    "auth_key",
+    "auth_token",
+    "authkey",
+    "authorization",
+    "bearer",
+    "client_secret",
+    "code",
+    "credential",
+    "credentials",
+    "jwt",
+    "key",
+    "license_key",
+    "pass",
+    "passwd",
+    "password",
+    "private_key",
+    "private_token",
+    "pwd",
+    "sas",
+    "secret",
+    "secret_key",
+    "session",
+    "session_token",
+    "sig",
+    "signature",
+    "subscription_key",
+    "token",
+    "x_amz_credential",
+    "x_amz_security_token",
+    "x_amz_signature",
+    "x_api_key",
+    "x_goog_credential",
+    "x_goog_signature",
+];
+
+fn is_secret_query_param(raw_name: &str) -> bool {
+    let name = url::form_urlencoded::parse(raw_name.as_bytes())
+        .next()
+        .map(|(name, _)| name.trim().to_ascii_lowercase().replace('-', "_"))
+        .unwrap_or_default();
+    SECRET_QUERY_PARAMS.contains(&name.as_str())
+}
+
+/// The job URL as an API response may show it. Userinfo and the value of any
+/// credential-like query parameter are replaced by [`REDACTED_PLACEHOLDER`].
+/// `hide_all_values` hides every query value and the fragment too: for a
+/// caller who may see the job but not edit it, because feeds also put keys in
+/// parameters with ordinary names. A URL with nothing to hide is unchanged.
+/// A secret inside the path is not recognized.
+pub fn redact_job_url(raw: &str, hide_all_values: bool) -> String {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return REDACTED_PLACEHOLDER.to_string();
+    };
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let hides = |segment: &str| {
+        let (name, value) = segment.split_once('=').unwrap_or((segment, ""));
+        (hide_all_values && !segment.is_empty()) || (!value.is_empty() && is_secret_query_param(name))
+    };
+    let hides_query = parsed.query().is_some_and(|q| q.split('&').any(hides));
+    let hides_fragment = hide_all_values && parsed.fragment().is_some();
+    if !(has_userinfo || hides_query || hides_fragment) {
+        return raw.to_string();
+    }
+
+    let mut bare = parsed.clone();
+    let _ = bare.set_username("");
+    let _ = bare.set_password(None);
+    bare.set_query(None);
+    bare.set_fragment(None);
+    let mut shown = bare.to_string();
+    if has_userinfo {
+        let at = shown.find("://").map_or(0, |i| i + 3);
+        shown.insert_str(at, &format!("{REDACTED_PLACEHOLDER}@"));
+    }
+    if let Some(query) = parsed.query() {
+        shown.push('?');
+        let segments: Vec<String> = query
+            .split('&')
+            .map(|segment| match (hides(segment), segment.split_once('=')) {
+                (false, _) => segment.to_string(),
+                (true, Some((name, _))) => format!("{name}={REDACTED_PLACEHOLDER}"),
+                (true, None) => REDACTED_PLACEHOLDER.to_string(),
+            })
+            .collect();
+        shown.push_str(&segments.join("&"));
+    }
+    if let Some(fragment) = parsed.fragment() {
+        shown.push('#');
+        shown.push_str(if hide_all_values { REDACTED_PLACEHOLDER } else { fragment });
+    }
+    shown
+}
+
+/// A saved URL still holds a masked value that cannot be filled in from the
+/// stored URL.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "The URL contains a hidden value ({REDACTED_PLACEHOLDER}) that cannot be kept for this change. \
+     Enter the full URL, including its key or password."
+)]
+pub struct JobUrlNotRestorable;
+
+/// Undo [`redact_job_url`] on a URL that a client sends back.
+///
+/// Every placeholder is replaced by the stored value of the same part, and
+/// only while the origin stays the same, so a stored key can never be sent to
+/// another host. A URL without a placeholder is returned as it is.
+pub fn restore_job_url(incoming: &str, stored: Option<&str>) -> Result<String, JobUrlNotRestorable> {
+    let incoming = incoming
+        .replace("%2A%2A%2AREDACTED%2A%2A%2A", REDACTED_PLACEHOLDER)
+        .replace("%2a%2a%2aREDACTED%2a%2a%2a", REDACTED_PLACEHOLDER);
+    if !incoming.contains(REDACTED_PLACEHOLDER) {
+        return Ok(incoming);
+    }
+    let stored = stored.ok_or(JobUrlNotRestorable)?;
+    if [false, true].iter().any(|all| redact_job_url(stored, *all) == incoming) {
+        return Ok(stored.to_string());
+    }
+    if !same_url_origin(&incoming, stored) {
+        return Err(JobUrlNotRestorable);
+    }
+    let (Ok(mut url), Ok(old)) = (url::Url::parse(&incoming), url::Url::parse(stored)) else {
+        return Err(JobUrlNotRestorable);
+    };
+    if url.username() == REDACTED_PLACEHOLDER && url.password().is_none() {
+        let _ = url.set_username(old.username());
+        let _ = url.set_password(old.password());
+    }
+    if let Some(query) = url.query().map(str::to_string) {
+        let old_values = |name: &str| -> Vec<String> {
+            old.query()
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|s| s.split_once('='))
+                .filter(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+                .collect()
+        };
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut segments = Vec::new();
+        for segment in query.split('&') {
+            let Some((name, value)) = segment.split_once('=') else {
+                segments.push(segment.to_string());
+                continue;
+            };
+            let nth = seen.entry(name.to_string()).or_default();
+            if value == REDACTED_PLACEHOLDER {
+                let kept = old_values(name).into_iter().nth(*nth).ok_or(JobUrlNotRestorable)?;
+                segments.push(format!("{name}={kept}"));
+            } else {
+                segments.push(segment.to_string());
+            }
+            *nth += 1;
+        }
+        url.set_query(Some(&segments.join("&")));
+    }
+    let restored = url.to_string();
+    if restored.contains(REDACTED_PLACEHOLDER) {
+        return Err(JobUrlNotRestorable);
+    }
+    Ok(restored)
+}
+
+/// Hide secrets in every URL that `error`, a job's error text, quotes. The
+/// text can be older than `job_url`, or quote the target of a redirect: of such
+/// a URL no parameter value is shown, because nobody can look it up any more.
+pub fn redact_job_error(error: &str, job_url: &str, can_edit: bool) -> String {
+    // The HTTP client writes the URL in its normal form.
+    let written = url::Url::parse(job_url).map(|u| u.to_string()).unwrap_or_default();
+    let shown = redact_job_url(job_url, !can_edit);
+    let mut rest = error.to_string();
+    // First as a whole: a stored URL can hold characters that end one in text.
+    if shown != job_url {
+        for url in [written.as_str(), job_url] {
+            if !url.is_empty() {
+                rest = rest.replace(url, &shown);
+            }
+        }
+        if let Some(query) = url::Url::parse(job_url).ok().and_then(|u| u.query().map(str::to_string)) {
+            if !query.is_empty() {
+                rest = rest.replace(&query, REDACTED_PLACEHOLDER);
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(rest.len());
+    let mut text = rest.as_str();
+    while let Some(sep) = text.find("://") {
+        let scheme_len = text[..sep]
+            .bytes()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            .count();
+        let start = sep - scheme_len;
+        let len = text[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+            .unwrap_or(text.len() - start);
+        // Punctuation of the sentence, not of the URL.
+        let url = text[start..start + len].trim_end_matches([')', ']', '}', '.', ',', ';', ':', '\'', '`']);
+        out.push_str(&text[..start]);
+        if url == shown || (url.contains(REDACTED_PLACEHOLDER) && shown.starts_with(url)) {
+            out.push_str(url);
+        } else {
+            let current = url == job_url || url == written;
+            out.push_str(&redact_job_url(url, !(can_edit && current)));
+        }
+        text = &text[start + url.len().max(scheme_len + 3)..];
+    }
+    out.push_str(text);
+    out
+}
+
+/// Hide every stored secret of `job` before it goes into an API response:
+/// auth headers, secrets in the URL, and secrets in URLs that the last error
+/// quotes. `can_edit` is whether the caller may change the job.
+pub fn redact_job_for_response(job: &mut super::ScheduledJob, can_edit: bool) {
+    redact_auth_headers(&mut job.auth_headers);
+    if let Some(error) = job.last_run_error.as_mut() {
+        *error = redact_job_error(error, &job.url, can_edit);
+    }
+    job.url = redact_job_url(&job.url, !can_edit);
+}
+
 /// [`merge_auth_headers`] for an update that may also change the job's URL.
 ///
 /// Stored header values are bound to the origin they were entered for. When
@@ -141,6 +374,10 @@ pub fn merge_auth_headers_for_url(
 #[cfg(test)]
 #[path = "secrets_origin_tests.rs"]
 mod secrets_origin_tests;
+
+#[cfg(test)]
+#[path = "secrets_url_tests.rs"]
+mod secrets_url_tests;
 
 #[cfg(test)]
 mod tests {

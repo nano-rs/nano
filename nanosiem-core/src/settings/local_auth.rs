@@ -24,6 +24,9 @@ use sqlx::PgPool;
 pub enum LocalAuthSettingsError {
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
+    /// Refused: with passwords off, no active administrator could sign in.
+    #[error("no active administrator could sign in without a local password")]
+    NoAdminCanSignIn,
 }
 
 /// Reads and writes the local-password-auth toggle on `system_settings`.
@@ -63,14 +66,15 @@ impl LocalAuthSettings {
 
     /// Set the toggle, creating the singleton row if it does not exist yet.
     ///
-    /// Callers are responsible for the lockout guard (at least one enabled
-    /// OIDC provider before disabling local auth) — that check needs the OIDC
-    /// service, which lives in the enterprise crate, so it cannot be enforced
-    /// from here without inverting the dependency.
+    /// Turning passwords off is refused, inside the transaction that writes it,
+    /// when no active administrator could sign in afterwards (NAN-6308). Turning
+    /// them on is the way back in and is always allowed.
     pub async fn set_local_password_enabled(
         &self,
         enabled: bool,
     ) -> Result<(), LocalAuthSettingsError> {
+        let mut tx = self.pool.begin().await?;
+        crate::auth::admin_sign_in::lock_sign_in_changes(&mut tx).await?;
         sqlx::query(
             r#"
             INSERT INTO system_settings (id, local_password_auth_enabled)
@@ -81,8 +85,12 @@ impl LocalAuthSettings {
             "#,
         )
         .bind(enabled)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if !enabled && !crate::auth::admin_sign_in::an_admin_can_sign_in(&mut tx).await? {
+            return Err(LocalAuthSettingsError::NoAdminCanSignIn);
+        }
+        tx.commit().await?;
 
         Ok(())
     }

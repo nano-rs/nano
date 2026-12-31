@@ -82,7 +82,7 @@ export const SECRET_REVEAL = [
   'input[type=password]', 'input[autocomplete=current-password]', 'input[autocomplete=new-password]',
   'input[autocomplete=one-time-code]', '[data-testid=one-time-token]', '[data-testid=issued-ingest-token]',
   '[data-testid=rotated-ingest-token]', '[data-testid=rotated-ingest-token-dialog]', '[data-testid=issue-ingest-token-dialog]',
-  '[data-testid=api-key-reveal]', '[data-testid=invite-temp-password]', '[data-testid=mfa-secret]',
+  '[data-testid=api-key-reveal]', '[data-testid=invite-temp-password]', '[data-testid=invite-link]', '[data-testid=regenerated-invite-link]', '[data-testid=mfa-secret]',
   '[data-testid=public-install-token-alert]', '[data-testid=token-delivery-alert]', 'img[alt="TOTP QR Code"]',
 ].join(',');
 export function pageMayShowSecret({ vals, fields, reveal }) {

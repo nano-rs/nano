@@ -13,20 +13,20 @@ import { compareRatchet, currentCounts, loadRatchet } from './ui-ratchet.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('ui ratchet', () => {
-  it('no file has more raw buttons or fixed palette colors than its cap', () => {
+  it('no file has more raw buttons, raw tables, or fixed palette colors than its cap', () => {
     const { over } = compareRatchet(currentCounts(), loadRatchet());
     assert.deepEqual(
       over.map((o) => `${o.file}: ${o.count} ${o.rule}, cap is ${o.cap}`),
       [],
-      'Use <Button> / theme tokens instead. See eslint-rules/no-ui-slop.mjs.',
+      'Use <Button> / <Table> / theme tokens instead. See eslint-rules/no-ui-slop.mjs.',
     );
   });
 
   it('flags growth, new files and spare room', () => {
-    const caps = { 'no-raw-button': { 'a.tsx': 2, 'b.tsx': 3 }, 'no-fixed-palette-color': {} };
-    const counts = { 'no-raw-button': { 'a.tsx': 3, 'b.tsx': 1 }, 'no-fixed-palette-color': { 'new.tsx': 1 } };
+    const caps = { 'no-raw-button': { 'a.tsx': 2, 'b.tsx': 3 }, 'no-raw-table': { 't.tsx': 1 }, 'no-fixed-palette-color': {} };
+    const counts = { 'no-raw-button': { 'a.tsx': 3, 'b.tsx': 1 }, 'no-raw-table': { 't.tsx': 2 }, 'no-fixed-palette-color': { 'new.tsx': 1 } };
     const { over, slack } = compareRatchet(counts, caps);
-    assert.deepEqual(over.map((o) => o.file), ['a.tsx', 'new.tsx']);
+    assert.deepEqual(over.map((o) => o.file), ['a.tsx', 't.tsx', 'new.tsx']);
     assert.deepEqual(slack.map((o) => o.file), ['b.tsx']);
   });
 

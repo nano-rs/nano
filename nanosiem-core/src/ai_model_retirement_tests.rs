@@ -2,7 +2,8 @@
 use super::*;
 
 const FLASH: &str = "workers-ai/@cf/zai-org/glm-5.3-flash";
-const DEEPSEEK: &str = "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+const DEEPSEEK: &str = "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+const DEEPSEEK_PREV_SNAPSHOT: &str = "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 
 #[test]
 fn glm_5_3_flash_is_retired_and_points_at_deepseek() {
@@ -16,6 +17,7 @@ fn live_models_are_not_retired() {
     for id in [
         "workers-ai/@cf/zai-org/glm-5.3",
         DEEPSEEK,
+        DEEPSEEK_PREV_SNAPSHOT,
         "workers-ai/@cf/zai-org/glm-5.3-flash-v2",
         "anthropic/claude-sonnet-5-5",
     ] {
@@ -54,6 +56,7 @@ fn message_names_the_model_and_the_fix() {
 #[test]
 fn deepseek_replacement_runs_at_low_effort() {
     assert_eq!(replacement_default_effort(DEEPSEEK), Some("low"));
+    assert_eq!(replacement_default_effort(DEEPSEEK_PREV_SNAPSHOT), Some("low"));
     assert_eq!(replacement_default_effort("workers-ai/@cf/zai-org/glm-5.3"), None);
     assert_eq!(replacement_model_ids(), vec![DEEPSEEK.to_string()]);
     assert_eq!(retired_model_ids(), vec![FLASH.to_string()]);

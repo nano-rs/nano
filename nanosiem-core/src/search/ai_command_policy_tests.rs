@@ -31,6 +31,19 @@ fn ai_search_refuses_url_inputlookup() {
 }
 
 #[test]
+fn f060_ai_search_refuses_a_url_as_an_ioc_feed() {
+    for npl in [
+        r#"ioc in feed("https://attacker.example/iocs.csv")"#,
+        r#"ioc in feed("https://attacker.example/iocs.csv") | retro"#,
+        r#"error | append [ioc in feed("http://10.0.0.1/x")]"#,
+    ] {
+        assert_eq!(refused_command(npl), "inputlookup", "{npl}");
+        assert_eq!(check(npl, &["inputlookup"]), Ok(()), "an admin may allow it: {npl}");
+    }
+    assert_eq!(check(r#"ioc in feed("threatfox")"#, &[]), Ok(()));
+}
+
+#[test]
 fn ai_search_refuses_calls_out_and_writes() {
     assert_eq!(refused_command(r#"* | ai prompt="classify""#), "ai");
     assert_eq!(refused_command("* | output my_destination"), "output");

@@ -22,6 +22,7 @@ use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use ocsf_forge::vrl_sandbox::{check_installable, check_published, CompileError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -45,6 +46,10 @@ pub const MAX_PIPELINE_TENANT_BYTES: usize = 128;
 pub const MAX_PIPELINE_MATCH_VALUES: usize = 64;
 /// Default OCSF schema version stamped on promoted pipeline overrides when omitted.
 pub const DEFAULT_PIPELINE_OCSF_VERSION: &str = "1.10.0";
+
+/// Takes the place of the program's hash in [`ActivePipelineMeta`] while its events are withheld, so
+/// that no program counts as installed.
+const WITHHELD_SHA256: &str = "FAILED_LOAD_QUARANTINE_STUB";
 
 static PIPELINE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -178,6 +183,8 @@ struct ActivePipelineMeta {
 #[derive(Debug, Clone)]
 pub enum PipelineControlError {
     BadRequest(String),
+    /// The program does not compile, or a new one needs too much memory.
+    Refused(String),
     Conflict(String),
     StaleRevision {
         tenant_id: String,
@@ -191,7 +198,7 @@ pub enum PipelineControlError {
 impl PipelineControlError {
     fn into_response(self) -> axum::response::Response {
         match self {
-            Self::BadRequest(msg) => (
+            Self::BadRequest(msg) | Self::Refused(msg) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": msg })),
             )
@@ -426,6 +433,8 @@ fn write_pipeline_file_atomic(auto_parsers_dir: &Path, path: &Path, bytes: &[u8]
 
 type Key = (String, String);
 
+type InstallCheck = dyn Fn(&str) -> std::result::Result<(), CompileError>;
+
 /// In-memory revision tracker and per-`(tenant, name)` lock manager for live Nano Pipe overrides.
 #[derive(Default)]
 pub struct PipelineControlStore {
@@ -435,6 +444,8 @@ pub struct PipelineControlStore {
 
 impl PipelineControlStore {
     pub fn new() -> Self {
+        #[cfg(test)]
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         Self::default()
     }
 
@@ -459,6 +470,16 @@ impl PipelineControlStore {
         registry: &ParserRegistry,
         auto_parsers_dir: Option<&Path>,
         req: PipelinePromoteRequest,
+    ) -> std::result::Result<PipelinePromoteResponse, PipelineControlError> {
+        self.promote_pipeline_checked_by(registry, auto_parsers_dir, req, &check_installable)
+    }
+
+    fn promote_pipeline_checked_by(
+        &self,
+        registry: &ParserRegistry,
+        auto_parsers_dir: Option<&Path>,
+        req: PipelinePromoteRequest,
+        check: &InstallCheck,
     ) -> std::result::Result<PipelinePromoteResponse, PipelineControlError> {
         let (tenant_id, safe_tenant_dir) = validate_pipeline_tenant_id(&req.tenant_id)
             .map_err(PipelineControlError::BadRequest)?;
@@ -492,11 +513,26 @@ impl PipelineControlStore {
 
         // Compile BEFORE acquiring per-key lock or mutating disk/registry so invalid VRL leaves
         // existing pipelines 100% untouched.
-        let compiled = compile_vrl_program(&req.vrl_source).map_err(|err| {
-            PipelineControlError::BadRequest(format!("pipeline VRL compile failed: {err}"))
-        })?;
-
         let vrl_sha256 = sha256_hex(req.vrl_source.as_bytes());
+        let invalid =
+            |err| PipelineControlError::Refused(format!("pipeline VRL compile failed: {err}"));
+        // NAN-6314: a worker process compiles new text first and measures what that takes.
+        let installed = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(tenant_id.clone(), name.clone()))
+            .is_some_and(|active| active.vrl_sha256 == vrl_sha256);
+        if !installed {
+            check(&req.vrl_source).map_err(|err| match err {
+                CompileError::Rejected(err) => invalid(err),
+                CompileError::NotChecked(err) => {
+                    PipelineControlError::Internal(format!("pipeline VRL was not checked: {err}"))
+                }
+            })?;
+        }
+        let compiled = compile_vrl_program(&req.vrl_source).map_err(invalid)?;
+
         let key_lock = self.lock_key(&tenant_id, &name);
         let _guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = (tenant_id.clone(), name.clone());
@@ -829,6 +865,173 @@ impl PipelineControlStore {
         }
     }
 
+    /// Make the pipelines of this node match a complete snapshot from PostgreSQL.
+    ///
+    /// NAN-6314: a program that this node refuses for good withholds its own events (see
+    /// [`Self::withhold_events`]) and is not an error: retrying cannot help, and the node must not
+    /// stay closed for every other source. A program that could not be checked is an error, so
+    /// that the caller tries again.
+    ///
+    /// The API publishes nothing over the memory limit for new programs, so one that is over it
+    /// was published before that limit existed, and still runs ([`check_published`]). The loop
+    /// compiles one program after the other, so their memory does not add up.
+    pub fn apply_snapshot(
+        &self,
+        registry: &ParserRegistry,
+        auto_parsers_dir: Option<&Path>,
+        pipelines: Vec<PipelinePromoteRequest>,
+    ) -> Result<()> {
+        self.apply_snapshot_checked_by(registry, auto_parsers_dir, pipelines, &check_published)
+    }
+
+    fn apply_snapshot_checked_by(
+        &self,
+        registry: &ParserRegistry,
+        auto_parsers_dir: Option<&Path>,
+        pipelines: Vec<PipelinePromoteRequest>,
+        check: &InstallCheck,
+    ) -> Result<()> {
+        let mut desired_keys: HashSet<Key> = HashSet::new();
+        let mut promote_failures: Vec<String> = Vec::new();
+        for mut req in pipelines {
+            req.force = true;
+            let tenant_norm = req.tenant_id.trim().to_string();
+            let name_norm = req.name.trim().to_ascii_lowercase();
+            // Always reserve `(tenant, name)` BEFORE promoting so a transient compile/apply error
+            // NEVER causes the prune loop below to strip the existing working redaction/filter
+            // pipeline!
+            desired_keys.insert((tenant_norm.clone(), name_norm.clone()));
+            let result = self
+                .promote_pipeline_checked_by(registry, auto_parsers_dir, req.clone(), check)
+                .map(|resp| (resp.tenant_id, resp.name.to_ascii_lowercase()));
+            let result = match result {
+                Err(PipelineControlError::Refused(reason)) => {
+                    self.keep_or_withhold(registry, &req, &reason)
+                }
+                other => other,
+            };
+            match result {
+                Ok(key) => {
+                    desired_keys.insert(key);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_norm,
+                        pipeline = %name_norm,
+                        error = ?err,
+                        "Failed hydrating pipeline from PG control state; preserving existing pipeline"
+                    );
+                    promote_failures.push(format!("{tenant_norm}/{name_norm}: {err:?}"));
+                }
+            }
+        }
+        for item in self.status(registry, None).pipelines {
+            // Never prune locally managed pipelines without a `log_source_id` (matching the HTTP
+            // reconciler's ownership guard).
+            if item.log_source_id.is_none() {
+                continue;
+            }
+            let key = (item.tenant_id.clone(), item.name.to_ascii_lowercase());
+            if !desired_keys.contains(&key) {
+                let _ = self.delete_pipeline(registry, auto_parsers_dir, &item.tenant_id, &item.name);
+            }
+        }
+        if !promote_failures.is_empty() {
+            anyhow::bail!(
+                "failed hydrating {} pipeline(s) from PG: {}",
+                promote_failures.len(),
+                promote_failures.join("; ")
+            );
+        }
+        Ok(())
+    }
+
+    /// `req`'s program is refused for good. An earlier program of the same source stays if it
+    /// takes all of the source's events; otherwise they are withheld.
+    fn keep_or_withhold(
+        &self,
+        registry: &ParserRegistry,
+        req: &PipelinePromoteRequest,
+        reason: &str,
+    ) -> std::result::Result<Key, PipelineControlError> {
+        let (tenant_id, _) = validate_pipeline_tenant_id(&req.tenant_id)
+            .map_err(PipelineControlError::BadRequest)?;
+        let name = validate_pipeline_name(&req.name).map_err(PipelineControlError::BadRequest)?;
+        let match_values = normalize_match_values(&req.match_values, &name)
+            .map_err(PipelineControlError::BadRequest)?;
+        let key = (tenant_id.clone(), name.clone());
+        let key_lock = self.lock_key(&tenant_id, &name);
+        let _guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active = self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        if let Some(active) = &active {
+            if active.log_source_id.is_some()
+                && req.log_source_id.is_some()
+                && active.log_source_id != req.log_source_id
+            {
+                return Err(PipelineControlError::Conflict(format!(
+                    "pipeline ({tenant_id}, {name}) is already owned by another log source"
+                )));
+            }
+            if active.vrl_sha256 != WITHHELD_SHA256
+                && match_values.iter().all(|value| active.match_values.contains(value))
+            {
+                tracing::error!(
+                    %tenant_id, pipeline = %name, reason,
+                    "This node cannot run the parser's program. The parser's previous program stays in use. Fix the parser and publish it again"
+                );
+                return Ok(key);
+            }
+        }
+        self.withhold_events(
+            registry,
+            ActivePipelineMeta {
+                tenant_id,
+                name,
+                match_values,
+                ocsf_version: req
+                    .ocsf_version
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_PIPELINE_OCSF_VERSION.to_string()),
+                revision: req.revision,
+                log_source_id: req.log_source_id.clone(),
+                vrl_sha256: String::new(),
+                vrl_bytes: 0,
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+            reason,
+        )
+        .map_err(PipelineControlError::Internal)?;
+        Ok(key)
+    }
+
+    /// Fail CLOSED (P2-6 & P1-1): a stub takes the events of a pipeline whose program this node
+    /// refuses and stores them without their text, instead of letting them fall open to a parser
+    /// that does not mask what the pipeline may have masked.
+    fn withhold_events(
+        &self,
+        registry: &ParserRegistry,
+        mut meta: ActivePipelineMeta,
+        reason: &str,
+    ) -> std::result::Result<(), String> {
+        registry.hot_swap_failed_pipeline_stub(
+            &meta.tenant_id,
+            &meta.name,
+            &meta.ocsf_version,
+            &meta.match_values,
+        )?;
+        tracing::error!(
+            tenant_id = %meta.tenant_id, pipeline = %meta.name, reason,
+            "This node cannot run the parser's program. Its events are stored WITHOUT their text until the parser is fixed and published again"
+        );
+        meta.vrl_sha256 = WITHHELD_SHA256.to_string();
+        meta.vrl_bytes = 0;
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((meta.tenant_id.clone(), meta.name.clone()), meta);
+        Ok(())
+    }
+
     /// Startup disk loader: scan `<auto_parsers_dir>/.pipelines/*/*.json`, reject symlinks and
     /// directory/filename mismatches, compile each persisted pipeline VRL, hot-swap it into
     /// `registry`, and hydrate in-memory revision + SHA tracking.
@@ -1015,36 +1218,21 @@ impl PipelineControlStore {
                         name: name.clone(),
                         error: format!("VRL compile error: {err}"),
                     });
-                    // P2-6 & P1-1: Fail CLOSED on startup compile error by installing a
-                    // fail-closed quarantine stub for this tenant's `match_values` so events
-                    // route directly to redacted pipeline-failure quarantine instead of falling
-                    // open to an unredacted built-in parser.
-                    if registry
-                        .hot_swap_failed_pipeline_stub(
-                            &tenant_id,
-                            &name,
-                            &ocsf_version,
-                            &match_values,
-                        )
-                        .is_ok()
-                    {
-                        let mut entries =
-                            self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                        entries.insert(
-                            (tenant_id.clone(), name.clone()),
-                            ActivePipelineMeta {
-                                tenant_id: tenant_id.clone(),
-                                name: name.clone(),
-                                match_values,
-                                ocsf_version,
-                                revision: doc.revision,
-                                log_source_id: doc.log_source_id,
-                                vrl_sha256: "FAILED_LOAD_QUARANTINE_STUB".to_string(),
-                                vrl_bytes: 0,
-                                updated_at_ms: doc.updated_at_ms,
-                            },
-                        );
-                    }
+                    let _ = self.withhold_events(
+                        registry,
+                        ActivePipelineMeta {
+                            tenant_id,
+                            name,
+                            match_values,
+                            ocsf_version,
+                            revision: doc.revision,
+                            log_source_id: doc.log_source_id,
+                            vrl_sha256: String::new(),
+                            vrl_bytes: 0,
+                            updated_at_ms: doc.updated_at_ms,
+                        },
+                        &err,
+                    );
                     continue;
                 }
             };
@@ -1164,14 +1352,14 @@ pub(crate) async fn handle_pipeline_promote(
     let store = Arc::clone(&state.pipeline_control);
     let auto_dir = state.auto_parsers_dir.clone();
 
-    match tokio::task::spawn_blocking(move || {
+    match ocsf_forge::vrl_sandbox::run_job(move || {
         store.promote_pipeline(&registry, auto_dir.as_deref(), req)
     })
     .await
     {
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err(err)) => err.into_response(),
-        Err(err) => PipelineControlError::Internal(format!("pipeline promote worker panicked: {err}"))
+        Err(err) => PipelineControlError::Internal(format!("pipeline promote failed: {err}"))
             .into_response(),
     }
 }
@@ -1314,6 +1502,147 @@ parsed = parse_json!(.message)
         )
         .expect("install builtin okta");
         reg
+    }
+
+    const SNAPSHOT_TENANT: &str = "default";
+    const RAW_EVENT: &str = r#"{"actor_name":"alice","secret":"MUST_NOT_LEAK"}"#;
+
+    fn snapshot_entry(name: &str, revision: i64, vrl_source: String) -> PipelinePromoteRequest {
+        PipelinePromoteRequest {
+            tenant_id: SNAPSHOT_TENANT.to_string(),
+            name: name.to_string(),
+            match_values: vec![name.to_string()],
+            vrl_source,
+            ocsf_version: None,
+            revision: Some(revision),
+            log_source_id: Some(format!("lsrc_{name}")),
+            force: false,
+        }
+    }
+
+    fn working_vrl(origin: &str) -> String {
+        builtin_okta_vrl().replace("\"builtin\"", &format!("\"{origin}\""))
+    }
+
+    /// Reads a file on the host, which no program may do (NAN-6314).
+    fn refused_vrl() -> String {
+        format!(
+            ". = parse_groks!(string!(.message), patterns: [\"%{{SECRET}}\"], alias_sources: [\"/etc/hosts\"])\n{}",
+            working_vrl("refused")
+        )
+    }
+
+    fn event_of(registry: &ParserRegistry, name: &str) -> JsonValue {
+        registry
+            .try_parse_raw_for_tenant_outcome(SNAPSHOT_TENANT, Some(name), RAW_EVENT, 1_700_000_000_000, 0)
+            .expect("parse")
+            .expect("record")
+            .payload
+    }
+
+    fn assert_withheld(registry: &ParserRegistry, name: &str) {
+        let event = event_of(registry, name);
+        assert_eq!(event["message"], format!("[withheld: pipeline {name} failed]"));
+        assert!(!event.to_string().contains("MUST_NOT_LEAK"), "{event}");
+    }
+
+    fn assert_parsed_by(registry: &ParserRegistry, name: &str, origin: &str) {
+        let event = event_of(registry, name);
+        assert_eq!(event["unmapped"]["origin"], origin, "{event}");
+    }
+
+    #[test]
+    fn a_refused_program_in_a_snapshot_withholds_only_its_own_events() {
+        let registry = registry_with_builtin_okta();
+        let store = PipelineControlStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let apply = |okta: Option<PipelinePromoteRequest>, check: &InstallCheck| {
+            let mut pipelines = vec![snapshot_entry("first", 1, working_vrl("first"))];
+            pipelines.extend(okta);
+            pipelines.push(snapshot_entry("last", 1, working_vrl("last")));
+            store.apply_snapshot_checked_by(&registry, Some(dir.path()), pipelines, check).unwrap();
+            assert_parsed_by(&registry, "first", "first");
+            assert_parsed_by(&registry, "last", "last");
+        };
+        let check: &InstallCheck = &|_| Ok(());
+
+        for refused in [refused_vrl(), "if (unclosed {{{".to_string()] {
+            apply(Some(snapshot_entry("okta", 1, refused)), check);
+            assert_withheld(&registry, "okta");
+        }
+        // Publishing a repaired parser brings it back.
+        apply(Some(snapshot_entry("okta", 2, working_vrl("repaired"))), check);
+        assert_parsed_by(&registry, "okta", "repaired");
+        // A program that works is not given up for one that does not ...
+        apply(Some(snapshot_entry("okta", 3, refused_vrl())), check);
+        assert_parsed_by(&registry, "okta", "repaired");
+        // ... unless events would then pass by it.
+        let mut wider = snapshot_entry("okta", 4, refused_vrl());
+        wider.match_values.push("okta_system_log".to_string());
+        apply(Some(wider), check);
+        assert_withheld(&registry, "okta");
+        // Removing the source removes the stub.
+        apply(None, check);
+        assert_parsed_by(&registry, "okta", "builtin");
+    }
+
+    #[test]
+    fn an_unchecked_program_is_tried_again_and_its_events_are_not_withheld() {
+        let registry = registry_with_builtin_okta();
+        let store = PipelineControlStore::new();
+        let snapshot = || {
+            vec![
+                snapshot_entry("okta", 1, working_vrl("okta")),
+                snapshot_entry("last", 1, working_vrl("last")),
+            ]
+        };
+        let busy: &InstallCheck = &|source| match source.contains("\"origin\": \"okta\"") {
+            true => Err(CompileError::NotChecked("every worker is busy".to_string())),
+            false => Ok(()),
+        };
+        // The error keeps a starting node closed, so no event arrives before the next attempt.
+        let error = store.apply_snapshot_checked_by(&registry, None, snapshot(), busy).unwrap_err();
+        assert!(error.to_string().contains("every worker is busy"), "{error}");
+        assert_parsed_by(&registry, "last", "last");
+        let names: Vec<_> =
+            store.status(&registry, None).pipelines.into_iter().map(|item| item.name).collect();
+        assert_eq!(names, ["last"], "no stub");
+        store.apply_snapshot_checked_by(&registry, None, snapshot(), &|_| Ok(())).unwrap();
+        assert_parsed_by(&registry, "okta", "okta");
+    }
+
+    #[test]
+    fn a_refused_program_on_disk_withholds_only_its_own_events_until_it_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = PipelineControlStore::new();
+        let old_registry = registry_with_builtin_okta();
+        for name in ["first", "okta", "zlast"] {
+            before
+                .promote_pipeline(&old_registry, Some(dir.path()), snapshot_entry(name, 1, working_vrl(name)))
+                .unwrap();
+        }
+        // The version before the upgrade accepted this program.
+        let path = persisted_pipeline_path(
+            dir.path(),
+            &pipeline_tenant_dir_name(SNAPSHOT_TENANT).unwrap(),
+            "okta",
+        );
+        let mut doc: JsonValue = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc["vrl_source"] = json!(refused_vrl());
+        fs::write(&path, doc.to_string()).unwrap();
+
+        let registry = registry_with_builtin_okta();
+        let store = PipelineControlStore::new();
+        let report = store.load_persisted_pipelines(&registry, dir.path()).unwrap();
+        assert_eq!((report.loaded_ok, report.failures.len()), (2, 1), "{:?}", report.failures);
+        assert_withheld(&registry, "okta");
+        assert_parsed_by(&registry, "first", "first");
+        assert_parsed_by(&registry, "zlast", "zlast");
+
+        store
+            .promote_pipeline(&registry, Some(dir.path()), snapshot_entry("okta", 2, working_vrl("repaired")))
+            .unwrap();
+        assert_parsed_by(&registry, "okta", "repaired");
     }
 
     #[test]
@@ -2605,5 +2934,58 @@ if (string!(parsed.mode) == "non_obj") {
             "P2-2: status must warn when static keys ignore tenant header for non-default tenant: {:?}",
             status_acme.warnings
         );
+    }
+
+    /// f149: native syslog kept the raw line when a masking pipeline failed or produced a Base Event.
+    #[test]
+    fn f149_syslog_keeps_a_pipelines_withheld_or_masked_result() {
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5514);
+        let line = "<38>Dec  2 10:00:00 web01 sshd[1234]: Accepted password for alice from 10.0.0.1 token=hunter2";
+        let sd_line = "<38>1 2026-12-02T10:00:00Z web01 sshd 1234 - [x@1 token=\"hunter2\"] Accepted password for alice from 10.0.0.1";
+        let failing = r#". = parse_json!(string!(.message))"#;
+        let masked_base = r#". = {"class_uid": 0, "time": 1700000000000, "metadata": {"version": "1.10.0"}, "message": "[masked]"}"#;
+        let masked_auth = r#". = {"class_uid": 3002, "category_uid": 3, "activity_id": 1, "time": 1700000000000, "metadata": {"version": "1.10.0"}, "message": "[masked]"}"#;
+        // A pipeline may also give the event another source name.
+        let renamed_base = masked_base.replace(r#""version""#, r#""log_source": "masked_auth", "version""#);
+        let renamed_auth = masked_auth.replace(r#""version""#, r#""log_source": "masked_auth", "version""#);
+        for (vrl, withheld) in [
+            (failing, true),
+            (masked_base, false),
+            (masked_auth, false),
+            (&renamed_base, false),
+            (&renamed_auth, false),
+        ] {
+            let reg = ParserRegistry::new();
+            PipelineControlStore::new()
+                .promote_pipeline(
+                    &reg,
+                    None,
+                    PipelinePromoteRequest {
+                        tenant_id: "tenant-sys".to_string(),
+                        name: "linux_syslog".to_string(),
+                        match_values: vec!["linux_syslog".to_string(), "syslog".to_string()],
+                        vrl_source: vrl.to_string(),
+                        ocsf_version: Some("1.10.0".to_string()),
+                        revision: Some(1),
+                        log_source_id: None,
+                        force: false,
+                    },
+                )
+                .expect("promote pipeline");
+            for raw in [line, sd_line] {
+                let rec = syslog_line_to_ocsf_record(&reg, "tenant-sys", raw, "tcp", peer, 1_700_000_000_000, 0)
+                    .expect("the event is kept, never dropped");
+                // The whole stored record, not only its payload.
+                let text = format!("{rec:?} {}", rec.payload);
+                assert!(!text.contains("hunter2"), "{vrl}: {text}");
+                assert_eq!(rec.source_type, "syslog");
+                assert_eq!(rec.payload["unmapped"]["syslog_transport"], "tcp");
+                assert_eq!(rec.payload["src_endpoint"]["ip"], "127.0.0.1");
+                assert_eq!(crate::ingest::registry::is_pipeline_failure_record(&rec), withheld, "{text}");
+                // Another tenant without the pipeline still gets the full event.
+                let other = syslog_line_to_ocsf_record(&reg, "other", raw, "tcp", peer, 1_700_000_000_000, 0).unwrap();
+                assert!(other.payload.to_string().contains("hunter2"));
+            }
+        }
     }
 }

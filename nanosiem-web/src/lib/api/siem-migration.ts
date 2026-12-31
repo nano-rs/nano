@@ -7,7 +7,7 @@
  * and `nanosiem-core/src/siem_migration/{mod,pullers,proof_engine,skill}.rs`
  * (`camelCase` structs, `snake_case` enums):
  * - `GET  /api/siem-migration/vendors`  (`detections:view`)
- * - `POST /api/siem-migration/pull`     (`detections:create`)
+ * - `POST /api/siem-migration/pull`     (`detections:create`, + `settings:system` for a private address)
  * - `POST /api/siem-migration/convert`  (`detections:create`)
  * - `POST /api/siem-migration/import`   (`detections:create`, + `detections:promote` for non-staging)
  * - `GET  /api/siem-migration/sessions` (`detections:view`)

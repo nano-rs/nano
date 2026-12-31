@@ -15,7 +15,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 /// Maximum upload file size: 100MB + overhead for multipart encoding
-const MAX_UPLOAD_SIZE: usize = 105 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_SIZE: usize = 105 * 1024 * 1024;
 
 /// Body limit for the artifact-analysis store (NAN-1977). Sized above the
 /// handler's per-field caps (specimen `original`/`deobfuscated` at 4 MiB each +
@@ -115,9 +115,9 @@ pub fn create_router(state: AppState) -> Router {
             login_rate_limit_middleware,
         ));
 
-    // Rate-limited password reset routes
-    // SECURITY: Both reset-request AND reset (token redemption) are rate-limited
-    // to prevent brute-force attacks on reset tokens.
+    // Rate-limited password reset & user invite redemption routes
+    // SECURITY: Both reset-request/reset AND invite preview/accept are
+    // rate-limited to prevent brute-force probing of reset or invite tokens.
     let password_reset_routes = Router::new()
         .route(
             "/api/auth/password/reset-request",
@@ -126,6 +126,14 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/auth/password/reset",
             post(handlers::auth::reset_password),
+        )
+        .route(
+            "/api/auth/invite/preview",
+            post(handlers::auth::preview_invite),
+        )
+        .route(
+            "/api/auth/invite/accept",
+            post(handlers::auth::accept_invite),
         )
         .layer(axum_middleware::from_fn_with_state(
             (*rate_limit_state).clone(),
@@ -492,6 +500,8 @@ pub fn create_router(state: AppState) -> Router {
         // User management endpoints
         .route("/api/users", get(handlers::users::list_users))
         .route("/api/users", post(handlers::users::create_user))
+        // Single-use invite creation (must be before {id} routes)
+        .route("/api/users/invite", post(handlers::users::invite_user))
         // User preferences (must be before {id} routes)
         .route(
             "/api/users/me/preferences",
@@ -504,6 +514,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/users/{id}", get(handlers::users::get_user))
         .route("/api/users/{id}", put(handlers::users::update_user))
         .route("/api/users/{id}", delete(handlers::users::delete_user))
+        .route(
+            "/api/users/{id}/invite",
+            post(handlers::users::regenerate_user_invite),
+        )
         .route(
             "/api/users/{id}/groups",
             put(handlers::users::update_user_groups),
@@ -2153,6 +2167,16 @@ pub fn create_router(state: AppState) -> Router {
                 "/api/settings/ai-providers/{provider}/harness-health",
                 get(handlers::get_cli_harness_health),
             )
+            // Tier-1 Decision AI settings & probe (NAN-6284)
+            .route(
+                "/api/settings/decision-ai",
+                get(handlers::get_decision_ai_settings)
+                    .put(handlers::update_decision_ai_settings),
+            )
+            .route(
+                "/api/settings/decision-ai/test",
+                post(handlers::test_decision_ai_connection),
+            )
             // Agent model configuration
             .route(
                 "/api/settings/agent-models",
@@ -3627,13 +3651,17 @@ pub fn create_router(state: AppState) -> Router {
         // NAN-2064: rate-limited stored-credential GitHub probe
         .merge(detection_code_probe_routes)
         .route("/api/upload/history", get(handlers::get_upload_history))
-        // Lookup table endpoints (POST creation is upload-rate-limited to prevent multipart spam)
+        // Lookup table endpoints (POST creation is upload-rate-limited to prevent multipart spam;
+        // body limit matches /api/upload/preview so >2 MiB lookup CSV/JSON uploads are not
+        // rejected by Axum's 2 MiB default limit)
         .route(
             "/api/lookup-tables",
-            post(handlers::create_lookup_table).layer(axum_middleware::from_fn_with_state(
-                (*rate_limit_state).clone(),
-                upload_rate_limit_middleware,
-            )),
+            post(handlers::create_lookup_table)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_SIZE))
+                .layer(axum_middleware::from_fn_with_state(
+                    (*rate_limit_state).clone(),
+                    upload_rate_limit_middleware,
+                )),
         )
         .route("/api/lookup-tables", get(handlers::list_lookup_tables))
         .route(
@@ -3726,6 +3754,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/dashboards/{id}/share",
             post(handlers::share_dashboard),
+        )
+        .route(
+            "/api/dashboards/{id}/owner",
+            put(handlers::reassign_dashboard_owner),
         )
         // Scheduled report endpoints (NAN-1793). Static segments (`runs`,
         // `artifacts`) are declared before `{id}` so matchit prefers them.
@@ -4145,6 +4177,11 @@ pub fn create_router(state: AppState) -> Router {
 
     #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]
     let mut app = app
+        // NAN-6308: a caller limited to one tenant reaches only the routes
+        // classified for it. Inside the audit layer, so refusals are audited.
+        .layer(axum_middleware::from_fn(
+            crate::tenant_routes::tenant_route_middleware,
+        ))
         // Audit middleware: capture 403s from handlers + downstream guards and
         // emit auth_denied events. Sits between auth (which sets AuthContext)
         // and the per-handler guards so it observes their 403s as well.

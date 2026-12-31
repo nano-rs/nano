@@ -34,6 +34,7 @@ use nanosiem_core::identity::{ListUsersParams, UserListResponse, UserRecord};
 use nanosiem_core::log_sources::health_series::hour_floor;
 use nanosiem_core::log_telemetry::SourceTypeStats;
 use nanosiem_core::observability::SloSliKind;
+use nanosiem_core::search::external_executor::owns_user_registry;
 use nanosiem_core::siem_health::source_baseline::{
     compute_source_baseline, SourceVolumeBaseline, BASELINE_WINDOW_DAYS,
 };
@@ -2082,7 +2083,7 @@ impl NanoOcsfBackend {
         }
         // Only fall back to the single-tenant PG `user_registry` table for the `"default"` tenant
         // so multi-tenant callers never read another tenant's directory profile.
-        if eff_tenant != "default" || !allow_pg_user_registry_fallback(ed) {
+        if !pg_user_registry_fallback_allowed_for_tenant(eff_tenant, ed) {
             return (None, None, None, None);
         }
         let Some(pool) = self.pg_pool() else {
@@ -2116,8 +2117,9 @@ impl NanoOcsfBackend {
         &self,
         resolved: &mut super::pipes::ResolvedIdentity,
         ed: Option<&EntityDirectorySnapshot>,
+        eff_tenant: &str,
     ) {
-        if !allow_pg_user_registry_fallback(ed) {
+        if !pg_user_registry_fallback_allowed_for_tenant(eff_tenant, ed) {
             return;
         }
         if resolved.display_name.is_some()
@@ -2259,7 +2261,7 @@ impl NanoOcsfBackend {
                         ed, eff_tenant, needle, ref_ms, ed_max_age_ms, &rbac, scope,
                     );
                     if let Some(mut resolved) = hit {
-                        self.enrich_resolved_identity_from_pg_sync(&mut resolved, Some(ed));
+                        self.enrich_resolved_identity_from_pg_sync(&mut resolved, Some(ed), eff_tenant);
                         return Some(resolved);
                     }
                     need_segment_fallback = fallback_required;
@@ -2269,7 +2271,7 @@ impl NanoOcsfBackend {
                         ed, eff_tenant, needle, ref_ms, ed_max_age_ms, &rbac, scope,
                     );
                     if let Some(mut resolved) = hit {
-                        self.enrich_resolved_identity_from_pg_sync(&mut resolved, Some(ed));
+                        self.enrich_resolved_identity_from_pg_sync(&mut resolved, Some(ed), eff_tenant);
                         return Some(resolved);
                     }
                     user_dir_fallback = dir_only;
@@ -2280,7 +2282,7 @@ impl NanoOcsfBackend {
                         if !scope_denies_source(scope, lease.source.as_deref().unwrap_or("")) {
                             let mut resolved =
                                 resolved_identity_from_lease(ed, eff_tenant, lease, ref_ms);
-                            self.enrich_resolved_identity_from_pg_sync(&mut resolved, Some(ed));
+                            self.enrich_resolved_identity_from_pg_sync(&mut resolved, Some(ed), eff_tenant);
                             return Some(resolved);
                         }
                         need_segment_fallback = true;
@@ -2516,7 +2518,11 @@ impl NanoOcsfBackend {
                 resolved.title = title;
             }
         }
-        self.enrich_resolved_identity_from_pg_sync(&mut resolved, snap.entity_directory.as_deref());
+        self.enrich_resolved_identity_from_pg_sync(
+            &mut resolved,
+            snap.entity_directory.as_deref(),
+            eff_tenant,
+        );
         Some(resolved)
     }
 
@@ -2582,7 +2588,7 @@ impl NanoOcsfBackend {
         let rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_id);
         let eff_tenant = self.effective_entity_dir_tenant(tenant_id);
         let ed_opt = snap.entity_directory.as_deref();
-        let pg_fallback_allowed = allow_pg_user_registry_fallback(ed_opt);
+        let pg_fallback_allowed = pg_user_registry_fallback_allowed_for_tenant(eff_tenant, ed_opt);
 
         let mut distinct_users: HashSet<String> = HashSet::new();
         let mut fallback_values: Vec<String> = Vec::new();
@@ -5403,7 +5409,7 @@ impl NanoOcsfBackend {
         let this = Arc::clone(self);
         let npl = npl.to_string();
         let window = window.clone();
-        let scope = scope.clone();
+        let scope = nanosiem_core::search::tenant_findings::rule_test_scope(scope, None, &npl)?;
 
         tokio::task::spawn_blocking(move || {
             let now_ms = Utc::now().timestamp_millis();
@@ -5486,6 +5492,7 @@ impl NanoOcsfBackend {
                     &scope,
                     0,
                     next_pinned.take(),
+                    None,
                 );
                 let view_moved = pre_view_version
                     .is_some_and(|v| this.current_multi_vm_view_version() != Some(v));
@@ -6327,6 +6334,17 @@ fn entity_dir_pg_fallback_enabled() -> bool {
 fn allow_pg_user_registry_fallback(ed: Option<&EntityDirectorySnapshot>) -> bool {
     let synced = ed.is_some_and(|d| d.pg_user_registry_synced_at_ms().is_some());
     !synced && entity_dir_pg_fallback_enabled()
+}
+
+/// PostgreSQL `user_registry` has no tenant column: it belongs to the `"default"` tenant. Every
+/// reader must use this check, so another tenant's caller never gets a default-tenant profile
+/// (display name, department, title, email) for a user who happens to have the same name.
+#[inline]
+fn pg_user_registry_fallback_allowed_for_tenant(
+    eff_tenant: &str,
+    ed: Option<&EntityDirectorySnapshot>,
+) -> bool {
+    owns_user_registry(eff_tenant) && allow_pg_user_registry_fallback(ed)
 }
 
 #[inline]
@@ -7655,6 +7673,17 @@ fn build_sparklines_from_hourly(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// f237: PostgreSQL `user_registry` belongs to the default tenant only.
+    #[test]
+    fn f237_user_registry_fallback_is_for_the_default_tenant_only() {
+        assert!(!pg_user_registry_fallback_allowed_for_tenant("tenant_b", None));
+        assert_eq!(
+            pg_user_registry_fallback_allowed_for_tenant("default", None),
+            allow_pg_user_registry_fallback(None)
+        );
+    }
+
     use nano_spool::ingest::deterministic_source_type_id;
     use nano_spool::storage::{
         write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
@@ -10116,6 +10145,7 @@ mod tests {
                 &scope,
                 0,
                 Some((snap1, Some(pinned1))),
+                None,
             )
             .expect("P1-23: search honoring pinned hot view v1 must succeed even after v2 transition");
         assert_eq!(

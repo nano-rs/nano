@@ -75,6 +75,7 @@ pub async fn mark_match_reviewed(
     Json(body): Json<MarkReviewRequest>,
 ) -> Result<Json<MatchReviewResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_EDIT)?;
+    super::crud::ensure_match_visible(&state.pool, &auth, *id).await?;
 
     // NAN-2071: the existence check used to be `WHERE id = $1` with no source
     // predicate, and the write followed it — so a caller denied every source on
@@ -136,6 +137,7 @@ pub async fn unmark_match_reviewed(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<MatchReviewResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_EDIT)?;
+    super::crud::ensure_match_visible(&state.pool, &auth, *id).await?;
 
     // NAN-2071: same scoped, single-statement clear as the POST route. This
     // used to delete by match id alone, so a denied-source match's review flag

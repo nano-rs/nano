@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use ocsf_forge::cegis::{ForgeConfig, ForgeEngine};
 use ocsf_forge::ocsf_normalize::normalize_ocsf_event_in_place_with_hints;
-use ocsf_forge::verifier::compile_vrl_safe;
+use ocsf_forge::verifier::{compile_vrl_safe, CompiledVrl};
 use ocsf_forge::{OcsfContract, OcsfNormalizeHints, OcsfNormalizeOptions};
 use serde_json::{json, Map, Value as Json};
 use vrl::compiler::runtime::Runtime;
@@ -339,8 +339,8 @@ fn hot(
         let mut prog = None;
         for _ in 0..3 {
             let t = Instant::now();
-            match compile_vrl_safe(&c.vrl) {
-                Ok(p) => prog = Some(p.program),
+            match compile_vrl_safe(&c.vrl).and_then(CompiledVrl::into_program) {
+                Ok(p) => prog = Some(p),
                 Err(e) => {
                     eprintln!("{}: compile: {}", c.name, e.lines().next().unwrap_or(""));
                     break;
@@ -560,7 +560,7 @@ fn prepare(repo: &Path, rendered: &Path, names: &str, ms: u64) {
         let body = &toml[toml.find("_ocsf_prepare]").unwrap()..];
         let a = body.find("source = \'\'\'").unwrap() + 12;
         let src = &body[a..a + body[a..].find("\'\'\'").unwrap()];
-        let parser = compile_vrl_safe(&c.vrl).unwrap().program;
+        let parser = compile_vrl_safe(&c.vrl).unwrap().into_program().unwrap();
         let evs: Vec<Vrl> = c
             .samples
             .iter()
@@ -678,7 +678,7 @@ fn fingerprint(repo: &Path, cache: Option<&Path>, part: (usize, usize)) {
             format!("{}\n.x = zz_undefined", c.vrl),
             format!("{}\nzz = string!(\"a\") ?? \"b\"", c.vrl),
         ];
-        let out = match compile_vrl_safe(&c.vrl) {
+        let out = match compile_vrl_safe(&c.vrl).and_then(CompiledVrl::into_program) {
             Err(_) => "none".into(),
             Ok(p) => c
                 .samples
@@ -686,7 +686,7 @@ fn fingerprint(repo: &Path, cache: Option<&Path>, part: (usize, usize)) {
                 .map(|s| {
                     // Mask what depends on the clock or on uuid_v4: a leaf that differs between two runs.
                     let run = || {
-                        resolve(&p.program, s, &c.name, &tz)
+                        resolve(&p, s, &c.name, &tz)
                             .map(|v| scrub(to_json(&v)))
                             .unwrap_or(json!("_err"))
                     };
@@ -722,6 +722,8 @@ fn fingerprint(repo: &Path, cache: Option<&Path>, part: (usize, usize)) {
 }
 
 fn main() {
+    // It times the library itself, also on hand-written programs.
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let a: Vec<String> = std::env::args().collect();
     let repo = PathBuf::from(&a[2]);
     let opt = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].as_str());

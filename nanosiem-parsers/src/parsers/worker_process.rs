@@ -15,7 +15,8 @@
 //!   `oom_score_adj`, so a container-level OOM takes the worker, not the API.
 //! - **Every platform:** a cleared environment (no secrets reach the child),
 //!   bounded stdin/stdout, a wall clock after which the child is killed and
-//!   reaped, and `kill_on_drop` on request cancellation. Non-Linux hosts (a
+//!   reaped, and `kill_on_drop` on request cancellation. On Linux the kernel
+//!   also kills it when the API dies ([`die_with_parent`]). Non-Linux hosts (a
 //!   macOS development box) get `RLIMIT_CPU` / `RLIMIT_CORE` only and report
 //!   degraded isolation.
 //! - **Admission:** a [`WorkerGate`] caps how many workers of one kind run at
@@ -364,6 +365,28 @@ pub fn enter_worker(limits: &WorkerLimits) -> io::Result<()> {
     Ok(())
 }
 
+/// The most physical memory this process has used. Not `ru_maxrss` on Linux: that one starts at
+/// the parent's size, because it survives `exec`.
+pub fn peak_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+        line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok().map(|kib| kib * 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: rusage is plain data and the pointer refers to this frame's copy.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            (libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0).then_some(usage)
+        }?;
+        u64::try_from(usage.ru_maxrss).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 /// Read at most `max` bytes; `None` when the input is larger or unreadable.
 pub fn read_bounded(reader: impl Read, max: usize) -> Option<Vec<u8>> {
     let mut input = Vec::new();
@@ -372,6 +395,60 @@ pub fn read_bounded(reader: impl Read, max: usize) -> Option<Vec<u8>> {
         .read_to_end(&mut input)
         .ok()?;
     (input.len() <= max).then_some(input)
+}
+
+/// Between fork and exec: the kernel kills this process when the thread that
+/// started it ends, see [`spawn`]. Without it a worker outlives an API that was
+/// killed, by up to its CPU limit.
+#[cfg(target_os = "linux")]
+fn die_with_parent(parent: u32) -> io::Result<()> {
+    // SAFETY: integer arguments only, and both calls are async-signal-safe.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The parent may have died before the call above.
+        if libc::getppid() as u32 != parent {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn die_with_parent(_parent: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Start `command` from one thread that lives as long as this process.
+/// [`die_with_parent`] is about the *thread* that forked, and a runtime thread
+/// can end while the worker still runs.
+async fn spawn(mut command: Command) -> io::Result<tokio::process::Child> {
+    type Start = Box<dyn FnOnce() + Send>;
+    static SPAWNER: Mutex<Option<std::sync::mpsc::Sender<Start>>> = Mutex::new(None);
+    let runtime = tokio::runtime::Handle::current();
+    let (started, child) = tokio::sync::oneshot::channel();
+    let start: Start = Box::new(move || {
+        let _context = runtime.enter();
+        // If the request is gone, dropping the child kills it.
+        let _ = started.send(command.spawn());
+    });
+    {
+        let mut spawner = SPAWNER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if spawner.is_none() {
+            let (sender, starts) = std::sync::mpsc::channel::<Start>();
+            std::thread::Builder::new().name("worker-spawner".to_string()).spawn(move || {
+                for start in starts {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+                }
+            })?;
+            *spawner = Some(sender);
+        }
+        if let Some(sender) = spawner.as_ref() {
+            let _ = sender.send(start);
+        }
+    }
+    child.await.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
 }
 
 /// Run `command` as a worker: hand it `input`, return its stdout. `label`
@@ -388,6 +465,11 @@ pub async fn exchange(
         // One glibc arena, so the address-space bound is not spent on
         // per-thread arena reservations.
         .env("MALLOC_ARENA_MAX", "1")
+        // The same for jemalloc, which the services use (it reads the prefixed
+        // name; other builds the plain one): without this it reserves arenas
+        // for every CPU and starts threads of its own.
+        .env("_RJEM_MALLOC_CONF", "background_thread:false,narenas:1")
+        .env("MALLOC_CONF", "background_thread:false,narenas:1")
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -396,13 +478,17 @@ pub async fn exchange(
     #[cfg(unix)]
     {
         let limits = *limits;
-        // SAFETY: only async-signal-safe rlimit/prctl syscalls run between
-        // fork and exec: no allocation, logging or runtime work.
+        let parent = std::process::id();
+        // SAFETY: only async-signal-safe rlimit/prctl/getppid syscalls run
+        // between fork and exec: no allocation, logging or runtime work.
         unsafe {
-            command.pre_exec(move || apply_limits(&limits));
+            command.pre_exec(move || {
+                die_with_parent(parent)?;
+                apply_limits(&limits)
+            });
         }
     }
-    let mut child = command.spawn().map_err(|_| WorkerFailure::Unavailable)?;
+    let mut child = spawn(command).await.map_err(|_| WorkerFailure::Unavailable)?;
     let mut stdin = child.stdin.take().ok_or(WorkerFailure::Unavailable)?;
     let stdout = child.stdout.take().ok_or(WorkerFailure::Unavailable)?;
     let output_limit = limits.max_output_bytes;

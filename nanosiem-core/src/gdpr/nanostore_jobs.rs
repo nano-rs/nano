@@ -8,6 +8,7 @@
 //! subjects inside text without it.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -15,6 +16,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use super::subject_fit::{SubjectFit, SubjectMatcher};
+use super::subject_text;
 use crate::nanostore_control_plane::{is_undefined_column_error, is_undefined_table_error};
 use crate::search::external_executor::GDPR_REDACTED_PLACEHOLDER;
 
@@ -339,21 +342,111 @@ pub async fn count_dead_lettered(pool: &PgPool) -> Result<i64, sqlx::Error> {
     .await
 }
 
+/// On a request from its start until every one of its jobs is done. The request itself is
+/// `completed` before that, because results hide the subject from then on.
+pub(super) const ERASURE_RUNNING_NOTE: &str =
+    "The erasure of the stored records is not finished yet. Records that are left are listed here when it is done";
+
+/// `note` without [`ERASURE_RUNNING_NOTE`], if `is_done`, and with `add` at its end.
+fn finished_note(note: &str, is_done: bool, add: Option<&str>) -> Option<String> {
+    let running = if is_done { ERASURE_RUNNING_NOTE } else { "" };
+    let kept = match running {
+        "" => note.to_string(),
+        running => note
+            .replace(&format!("{running}. "), "")
+            .replace(&format!(". {running}"), "")
+            .replace(running, ""),
+    };
+    let parts: Vec<&str> = [kept.as_str(), add.unwrap_or_default()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    Some(parts.join(". ")).filter(|note| !note.is_empty())
+}
+
+/// Finish a job. If it left unclear matches alone, the erasure request says so as well: nobody
+/// looks at the job itself.
 pub async fn mark_done(
     pool: &PgPool,
     id: Uuid,
     result: &serde_json::Value,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let finished = sqlx::query(
         "UPDATE nanostore_gdpr_erase_jobs SET status = 'done', attempts = attempts + 1, \
              result = $2, last_error = NULL, lease_until = NULL, updated_at = NOW() \
-         WHERE id = $1",
+         WHERE id = $1 AND status = 'pending'",
     )
     .bind(id)
     .bind(result)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    if finished.rows_affected() == 0 {
+        // Another worker took the job over when the lease ran out, and has finished it.
+        return Ok(());
+    }
+    let unclear = unclear_by_store(result);
+    let has_requests: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.gdpr_anonymization_requests') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if !has_requests {
+        return tx.commit().await;
+    }
+    // A request has one job for each name of its tenant, queued in one transaction. Only one of
+    // them carries the ID of the request. The lock makes the last of two jobs see the other one.
+    let request: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT r.id, r.error_message FROM gdpr_anonymization_requests r \
+          WHERE r.id = (SELECT s.request_id \
+                          FROM nanostore_gdpr_erase_jobs j \
+                          JOIN nanostore_gdpr_erase_jobs s \
+                            ON s.id = j.id \
+                            OR (s.created_at = j.created_at AND s.subject_sha256 = j.subject_sha256) \
+                          JOIN gdpr_anonymization_requests own ON own.id = s.request_id \
+                         WHERE j.id = $1 \
+                         ORDER BY (s.id = j.id) DESC \
+                         LIMIT 1) \
+            FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((request_id, old_note)) = request else {
+        return tx.commit().await;
+    };
+    let others_run: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nanostore_gdpr_erase_jobs j \
+                          JOIN nanostore_gdpr_erase_jobs s \
+                            ON s.created_at = j.created_at AND s.subject_sha256 = j.subject_sha256 \
+                         WHERE j.id = $1 AND s.status = 'pending')",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let total: u64 = unclear.iter().map(|(_, count)| count).sum();
+    let left = (total > 0).then(|| {
+        let stores: Vec<String> =
+            unclear.iter().map(|(label, count)| format!("{label}: {count}")).collect();
+        format!(
+            "Not erased: {total} record(s) that may name this person or someone else ({}). \
+             The server log has more details",
+            stores.join(", ")
+        )
+    });
+    let old_note = old_note.unwrap_or_default();
+    sqlx::query(
+        "UPDATE gdpr_anonymization_requests \
+            SET error_message = $2, \
+                mutation_ids = CASE WHEN $3::text IS NOT NULL AND jsonb_typeof(mutation_ids) = 'array' \
+                    THEN mutation_ids || to_jsonb($3::text) ELSE mutation_ids END \
+          WHERE id = $1",
+    )
+    .bind(request_id)
+    .bind(finished_note(&old_note, !others_run, left.as_deref()))
+    .bind((total > 0).then(|| format!("unclear_matches_skipped:{total}")))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 pub async fn mark_retry(
@@ -365,11 +458,11 @@ pub async fn mark_retry(
 ) -> Result<(), sqlx::Error> {
     let delay = backoff_secs(attempts_before);
     let attempts_after = attempts_before.saturating_add(1);
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE nanostore_gdpr_erase_jobs SET attempts = attempts + 1, last_error = $2, \
              result = $3, next_attempt_at = NOW() + make_interval(secs => $4), \
              lease_until = NULL, updated_at = NOW() \
-         WHERE id = $1",
+         WHERE id = $1 AND status = 'pending'",
     )
     .bind(id)
     .bind(crate::db::pg_text::pg_safe_error_text(error))
@@ -377,7 +470,7 @@ pub async fn mark_retry(
     .bind(delay as f64)
     .execute(pool)
     .await?;
-    if is_dead_letter_attempt(attempts_after) {
+    if updated.rows_affected() > 0 && is_dead_letter_attempt(attempts_after) {
         tracing::error!(
             job_id = %id,
             attempts = attempts_after,
@@ -411,7 +504,7 @@ pub async fn defer_awaiting_acks(
                 next_attempt_at = NOW() + make_interval(secs => $4),
                 lease_until = NULL,
                 updated_at = NOW()
-          WHERE id = $1",
+          WHERE id = $1 AND status = 'pending'",
     )
     .bind(id)
     .bind(crate::db::pg_text::pg_safe_error_text(reason))
@@ -506,7 +599,27 @@ pub struct GdprJobSubjectRule {
     pub plaintext_subject: Option<String>,
     pub mode: String,
     pub created_at_ms: i64,
+    pub matcher: RuleMatcher,
 }
+
+/// The compiled subject of a rule, made at its first use. It lives as long as the rule, because
+/// it holds the plaintext.
+#[derive(Clone, Default)]
+pub struct RuleMatcher(Arc<OnceLock<Option<SubjectMatcher>>>);
+
+impl std::fmt::Debug for RuleMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RuleMatcher")
+    }
+}
+
+/// Two rules are equal when the rest of them is.
+impl PartialEq for RuleMatcher {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for RuleMatcher {}
 
 impl GdprJobSubjectRule {
     pub fn from_job(job: &NanostoreGdprJob, plaintext_subject: Option<String>) -> Self {
@@ -522,6 +635,7 @@ impl GdprJobSubjectRule {
             plaintext_subject: cleaned_plain,
             mode: job.mode.clone(),
             created_at_ms: job.created_at.timestamp_millis(),
+            matcher: RuleMatcher::default(),
         }
     }
 
@@ -545,6 +659,9 @@ pub struct QueuedSignalsGdprScrubReport {
     pub scanned: u64,
     pub deleted: u64,
     pub redacted: u64,
+    /// Rows left as they are although they may name the person: the text can also be about
+    /// someone else. Their IDs are in the server log.
+    pub unclear: u64,
     pub verified_clean: bool,
     pub pages_processed: u64,
     pub max_page_decoded_bytes: u64,
@@ -558,6 +675,9 @@ pub struct FindingsOutboxGdprScrubReport {
     pub scanned: u64,
     pub deleted: u64,
     pub redacted: u64,
+    /// Rows left as they are although they may name the person: the text can also be about
+    /// someone else. Their IDs are in the server log.
+    pub unclear: u64,
     pub verified_clean: bool,
     pub pages_processed: u64,
     pub max_page_decoded_bytes: u64,
@@ -575,167 +695,100 @@ pub fn receipt_covers_required_stores(result: &serde_json::Value) -> bool {
         .all(|req| arr.iter().any(|v| v.as_str() == Some(*req)))
 }
 
-#[inline]
-fn is_gdpr_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-#[inline]
-fn gdpr_span_matches_boundaries(hay: &str, start: usize, end: usize) -> bool {
-    let bytes = hay.as_bytes();
-    if start > end || end > bytes.len() || !hay.is_char_boundary(start) || !hay.is_char_boundary(end)
-    {
-        return false;
+/// How well `raw` fits the subject of `rule`. NAN-6331: the caller deletes or rewrites a stored
+/// record, so `alice@corp.local` must not match in `alice@corp.local.uk`.
+fn rule_fit(raw: &str, rule: &GdprJobSubjectRule) -> SubjectFit {
+    let hash = &rule.subject_sha256;
+    if !hash.is_empty() && raw.trim().eq_ignore_ascii_case(hash) {
+        return SubjectFit::Sure;
     }
-    let slice = &bytes[start..end];
-    let left_ok = if start == 0 {
-        true
-    } else {
-        let prev = bytes[start - 1];
-        !is_gdpr_word_byte(prev) && !(prev == b':' && slice.contains(&b':'))
+    let subject = match (&rule.plaintext_subject, rule.matcher.0.get()) {
+        (_, Some(matcher)) => {
+            return matcher.as_ref().map_or(SubjectFit::Other, |matcher| matcher.text_fit(raw))
+        }
+        (Some(plain), None) => Some(plain.clone()),
+        // The first text that has the subject tells what it is.
+        (None, None) => match subject_text::recover_subject(raw, hash, rule.subject_len) {
+            Ok(subject) => subject,
+            // Nobody has looked through all of it.
+            Err(subject_text::TooCostly) => return SubjectFit::Unclear,
+        },
     };
-    let right_ok = if end == bytes.len() {
-        true
-    } else {
-        let next = bytes[end];
-        !is_gdpr_word_byte(next) && !(next == b':' && slice.contains(&b':'))
+    let Some(subject) = subject else {
+        return SubjectFit::Other;
     };
-    left_ok && right_ok
-}
-
-fn find_folded_rule_spans(folded: &str, rule: &GdprJobSubjectRule) -> Vec<(usize, usize)> {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    if folded.is_empty() {
-        return spans;
-    }
-
-    // 1. Plaintext folded match (when tombstone plaintext is still available before completion).
-    if let Some(ref plain) = rule.plaintext_subject {
-        let needle = gdpr_fold(plain);
-        if !needle.is_empty() && folded.len() >= needle.len() {
-            if folded == needle {
-                return vec![(0, folded.len())];
-            }
-            let mut pos = 0usize;
-            while pos + needle.len() <= folded.len() {
-                if let Some(rel) = folded[pos..].find(&needle) {
-                    let s = pos + rel;
-                    let e = s + needle.len();
-                    if gdpr_span_matches_boundaries(folded, s, e) {
-                        spans.push((s, e));
-                        pos = e;
-                        continue;
-                    }
-                    pos = s + 1;
-                    while pos < folded.len() && !folded.is_char_boundary(pos) {
-                        pos += 1;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    // 2. Hash + length token-bounded match (always active, even without plaintext).
-    if !rule.subject_sha256.is_empty() {
-        if hex::encode(Sha256::digest(folded.as_bytes())) == rule.subject_sha256 {
-            return vec![(0, folded.len())];
-        }
-        let target_len = rule.subject_len;
-        if target_len > 0 && folded.len() >= target_len {
-            let b = folded.as_bytes();
-            let mut s = 0usize;
-            while s + target_len <= b.len() {
-                let e = s + target_len;
-                if folded.is_char_boundary(s)
-                    && folded.is_char_boundary(e)
-                    && gdpr_span_matches_boundaries(folded, s, e)
-                    && !spans.iter().any(|&(ps, pe)| s < pe && e > ps)
-                    && hex::encode(Sha256::digest(&b[s..e])) == rule.subject_sha256
-                {
-                    spans.push((s, e));
-                    s = e;
-                    continue;
-                }
-                s += 1;
-                while s < b.len() && !folded.is_char_boundary(s) {
-                    s += 1;
-                }
-            }
-        }
-    }
-
-    spans.sort_unstable();
-    spans
+    let compiled = rule.matcher.0.get_or_init(|| {
+        SubjectMatcher::new(&subject)
+            .inspect_err(|_| tracing::error!(job_id = %rule.job_id, "GDPR: the subject of this job cannot be searched for"))
+            .ok()
+    });
+    compiled.as_ref().map_or(SubjectFit::Other, |matcher| matcher.text_fit(raw))
 }
 
 fn string_matches_gdpr_rule(raw: &str, rule: &GdprJobSubjectRule) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if !rule.subject_sha256.is_empty() {
-        if trimmed.eq_ignore_ascii_case(&rule.subject_sha256) {
-            return true;
-        }
-        if hex::encode(Sha256::digest(trimmed.as_bytes())) == rule.subject_sha256 {
-            return true;
-        }
-        let ascii_low = trimmed.to_ascii_lowercase();
-        if ascii_low != trimmed
-            && hex::encode(Sha256::digest(ascii_low.as_bytes())) == rule.subject_sha256
-        {
-            return true;
-        }
-    }
-    let folded = gdpr_fold(raw);
-    !find_folded_rule_spans(&folded, rule).is_empty()
+    rule_fit(raw, rule) == SubjectFit::Sure
 }
 
+/// `raw` with the subject replaced, or `None` when `raw` does not surely name the subject. Only
+/// the subject changes; the text around it keeps its case, spacing and line breaks.
 pub fn redact_string_for_gdpr_rule(raw: &str, rule: &GdprJobSubjectRule) -> Option<String> {
     if !string_matches_gdpr_rule(raw, rule) {
         return None;
     }
-    let trimmed = raw.trim();
-    if !rule.subject_sha256.is_empty()
-        && (trimmed.eq_ignore_ascii_case(&rule.subject_sha256)
-            || hex::encode(Sha256::digest(trimmed.as_bytes())) == rule.subject_sha256
-            || hex::encode(Sha256::digest(trimmed.to_ascii_lowercase().as_bytes()))
-                == rule.subject_sha256)
-    {
-        return Some(GDPR_REDACTED_PLACEHOLDER.to_string());
+    let matcher = rule.matcher.0.get().and_then(Option::as_ref);
+    Some(
+        matcher
+            .and_then(|matcher| matcher.replace_sure(raw))
+            .unwrap_or_else(|| GDPR_REDACTED_PLACEHOLDER.to_string()),
+    )
+}
+
+/// Whether `raw` may name the subject, but could also be about someone else. An erasure leaves
+/// such a text alone.
+pub fn has_unclear_gdpr_match(raw: &str, rule: &GdprJobSubjectRule) -> bool {
+    rule_fit(raw, rule) == SubjectFit::Unclear
+}
+
+/// [`has_unclear_gdpr_match`] for the text that an erasure looks at in a signal or a finding.
+fn json_has_unclear_gdpr_match(
+    val: &serde_json::Value,
+    rule: &GdprJobSubjectRule,
+    is_envelope: bool,
+) -> bool {
+    match val {
+        serde_json::Value::String(s) => has_unclear_gdpr_match(s, rule),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_has_unclear_gdpr_match(item, rule, false)),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            !(is_envelope && is_non_subject_structural_key(k))
+                && json_has_unclear_gdpr_match(v, rule, false)
+        }),
+        _ => false,
     }
-    let folded = gdpr_fold(raw);
-    let spans = find_folded_rule_spans(&folded, rule);
-    if spans.is_empty() {
-        return Some(GDPR_REDACTED_PLACEHOLDER.to_string());
-    }
-    if spans.len() == 1 && spans[0] == (0, folded.len()) {
-        return Some(GDPR_REDACTED_PLACEHOLDER.to_string());
-    }
-    // If `raw` is simple ASCII of the same byte length as `folded` (the common log case), replace
-    // the exact byte spans in `raw` to preserve casing of surrounding text; otherwise replace the
-    // spans in the folded form so encoded/escaped/IPv6 variants are guaranteed fully scrubbed.
-    let base = if raw.is_ascii() && raw.len() == folded.len() {
-        raw
-    } else {
-        folded.as_str()
-    };
-    let mut out = String::with_capacity(base.len());
-    let mut cursor = 0usize;
-    for (s, e) in spans {
-        if s >= cursor && e <= base.len() && base.is_char_boundary(s) && base.is_char_boundary(e) {
-            out.push_str(&base[cursor..s]);
-            out.push_str(GDPR_REDACTED_PLACEHOLDER);
-            cursor = e;
-        }
-    }
-    out.push_str(&base[cursor..]);
-    if string_matches_gdpr_rule(&out, rule) {
-        return Some(GDPR_REDACTED_PLACEHOLDER.to_string());
-    }
-    Some(out)
+}
+
+/// Unclear matches of a finished job by store, from its `store_checks`.
+fn unclear_by_store(result: &serde_json::Value) -> Vec<(&'static str, u64)> {
+    let nodes = result["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let on_nodes = |key: &str| -> u64 { nodes.iter().filter_map(|node| node[key].as_u64()).sum() };
+    let stores = [
+        ("pg_tier0_signals", "queued signals"),
+        ("pg_findings_outbox", "undelivered findings"),
+        ("pg_forged_parsers", "stored parsers"),
+    ]
+    .map(|(store, label)| {
+        (label, result["store_checks"][store]["unclear_matches"].as_u64().unwrap_or(0))
+    });
+    [
+        ("stored events", on_nodes("rows_unclear")),
+        ("traces and metrics", on_nodes("otel_rows_unclear")),
+        ("summary values", on_nodes("values_unclear")),
+    ]
+        .into_iter()
+        .chain(stores)
+        .filter(|(_, count)| *count > 0)
+        .collect()
 }
 
 /// Structural OCSF/envelope keys whose scalar values are protocol/routing metadata (NOT subject PII)
@@ -1416,6 +1469,7 @@ pub async fn load_active_gdpr_job_rules(
             plaintext_subject: plaintext.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             mode: row.try_get("mode")?,
             created_at_ms: created_at.timestamp_millis(),
+            matcher: RuleMatcher::default(),
         });
     }
     Ok(out)
@@ -1476,6 +1530,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
             scanned: 0,
             deleted: 0,
             redacted: 0,
+            unclear: 0,
             verified_clean: true,
             pages_processed: 0,
             max_page_decoded_bytes: 0,
@@ -1487,6 +1542,9 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
     let page_max_bytes = page_max_bytes.max(1024);
     let single_row_max_bytes = single_row_max_bytes.max(page_max_bytes);
     let rule = GdprJobSubjectRule::from_job(job, plaintext_subject.map(str::to_string));
+    // A row without a tenant belongs to this job only when there is no other tenant.
+    let untagged_is_ours =
+        !super::service::other_tenants_exist(pool, &super::deployment_tenant_names()).await;
 
     // P0-09 + NEW-P2-04: Bump & barrier-lock tenant GDPR generation BEFORE paging so every
     // concurrent `FOR SHARE` signal writer either finishes before the scrub or sees the new gen.
@@ -1497,6 +1555,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
         scanned: 0,
         deleted: 0,
         redacted: 0,
+        unclear: 0,
         verified_clean: false,
         pages_processed: 0,
         max_page_decoded_bytes: 0,
@@ -1515,7 +1574,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
                  FROM nanostore_tier0_signals \
                  WHERE id > $2 \
                    AND is_gap_marker = FALSE \
-                   AND lower(COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), 'default')) = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -1539,6 +1598,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
         .bind(page_limit)
         .bind(page_max_bytes)
         .bind(single_row_max_bytes)
+        .bind(untagged_is_ours)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -1635,7 +1695,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
                  FROM nanostore_tier0_signals \
                  WHERE id > $2 \
                    AND is_gap_marker = FALSE \
-                   AND lower(COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), 'default')) = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -1658,12 +1718,14 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
         .bind(page_limit)
         .bind(page_max_bytes)
         .bind(single_row_max_bytes)
+        .bind(untagged_is_ours)
         .fetch_all(pool)
         .await?;
 
         if verify_rows.is_empty() {
             break;
         }
+        let mut unclear_ids: Vec<i64> = Vec::new();
         for row in verify_rows {
             let id: i64 = row.try_get("id")?;
             let decoded_bytes: i64 = row.try_get("decoded_bytes")?;
@@ -1689,6 +1751,17 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
             if tier0_signal_json_matches_gdpr_rule(&payload, &rule) {
                 remaining_matches += 1;
             }
+            if json_has_unclear_gdpr_match(&payload, &rule, true) {
+                unclear_ids.push(id);
+            }
+        }
+        if !unclear_ids.is_empty() {
+            report.unclear += unclear_ids.len() as u64;
+            tracing::warn!(
+                request_id = %rule.request_id,
+                row_ids = ?unclear_ids,
+                "GDPR: these rows of nanostore_tier0_signals may name the erased person or someone else; left as they are"
+            );
         }
     }
     report.verified_clean = remaining_matches == 0;
@@ -1750,6 +1823,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
             scanned: 0,
             deleted: 0,
             redacted: 0,
+            unclear: 0,
             verified_clean: true,
             pages_processed: 0,
             max_page_decoded_bytes: 0,
@@ -1761,6 +1835,9 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
     let page_max_bytes = page_max_bytes.max(1024);
     let single_row_max_bytes = single_row_max_bytes.max(page_max_bytes);
     let rule = GdprJobSubjectRule::from_job(job, plaintext_subject.map(str::to_string));
+    // A row without a tenant belongs to this job only when there is no other tenant.
+    let untagged_is_ours =
+        !super::service::other_tenants_exist(pool, &super::deployment_tenant_names()).await;
 
     let _ = barrier_tenant_gdpr_generation_locked(pool, &rule.tenant_id, true).await?;
 
@@ -1776,6 +1853,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
         scanned: 0,
         deleted: 0,
         redacted: 0,
+        unclear: 0,
         verified_clean: false,
         pages_processed: 0,
         max_page_decoded_bytes: 0,
@@ -1808,7 +1886,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                      FROM nanostore_findings_outbox \
                      WHERE id > $2 \
                        AND delivered_at IS NULL \
-                       AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
+                       AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                      ORDER BY id ASC \
                      LIMIT $3 \
                  ), bounded AS ( \
@@ -1832,6 +1910,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
             .bind(page_limit)
             .bind(page_max_bytes)
             .bind(single_row_max_bytes)
+            .bind(untagged_is_ours)
             .fetch_all(&mut *tx)
             .await
             {
@@ -1854,7 +1933,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                              SELECT id, octet_length(finding::text)::bigint AS sz \
                              FROM nanostore_findings_outbox \
                              WHERE id > $2 \
-                               AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
+                               AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                              ORDER BY id ASC \
                              LIMIT $3 \
                          ), bounded AS ( \
@@ -1878,6 +1957,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                     .bind(page_limit)
                     .bind(page_max_bytes)
                     .bind(single_row_max_bytes)
+                    .bind(untagged_is_ours)
                     .fetch_all(&mut *tx)
                     .await?
                 }
@@ -1889,7 +1969,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                      SELECT id, octet_length(finding::text)::bigint AS sz \
                      FROM nanostore_findings_outbox \
                      WHERE id > $2 \
-                       AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
+                       AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                      ORDER BY id ASC \
                      LIMIT $3 \
                  ), bounded AS ( \
@@ -1913,6 +1993,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
             .bind(page_limit)
             .bind(page_max_bytes)
             .bind(single_row_max_bytes)
+            .bind(untagged_is_ours)
             .fetch_all(&mut *tx)
             .await?
         };
@@ -2016,7 +2097,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                  FROM nanostore_findings_outbox \
                  WHERE id > $2 \
                    AND delivered_at IS NULL \
-                   AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -2038,7 +2119,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                  SELECT id, octet_length(finding::text)::bigint AS sz \
                  FROM nanostore_findings_outbox \
                  WHERE id > $2 \
-                   AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), CASE WHEN $6 THEN 'default' END)) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -2062,12 +2143,14 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
             .bind(page_limit)
             .bind(page_max_bytes)
             .bind(single_row_max_bytes)
+            .bind(untagged_is_ours)
             .fetch_all(pool)
             .await?;
 
         if verify_rows.is_empty() {
             break;
         }
+        let mut unclear_ids: Vec<i64> = Vec::new();
         for row in verify_rows {
             let id: i64 = row.try_get("id")?;
             let decoded_bytes: i64 = row.try_get("decoded_bytes")?;
@@ -2090,6 +2173,17 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
             if json_value_matches_gdpr_rule(&finding, &rule) {
                 remaining_matches += 1;
             }
+            if json_has_unclear_gdpr_match(&finding, &rule, true) {
+                unclear_ids.push(id);
+            }
+        }
+        if !unclear_ids.is_empty() {
+            report.unclear += unclear_ids.len() as u64;
+            tracing::warn!(
+                request_id = %rule.request_id,
+                row_ids = ?unclear_ids,
+                "GDPR: these rows of nanostore_findings_outbox may name the erased person or someone else; left as they are"
+            );
         }
     }
     report.verified_clean = remaining_matches == 0;
@@ -2247,6 +2341,183 @@ mod tests {
         );
     }
 
+    /// The rule of a request that still has its subject, and of a finished one (hash only).
+    fn rules_for(subject: &str, mode: &str) -> [GdprJobSubjectRule; 2] {
+        [Some(subject.to_string()), None].map(|plaintext_subject| GdprJobSubjectRule {
+            job_id: Uuid::now_v7(),
+            request_id: Uuid::now_v7(),
+            tenant_id: "tenant-a".to_string(),
+            subject_sha256: subject_sha256(subject),
+            subject_len: subject_len(subject) as usize,
+            plaintext_subject,
+            mode: mode.to_string(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            matcher: Default::default(),
+        })
+    }
+
+    /// NAN-6331: the job deletes and rewrites stored records, so someone else's record must
+    /// come through it unchanged, in both modes.
+    #[test]
+    fn an_erasure_leaves_other_people_alone() {
+        for (subject, others) in [
+            (
+                "alice@corp.local",
+                &[
+                    "alice@corp.local.uk",
+                    "mary.alice@corp.local",
+                    "mary-alice@corp.local",
+                    "mary+alice@corp.local",
+                    "mary_alice@corp.local",
+                    "o'alice@corp.local",
+                    "xalice@corp.local",
+                    "\u{e9}alice@corp.local",
+                    "alice@corp.localhost",
+                    "alice@corp.local-prod",
+                    "alice@corp.local%2Euk",
+                    "mary%2Ealice@corp.local",
+                    "CORP\\nalice@corp.local",
+                ][..],
+            ),
+            (
+                "bob",
+                &[
+                    "bob.smith@corp.local",
+                    "bob@corp.local",
+                    "bob-admin",
+                    "bob_2",
+                    "bob$",
+                    "mary.bob",
+                    "mary-bob",
+                    "mary+bob@corp.local",
+                    "bobby",
+                    "CORP\\nbob",
+                    "C:\\Users\\nbob\\x",
+                ],
+            ),
+            ("mar", &["mar\u{ed}a", "\u{e9}mar"]),
+            ("brien", &["o'brien"]),
+            (
+                "10.0.0.1",
+                &[
+                    "110.0.0.1",
+                    "10.0.0.12",
+                    "10.0.0.1.5",
+                    "1.10.0.0.1",
+                    "10.0.0.1.in-addr.arpa",
+                    "::ffff:10.0.0.12",
+                ],
+            ),
+            (
+                "2001:db8::1",
+                &["2001:db8::12", "2001:db8::1:2", "a:2001:db8::1", "12001:db8::1"],
+            ),
+        ] {
+            for mode in ["redact_fields", "drop_matching_rows"] {
+                for rule in rules_for(subject, mode) {
+                    for other in others {
+                        for text in [
+                            other.to_string(),
+                            format!("Login by {other} from host-1."),
+                            format!("user={other};x"),
+                        ] {
+                            let before = serde_json::json!({
+                                "tenant_id": "tenant-a",
+                                "matched_event": { "user": { "name": other }, "message": text },
+                            });
+                            let mut signal = before.clone();
+                            assert_eq!(
+                                scrub_tier0_signal_json_for_gdpr_rule(&mut signal, &rule),
+                                GdprJsonScrubOutcome::Unchanged,
+                                "{subject} in {text:?}, {mode}"
+                            );
+                            assert_eq!(signal, before);
+                            let mut finding = before.clone();
+                            assert_eq!(
+                                scrub_json_value_for_gdpr_rule(&mut finding, &rule),
+                                GdprJsonScrubOutcome::Unchanged,
+                            );
+                            assert_eq!(redact_string_for_gdpr_rule(&text, &rule), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// ... and the person's own records are still erased, and only the person in them.
+    #[test]
+    fn an_erasure_still_finds_the_person() {
+        let p = GDPR_REDACTED_PLACEHOLDER;
+        let around = [
+            "{}",
+            "Login by {} from host-1",
+            "Failed for {}.",
+            "To: <{}>, \"{}\"",
+            "user={};Next=Line\nTwo  Spaces",
+            "key:{}:val",
+            "a/{}/b",
+        ];
+        for (subject, spellings) in [
+            ("alice@corp.local", &["alice@corp.local", "ALICE@Corp.Local", "alice%40corp.local"][..]),
+            ("bob", &["bob", "Bob"]),
+            ("Jane Doe", &["jane doe", "JANE Doe"]),
+            ("10.0.0.1", &["10.0.0.1"]),
+        ] {
+            for rule in rules_for(subject, "redact_fields") {
+                for template in around {
+                    for written in spellings {
+                        let text = template.replace("{}", written);
+                        let want = template.replace("{}", p);
+                        assert_eq!(
+                            redact_string_for_gdpr_rule(&text, &rule).as_deref(),
+                            Some(want.as_str()),
+                            "{text:?}, plain: {}",
+                            rule.plaintext_subject.is_some()
+                        );
+                    }
+                }
+            }
+        }
+        // `drop_matching_rows` drops the record that names the person.
+        for rule in rules_for("bob", "drop_matching_rows") {
+            let mut signal = serde_json::json!({ "matched_event": { "message": "Login by bob." } });
+            assert_eq!(
+                scrub_tier0_signal_json_for_gdpr_rule(&mut signal, &rule),
+                GdprJsonScrubOutcome::DropRow
+            );
+        }
+    }
+
+    /// What has to be decoded first is never erased. It is counted instead.
+    #[test]
+    fn an_erasure_counts_encoded_text() {
+        for (subject, texts) in [
+            ("alice@corp.local", &["alice\\u0040corp.local", "x%20alice@corp.local", "\\nalice@corp.local\\n"][..]),
+            ("bob", &["b%6Fb", "{\\\"user\\\":\\\"bob\\\"}"]),
+            ("Jane Doe", &["Jane%20Doe", "Jane  Doe"]),
+            ("10.0.0.1", &["10%2E0.0.1"]),
+            ("2001:db8::1", &["from 2001:0db8:0:0:0:0:0:1 to", "2001%3Adb8%3A%3A1"]),
+        ] {
+            for rule in rules_for(subject, "redact_fields") {
+                for text in texts {
+                    assert_eq!(redact_string_for_gdpr_rule(text, &rule), None, "{text}");
+                    assert!(has_unclear_gdpr_match(text, &rule), "{text}, plain: {}", rule.plaintext_subject.is_some());
+                }
+            }
+        }
+    }
+
+    /// Text that can be a line break or a login name stays: the erasure cannot be undone.
+    #[test]
+    fn an_erasure_leaves_unclear_text() {
+        for rule in rules_for("bob", "drop_matching_rows") {
+            for text in ["line one\\nbob", "corp\\nbob", "ssh bob@web-1", "bob.\u{e9}"] {
+                assert_eq!(redact_string_for_gdpr_rule(text, &rule), None, "{text}");
+            }
+        }
+    }
+
     #[test]
     fn astra_p0_09_hash_only_and_plaintext_gdpr_scrub_and_store_receipt_check() {
         let subject = "Victim.User@Corp.Example";
@@ -2263,6 +2534,7 @@ mod tests {
             plaintext_subject: None,
             mode: "redact_fields".to_string(),
             created_at_ms: now_ms,
+            matcher: Default::default(),
         };
         let mut signal_json = serde_json::json!({
             "tenant_id": "tenant-a",
@@ -2348,6 +2620,7 @@ mod tests {
             plaintext_subject: Some(subj.to_string()),
             mode: "redact_fields".to_string(),
             created_at_ms: now_ms,
+            matcher: Default::default(),
         };
 
         let make_signal = || {
@@ -3081,3 +3354,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "nanostore_jobs_unclear_tests.rs"]
+mod unclear_tests;

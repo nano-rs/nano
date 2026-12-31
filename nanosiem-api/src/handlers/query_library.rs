@@ -79,7 +79,9 @@ pub async fn list_queries(
         use_case: params.use_case,
         tag: params.tag,
         search: params.search,
-        builtin_only: params.builtin_only,
+        // NAN-6308: an entry added here carries no tenant and can quote another
+        // tenant's hosts and users, so a tenant caller sees only what nano ships.
+        builtin_only: if auth.is_limited_to_one_tenant() { Some(true) } else { params.builtin_only },
     };
 
     match state.query_library.list(&filter).await {
@@ -123,13 +125,27 @@ pub async fn get_query(
     })?;
 
     match state.query_library.get(id).await {
-        Ok(Some(query)) => Ok(Json(query)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, "Query not found".to_string())),
+        Ok(Some(query)) if query.is_builtin || !auth.is_limited_to_one_tenant() => Ok(Json(query)),
+        Ok(_) => Err((StatusCode::NOT_FOUND, "Query not found".to_string())),
         Err(e) => {
             error!("Failed to get query: {}", e);
             Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         }
     }
+}
+
+/// Every library query is visible to the whole organization, so changing the library needs what
+/// creating a shared saved search needs (NAN-6312).
+fn require_library_edit(auth: &AuthContext) -> Result<(), (StatusCode, String)> {
+    for permission in [permissions::SEARCH_SAVE, permissions::SEARCH_SHARE] {
+        check_permission(auth, permission).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                format!("Missing permission: {permission}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Create a new query
@@ -140,7 +156,7 @@ pub async fn get_query(
     request_body = NewLibraryQuery,
     responses(
         (status = 200, description = "Query created successfully", body = LibraryQuery),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden - needs search:save and search:share"),
         (status = 409, description = "Conflict - query name already exists"),
         (status = 500, description = "Internal server error"),
     ),
@@ -152,12 +168,7 @@ pub async fn create_query(
     Extension(client): Extension<ClientContext>,
     Json(request): Json<NewLibraryQuery>,
 ) -> Result<Json<LibraryQuery>, (StatusCode, String)> {
-    check_permission(&auth, permissions::SEARCH_SAVE).map_err(|_| {
-        (
-            StatusCode::FORBIDDEN,
-            "Missing permission: search:save".to_string(),
-        )
-    })?;
+    require_library_edit(&auth)?;
 
     // Validate the query name is unique
     if let Ok(Some(_)) = state.query_library.get_by_name(&request.name).await {
@@ -196,7 +207,7 @@ pub async fn create_query(
     ),
     responses(
         (status = 204, description = "Query deleted successfully"),
-        (status = 403, description = "Forbidden - cannot delete built-in queries"),
+        (status = 403, description = "Forbidden - needs search:save and search:share; built-in queries cannot be deleted"),
         (status = 404, description = "Not found"),
         (status = 500, description = "Internal server error"),
     ),
@@ -208,12 +219,7 @@ pub async fn delete_query(
     Extension(client): Extension<ClientContext>,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    check_permission(&auth, permissions::SEARCH_SAVE).map_err(|_| {
-        (
-            StatusCode::FORBIDDEN,
-            "Missing permission: search:save".to_string(),
-        )
-    })?;
+    require_library_edit(&auth)?;
 
     // Check if query exists and is not builtin
     let query_name = match state.query_library.get(id).await {
@@ -276,7 +282,7 @@ pub async fn get_categories(
         )
     })?;
 
-    match state.query_library.get_categories().await {
+    match state.query_library.get_categories(auth.is_limited_to_one_tenant()).await {
         Ok(categories) => Ok(Json(CategoriesResponse { categories })),
         Err(e) => {
             error!("Failed to get categories: {}", e);
@@ -308,7 +314,7 @@ pub async fn get_tags(
         )
     })?;
 
-    match state.query_library.get_tags().await {
+    match state.query_library.get_tags(auth.is_limited_to_one_tenant()).await {
         Ok(tags) => Ok(Json(TagsResponse { tags })),
         Err(e) => {
             error!("Failed to get tags: {}", e);
@@ -331,3 +337,39 @@ pub async fn get_tags(
     components(schemas(ListQueriesResponse, CategoriesResponse, TagsResponse))
 )]
 pub struct QueryLibraryApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanosiem_core::auth::{api_key::ApiKeyInfo, mssp_session::mssp_soc_analyst_permissions};
+    use uuid::Uuid;
+
+    /// NAN-6312: a library query reaches everyone, so editing the library needs both permissions.
+    #[test]
+    fn only_people_who_may_share_can_edit_the_library() {
+        let mssp = mssp_soc_analyst_permissions();
+        let mssp: Vec<&str> = mssp.iter().map(String::as_str).collect();
+        for (who, granted, allowed) in [
+            ("save and share (Admin, Editor)", &["search:save", "search:share"][..], true),
+            ("save only", &["search:save"], false),
+            ("share only", &["search:share"], false),
+            ("view only", &["search:view", "search:execute"], false),
+            ("nothing", &[], false),
+            ("demo", permissions::DEMO_PERMISSIONS, false),
+            ("MSSP analyst session", &mssp, false),
+        ] {
+            let auth = AuthContext::from_api_key(&ApiKeyInfo {
+                id: Uuid::now_v7(),
+                user_id: Some(Uuid::now_v7()),
+                name: who.into(),
+                permissions: granted.iter().map(ToString::to_string).collect(),
+                agent_lane: false,
+            });
+            let got = require_library_edit(&auth);
+            assert_eq!(got.is_ok(), allowed, "{who}: {got:?}");
+            if let Err((status, _)) = got {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{who}");
+            }
+        }
+    }
+}

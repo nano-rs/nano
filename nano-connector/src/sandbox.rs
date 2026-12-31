@@ -192,6 +192,14 @@ pub const fn clamp_rlimit(soft: u64, hard: u64, inherited_hard: u64) -> (u64, u6
     (soft, hard)
 }
 
+/// The only environment a worker gets: fixed allocator settings, nothing from
+/// the host. `sandbox-probe env` counts everything else.
+pub const WORKER_ENV: [(&str, &str); 3] = [
+    ("_RJEM_MALLOC_CONF", "background_thread:false,narenas:1"),
+    ("MALLOC_CONF", "background_thread:false,narenas:1"),
+    ("MALLOC_ARENA_MAX", "1"),
+];
+
 /// Configure `cmd` for a sandboxed child: cleared env, minimal allocator
 /// overrides so jemalloc-linked host binaries (e.g. `nanosiem-api`) do not
 /// spawn background threads under `RLIMIT_NPROC=0`/seccomp, null stderr,
@@ -205,9 +213,7 @@ pub fn harden_command(cmd: &mut tokio::process::Command, lim: Rlimits) {
         // `_RJEM_MALLOC_CONF` overrides `_rjem_malloc_conf` in `tikv-jemalloc-sys`
         // (source 3 > source 1 in jemalloc `conf.c`); `MALLOC_CONF` covers unprefixed
         // jemalloc builds and `MALLOC_ARENA_MAX` caps glibc arenas.
-        .env("_RJEM_MALLOC_CONF", "background_thread:false,narenas:1")
-        .env("MALLOC_CONF", "background_thread:false,narenas:1")
-        .env("MALLOC_ARENA_MAX", "1")
+        .envs(WORKER_ENV)
         .current_dir("/")
         .kill_on_drop(true);
     let Rlimits { address_space_bytes, cpu_secs, stack_bytes } = lim;

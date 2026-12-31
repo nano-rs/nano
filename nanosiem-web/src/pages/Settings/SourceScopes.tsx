@@ -216,7 +216,8 @@ function GrantsDetail({
           <div className="flex items-center gap-2 mb-2">
             <h2 className="text-[12.5px] font-semibold text-foreground">Group grants</h2>
           </div>
-          <div>
+          <div className="overflow-x-auto">
+            <div className="min-w-[560px]">
             <div className="grid grid-cols-[20px_minmax(160px,2fr)_minmax(120px,1fr)_120px_28px] gap-3 px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
               <span />
               <span>Group</span>
@@ -275,6 +276,7 @@ function GrantsDetail({
                 );
               })
             )}
+            </div>
           </div>
         </div>
 

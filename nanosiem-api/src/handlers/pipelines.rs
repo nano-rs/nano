@@ -151,7 +151,7 @@ fn compile_nanostore_step_vrl(step: &pipe::Step) -> Result<String, String> {
             Ok(body)
         }
     } else {
-        pipe::compile_step(step)
+        pipe::lower_step(step)
     }
 }
 
@@ -185,7 +185,10 @@ fn lower_nanostore_sequence(steps: &[&pipe::Step], depth: usize) -> Result<Strin
 /// Fails closed with HTTP `422 Unprocessable Entity` ([`NANOSTORE_UNSUPPORTED_PIPE_STAGE_CODE`])
 /// carrying structured per-step capability diagnostics whenever any enabled step requires a
 /// Vector-only stage (`dedupe`, `combine`, `route`, `split`).
-pub(crate) fn compile_pipeline_to_vrl(source: &str) -> Result<String, ApiError> {
+///
+/// The result is text that nothing has compiled yet: a request must not compile tenant VRL in this
+/// process before a worker did (NAN-6314).
+pub(crate) fn lower_pipeline_to_vrl(source: &str) -> Result<String, ApiError> {
     // Parse plan shape first (without running the VRL compiler) so Vector-only stages
     // always fail closed with 422 capability diagnostics even before step validation.
     let Some(plan) = pipe::stored_plan_shape(source).map_err(ApiError::BadRequest)? else {
@@ -220,23 +223,13 @@ pub(crate) fn compile_pipeline_to_vrl(source: &str) -> Result<String, ApiError> 
         });
     }
 
-    plan.validate().map_err(ApiError::BadRequest)?;
-
     let lowered = if !plan.has_native() {
-        plan.program().map_err(ApiError::BadRequest)?
+        plan.program()
     } else {
         let enabled: Vec<&pipe::Step> = plan.steps.iter().filter(|s| s.enabled).collect();
-        lower_nanostore_sequence(&enabled, 0).map_err(ApiError::BadRequest)?
+        lower_nanostore_sequence(&enabled, 0)
     };
-
-    pipe::compile_plan_program(&lowered).map_err(|err| {
-        ApiError::BadRequest(format!(
-            "Failed to compile lowered nanostore VRL pipeline: {}",
-            err.render(&lowered)
-        ))
-    })?;
-
-    Ok(lowered)
+    lowered.map_err(ApiError::BadRequest)
 }
 
 fn preview_only_kinds_for_engine(is_nanostore: bool) -> Vec<PreviewOnlyKind> {
@@ -438,6 +431,9 @@ pub async fn pipe_preview(
 ) -> Result<Response, ApiError> {
     // Preview executes tenant-authored code: an authoring permission.
     ensure_permission(&auth, LOG_SOURCES_EDIT)?;
+    if !sandbox::enabled() {
+        return Ok(sandbox_error(PreviewSandboxError::Disabled));
+    }
     let source = visible_source(&state, &auth, *id).await?;
     if request.parser_vrl.is_none() {
         request.parser_vrl = Some(source.parser_vrl.clone());
@@ -449,11 +445,11 @@ pub async fn pipe_preview(
     // D11: In nanostore mode (zero Vector), stages advertised in `preview_only_kinds`
     // (`dedupe`, `combine`, `route`, `split`) still run in the pure-Rust sandboxed
     // preview worker with an explicit warning, while publish/deploy remain fail-closed
-    // with HTTP 422 (`NANOSTORE_UNSUPPORTED_PIPE_STAGE`). Other compile errors fail fast.
+    // with HTTP 422 (`NANOSTORE_UNSUPPORTED_PIPE_STAGE`). Only the worker compiles the draft.
     let mut nanostore_preview_warning: Option<String> = None;
     if state.nano_ocsf.is_some() {
         let draft_source = request.parser_vrl.as_deref().unwrap_or_default();
-        if let Err(err) = compile_pipeline_to_vrl(draft_source) {
+        if let Err(err) = lower_pipeline_to_vrl(draft_source) {
             match err {
                 ApiError::UnprocessableWithDetails {
                     code: NANOSTORE_UNSUPPORTED_PIPE_STAGE_CODE,
@@ -597,7 +593,7 @@ pub struct PipelinesApiDoc;
 #[cfg(test)]
 mod nanostore_pipe_tests {
     use super::{
-        build_pipe_capabilities, compile_pipeline_to_vrl, NANOSTORE_UNSUPPORTED_PIPE_KINDS,
+        build_pipe_capabilities, lower_pipeline_to_vrl, NANOSTORE_UNSUPPORTED_PIPE_KINDS,
         NANOSTORE_UNSUPPORTED_PIPE_STAGE_CODE,
     };
     use crate::error::ApiError;
@@ -647,7 +643,7 @@ mod nanostore_pipe_tests {
             ],
         };
         let stored = stateless_plan.stored().expect("serialize plan");
-        let lowered = compile_pipeline_to_vrl(&stored).expect("stateless plan must lower to VRL");
+        let lowered = lower_pipeline_to_vrl(&stored).expect("stateless plan must lower to VRL");
         assert!(lowered.contains("parse_json!"));
         assert!(lowered.contains("Acme"));
         assert!(lowered.contains("[REDACTED]"));
@@ -675,7 +671,7 @@ mod nanostore_pipe_tests {
         };
         let stored_lookup = lookup_plan.stored().expect("serialize lookup plan");
         let lowered_lookup =
-            compile_pipeline_to_vrl(&stored_lookup).expect("inline lookup must lower cleanly to VRL");
+            lower_pipeline_to_vrl(&stored_lookup).expect("inline lookup must lower cleanly to VRL");
         assert!(lowered_lookup.contains("nano_lookup = get("));
         assert!(lowered_lookup.contains("Success"));
     }
@@ -700,7 +696,7 @@ mod nanostore_pipe_tests {
                 steps: vec![make_step("bad_step", "Vector Only Step", kind, true, config)],
             };
             let stored = plan.stored().expect("serialize plan");
-            let err = compile_pipeline_to_vrl(&stored)
+            let err = lower_pipeline_to_vrl(&stored)
                 .expect_err(&format!("kind={kind} must fail closed on nanostore"));
             assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(err.code(), NANOSTORE_UNSUPPORTED_PIPE_STAGE_CODE);
@@ -734,11 +730,11 @@ mod nanostore_pipe_tests {
         };
         let stored = plan.stored().expect("serialize plan");
         let lowered =
-            compile_pipeline_to_vrl(&stored).expect("disabled Vector-only steps must not block lowering");
+            lower_pipeline_to_vrl(&stored).expect("disabled Vector-only steps must not block lowering");
         assert!(lowered.contains("\"ok\""));
 
         let plain = ".message = \"hello\"\n.";
-        assert_eq!(compile_pipeline_to_vrl(plain).expect("plain VRL"), plain);
+        assert_eq!(lower_pipeline_to_vrl(plain).expect("plain VRL"), plain);
     }
 
     #[test]

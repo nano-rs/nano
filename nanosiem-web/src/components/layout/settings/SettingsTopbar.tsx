@@ -50,9 +50,11 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen 
   const { data: auditData } = useRecentAuditChanges({ limit: 50 }, { skip: !showRecentChangesTrigger });
   const auditCount = auditData?.logs?.length ?? 0;
 
+  const hasSubPage = Boolean(section) || location.pathname === '/settings/user';
+
   return (
     <div
-      className="col-start-1 md:col-start-2 row-start-1 flex items-center px-3.5 gap-3.5 border-b border-border h-[42px]"
+      className="col-start-1 md:col-start-2 row-start-1 flex items-center px-2.5 md:px-3.5 gap-2 md:gap-3.5 border-b border-border h-[42px]"
       style={{ background: 'var(--panel)' }}
     >
       {onMobileMenuOpen && (
@@ -69,46 +71,50 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen 
       )}
       {/* Breadcrumb */}
       <nav className="text-[13px] flex items-center gap-2 whitespace-nowrap min-w-0 overflow-hidden" aria-label="Breadcrumb">
-        {canOpenLanding ? (
-          <Link to="/settings" className="text-muted-foreground hover:text-foreground transition-colors">Settings</Link>
+        {hasSubPage ? (
+          <span className="hidden md:contents">
+            {canOpenLanding ? (
+              <Link to="/settings" className="text-muted-foreground hover:text-foreground transition-colors">Settings</Link>
+            ) : (
+              <span className="text-muted-foreground">Settings</span>
+            )}
+            {groupLabel && (
+              <>
+                <span className="text-muted-foreground/40">/</span>
+                <span className="text-muted-foreground">{groupLabel}</span>
+              </>
+            )}
+            {parent && (
+              <>
+                <span className="text-muted-foreground/40">/</span>
+                <span className="text-muted-foreground">{parent.label}</span>
+              </>
+            )}
+            <span className="text-muted-foreground/40">/</span>
+          </span>
+        ) : canOpenLanding ? (
+          <Link to="/settings" className="text-muted-foreground hover:text-foreground transition-colors truncate">Settings</Link>
         ) : (
-          <span className="text-muted-foreground">Settings</span>
-        )}
-        {groupLabel && (
-          <>
-            <span className="text-muted-foreground/40">/</span>
-            <span className="text-muted-foreground">{groupLabel}</span>
-          </>
-        )}
-        {parent && (
-          <>
-            <span className="text-muted-foreground/40">/</span>
-            <span className="text-muted-foreground">{parent.label}</span>
-          </>
+          <span className="text-muted-foreground truncate">Settings</span>
         )}
         {section && (
-          <>
-            <span className="text-muted-foreground/40">/</span>
-            <span className="text-foreground font-medium truncate">{section.label}</span>
-          </>
+          <span className="text-foreground font-medium truncate min-w-0">{section.label}</span>
         )}
         {!section && location.pathname === '/settings/user' && (
-          <>
-            <span className="text-muted-foreground/40">/</span>
-            <span className="text-foreground font-medium truncate">Account</span>
-          </>
+          <span className="text-foreground font-medium truncate min-w-0">Account</span>
         )}
       </nav>
 
-      <div className="flex-1" />
+      <div className="flex-1 min-w-0" />
 
       {/* Recent changes trigger (hidden on /settings landing — UI-022) */}
       {showRecentChangesTrigger && (
         <>
           <button
             onClick={onOpenAudit}
+            aria-label={auditCount > 0 ? `Recent changes (${auditCount})` : 'Recent changes'}
             className={cn(
-              'h-7 px-2.5 rounded-md border text-[11.5px] flex items-center gap-1.5 transition-colors',
+              'h-7 px-2 sm:px-2.5 rounded-md border text-[11.5px] flex items-center gap-1.5 transition-colors shrink-0',
               auditOpen
                 ? 'border-foreground/20 bg-card text-foreground'
                 : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
@@ -116,13 +122,13 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen 
             title="Recent configuration changes"
           >
             <Clock className="w-[12px] h-[12px] text-muted-foreground" />
-            <span>Recent changes</span>
+            <span className="hidden sm:inline">Recent changes</span>
             {auditCount > 0 && (
               <span className="font-mono text-[11px] text-muted-foreground/60 tabular-nums">{auditCount}</span>
             )}
           </button>
 
-          <Separator orientation="vertical" className="h-5 mx-1" />
+          <Separator orientation="vertical" className="h-5 mx-0.5 sm:mx-1 shrink-0" />
         </>
       )}
 

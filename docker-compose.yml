@@ -141,6 +141,8 @@ services:
       # directly. Token must match the Vector service's VECTOR_AUTH_TOKEN.
       VECTOR_INGEST_URL: http://vector:8080/
       VECTOR_ENRICH_URL: http://vector:8090/
+      # Way back in after an IP allowlist lockout (NAN-6347). Empty = the allowlist is on.
+      NANO_IP_ALLOWLIST_DISABLED: ${NANO_IP_ALLOWLIST_DISABLED:-}
       # NAN-5387: /health/detailed search probe (dev service name).
       SEARCH_SERVICE_URL: http://nanosiem-search:3002/health
       VECTOR_AUTH_TOKEN: ${VECTOR_AUTH_TOKEN:-}
@@ -285,6 +287,8 @@ services:
       # secret is set. Local-dev only — prod composes (opensource) never set this, so a
       # missing secret fails closed even when DEV_MODE is on for HTTP cookies.
       NANOSIEM_ALLOW_DEFAULT_KEYS: ${NANOSIEM_ALLOW_DEFAULT_KEYS:-true}
+      # Way back in after an IP allowlist lockout (NAN-6347). Empty = the allowlist is on.
+      NANO_IP_ALLOWLIST_DISABLED: ${NANO_IP_ALLOWLIST_DISABLED:-}
       # Search service settings
       SEARCH_PORT: 3002
       # NAN-5635: memory budget (bytes) for cost-admitted unfiltered searches;

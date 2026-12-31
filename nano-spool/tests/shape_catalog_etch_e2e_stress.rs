@@ -305,7 +305,7 @@ async fn crowdstrike_1500_skewed_90_10_stream_25_shapes_e2e_etch() {
     let mut mapped_auth_user = 0usize;
     let mut mapped_file_name = 0usize;
     for (idx, (ev_name, raw)) in all_events.iter().enumerate() {
-        let out = execute_vrl_on_sample(&compiled.program, raw)
+        let out = execute_vrl_on_sample(&compiled, raw)
             .unwrap_or_else(|e| panic!("CrowdStrike VRL error idx={idx} ({ev_name}): {e}"));
         assert_ocsf_1_10_clean(contract, &out, &format!("cs idx={idx} ({ev_name})"));
         let uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
@@ -581,7 +581,7 @@ async fn gcp_cloud_logging_1000_multi_project_4_shapes_collapse_e2e_etch() {
             2 => make_gcp_audit(scope, proj_label, idx),
             _ => make_gcp_firewall(scope, proj_label, idx),
         };
-        let out = execute_vrl_on_sample(&compiled.program, &raw)
+        let out = execute_vrl_on_sample(&compiled, &raw)
             .unwrap_or_else(|e| panic!("GCP unseen VRL error idx={idx} ({scope}): {e}"));
         assert_ocsf_1_10_clean(contract, &out, &format!("gcp unseen idx={idx} ({scope})"));
         let uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
@@ -809,7 +809,7 @@ async fn aws_cloudtrail_500_phase1_to_phase2_drift_auto_heal_e2e() {
     let mut ct_src_ip_mapped = 0usize;
     let mut ct_api_or_user_mapped = 0usize;
     for (idx, (ev_name, raw)) in stream_500.iter().enumerate() {
-        let out = execute_vrl_on_sample(&v2_compiled.program, raw)
+        let out = execute_vrl_on_sample(&v2_compiled, raw)
             .unwrap_or_else(|e| panic!("CloudTrail v2 error idx={idx} ({ev_name}): {e}"));
         assert_ocsf_1_10_clean(contract, &out, &format!("cloudtrail v2 idx={idx} ({ev_name})"));
         if json_non_empty_str(&out, &["src_endpoint", "ip"]) {

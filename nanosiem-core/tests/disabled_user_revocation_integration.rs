@@ -58,7 +58,7 @@ async fn disable_user_makes_status_gate_reject() {
     let snap = resolver.resolve(user).await.expect("resolve active");
     assert!(snap.is_active(), "freshly-created user must be active");
     assert!(
-        !snap.token_predates_revocation(chrono::Utc::now().timestamp()),
+        !snap.token_predates_revocation(chrono::Utc::now()),
         "no watermark yet — nothing revoked"
     );
 
@@ -72,7 +72,7 @@ async fn disable_user_makes_status_gate_reject() {
         snap.status
     );
     // A token minted before the disable (an hour ago) is now revoked.
-    let hour_ago = chrono::Utc::now().timestamp() - 3600;
+    let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
     assert!(
         snap.token_predates_revocation(hour_ago),
         "a pre-disable token must be rejected by the revocation watermark"
@@ -100,11 +100,11 @@ async fn password_change_watermark_revokes_old_tokens_only() {
     let snap = resolver.resolve(user).await.expect("resolve");
     assert!(snap.is_active(), "password change keeps the account active");
     assert!(
-        snap.token_predates_revocation(chrono::Utc::now().timestamp() - 3600),
+        snap.token_predates_revocation(chrono::Utc::now() - chrono::Duration::hours(1)),
         "a token issued before the password change must be revoked"
     );
     assert!(
-        !snap.token_predates_revocation(chrono::Utc::now().timestamp() + 3600),
+        !snap.token_predates_revocation(chrono::Utc::now() + chrono::Duration::hours(1)),
         "a token issued after the password change must remain valid"
     );
 }

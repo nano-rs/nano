@@ -276,7 +276,8 @@ impl NanoSignalProcessor {
             .iter()
             .map(|ep| Arc::clone(ep) as Arc<dyn NanoSignalEndpointTransport>)
             .collect();
-        let engine = NanoSignalEngine::new(pg_pool, config, transports);
+        let engine = NanoSignalEngine::new(pg_pool, config, transports)
+            .with_risk_stage_reader(nano_spool::query::risk_stage_fields);
         Self {
             engine,
             spool_endpoints,
@@ -739,6 +740,182 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use uuid::Uuid;
 
+    /// NAN-6320 f108: score, entity and factors of `queries` are what they were in v2.7.6, where
+    /// every risk field on a row was believed. Returns how many of them have a `| risk` stage.
+    fn assert_risk_results_unchanged(queries: &[(String, String)]) -> usize {
+        use nano_spool::query::PipeStage;
+        const RISK_FIELDS: [&str; 6] = [
+            "raw_risk_score",
+            "risk_weight",
+            "risk_entity",
+            "risk_entity_field",
+            "risk_entity_type",
+            "risk_factors",
+        ];
+        let now = Utc::now();
+        let mut with_risk = 0;
+        for (name, query) in queries {
+            // The fields the engine itself writes for this query. A few rules use commands that
+            // nano handles before this parser sees them (`sequence`, `prevalence`).
+            let query_text = nanosiem_core::query::strip_comments(query);
+            let written: Vec<String> = match nano_spool::query::parse_npl(&query_text) {
+                Ok(plan) => plan
+                    .stages
+                    .into_iter()
+                    .filter_map(|stage| match stage {
+                        PipeStage::Eval { target, .. } => Some(target),
+                        _ => None,
+                    })
+                    .collect(),
+                Err(_) => nano_spool::query::risk_stage_fields(&query_text)
+                    .unwrap_or_else(|| panic!("{name}: the risk stage cannot be read")),
+            };
+            let written: Vec<&str> =
+                RISK_FIELDS.into_iter().filter(|f| written.iter().any(|w| w == f)).collect();
+            let named = RISK_FIELDS.iter().any(|f| query_text.contains(f))
+                || nano_spool::query::risk_stage_fields(&query_text).is_some_and(|f| !f.is_empty());
+            assert_eq!(named, !written.is_empty(), "{name}: names risk fields nano does not write");
+            with_risk += usize::from(!written.is_empty());
+            let mut row = json!({
+                "event_time_ms": now.timestamp_millis(),
+                "user": { "name": "alice" },
+                "device": { "hostname": "ws-01" },
+            });
+            for field in written {
+                row[field] = match field {
+                    "raw_risk_score" => json!(63),
+                    "risk_weight" => json!(2),
+                    "risk_entity" => json!("ws-77"),
+                    "risk_entity_field" => json!("device.hostname"),
+                    "risk_entity_type" => json!("host"),
+                    _ => json!("Factor of the rule"),
+                };
+            }
+            for alert_mode in [AlertMode::PerEvent, AlertMode::Grouped] {
+                let mut rule = sample_rule(RuleMode::Alerting, alert_mode, DetectionMode::Scheduled);
+                rule.query = query.clone();
+                rule.risk_entity_field = None;
+                // Rows of `dataset=risk` are nano's own, so all their fields are still believed.
+                let mut before = rule.clone();
+                before.dataset = Some("risk".to_string());
+                let alert = NanoDetectionAlert {
+                    rule_id: rule.id.to_string(),
+                    rule_name: rule.name.clone(),
+                    tenant_id: None,
+                    severity: "high".to_string(),
+                    entity_key: "ws-01".to_string(),
+                    match_count: 1,
+                    window_start_ms: now.timestamp_millis() - 300_000,
+                    window_end_ms: now.timestamp_millis(),
+                    window_bucket_start_ms: now.timestamp_millis() - 300_000,
+                    dedup_hash: "hash".to_string(),
+                    is_late_arrival_backcheck: false,
+                    matched_rows: vec![row.clone()],
+                    scan_truncated: false,
+                };
+                let result = |rule: &DetectionRule| {
+                    let plan = nanosiem_rules::detection::nano_signals::NanoSignalEvaluator::new(300, 16)
+                        .with_risk_stage_reader(nano_spool::query::risk_stage_fields)
+                        .evaluate_tier1_alert(rule, &alert, 1.0, now);
+                    (plan.risk_result, plan.risk_entity_type, plan.dedup_hash)
+                };
+                assert_eq!(result(&rule), result(&before), "{name}");
+            }
+        }
+        with_risk
+    }
+
+    /// Every way to write a `| risk` stage, and whether nano records the entity's field name.
+    const RISK_FORMS: [(&str, bool); 16] = [
+        ("class_uid=1007 | risk score=70 entity=user.name", true),
+        ("class_uid=1007\n| risk\n  score=70\n  entity=user.name\n  factor=\"tool\"", true),
+        ("class_uid=1007 |\trisk\tscore=70\tentity=user.name", true),
+        ("class_uid=1007 | RISK score=70 entity=user.name", true),
+        ("class_uid=1007 // why\n| risk score=70 entity=user.name", true),
+        ("class_uid=1007 | /* why */ risk score=70 /* | */ entity=user.name", true),
+        ("class_uid=1007 | risk score=70 factor=\"PS | Encoded\" entity=user.name weight=0.5", true),
+        (
+            "class_uid=1007 | risk score=if(match(process.cmd_line, \"enc|bypass\"), 80, 40) \
+             entity=user.name weight=0.5",
+            true,
+        ),
+        ("process.cmd_line=/enc|bypass/ | risk score=70 entity=user.name", true),
+        ("class_uid=1007 | risk score=70 entity=user.name | risk score=20 factor=\"b\"", true),
+        ("class_uid=1007 | risk score=20 | risk score=70 weight=0.5 entity=user.name", true),
+        ("class_uid=1007 | risk field=user.name score=25 type=\"brute | force\"", true),
+        ("class_uid=1007 | risk type=\"b\" score=25 field=user.name", true),
+        ("class_uid=1007 | risk score=70", false),
+        // Only a signed MSSP pack can bring these: the API refuses them.
+        ("class_uid=1007 | risk score=70 entity=user.name entity_type=\"user\" reason=\"r\"", true),
+        ("class_uid=1007 | risk score=70 entity=coalesce(user.name, device.hostname)", false),
+    ];
+
+    #[test]
+    fn f108_every_form_of_a_risk_stage_keeps_its_result() {
+        let queries: Vec<(String, String)> = RISK_FORMS
+            .iter()
+            .map(|(query, _)| (query.to_string(), query.to_string()))
+            .collect();
+        assert_eq!(assert_risk_results_unchanged(&queries), RISK_FORMS.len());
+        for (query, names_field) in RISK_FORMS {
+            let query = nanosiem_core::query::strip_comments(query);
+            let fields = nano_spool::query::risk_stage_fields(&query).unwrap();
+            assert_eq!(fields.iter().any(|f| f == "risk_entity_field"), names_field, "{query}");
+        }
+        // A stage that nano's own parser does not know does not hide the risk stage after it.
+        let after = "a | sequence by user.name [x] [y] | risk score=70 entity=user.name";
+        let fields = nano_spool::query::risk_stage_fields(after).unwrap();
+        assert!(fields.iter().any(|f| f == "risk_entity_field"));
+    }
+
+    #[test]
+    fn f108_benchmark_rules_keep_their_risk_results() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../benchmarks/public/detections/rules.json");
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let queries: Vec<(String, String)> = doc["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["name"].as_str().unwrap().into(), r["query"].as_str().unwrap().into()))
+            .collect();
+        assert!(queries.len() >= 200);
+        assert_risk_results_unchanged(&queries);
+    }
+
+    /// The rules nano ships live in `nano-rs/rules`. Point `NANO_SHIPPED_RULES_DIR` at a checkout:
+    /// `cargo test -p nanosiem-search --lib -- f108_shipped_rules --ignored --nocapture`
+    #[test]
+    #[ignore = "requires NANO_SHIPPED_RULES_DIR (a checkout of nano-rs/rules)"]
+    fn f108_shipped_rules_keep_their_risk_results() {
+        fn collect(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.display().to_string();
+                if path.is_dir() {
+                    if !name.contains("/.") {
+                        collect(&path, out);
+                    }
+                } else if name.ends_with(".yml") || name.ends_with(".yaml") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let mut parts = text.splitn(3, "---\n");
+                    let (Some(""), Some(head), Some(query)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    assert!(!head.contains("\ndataset:"), "{name} reads a dataset: check f057-f059");
+                    out.push((name, query.trim().to_string()));
+                }
+            }
+        }
+        let dir = std::env::var("NANO_SHIPPED_RULES_DIR").unwrap();
+        let mut queries = Vec::new();
+        collect(std::path::Path::new(&dir), &mut queries);
+        let with_risk = assert_risk_results_unchanged(&queries);
+        println!("{} rules checked, {with_risk} with a risk stage", queries.len());
+        assert!(with_risk > 100);
+    }
+
     fn sample_rule(mode: RuleMode, alert_mode: AlertMode, detection_mode: DetectionMode) -> DetectionRule {
         DetectionRule {
             id: Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
@@ -904,9 +1081,10 @@ mod tests {
 
         let mut throttle_flag_sig = sig;
         throttle_flag_sig.matched_event = json!({ "_nano_tier0_throttle_warning": true });
-        assert!(is_tier0_throttle_warning_signal(&throttle_flag_sig));
+        // NAN-6320 f213: the flag alone comes from the event, so it proves nothing.
+        assert!(!is_tier0_throttle_warning_signal(&throttle_flag_sig));
         let owned = tier0_signal_into_record(throttle_flag_sig.clone());
-        assert!(owned.is_throttle_warning());
+        assert!(!owned.is_throttle_warning());
         // Reverse-direction serde parity: Tier0SignalRecord -> JSON -> spool Tier0Signal
         let reverse_json =
             serde_json::to_value(&owned).expect("serialize Tier0SignalRecord back to JSON");
@@ -916,7 +1094,7 @@ mod tests {
         assert_eq!(roundtripped.event_id, throttle_flag_sig.event_id);
         assert_eq!(roundtripped.rule_uid, throttle_flag_sig.rule_uid);
         assert_eq!(roundtripped.matched_event, throttle_flag_sig.matched_event);
-        assert!(is_tier0_throttle_warning_signal(&roundtripped));
+        assert!(!is_tier0_throttle_warning_signal(&roundtripped));
 
         // Cross-crate constant parity with nano-spool & detections.rs.
         assert_eq!(
@@ -3891,4 +4069,388 @@ mod tests {
     }
 
 
+}
+
+/// NAN-6307: the printer's spelling of a filter must mean the same to both nPL
+/// parsers. `nanosiem-query` reads searches; the parser in `nano-spool` reads
+/// real-time rules and sorts them into tiers.
+#[cfg(test)]
+mod printed_filter_parity {
+    use super::*;
+    use crate::nano_ocsf::adapter::compile_core_query;
+    use nano_spool::query::npl::{CiCompiledFilter, OptimizedNplPlan, PipeStage};
+    use nano_spool::query::parse_and_optimize;
+    use nano_spool::types::FilterExpr;
+    use nanosiem_core::query::{parse_query, PrettyPrint};
+    use serde_json::{json, Value};
+
+    const NAMES: &[&str] = &[
+        "user.name", "a b", "http.path", "ioc", "latest", "unmapped.a b", "unmapped.k8s/app", "it's", "say\"hi", "and",
+    ];
+    const VALUES: &[&str] = &[
+        "/x", "/x*", "/x?", "*/x*", "/x/y", "/x y", "*", "**", "x", "x*", "a b", "a b*", "a|b", "a)b", "5", "true",
+        "10.0.0.1", r"C:\dir\x", "it's", "say\"hi", "",
+    ];
+    /// Values an event can have next to the ones above.
+    const NEAR: &[&str] = &["/xyz", "a/x", "/xy", "xyz", "a bc", "7", "10.0.0.2", "X", "false"];
+
+    fn answers(plan: &OptimizedNplPlan, name: &str) -> Result<String, String> {
+        let mut events = vec![json!({"class_uid": 1007}), json!({"class_uid": 1007, name: 7})];
+        events.extend(VALUES.iter().chain(NEAR).map(|v| json!({"class_uid": 1007, name: v})));
+        keep(plan, &events)
+    }
+
+    /// One answer per event: does the plan keep it?
+    fn keep(plan: &OptimizedNplPlan, events: &[Value]) -> Result<String, String> {
+        let compile = |filter: &FilterExpr| CiCompiledFilter::compile(filter).map_err(|e| e.to_string());
+        let scan = compile(&plan.scan_filter)?;
+        let wheres = plan
+            .stages
+            .iter()
+            .map(|stage| match stage {
+                PipeStage::Where(filter) => compile(filter).map(Some),
+                PipeStage::Eval { .. } => Ok(None),
+                other => Err(format!("stage {other:?}")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = String::new();
+        for event in events {
+            let mut event = event.clone();
+            let mut keep = scan.eval_json(&event);
+            for (stage, filter) in plan.stages.iter().zip(&wheres) {
+                match (stage, filter) {
+                    (_, Some(filter)) => keep &= filter.eval_json(&event),
+                    (PipeStage::Eval { target, expr }, _) => {
+                        let value = expr.eval_row(&|field| match &event[field] {
+                            Value::Null => String::new(),
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        });
+                        event[target.as_str()] = json!(value);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            out.push(if keep { '1' } else { '0' });
+        }
+        Ok(out)
+    }
+
+    fn spool(query: &str, name: &str) -> Result<String, String> {
+        answers(&parse_and_optimize(query).map_err(|e| e.to_string())?, name)
+    }
+
+    fn search(query: &str, name: &str) -> Result<String, String> {
+        let compiled = compile_core_query(query, None, 1_787_083_200_000)?;
+        if !compiled.duckdb_stages.is_empty() || !compiled.post_stages.is_empty() {
+            return Err("runs outside the filter".into());
+        }
+        answers(&compiled.plan, name)
+    }
+
+    /// Every comparison the printer has its own spelling for: bare names, quoted names,
+    /// names only `'…'` can hold, and values that are bare, quoted or in parentheses.
+    fn filters() -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for name in NAMES.iter().copied() {
+            let quoted = if name.contains('"') { format!("'{name}'") } else { format!("\"{name}\"") };
+            let bare = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
+            for written in bare.then(|| name.to_string()).into_iter().chain([quoted]) {
+                for op in ["=", "!=", ">", ">=", "<", "<="] {
+                    for value in VALUES {
+                        for v in [value.to_string(), format!("\"{value}\""), format!("'{value}'"), format!("(\"{value}\")")] {
+                            out.push((name, format!("{written}{op}{v}")));
+                        }
+                    }
+                }
+                // NAN-6343: these ignore case in a rule too.
+                for op in ["CONTAINS", "STARTSWITH", "ENDSWITH"] {
+                    for value in VALUES.iter().chain(NEAR) {
+                        let quoted = if value.contains('"') { format!("'{value}'") } else { format!("\"{value}\"") };
+                        for not in ["", "NOT "] {
+                            out.push((name, format!("{written} {not}{op} {quoted}")));
+                        }
+                    }
+                }
+                for regex in ["/x/", r"/\/x/", "/^x y$/", "/(?-i)X/"] {
+                    out.push((name, format!("{written}={regex}")));
+                    out.push((name, format!("{written}!={regex}")));
+                }
+                for tree in [
+                    "N=/x OR N=x N!=x",
+                    "N=/x OR N=x class_uid=1",
+                    "class_uid=1 N=x OR N=/x",
+                    "(N=/x OR N=x) class_uid=1007",
+                    "NOT N=/x class_uid=1007 OR N=x",
+                    "NOT (N=/x OR N=x*)",
+                ] {
+                    out.push((name, tree.replace('N', &written)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Differences older than the printer's spellings (listed on NAN-6307).
+    fn known(command: &str, filter: &str, tree: &str, printed: &str) -> bool {
+        // Two quoted strings: a constant, compared as text or by the wildcard rules.
+        tree.contains("LiteralComparison")
+            // `ioc=…` is an indicator match, which only the search path expands.
+            || tree.contains("IocMatch")
+            // `>*` keeps every event in a search; `**` keeps events without the field.
+            || filter.contains('*') && ["String(\"*\")", "String(\"**\")", "String(\"%%\")"].iter().any(|v| tree.contains(v))
+            // `| search a OR b c` is `(a OR b) c` to a search and `a OR (b c)` to a rule.
+            || command == "search" && filter.contains(" OR ") && !filter.starts_with('(')
+            // `name>("5")` compares numbers in a rule and text in a search.
+            || (filter.ends_with("(\"5\")") || filter.ends_with("(\"\")")) && tree.contains("FieldFunctionFilter { field: \"") && !printed.contains("where \"") && !printed.contains("where '")
+            // A name in `'…'` before a regex or a word like CONTAINS is text to the rule parser.
+            || filter.starts_with('\'') && (tree.contains("Regex(") || ["CONTAINS ", "STARTSWITH ", "ENDSWITH "].iter().any(|op| filter.contains(op)))
+    }
+
+    #[test]
+    fn printed_filters_mean_the_same_to_both_parsers() {
+        let mut wrong = Vec::new();
+        let (mut parenthesized, mut searches, mut checked) = (0, 0, 0);
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, filter) in filters() {
+            for command in ["where", "search"] {
+                let query = format!("class_uid=1007 | {command} {filter}");
+                let Ok(tree) = parse_query(&query) else { continue };
+                let printed = tree.pretty_print();
+                if parse_query(&printed).ok().as_ref() != Some(&tree) {
+                    wrong.push(format!("{query} => {printed}: another query"));
+                }
+                if let Ok(tier) = classify_npl_tier(&query, 1) {
+                    let after = classify_npl_tier(&printed, 1);
+                    if after.as_ref().ok() != Some(&tier) {
+                        wrong.push(format!("{query} => {printed}: {tier:?} became {after:?}"));
+                    }
+                }
+                if known(command, &filter, &format!("{tree:?}"), &printed) || !seen.insert(printed.clone()) {
+                    continue;
+                }
+                let Ok(wanted) = search(&printed, name) else { continue };
+                checked += 1;
+                parenthesized += usize::from(printed.contains("=("));
+                searches += usize::from(printed.contains("| search "));
+                let got = spool(&printed, name);
+                if got.as_ref() != Ok(&wanted) {
+                    wrong.push(format!("{printed}: {got:?}, a search gives {wanted}"));
+                }
+            }
+        }
+        assert!(checked > 500 && parenthesized > 50 && searches > 0, "{checked} {parenthesized} {searches}");
+        assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Rules nano ships in this repository, and those under `NANO_RULES_DIR`
+    /// (a checkout of the rules repository) when that is set.
+    fn shipped_rules() -> Vec<(String, String)> {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bench = std::fs::read_to_string(repo.join("benchmarks/public/detections/rules.json")).expect("rules.json");
+        let bench: Value = serde_json::from_str(&bench).expect("rules.json");
+        let mut out: Vec<(String, String)> = bench["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .map(|r| (r["name"].as_str().unwrap().to_string(), r["query"].as_str().unwrap().to_string()))
+            .collect();
+        // migrations/postgres-enterprise/9000033_default_risk_notable_rule.sql
+        out.push(("default risk rule".into(), "* | where score_24h > 500 or score_7d > 1000".into()));
+        if let Ok(dir) = std::env::var("NANO_RULES_DIR") {
+            for folder in std::fs::read_dir(dir).expect("NANO_RULES_DIR").flatten() {
+                if !folder.file_name().to_string_lossy().ends_with("-ocsf") {
+                    continue;
+                }
+                for file in std::fs::read_dir(folder.path()).unwrap().flatten() {
+                    let text = std::fs::read_to_string(file.path()).unwrap();
+                    let query = text.splitn(3, "---\n").nth(2).expect("a query after the front matter");
+                    let name = format!("{}/{}", folder.file_name().to_string_lossy(), file.file_name().to_string_lossy());
+                    out.push((name, query.trim().to_string()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The base search and each `where` of a rule, each as a query of its own.
+    fn filters_of(query: &str) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for piece in query.split('|') {
+            // A `|` inside quotes or a regex leaves a piece that does not parse alone.
+            match parts.last_mut() {
+                Some(last) if parse_query(&format!("* | {last}")).is_err() && parse_query(last).is_err() => {
+                    last.push('|');
+                    last.push_str(piece);
+                }
+                _ => parts.push(piece.to_string()),
+            }
+        }
+        let mut out = vec![parts[0].trim().to_string()];
+        out.extend(parts[1..].iter().filter(|p| p.trim_start().starts_with("where ")).map(|p| format!("* | {}", p.trim())));
+        out
+    }
+
+    fn leaves(filter: &FilterExpr, out: &mut std::collections::BTreeMap<String, Vec<String>>) {
+        match filter {
+            FilterExpr::Compare { field, value, .. } => {
+                // The text a simple pattern stands for, next to the pattern itself.
+                let text = value.trim_start_matches("(?s)").trim_start_matches("(?i)").trim_matches(['^', '$']);
+                let text = text.replace(".*", "mid").replace('\\', "");
+                let mut near = vec![value.clone(), value.to_uppercase(), text.clone(), format!("aa{text}zz"), format!("aa {value} zz")];
+                near.extend(text.split(['|', '(', ')']).filter(|t| !t.is_empty()).map(String::from));
+                if let Ok(n) = value.parse::<f64>() {
+                    near.extend([(n - 1.0).to_string(), (n + 1.0).to_string(), (n * 10.0).to_string()]);
+                }
+                out.entry(field.clone()).or_default().extend(near);
+            }
+            FilterExpr::InSet { field, values } => out.entry(field.clone()).or_default().extend(values.iter().take(20).cloned()),
+            FilterExpr::Keyword(word) => out.entry("message".into()).or_default().push(format!("aa {word} zz")),
+            FilterExpr::And(all) | FilterExpr::Or(all) => all.iter().for_each(|f| leaves(f, out)),
+            FilterExpr::Not(inner) => leaves(inner, out),
+            FilterExpr::ArrayElemMatch { .. } | FilterExpr::True => {}
+        }
+    }
+
+    /// Events built from the values the two readings look for.
+    fn events_for(plans: [&OptimizedNplPlan; 2]) -> Vec<Value> {
+        let mut fields = std::collections::BTreeMap::new();
+        for plan in plans {
+            leaves(&plan.scan_filter, &mut fields);
+            for stage in &plan.stages {
+                match stage {
+                    PipeStage::Where(filter) => leaves(filter, &mut fields),
+                    PipeStage::Eval { expr, .. } => {
+                        let mut used = std::collections::BTreeSet::new();
+                        expr.referenced_fields(&mut used);
+                        for field in used {
+                            fields.entry(field).or_default().extend(["5".to_string(), "x".to_string()]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (field, values) in &mut fields {
+            // Addresses, in and out of the ranges a rule asks for.
+            if field.ends_with(".ip") {
+                values.retain(|v| v.parse::<std::net::IpAddr>().is_ok());
+                values.extend(["10.1.2.3", "172.20.0.1", "192.168.1.1", "127.0.0.1", "8.8.8.8", "203.0.113.9"].map(String::from));
+                values.extend(["169.254.1.1", "::1", "fd00::1", "fe80::1", "2606:4700::1111"].map(String::from));
+            }
+        }
+        // A search calls a column it does not know `unmapped.<name>`, here because the
+        // `stats` that made it is not part of the filter. Both names get one value.
+        let copies: Vec<(String, String)> = fields
+            .keys()
+            .filter_map(|k| Some((k.strip_prefix("unmapped.")?.to_string(), k.clone())))
+            .filter(|(plain, _)| fields.contains_key(plain))
+            .collect();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        (0..400)
+            .map(|_| {
+                let mut event = serde_json::Map::new();
+                for (field, values) in &fields {
+                    match next(8) {
+                        0 => {}
+                        1 if !field.ends_with(".ip") => drop(event.insert(field.clone(), json!("other"))),
+                        _ => {
+                            let v = &values[next(values.len())];
+                            let v = v.parse::<i64>().map_or_else(|_| json!(v), |n| json!(n));
+                            event.insert(field.clone(), v);
+                        }
+                    }
+                }
+                for (plain, unmapped) in &copies {
+                    match event.get(plain).cloned() {
+                        Some(v) => drop(event.insert(unmapped.clone(), v)),
+                        None => drop(event.remove(unmapped)),
+                    }
+                }
+                Value::Object(event)
+            })
+            .collect()
+    }
+
+    /// `a AND length(b) > 1` is printed without its AND, which the rule parser needs.
+    fn and_function(text: &str) -> bool {
+        ["AND length(", "AND is_private_ip("].iter().any(|call| text.contains(call))
+    }
+
+    /// The filters of shipped rules must keep the same events in both parsers. The
+    /// causes counted here are older than the printer's spellings (NAN-6307); any
+    /// other difference fails.
+    #[test]
+    fn shipped_rules_mean_the_same_to_both_parsers() {
+        let (mut rules, mut filters, mut matched) = (0, 0, 0);
+        let mut wrong = Vec::new();
+        let mut known = std::collections::BTreeMap::<&str, std::collections::BTreeSet<String>>::new();
+        for (name, query) in shipped_rules() {
+            rules += 1;
+            let printed = parse_query(&query).unwrap_or_else(|e| panic!("{name}: {e:?}")).pretty_print();
+            let (before, after) = (classify_npl_tier(&query, 1), classify_npl_tier(&printed, 1));
+            if let Err(e) = &before {
+                let cause = if e.to_string().contains("`enrich`") {
+                    "rule parser: no `prevalence enrich=`"
+                } else if e.to_string().contains("`sequence`") {
+                    "rule parser: no `sequence`"
+                } else {
+                    wrong.push(format!("{name}: {e}"));
+                    continue;
+                };
+                known.entry(cause).or_default().insert(name.clone());
+            }
+            if before.as_ref().ok() != after.as_ref().ok() {
+                if after.is_err() && and_function(&query) {
+                    known.entry("printed AND before a function").or_default().insert(name.clone());
+                } else {
+                    wrong.push(format!("{name}: {before:?} became {after:?} as {printed}"));
+                }
+            }
+            for filter in filters_of(&query) {
+                filters += 1;
+                let compiled = compile_core_query(&filter, None, 1_787_083_200_000).unwrap_or_else(|e| panic!("{name}: {filter}: {e}"));
+                assert!(compiled.duckdb_stages.is_empty() && compiled.post_stages.is_empty(), "{name}: {filter}");
+                let theirs = compiled.plan;
+                for text in [filter.clone(), parse_query(&filter).unwrap().pretty_print()] {
+                    let ours = match parse_and_optimize(&text) {
+                        Ok(plan) => plan,
+                        Err(_) if text.contains("now() - INTERVAL") => {
+                            known.entry("rule parser: no `now() - INTERVAL`").or_default().insert(name.clone());
+                            continue;
+                        }
+                        Err(_) if text != filter && and_function(&filter) => continue,
+                        Err(e) => {
+                            wrong.push(format!("{name}: {text}: {e}"));
+                            continue;
+                        }
+                    };
+                    let events = events_for([&ours, &theirs]);
+                    let wanted = keep(&theirs, &events).unwrap();
+                    matched += usize::from(wanted.contains('1'));
+                    if keep(&ours, &events).as_ref() == Ok(&wanted) {
+                        continue;
+                    }
+                    let shown = format!("{:?} {:?}", ours.scan_filter, ours.stages);
+                    if text != filter && and_function(&filter) {
+                        known.entry("printed AND before a function").or_default().insert(name.clone());
+                    } else {
+                        wrong.push(format!("{name}: {text}\n  rule   {shown}\n  search {:?} {:?}", theirs.scan_filter, theirs.stages));
+                    }
+                }
+            }
+        }
+        println!("SHIPPED {rules} rules, {filters} filters, {matched} of {} readings keep events", filters * 2);
+        for (cause, names) in &known {
+            println!("KNOWN {cause}: {} rules {names:?}", names.len());
+        }
+        assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+    }
 }

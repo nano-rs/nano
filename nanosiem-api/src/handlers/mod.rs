@@ -26,6 +26,12 @@ pub mod audit;
 #[cfg(test)]
 #[path = "audit_durability_callsites_tests.rs"]
 mod audit_durability_callsites_tests;
+#[cfg(test)]
+mod source_scope_route_tests;
+#[cfg(test)]
+mod tenant_scope_route_tests;
+#[cfg(test)]
+pub(crate) mod test_callers;
 // Air-gapped deployment import handlers (NAN-1201) — enterprise only.
 #[cfg(feature = "enterprise")]
 pub mod airgap;

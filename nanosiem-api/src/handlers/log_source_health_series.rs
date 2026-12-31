@@ -781,7 +781,7 @@ pub async fn list_health_series(
 ) -> Result<Json<Vec<LogSourceHealthSeries>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let sources = state.log_source_service.list(None).await?;
-    let tokens = state.ingest_token_service.list().await.unwrap_or_default();
+    let tokens = super::log_source_connect::visible_tokens(&state, &auth).await.unwrap_or_default();
     let window_hours = clamp_series_hours(query.hours);
     let scope = auth.effective_viewer_scope();
     let token_usage = scoped_token_usage(&sources, &tokens, &scope);
@@ -915,7 +915,7 @@ pub async fn get_health_series(
 ) -> Result<Json<Vec<LogSourceHealthSeries>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let source = state.log_source_service.get(*id).await?;
-    let tokens = state.ingest_token_service.list().await.unwrap_or_default();
+    let tokens = super::log_source_connect::visible_tokens(&state, &auth).await.unwrap_or_default();
     let window_hours = clamp_series_hours(query.hours);
     let scope = auth.effective_viewer_scope();
     let token_usage = scoped_token_usage(std::slice::from_ref(&source), &tokens, &scope);

@@ -30,7 +30,9 @@ use std::marker::PhantomData;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::behavior_ledger::entity_hash;
+use crate::storage::behavior_ledger::{
+    entity_hash, within_skew_bound, DEFAULT_MAX_EVENT_INGEST_SKEW_MS,
+};
 
 /// Single canonical OCSF outcome classifier + strict source-name/UTF-8 helpers
 /// shared 1:1 with `nanosiem-behavior` (`Fable P0-2`, `P1-12`, `P1-26`).
@@ -946,9 +948,191 @@ pub struct OpSequenceAccumulator {
     normal_evict_queue: VecDeque<(String, String)>,
     total_buffered: usize,
     total_normal: usize,
+    /// Denied or privileged events dropped because no less useful event could make room.
+    dropped_priority: u64,
+    /// Newest ingest time seen, the reducer's fallback for events without one.
+    max_ingest_ms: i64,
+    /// Actors that can spare a denial, from the last scan (largest last).
+    denial_donors: Vec<(String, String)>,
+    /// The last scan found no actor that can spare a denial, and none gained one since.
+    denial_donors_exhausted: bool,
+}
+
+/// Whether the reducer would score this event, by the rule in `derive_op_event_policy_ref`: a
+/// missing ingest time falls back to the segment's newest one, and event and ingest time must be
+/// within the skew bound. With no ingest time at all yet, the answer is not known: keep the event.
+fn has_valid_clock(event_time_ms: i64, ingest_time_ms: i64, segment_max_ingest_ms: i64) -> bool {
+    let trusted = if ingest_time_ms > 0 {
+        ingest_time_ms
+    } else {
+        segment_max_ingest_ms
+    };
+    trusted <= 0 || within_skew_bound(trusted, event_time_ms, DEFAULT_MAX_EVENT_INGEST_SKEW_MS)
+}
+
+impl OpSequenceDelta {
+    fn is_priv_success(&self) -> bool {
+        self.is_privileged && self.is_success && !self.is_denied
+    }
+
+    fn clock_ok(&self, segment_max_ingest_ms: i64) -> bool {
+        has_valid_clock(self.event_time_ms, self.ingest_time_ms, segment_max_ingest_ms)
+    }
+}
+
+/// Fold a repeated denial into the buffered one for the same operation. Lossless for
+/// probe-then-privileged-success: the later denial counts for every success the earlier one would
+/// have, as long as no privileged success lies between them.
+fn merge_repeated_denial(
+    events: &mut [OpSequenceDelta],
+    op: &str,
+    status_code: Option<&str>,
+    event_time_ms: i64,
+    ingest_time_ms: i64,
+    event_uid: Option<&str>,
+    segment_max_ingest_ms: i64,
+) -> bool {
+    let Some(idx) = events.iter().position(|e| {
+        if !e.is_denied || e.operation != op {
+            return false;
+        }
+        let lo = e.event_time_ms.min(event_time_ms);
+        let hi = e.event_time_ms.max(event_time_ms);
+        !events
+            .iter()
+            .any(|p| p.is_priv_success() && (lo..=hi).contains(&p.event_time_ms))
+    }) else {
+        return false;
+    };
+    let kept = &mut events[idx];
+    let incoming_ok = has_valid_clock(event_time_ms, ingest_time_ms, segment_max_ingest_ms);
+    if incoming_ok && (!kept.clock_ok(segment_max_ingest_ms) || event_time_ms >= kept.event_time_ms) {
+        kept.event_time_ms = event_time_ms;
+        kept.ingest_time_ms = ingest_time_ms;
+        kept.event_uid = event_uid.map(|u| truncate_utf8_bytes(u, 128));
+        kept.status_code = status_code
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| truncate_utf8_bytes(c, 64));
+    }
+    true
+}
+
+/// Make room in one actor's buffer when it holds only denied/privileged events. Removes the events
+/// that matter least to probe-then-privileged-success and returns how many were removed.
+fn shed_least_useful_priority(
+    events: &mut Vec<OpSequenceDelta>,
+    for_priv_success: bool,
+    segment_max_ingest_ms: i64,
+) -> usize {
+    let before = events.len();
+    // 1. One denial the reducer will not score because of its clock. Only one: a source can have a
+    //    wider skew bound than the default used here.
+    if let Some(i) = events
+        .iter()
+        .position(|e| e.is_denied && !e.clock_ok(segment_max_ingest_ms))
+    {
+        events.remove(i);
+        return 1;
+    }
+    // 2. Denials repeated later with no privileged success in between.
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&events[a], &events[b]);
+        a.event_time_ms
+            .cmp(&b.event_time_ms)
+            .then_with(|| a.event_uid.cmp(&b.event_uid))
+            .then_with(|| a.operation.cmp(&b.operation))
+    });
+    let mut drop = vec![false; events.len()];
+    let mut seen: HashSet<&str> = HashSet::new();
+    for &i in order.iter().rev() {
+        let e = &events[i];
+        if e.is_priv_success() {
+            seen.clear();
+        } else if e.is_denied && !seen.insert(e.operation.as_str()) {
+            drop[i] = true;
+        }
+    }
+    // 3. The oldest denial of the longest run, always leaving enough for the signal to fire.
+    if !drop.contains(&true) {
+        let (mut best_len, mut best_first) = (0usize, None);
+        let (mut len, mut first) = (0usize, None);
+        for &i in &order {
+            if events[i].is_priv_success() {
+                (len, first) = (0, None);
+            } else if events[i].is_denied {
+                first = first.or(Some(i));
+                len += 1;
+                if len > best_len {
+                    (best_len, best_first) = (len, first);
+                }
+            }
+        }
+        if best_len > OP_PROBE_MIN_DISTINCT_DENIED {
+            if let Some(i) = best_first {
+                drop[i] = true;
+            }
+        }
+    }
+    // 4. For a new privileged success only: a privileged call with no clear outcome, or a repeat
+    //    of a privileged success already buffered.
+    if for_priv_success && !drop.contains(&true) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let victim = order
+            .iter()
+            .copied()
+            .find(|&i| !events[i].is_denied && !events[i].is_success)
+            .or_else(|| {
+                order.iter().copied().find(|&i| {
+                    events[i].is_priv_success() && !seen.insert(events[i].operation.as_str())
+                })
+            });
+        if let Some(i) = victim {
+            drop[i] = true;
+        }
+    }
+    let mut keep = drop.iter().map(|d| !d);
+    events.retain(|_| keep.next().unwrap_or(true));
+    before - events.len()
 }
 
 impl OpSequenceAccumulator {
+    /// Make room for a privileged success at the segment ceiling by taking a denial from another
+    /// actor that has more than the signal needs. Returns how many events were removed.
+    fn shed_from_largest_denier(&mut self) -> usize {
+        loop {
+            if self.denial_donors.is_empty() {
+                if self.denial_donors_exhausted {
+                    return 0;
+                }
+                let mut donors: Vec<(usize, &(String, String))> = self
+                    .by_actor
+                    .iter()
+                    .map(|(k, v)| (v.iter().filter(|e| e.is_denied).count(), k))
+                    .filter(|(n, _)| *n > OP_PROBE_MIN_DISTINCT_DENIED)
+                    .collect();
+                donors.sort_unstable();
+                self.denial_donors = donors.into_iter().map(|(_, k)| k.clone()).collect();
+                // Cleared below once one of them gives something up.
+                self.denial_donors_exhausted = true;
+            }
+            while let Some(k) = self.denial_donors.pop() {
+                let Some(vec) = self.by_actor.get_mut(&k) else {
+                    continue;
+                };
+                if vec.iter().filter(|e| e.is_denied).count() <= OP_PROBE_MIN_DISTINCT_DENIED {
+                    continue;
+                }
+                let freed = shed_least_useful_priority(vec, false, self.max_ingest_ms);
+                if freed > 0 {
+                    self.denial_donors_exhausted = false;
+                    return freed;
+                }
+            }
+        }
+    }
+
     fn evict_one_normal_globally(&mut self) -> bool {
         while let Some(actor_key) = self.normal_evict_queue.pop_front() {
             if let Some(vec) = self.by_actor.get_mut(&actor_key) {
@@ -993,6 +1177,10 @@ impl OpSequenceAccumulator {
             return;
         }
         let is_priority = is_denied || is_privileged;
+        let is_priv_success = is_privileged && is_success && !is_denied;
+        let key = (subj.clone(), src.clone());
+        self.max_ingest_ms = self.max_ingest_ms.max(ingest_time_ms);
+        let max_ingest_ms = self.max_ingest_ms;
 
         // Enforce unbreakable global ceiling (`8,192`) with `2,048` reserved priority slots.
         if !is_priority {
@@ -1003,11 +1191,42 @@ impl OpSequenceAccumulator {
             }
         } else if self.total_buffered >= MAX_OP_SEQ_EVENTS_PER_SEGMENT {
             if !self.evict_one_normal_globally() {
-                return;
+                // This actor's own buffer gives way first. Only a privileged success may take a
+                // spare denial from another actor, and only if this actor can then take the event.
+                let mut freed = 0;
+                if let Some(vec) = self.by_actor.get_mut(&key) {
+                    if is_denied
+                        && merge_repeated_denial(
+                            vec,
+                            &op,
+                            status_code,
+                            event_time_ms,
+                            ingest_time_ms,
+                            event_uid,
+                            max_ingest_ms,
+                        )
+                    {
+                        return;
+                    }
+                    freed = shed_least_useful_priority(vec, is_priv_success, max_ingest_ms);
+                }
+                if freed == 0
+                    && is_priv_success
+                    && self.by_actor.get(&key).map_or(
+                        self.by_actor.len() < MAX_OP_SEQ_ACTORS_PER_SEGMENT,
+                        |v| v.len() < MAX_OP_SEQ_EVENTS_PER_ACTOR,
+                    )
+                {
+                    freed = self.shed_from_largest_denier();
+                }
+                if freed == 0 {
+                    self.dropped_priority = self.dropped_priority.saturating_add(1);
+                    return;
+                }
+                self.total_buffered = self.total_buffered.saturating_sub(freed);
             }
         }
 
-        let key = (subj.clone(), src.clone());
         if !self.by_actor.contains_key(&key)
             && self.by_actor.len() >= MAX_OP_SEQ_ACTORS_PER_SEGMENT
         {
@@ -1068,8 +1287,25 @@ impl OpSequenceAccumulator {
                     vec.swap_remove(pos);
                     self.total_buffered = self.total_buffered.saturating_sub(1);
                     self.total_normal = self.total_normal.saturating_sub(1);
-                } else {
+                } else if is_denied
+                    && merge_repeated_denial(
+                        vec,
+                        &op,
+                        status_code,
+                        event_time_ms,
+                        ingest_time_ms,
+                        event_uid,
+                        max_ingest_ms,
+                    )
+                {
                     return;
+                } else {
+                    let freed = shed_least_useful_priority(vec, is_priv_success, max_ingest_ms);
+                    if freed == 0 {
+                        self.dropped_priority = self.dropped_priority.saturating_add(1);
+                        return;
+                    }
+                    self.total_buffered = self.total_buffered.saturating_sub(freed);
                 }
             } else {
                 return;
@@ -1108,6 +1344,9 @@ impl OpSequenceAccumulator {
             src_ip: norm_src_ip,
             device_hostname: norm_dev_host,
         });
+        if is_denied && vec.len() > OP_PROBE_MIN_DISTINCT_DENIED {
+            self.denial_donors_exhausted = false;
+        }
         self.total_buffered = self.total_buffered.saturating_add(1);
         if !is_priority {
             self.total_normal = self.total_normal.saturating_add(1);
@@ -1119,6 +1358,12 @@ impl OpSequenceAccumulator {
     }
 
     pub fn finish(self) -> Vec<OpSequenceDelta> {
+        if self.dropped_priority > 0 {
+            tracing::warn!(
+                dropped = self.dropped_priority,
+                "operation sequence buffer full; denied or privileged events were dropped from this segment"
+            );
+        }
         let mut out = Vec::with_capacity(self.total_buffered.min(MAX_OP_SEQ_EVENTS_PER_SEGMENT));
         let mut entries: Vec<((String, String), Vec<OpSequenceDelta>)> =
             self.by_actor.into_iter().collect();
@@ -5297,5 +5542,192 @@ mod tests {
         assert_eq!(col_wire[3].event_uid.as_deref(), Some("c5-after-win"));
         assert_eq!(col_wire[4].event_uid.as_deref(), Some("c6-zero-ing"));
         assert_eq!(col_wire[5].event_uid.as_deref(), Some("c7-skew"));
+    }
+
+    fn probe_hits(events: &[OpSequenceDelta]) -> Vec<OpSequenceSignalHit> {
+        OpSequenceReducerState::default()
+            .fold_op_events(1, events, |_| OpEventPolicy::live_normal())
+            .into_iter()
+            .filter(|h| h.kind == OpSequenceSignalKind::AccessDeniedThenPrivSuccess)
+            .collect()
+    }
+
+    fn rec_op(acc: &mut OpSequenceAccumulator, subj: &str, op: &str, denied: bool, ts: i64) {
+        acc.record(
+            subj,
+            "aws_cloudtrail",
+            op,
+            denied,
+            !denied,
+            !denied,
+            denied.then_some("AccessDenied"),
+            ts,
+            ts,
+            Some(&format!("{subj}-{op}-{ts}")),
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn probe_burst_cannot_push_out_the_privileged_success() {
+        // 1. 200 distinct denied probes, then success.
+        let mut acc = OpSequenceAccumulator::default();
+        for i in 0..200 {
+            rec_op(&mut acc, "mallory", &format!("Probe{i}"), true, T0 + i * 100);
+        }
+        rec_op(&mut acc, "mallory", "PutRolePolicy", false, T0 + 30_000);
+        let wire = acc.finish();
+        assert!(wire.len() <= MAX_OP_SEQ_EVENTS_PER_ACTOR);
+        assert_eq!(probe_hits(&wire).len(), 1, "distinct-op burst hid the success");
+
+        // 2. Two distinct probes padded with repeats of one op.
+        let mut acc = OpSequenceAccumulator::default();
+        rec_op(&mut acc, "mallory", "ListSecrets", true, T0);
+        for i in 0..200 {
+            rec_op(&mut acc, "mallory", "ListUsers", true, T0 + 100 + i * 100);
+        }
+        rec_op(&mut acc, "mallory", "PutRolePolicy", false, T0 + 30_000);
+        assert_eq!(probe_hits(&acc.finish()).len(), 1, "repeated-op burst hid the success");
+
+        // 3. A burst AFTER the success must not erase the probes that preceded it.
+        let mut acc = OpSequenceAccumulator::default();
+        rec_op(&mut acc, "mallory", "ListSecrets", true, T0);
+        rec_op(&mut acc, "mallory", "ListUsers", true, T0 + 100);
+        rec_op(&mut acc, "mallory", "PutRolePolicy", false, T0 + 200);
+        for i in 0..200 {
+            rec_op(&mut acc, "mallory", &format!("Probe{}", i % 90), true, T0 + 1_000 + i * 100);
+        }
+        let hits = probe_hits(&acc.finish());
+        assert!(hits.iter().any(|h| h.object.ends_with("->putrolepolicy")), "{hits:?}");
+    }
+
+    #[test]
+    fn probe_burst_at_the_segment_ceiling_keeps_the_same_actors_privileged_success() {
+        let mut acc = OpSequenceAccumulator::default();
+        for a in 0..(MAX_OP_SEQ_EVENTS_PER_SEGMENT / MAX_OP_SEQ_EVENTS_PER_ACTOR) {
+            for i in 0..MAX_OP_SEQ_EVENTS_PER_ACTOR {
+                rec_op(&mut acc, &format!("a-{a}"), &format!("Probe{i}"), true, T0 + i as i64);
+            }
+        }
+        rec_op(&mut acc, "a-0", "PutRolePolicy", false, T0 + 30_000);
+        let wire = acc.finish();
+        assert!(wire.len() <= MAX_OP_SEQ_EVENTS_PER_SEGMENT);
+        assert_eq!(probe_hits(&wire).len(), 1);
+    }
+
+    /// Fold with the reducer's real clock policy instead of "everything is live".
+    fn probe_hits_with_reducer_policy(events: &[OpSequenceDelta]) -> Vec<OpSequenceSignalHit> {
+        use crate::storage::behavior_ledger::{derive_op_event_policy, BehaviorLedgerConfig};
+        let cfg = BehaviorLedgerConfig::default();
+        let max_ing = events.iter().map(|e| e.ingest_time_ms).max().unwrap_or(0);
+        OpSequenceReducerState::default()
+            .fold_op_events(1, events, |e| {
+                derive_op_event_policy(&cfg, e, false, max_ing, &HashSet::new())
+            })
+            .into_iter()
+            .filter(|h| h.kind == OpSequenceSignalKind::AccessDeniedThenPrivSuccess)
+            .collect()
+    }
+
+    fn rec_op_ingest(acc: &mut OpSequenceAccumulator, op: &str, denied: bool, ts: i64, ingest: i64) {
+        let uid = format!("{op}-{ts}");
+        let code = denied.then_some("AccessDenied");
+        acc.record(
+            "mallory", "aws_cloudtrail", op, denied, !denied, !denied, code, ts, ingest,
+            Some(&uid), None, None,
+        );
+    }
+
+    #[test]
+    fn full_buffer_keeps_probes_the_reducer_would_accept() {
+        // (event clock ahead of ours, ingest time present on the probes)
+        for (ahead_ms, has_ingest) in [(3_600_000i64, true), (0, false), (3_600_000, false)] {
+            let mut acc = OpSequenceAccumulator::default();
+            // An unrelated record supplies the segment's ingest time.
+            rec_op(&mut acc, "bystander", "GetObject", false, T0);
+            // Exactly full, so the privileged success is what forces something out.
+            for i in 0..MAX_OP_SEQ_EVENTS_PER_ACTOR as i64 {
+                let ts = T0 + i * 100;
+                let ing = if has_ingest { ts } else { 0 };
+                rec_op_ingest(&mut acc, &format!("Probe{i}"), true, ts + ahead_ms, ing);
+            }
+            let ts = T0 + 30_000;
+            let ing = if has_ingest { ts } else { 0 };
+            rec_op_ingest(&mut acc, "PutRolePolicy", false, ts + ahead_ms, ing);
+            let wire = acc.finish();
+            assert_eq!(
+                probe_hits_with_reducer_policy(&wire).len(),
+                1,
+                "ahead={ahead_ms} has_ingest={has_ingest}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_dated_denials_are_shed_first_and_one_at_a_time() {
+        let mut acc = OpSequenceAccumulator::default();
+        rec_op(&mut acc, "mallory", "ListSecrets", true, T0);
+        rec_op(&mut acc, "mallory", "ListUsers", true, T0 + 100);
+        let far = T0 + 30 * 86_400_000;
+        for i in 0..62i64 {
+            rec_op_ingest(&mut acc, &format!("Junk{i}"), true, far + i, T0 + 200);
+        }
+        let key = ("mallory".to_string(), "aws_cloudtrail".to_string());
+        assert_eq!(acc.by_actor[&key].len(), MAX_OP_SEQ_EVENTS_PER_ACTOR);
+        rec_op(&mut acc, "mallory", "PutRolePolicy", false, T0 + 1_000);
+        let buf = &acc.by_actor[&key];
+        assert_eq!(buf.len(), MAX_OP_SEQ_EVENTS_PER_ACTOR, "only one event may be given up");
+        assert_eq!(buf.iter().filter(|e| e.event_time_ms >= far).count(), 61);
+        assert_eq!(probe_hits_with_reducer_policy(&acc.finish()).len(), 1);
+    }
+
+    #[test]
+    fn segment_ceiling_filled_by_one_group_does_not_drop_another_actors_success() {
+        let mut acc = OpSequenceAccumulator::default();
+        rec_op(&mut acc, "mallory", "ListSecrets", true, T0);
+        rec_op(&mut acc, "mallory", "ListUsers", true, T0 + 100);
+        let mut a = 0;
+        while acc.total_buffered < MAX_OP_SEQ_EVENTS_PER_SEGMENT {
+            for i in 0..MAX_OP_SEQ_EVENTS_PER_ACTOR {
+                rec_op(&mut acc, &format!("noise-{a}"), &format!("Probe{i}"), true, T0 + i as i64);
+            }
+            a += 1;
+        }
+        rec_op(&mut acc, "mallory", "PutRolePolicy", false, T0 + 30_000);
+        // An actor with no buffered event yet gets its success in too.
+        rec_op(&mut acc, "late", "PutRolePolicy", false, T0 + 30_000);
+        let wire = acc.finish();
+        assert!(wire.len() <= MAX_OP_SEQ_EVENTS_PER_SEGMENT);
+        let hits = probe_hits(&wire);
+        assert_eq!(hits.iter().filter(|h| h.subject == "mallory").count(), 1, "{hits:?}");
+        assert!(wire.iter().any(|e| e.subject == "late"));
+        for a in 0..a {
+            let name = format!("noise-{a}");
+            let left = wire.iter().filter(|e| e.subject == name && e.is_denied).count();
+            assert!(left >= 2, "{name} kept {left}");
+        }
+    }
+
+    #[test]
+    fn full_actor_at_the_segment_ceiling_costs_other_actors_nothing() {
+        let mut acc = OpSequenceAccumulator::default();
+        // Distinct privileged successes: nothing in this buffer can be given up.
+        for i in 0..MAX_OP_SEQ_EVENTS_PER_ACTOR {
+            rec_op(&mut acc, "bob", &format!("PutRolePolicy{i}"), false, T0 + i as i64);
+        }
+        let mut a = 0;
+        while acc.total_buffered < MAX_OP_SEQ_EVENTS_PER_SEGMENT {
+            for i in 0..MAX_OP_SEQ_EVENTS_PER_ACTOR {
+                rec_op(&mut acc, &format!("noise-{a}"), &format!("Probe{i}"), true, T0 + i as i64);
+            }
+            a += 1;
+        }
+        for i in 0..10 {
+            rec_op(&mut acc, "bob", &format!("AttachRolePolicy{i}"), false, T0 + 30_000 + i);
+        }
+        assert_eq!(acc.dropped_priority, 10);
+        assert_eq!(acc.total_buffered, MAX_OP_SEQ_EVENTS_PER_SEGMENT);
+        assert!(acc.by_actor.values().all(|v| v.len() == MAX_OP_SEQ_EVENTS_PER_ACTOR));
     }
 }

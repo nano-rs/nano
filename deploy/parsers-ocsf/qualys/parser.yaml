@@ -1,6 +1,6 @@
 name: qualys_ocsf
 display_name: Qualys (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Qualys VMDR host detections, Knowledge Base QID detail, WAS web
@@ -167,14 +167,17 @@ parser_vrl: |
       if cvss_base == "" { cvss_base = to_string(e.CVSS_BASE) ?? "" }
       solution = to_string(e.SOLUTION) ?? ""
       cl = array(e.CVE_LIST) ?? []
-      for_each(cl) -> |_i, c| {
+      rows = map_values(cl) -> |c| {
+          row = null
           cs = to_string(c) ?? ""
           if cs == "" {
               co = object(c) ?? {}
               cs = to_string(co.ID) ?? ""
           }
-          if cs != "" { cves = push(cves, cs) }
+          if cs != "" { row = cs }
+          row
       }
+      cves = filter(rows) -> |_ri, row| { row != null }
       vt = to_string(e.VULN_TYPE) ?? ""
       if vt != "" { unmapped.vuln_type = vt }
       pd = to_string(e.PUBLISHED_DATETIME) ?? ""
@@ -236,14 +239,16 @@ parser_vrl: |
       # The OCSF vulnerability object requires EXACTLY ONE of advisory/cve/cwe,
       # so an entry is only emitted for a finding that names a CVE.
       if length(cves) > 0 {
-          vulns = []
-          for_each(cves) -> |_i, c| {
+          rows = map_values(cves) -> |c| {
+              row = null
               v = { "cve": { "uid": to_string(c) ?? "" } }
               if title != "" { v.title = title }
               if severity != "" { v.severity = severity }
               if solution != "" { v.remediation = { "desc": solution } }
-              vulns = push(vulns, v)
+              row = v
+              row
           }
+          vulns = filter(rows) -> |_ri, row| { row != null }
           .vulnerabilities = vulns
       } else if solution != "" {
           .remediation = { "desc": solution }
@@ -254,11 +259,13 @@ parser_vrl: |
       # the dotted form is rejected). OCSF observables ARE promoted
       # (observables.value / .type / .type_id), so every pivotable entity is
       # ALSO emitted there — this is what makes CVE and asset hunting work.
-      obs = []
-      for_each(cves) -> |_i, c| {
+      rows = map_values(cves) -> |c| {
+          row = null
           cv = to_string(c) ?? ""
-          if cv != "" { obs = push(obs, { "name": "vulnerabilities.cve.uid", "type": "CVE Object: uid", "type_id": 18, "value": cv }) }
+          if cv != "" { row = { "name": "vulnerabilities.cve.uid", "type": "CVE Object: uid", "type_id": 18, "value": cv } }
+          row
       }
+      obs = filter(rows) -> |_ri, row| { row != null }
       if match(host_ip, ip_re) { obs = push(obs, { "name": "resources.ip", "type": "IP Address", "type_id": 2, "value": host_ip }) }
       if host_name != "" { obs = push(obs, { "name": "resources.hostname", "type": "Hostname", "type_id": 1, "value": downcase(host_name) }) }
       if url_str != "" { obs = push(obs, { "name": "evidences.url.url_string", "type": "URL String", "type_id": 6, "value": url_str }) }

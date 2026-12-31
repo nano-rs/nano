@@ -55,6 +55,7 @@ fn main() -> Result<()> {
 
 async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-search");
+    nanosiem_api_lib::headers::start_trusted_proxy_host_resolver();
     nano_budget::RuntimeResourceBudget::detect().log_resolved("nanosiem-search");
 
     tracing::info!(

@@ -47,8 +47,8 @@ export function DemoBanner() {
     : null;
 
   return (
-    <div className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-[12px]">
-      <div className="flex items-center gap-3">
+    <div className="mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-[12px]">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
         {timeText && (
           <div className="flex items-center gap-1.5 text-primary">
             <Clock className="h-4 w-4" strokeWidth={1.5} />

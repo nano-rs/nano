@@ -96,7 +96,8 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
         created_at_ms INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
-        payload_b64 TEXT NOT NULL
+        payload_b64 TEXT NOT NULL,
+        auth_json TEXT
       );
       CREATE TABLE IF NOT EXISTS wal_acked_ids (
         batch_id TEXT PRIMARY KEY,
@@ -121,12 +122,16 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
         reason TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL DEFAULT 0,
         failed_at_ms INTEGER NOT NULL DEFAULT 0,
-        dead_lettered_at_ms INTEGER NOT NULL DEFAULT 0
+        dead_lettered_at_ms INTEGER NOT NULL DEFAULT 0,
+        auth_json TEXT
       );
     `);
 
     // Forward-migrate existing Durable Object SQLite tables created on earlier schema revisions.
-    this.ensureColumns("wal_batches", [{ name: "source_type", ddl: "TEXT" }]);
+    this.ensureColumns("wal_batches", [
+      { name: "source_type", ddl: "TEXT" },
+      { name: "auth_json", ddl: "TEXT" },
+    ]);
     this.ensureColumns("wal_dead_letter", [
       { name: "payload_base64", ddl: "TEXT NOT NULL DEFAULT ''" },
       { name: "content_type", ddl: "TEXT NOT NULL DEFAULT 'application/x-ndjson'" },
@@ -136,6 +141,7 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
       { name: "error_status", ddl: "INTEGER" },
       { name: "created_at_ms", ddl: "INTEGER NOT NULL DEFAULT 0" },
       { name: "dead_lettered_at_ms", ddl: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "auth_json", ddl: "TEXT" },
     ]);
   }
 
@@ -199,8 +205,8 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
     this.sql.exec(
       `INSERT INTO wal_batches (
          batch_id, endpoint, content_type, content_encoding, source_type,
-         event_count, byte_len, payload_sha256, created_at_ms, payload_b64
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         event_count, byte_len, payload_sha256, created_at_ms, payload_b64, auth_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       req.batch_id,
       req.endpoint,
       req.content_type,
@@ -211,6 +217,7 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
       req.payload_sha256,
       createdAtMs,
       req.payload_b64,
+      req.auth ? JSON.stringify(req.auth) : null,
     );
     const rows = this.sql
       .exec<{ seq: number }>("SELECT seq FROM wal_batches WHERE batch_id = ? LIMIT 1", req.batch_id)
@@ -282,7 +289,8 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
       const fullRows = this.sql
         .exec<Record<string, SqlStorageValue>>(
           `SELECT seq, batch_id, endpoint, content_type, content_encoding, source_type,
-                  event_count, byte_len, payload_sha256, created_at_ms, attempts, last_error, payload_b64
+                  event_count, byte_len, payload_sha256, created_at_ms, attempts, last_error, payload_b64,
+                  auth_json
            FROM wal_batches
            WHERE seq = ?
            LIMIT 1`,
@@ -306,6 +314,7 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
         attempts: Number(row.attempts),
         last_error: row.last_error === null ? null : String(row.last_error),
         payload_b64: String(row.payload_b64),
+        auth_json: row.auth_json === null || row.auth_json === undefined ? null : String(row.auth_json),
       });
     }
     return selected;
@@ -344,8 +353,8 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
         `INSERT INTO wal_dead_letter (
            seq, batch_id, endpoint, content_type, content_encoding, source_type,
            event_count, byte_len, payload_base64, payload_sha256, attempts,
-           error_status, reason, created_at_ms, failed_at_ms, dead_lettered_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           error_status, reason, created_at_ms, failed_at_ms, dead_lettered_at_ms, auth_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         r.seq,
         r.batch_id,
         r.endpoint,
@@ -362,6 +371,7 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
         r.created_at_ms,
         deadLetteredAtMs,
         deadLetteredAtMs,
+        r.auth_json,
       );
       this.sql.exec("DELETE FROM wal_batches WHERE seq = ?", r.seq);
       moved++;
@@ -380,7 +390,8 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
       .exec<Record<string, SqlStorageValue>>(
         `SELECT id, seq, batch_id, endpoint, content_type, content_encoding, source_type,
                 event_count, byte_len, payload_base64, payload_sha256, attempts,
-                error_status, reason, created_at_ms, failed_at_ms, dead_lettered_at_ms
+                error_status, reason, created_at_ms, failed_at_ms, dead_lettered_at_ms,
+                auth_json
          FROM wal_dead_letter
          ORDER BY id DESC
          LIMIT ?`,
@@ -408,6 +419,7 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
       reason: String(row.reason ?? ""),
       created_at_ms: Number(row.created_at_ms ?? 0),
       dead_lettered_at_ms: Number(row.dead_lettered_at_ms || row.failed_at_ms || 0),
+      auth_json: row.auth_json === null || row.auth_json === undefined ? null : String(row.auth_json),
     }));
   }
 
@@ -420,7 +432,8 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
       .exec<Record<string, SqlStorageValue>>(
         `SELECT id, seq, batch_id, endpoint, content_type, content_encoding, source_type,
                 event_count, byte_len, payload_base64, payload_sha256, attempts,
-                error_status, reason, created_at_ms, failed_at_ms, dead_lettered_at_ms
+                error_status, reason, created_at_ms, failed_at_ms, dead_lettered_at_ms,
+                auth_json
          FROM wal_dead_letter
          ORDER BY id ASC`,
       )
@@ -450,8 +463,9 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
         this.sql.exec(
           `INSERT INTO wal_batches (
              batch_id, endpoint, content_type, content_encoding, source_type,
-             event_count, byte_len, payload_sha256, created_at_ms, attempts, last_error, payload_b64
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
+             event_count, byte_len, payload_sha256, created_at_ms, attempts, last_error, payload_b64,
+             auth_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
           batchId,
           String(row.endpoint),
           String(row.content_type ?? "application/x-ndjson"),
@@ -464,6 +478,7 @@ export class DurableObjectSqlWalAdapter implements WalStorageAdapter {
           String(row.payload_sha256 ?? ""),
           Number(row.created_at_ms || nowMs),
           payloadB64,
+          row.auth_json === null || row.auth_json === undefined ? null : String(row.auth_json),
         );
       }
       this.sql.exec("DELETE FROM wal_dead_letter WHERE id = ?", id);

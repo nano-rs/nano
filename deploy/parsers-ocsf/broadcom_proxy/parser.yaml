@@ -1,6 +1,6 @@
 name: broadcom_proxy_ocsf
 display_name: Broadcom ProxySG (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Broadcom / Symantec / Blue Coat ProxySG ELFF access logs
@@ -44,12 +44,8 @@ parser_vrl: |
   if !starts_with(payload, "#") {
       toks, terr = parse_regex_all(payload, r'(?:"(?P<quoted>[^"]*)")|(?P<unquoted>\S+)')
       if terr == null {
-          for_each(toks) -> |_i, m| {
-              if m.quoted != null {
-                  tokens = push(tokens, to_string(m.quoted))
-              } else if m.unquoted != null {
-                  tokens = push(tokens, to_string(m.unquoted))
-              }
+          tokens = map_values(toks) -> |m| {
+              if m.quoted != null { to_string(m.quoted) } else { to_string(m.unquoted) }
           }
       }
   }
@@ -195,11 +191,7 @@ parser_vrl: |
       if hierarchy != "" { unmapped.hierarchy_code = hierarchy }
       if supplier != "" { unmapped.supplier_name = supplier }
       if n > 24 {
-          extra = []
-          for_each(fields) -> |i, val| {
-              if i >= 24 { extra = push(extra, to_string(val) ?? "") }
-          }
-          if length(extra) > 0 { unmapped.extra_fields = extra }
+          unmapped.extra_fields = slice(fields, 24) ?? []
       }
 
       . = {
@@ -306,3 +298,16 @@ samples:
     expect:
       class_uid: 4002
       activity_id: 3
+  # NAN-6313: normal layouts with more columns, and text that copies a verdict.
+  - raw: "2026-08-12 09:15:40 900 10.30.2.51 200 TCP_MISS 15000 900 GET http files.example.org 80 /setup.exe - bsmith corp-users DIRECT 198.51.100.9 text/html \"Mozilla/5.0\" OBSERVED \"Business\" - 10.30.0.5 \"https://portal.example.com/\" - - \"Google Apps\" 198.51.100.9"
+    expect:
+      class_uid: 4002
+      status_id: 1
+      disposition_id: 1
+      severity_id: 1
+  - raw: "2026-08-12 09:15:40 900 10.30.2.51 200 TCP_MISS 15000 900 GET http files.example.org 80 /setup.exe - bsmith corp-users DIRECT 198.51.100.9 text/html \"Mozilla/5.0\" OBSERVED \"Business\" - 10.30.0.5 \"https://portal.example.com/\" - none Search 198.51.100.9"
+    expect:
+      class_uid: 4002
+      status_id: 1
+      disposition_id: 1
+      severity_id: 1

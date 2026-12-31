@@ -21,7 +21,8 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use nano_connector::kafka_pull::{
-    AZURE_RECORDS_CAP, AzureEntraTokenProvider, BatchSink, BearerTokenProvider, Compression,
+    AZURE_RECORDS_CAP, AzureEntraTokenProvider, BatchSink, BearerTokenProvider, CheckpointStore,
+    Compression,
     ERR_TOPIC_AUTHORIZATION_FAILED, KafkaBatchEvent, KafkaPullConfig, KafkaPullDriver,
     KafkaPullError, MemoryCheckpointStore, RecordInput, SaslConfig, ScramVariant, SinkError,
     WireError, crc32c, encode_record_batch_v2, kafka_broker_circuit_key, kafka_hec_circuit_key,
@@ -43,6 +44,19 @@ enum MockSaslAuth {
     Plain { username: String, password: String },
     ScramSha256 { username: String, password: String },
     OAuthBearer { expected_token: String },
+}
+
+/// What the broker does when a request would get partition's first batch whole.
+#[derive(Clone, Copy, PartialEq)]
+enum FetchFault {
+    /// Announce an answer larger than any client accepts.
+    FrameTooLarge,
+    /// Close the connection.
+    Reset,
+    /// Never answer.
+    Stall,
+    /// Go down, for every client.
+    BrokerDies,
 }
 
 #[derive(Clone)]
@@ -68,6 +82,19 @@ struct MockBrokerState {
     fetch_error_code: Option<i16>,
     partitions: HashMap<(String, i32), MockPartition>,
     fetch_requests: Vec<(String, i32, i64)>,
+    /// Honor the request's size limits the way a broker does (KIP-74).
+    enforce_fetch_limits: bool,
+    /// By partition: the fault, and to how many bytes the partition's data is
+    /// cut when it is not the first one of the request.
+    fetch_faults: HashMap<i32, (FetchFault, usize)>,
+    /// The partitions of every Fetch request.
+    fetches: Vec<Vec<i32>>,
+    /// Close every connection.
+    down: bool,
+    /// All brokers as (node, port) when there is more than this one, and the
+    /// leader of each partition (node 1 when not listed).
+    cluster: Vec<(i32, u16)>,
+    leaders: HashMap<i32, i32>,
     list_offset_requests: Vec<(String, i32, i64)>,
     observed_sasl_handshake_versions: Vec<i16>,
     observed_raw_sasl_rounds: usize,
@@ -89,6 +116,12 @@ impl MockBrokerState {
             fetch_error_code: None,
             partitions: HashMap::new(),
             fetch_requests: Vec::new(),
+            enforce_fetch_limits: false,
+            fetch_faults: HashMap::new(),
+            fetches: Vec::new(),
+            down: false,
+            cluster: Vec::new(),
+            leaders: HashMap::new(),
             list_offset_requests: Vec::new(),
             observed_sasl_handshake_versions: Vec::new(),
             observed_raw_sasl_rounds: 0,
@@ -418,6 +451,9 @@ where
         let len = i32::from_be_bytes(len_buf) as usize;
         let mut req = vec![0u8; len];
         stream.read_exact(&mut req).await?;
+        if state.lock().unwrap().down {
+            return Ok(());
+        }
 
         // KIP-43 raw length-prefixed SASL mode after SaslHandshake v0 (no Kafka header).
         if raw_sasl_active {
@@ -558,12 +594,19 @@ where
                 if api_version >= 3 {
                     resp.extend_from_slice(&0i32.to_be_bytes()); // throttle_time_ms
                 }
-                // brokers array (1 broker: node_id=1)
-                resp.extend_from_slice(&1i32.to_be_bytes());
-                resp.extend_from_slice(&1i32.to_be_bytes()); // node_id
-                write_string(&mut resp, &st.advertised_host);
-                resp.extend_from_slice(&st.advertised_port.to_be_bytes());
-                write_nullable_string(&mut resp, None); // rack
+                // brokers array (by default 1 broker: node_id=1)
+                let mut brokers: Vec<(i32, i32)> =
+                    st.cluster.iter().map(|&(node, port)| (node, i32::from(port))).collect();
+                if brokers.is_empty() {
+                    brokers.push((1, st.advertised_port));
+                }
+                resp.extend_from_slice(&(brokers.len() as i32).to_be_bytes());
+                for (node, port) in brokers {
+                    resp.extend_from_slice(&node.to_be_bytes());
+                    write_string(&mut resp, &st.advertised_host);
+                    resp.extend_from_slice(&port.to_be_bytes());
+                    write_nullable_string(&mut resp, None); // rack
+                }
                 if api_version >= 2 {
                     write_nullable_string(&mut resp, Some("mock-kafka-cluster")); // cluster_id
                 }
@@ -591,7 +634,8 @@ where
                         for pid in parts {
                             resp.extend_from_slice(&0i16.to_be_bytes()); // error_code
                             resp.extend_from_slice(&pid.to_be_bytes()); // partition_id
-                            resp.extend_from_slice(&1i32.to_be_bytes()); // leader_id = 1
+                            let leader = st.leaders.get(&pid).copied().unwrap_or(1);
+                            resp.extend_from_slice(&leader.to_be_bytes());
                             resp.extend_from_slice(&1i32.to_be_bytes());
                             resp.extend_from_slice(&1i32.to_be_bytes()); // replicas = [1]
                             resp.extend_from_slice(&1i32.to_be_bytes());
@@ -653,7 +697,8 @@ where
                 let _replica_id = read_i32(&req, &mut p);
                 let _max_wait_ms = read_i32(&req, &mut p);
                 let _min_bytes = read_i32(&req, &mut p);
-                let _max_bytes = read_i32(&req, &mut p);
+                let mut room = read_i32(&req, &mut p) as usize;
+                let mut first_answer = true;
                 let _isolation = req[p];
                 p += 1;
                 let topic_count = read_i32(&req, &mut p);
@@ -665,8 +710,8 @@ where
                     for _ in 0..pcount {
                         let pid = read_i32(&req, &mut p);
                         let fetch_offset = read_i64(&req, &mut p);
-                        let _max_b = read_i32(&req, &mut p);
-                        ps.push((pid, fetch_offset));
+                        let max_b = read_i32(&req, &mut p) as usize;
+                        ps.push((pid, fetch_offset, max_b));
                     }
                     parsed.push((t, ps));
                 }
@@ -676,13 +721,45 @@ where
                     tokio::time::sleep(delay).await;
                 }
 
+                let fault = {
+                    let mut st = state.lock().unwrap();
+                    let asked: Vec<i32> = parsed.iter().flat_map(|(_, ps)| ps.iter().map(|p| p.0)).collect();
+                    // The first partition with data gets its first batch whole.
+                    let first = parsed
+                        .iter()
+                        .flat_map(|(t, ps)| ps.iter().map(move |p| (t.clone(), p.0, p.1)))
+                        .find(|(t, pid, offset)| {
+                            st.partitions
+                                .get(&(t.clone(), *pid))
+                                .is_some_and(|part| part.batches.iter().any(|b| b.next_offset > *offset))
+                        });
+                    st.fetches.push(asked);
+                    let fault = first.and_then(|(_, pid, _)| st.fetch_faults.get(&pid).map(|f| f.0));
+                    st.down |= fault == Some(FetchFault::BrokerDies);
+                    fault
+                };
+                match fault {
+                    Some(FetchFault::FrameTooLarge) => {
+                        stream.write_all(&(64 * 1024 * 1024 + 1i32).to_be_bytes()).await?;
+                        stream.flush().await?;
+                        return Ok(());
+                    }
+                    Some(FetchFault::Reset | FetchFault::BrokerDies) => return Ok(()),
+                    Some(FetchFault::Stall) => {
+                        // Until the client gives up.
+                        let _ = stream.read_exact(&mut len_buf).await;
+                        return Ok(());
+                    }
+                    None => {}
+                }
+
                 let mut st = state.lock().unwrap();
                 resp.extend_from_slice(&0i32.to_be_bytes()); // throttle_time_ms
                 resp.extend_from_slice(&(parsed.len() as i32).to_be_bytes());
                 for (t, ps) in parsed {
                     write_string(&mut resp, &t);
                     resp.extend_from_slice(&(ps.len() as i32).to_be_bytes());
-                    for (pid, fetch_offset) in ps {
+                    for (pid, fetch_offset, max_b) in ps {
                         st.fetch_requests.push((t.clone(), pid, fetch_offset));
                         resp.extend_from_slice(&pid.to_be_bytes());
                         if let Some(forced_err) = st.fetch_error_code {
@@ -698,10 +775,23 @@ where
                             resp.extend_from_slice(&(-1i32).to_be_bytes()); // aborted_transactions = null
 
                             let mut payload = Vec::new();
+                            let mut first_batch = 0;
                             for b in &part.batches {
                                 if b.next_offset > fetch_offset {
                                     payload.extend_from_slice(&b.encoded);
+                                    if first_batch == 0 {
+                                        first_batch = payload.len();
+                                    }
                                 }
+                            }
+                            if st.enforce_fetch_limits && !payload.is_empty() {
+                                let whole = if first_answer { first_batch } else { 0 };
+                                payload.truncate(max_b.min(room).max(whole));
+                                first_answer = false;
+                                room = room.saturating_sub(payload.len());
+                            }
+                            if let Some((_, cut_to)) = st.fetch_faults.get(&pid) {
+                                payload.truncate(*cut_to);
                             }
                             if payload.is_empty() {
                                 resp.extend_from_slice(&0i32.to_be_bytes());
@@ -2164,4 +2254,753 @@ async fn kafka_acl_error_code_29_triggers_broker_auth_failure_and_opens_circuit(
     );
     assert_eq!(snap.last_status_code, Some(403));
     assert!(snap.consecutive_auth_failures >= 5);
+}
+
+// ============================================================================
+// Undecodable batches and the per-response decode budget (NAN-6315)
+// ============================================================================
+
+fn one_record(value: Vec<u8>) -> RecordInput {
+    RecordInput {
+        offset_delta: 0,
+        timestamp_delta: 0,
+        key: None,
+        value,
+        headers: Vec::new(),
+    }
+}
+
+fn plain_config(source_id: Uuid, port: u16, topic: &str) -> KafkaPullConfig {
+    let mut cfg = KafkaPullConfig::from_kafka_source(
+        source_id,
+        &json!({
+            "bootstrap_servers": format!("127.0.0.1:{port}"),
+            "topics": [topic],
+            "auto_offset_reset": "earliest"
+        }),
+        None,
+    )
+    .unwrap();
+    cfg.allow_loopback_for_tests = true;
+    cfg
+}
+
+#[tokio::test]
+async fn undecodable_batch_is_retried_then_skipped_and_counted() {
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.append_batch("t", 0, 0, 0, &[one_record(b"before".to_vec())], Compression::None);
+    let mut bad =
+        encode_record_batch_v2(1, 0, &[one_record(b"damaged".to_vec())], Compression::None).unwrap();
+    *bad.last_mut().unwrap() ^= 0xFF;
+    state.append_raw_batch("t", 0, 1, 2, bad);
+    state.append_batch("t", 0, 2, 0, &[one_record(b"after".to_vec())], Compression::None);
+    let broker = start_mock_broker(state, false).await;
+
+    let source_id = Uuid::new_v4();
+    let cp = Arc::new(MemoryCheckpointStore::new());
+    let sink = Arc::new(RecordingSink::new(0));
+    let mut driver = KafkaPullDriver::new(
+        plain_config(source_id, broker.port, "t"),
+        cp.clone(),
+        sink.clone(),
+    )
+    .unwrap()
+    .with_poison_max_attempts(3)
+    .with_poison_retry_delay(Duration::ZERO);
+
+    // The good batch in front is not held back by the bad one behind it.
+    let out = driver.poll_once().await.unwrap();
+    assert_eq!((out.events_emitted, out.partition_decode_errors), (1, 0));
+    assert_eq!(cp.get_sync(source_id, "t:0"), Some(1));
+
+    for _ in 0..2 {
+        let out = driver.poll_once().await.unwrap();
+        assert_eq!((out.partition_decode_errors, out.poison_batches_skipped), (1, 0));
+        assert_eq!(cp.get_sync(source_id, "t:0"), Some(1), "still retrying");
+    }
+    let out = driver.poll_once().await.unwrap();
+    assert_eq!((out.partition_decode_errors, out.poison_batches_skipped), (1, 1));
+    assert_eq!(cp.get_sync(source_id, "t:0"), Some(2));
+
+    let out = driver.poll_once().await.unwrap();
+    assert_eq!(out.events_emitted, 1);
+    let messages: Vec<String> = sink.events().iter().map(|e| e.message.clone()).collect();
+    assert_eq!(messages, vec!["before", "after"]);
+}
+
+/// A batch that names compression codec 5, which does not exist yet.
+fn unknown_codec_batch(offset: i64) -> Vec<u8> {
+    let mut b =
+        encode_record_batch_v2(offset, 0, &[one_record(b"good".to_vec())], Compression::None).unwrap();
+    b[22] = 5;
+    let crc = crc32c(&b[21..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    b
+}
+
+fn damaged_batch(offset: i64) -> Vec<u8> {
+    let mut b =
+        encode_record_batch_v2(offset, 0, &[one_record(b"damaged".to_vec())], Compression::None).unwrap();
+    *b.last_mut().unwrap() ^= 0xFF;
+    b
+}
+
+#[tokio::test]
+async fn tries_for_a_damaged_batch_are_spread_over_time() {
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.append_raw_batch("t", 0, 0, 1, damaged_batch(0));
+    let broker = start_mock_broker(state, false).await;
+    let cp = Arc::new(MemoryCheckpointStore::new());
+    let source_id = Uuid::new_v4();
+    let mut driver = KafkaPullDriver::new(
+        plain_config(source_id, broker.port, "t"),
+        cp.clone(),
+        Arc::new(RecordingSink::new(0)),
+    )
+    .unwrap()
+    .with_poison_max_attempts(3)
+    .with_poison_retry_delay(Duration::from_millis(150));
+
+    let started = std::time::Instant::now();
+    let (mut tries, mut polls) = (0, 0);
+    while cp.get_sync(source_id, "t:0").is_none() {
+        let out = driver.poll_once().await.unwrap();
+        tries += out.partition_decode_errors;
+        polls += 1;
+        assert!(started.elapsed() < Duration::from_secs(20), "never skipped");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Waits of 150 ms and 300 ms between the three tries.
+    assert!(started.elapsed() >= Duration::from_millis(450));
+    assert_eq!(tries, 3);
+    assert!(polls > 3, "polls in between do not count as tries");
+}
+
+#[tokio::test]
+async fn a_batch_nano_cannot_read_is_never_skipped_and_does_not_block_others() {
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.append_raw_batch("t", 0, 0, 1, unknown_codec_batch(0));
+    for offset in 0..30 {
+        state.append_batch("t", 1, offset, 0, &[one_record(b"other".to_vec())], Compression::None);
+    }
+    let broker = start_mock_broker(state, false).await;
+    let source_id = Uuid::new_v4();
+    let cp = Arc::new(MemoryCheckpointStore::new());
+    let mut driver = KafkaPullDriver::new(
+        plain_config(source_id, broker.port, "t"),
+        cp.clone(),
+        Arc::new(RecordingSink::new(0)),
+    )
+    .unwrap()
+    .with_poison_max_attempts(2)
+    .with_poison_retry_delay(Duration::ZERO);
+
+    for _ in 0..12 {
+        let out = driver.poll_once().await.unwrap();
+        assert_eq!((out.partition_decode_errors, out.poison_batches_skipped), (1, 0));
+    }
+    assert_eq!(cp.get_sync(source_id, "t:0"), None, "the partition waits");
+    assert_eq!(cp.get_sync(source_id, "t:1"), Some(30), "the other one goes on");
+}
+
+/// Two partitions whose batches are both larger than the fetch limits: the
+/// broker cuts the second one off. It must arrive whole, not be skipped.
+#[tokio::test]
+async fn a_cut_off_batch_is_fetched_again_with_more_room() {
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.enforce_fetch_limits = true;
+    for partition in 0..3 {
+        let record = one_record(vec![b'a' + partition as u8; 300_000]);
+        state.append_batch("t", partition, 0, 0, &[record], Compression::None);
+    }
+    let broker = start_mock_broker(state, false).await;
+    let source_id = Uuid::new_v4();
+    let cp = Arc::new(MemoryCheckpointStore::new());
+    let sink = Arc::new(RecordingSink::new(0));
+    let mut cfg = plain_config(source_id, broker.port, "t");
+    cfg.partition_max_bytes = 1000;
+    cfg.fetch_max_bytes = 5000;
+    let mut driver = KafkaPullDriver::new(cfg, cp.clone(), sink.clone())
+        .unwrap()
+        .with_poison_max_attempts(1)
+        .with_poison_retry_delay(Duration::from_millis(20));
+
+    let mut skipped = 0;
+    for _ in 0..20 {
+        skipped += driver.poll_once().await.unwrap().poison_batches_skipped;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(skipped, 0);
+    for partition in 0..3 {
+        assert_eq!(cp.get_sync(source_id, &format!("t:{partition}")), Some(1), "{partition}");
+    }
+    assert_eq!(sink.events().len(), 3, "each delivered exactly once");
+}
+
+/// Topic `t`: 40 small batches in every partition of `healthy`, and one batch in
+/// every partition of `faulty` that breaks the request which would get it whole.
+/// Anywhere else in a request it is cut off, before its size can be read.
+fn state_with_faults(healthy: &[i32], faulty: &[i32], fault: FetchFault) -> MockBrokerState {
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    for &partition in healthy {
+        for offset in 0..40 {
+            state.append_batch("t", partition, offset, 0, &[one_record(b"ok".to_vec())], Compression::None);
+        }
+    }
+    for &partition in faulty {
+        state.append_batch("t", partition, 0, 0, &[one_record(vec![b'x'; 5000])], Compression::None);
+        state.fetch_faults.insert(partition, (fault, 8));
+    }
+    state
+}
+
+struct FaultRun {
+    driver: KafkaPullDriver<MemoryCheckpointStore, RecordingSink>,
+    checkpoints: Arc<MemoryCheckpointStore>,
+    sink: Arc<RecordingSink>,
+    source_id: Uuid,
+}
+
+impl FaultRun {
+    fn new(port: u16, retry_delay: Duration) -> Self {
+        Self::with_config(port, retry_delay, |_| {})
+    }
+
+    fn with_config(port: u16, retry_delay: Duration, adjust: impl FnOnce(&mut KafkaPullConfig)) -> Self {
+        let source_id = Uuid::new_v4();
+        let checkpoints = Arc::new(MemoryCheckpointStore::new());
+        let mut cfg = plain_config(source_id, port, "t");
+        cfg.io_timeout = Duration::from_millis(250);
+        cfg.fetch_max_wait_ms = 10;
+        adjust(&mut cfg);
+        let sink = Arc::new(RecordingSink::new(0));
+        let driver = KafkaPullDriver::new(cfg, checkpoints.clone(), sink.clone())
+            .unwrap()
+            .with_poison_max_attempts(1)
+            .with_poison_retry_delay(retry_delay);
+        Self { driver, checkpoints, sink, source_id }
+    }
+
+    fn offset(&self, partition: i32) -> Option<i64> {
+        self.checkpoints.get_sync(self.source_id, &format!("t:{partition}"))
+    }
+}
+
+fn add_data(broker: &MockBrokerHandle, partition: i32, offset: i64) {
+    broker.state.lock().unwrap().append_batch(
+        "t",
+        partition,
+        offset,
+        0,
+        &[one_record(b"new".to_vec())],
+        Compression::None,
+    );
+}
+
+/// The request for a cut-off batch fails, whatever the reason: the healthy
+/// partitions deliver in every poll, and the batch arrives once it can be read.
+#[tokio::test]
+async fn a_failing_request_for_a_cut_off_batch_never_stops_the_other_partitions() {
+    for fault in [FetchFault::FrameTooLarge, FetchFault::Reset, FetchFault::Stall] {
+        // One cut-off partition, and several at once.
+        for faulty in [vec![1], vec![1, 3, 4]] {
+            let broker = start_mock_broker(state_with_faults(&[0, 2], &faulty, fault), false).await;
+            let mut run = FaultRun::new(broker.port, Duration::from_millis(20));
+            for poll in 0..12i64 {
+                let out = run.driver.poll_once().await.expect("the source goes on");
+                assert!(!out.metadata_refresh_needed);
+                assert_eq!(out.poison_batches_skipped, 0);
+                assert_eq!((run.offset(0), run.offset(2)), (Some(40 + poll), Some(40 + poll)));
+                add_data(&broker, 0, 40 + poll);
+                add_data(&broker, 2, 40 + poll);
+            }
+            for &partition in &faulty {
+                assert_eq!(run.offset(partition), None, "never skipped");
+            }
+            {
+                let mut st = broker.state.lock().unwrap();
+                let lone = st.fetches.iter().filter(|f| f.len() == 1).count();
+                assert!(lone >= 1, "the cut-off batch is asked for");
+                assert!(
+                    st.fetches.iter().skip(1).all(|f| f.len() == 1 || f.iter().all(|p| !faulty.contains(p))),
+                    "never together with others again: {:?}",
+                    st.fetches
+                );
+                st.fetch_faults.clear();
+            }
+            let started = std::time::Instant::now();
+            while faulty.iter().any(|&p| run.offset(p) != Some(1)) {
+                assert!(started.elapsed() < Duration::from_secs(20), "delivered after recovery");
+                run.driver.poll_once().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
+
+/// A batch that is too large for any answer comes first in the normal request.
+#[tokio::test]
+async fn an_oversized_batch_in_the_normal_request_is_found_and_set_apart() {
+    let broker = start_mock_broker(state_with_faults(&[1, 2], &[0], FetchFault::FrameTooLarge), false).await;
+    let mut run = FaultRun::new(broker.port, Duration::from_millis(20));
+    let out = run.driver.poll_once().await.unwrap();
+    assert!(!out.metadata_refresh_needed);
+    assert_eq!((run.offset(0), run.offset(1), run.offset(2)), (None, Some(40), Some(40)));
+
+    // Also when it is the only partition.
+    let broker = start_mock_broker(state_with_faults(&[], &[0], FetchFault::FrameTooLarge), false).await;
+    let mut run = FaultRun::new(broker.port, Duration::from_millis(20));
+    for _ in 0..5 {
+        let out = run.driver.poll_once().await.unwrap();
+        assert_eq!((out.metadata_refresh_needed, out.poison_batches_skipped), (false, 0));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(run.offset(0), None);
+}
+
+/// Two brokers; the one with the cut-off batch leads a healthy partition too.
+#[tokio::test]
+async fn a_failing_cut_off_request_leaves_both_leaders_working() {
+    for fault in [FetchFault::FrameTooLarge, FetchFault::Reset, FetchFault::Stall] {
+        let leaders = HashMap::from([(0, 1), (1, 1), (2, 2)]);
+        let mut brokers = Vec::new();
+        for _ in 0..2 {
+            let mut state = state_with_faults(&[0, 2], &[1], fault);
+            state.leaders = leaders.clone();
+            brokers.push(start_mock_broker(state, false).await);
+        }
+        let cluster = vec![(1, brokers[0].port), (2, brokers[1].port)];
+        for broker in &brokers {
+            broker.state.lock().unwrap().cluster = cluster.clone();
+        }
+        let mut run = FaultRun::new(brokers[0].port, Duration::from_millis(20));
+        for poll in 0..8i64 {
+            let out = run.driver.poll_once().await.unwrap();
+            assert!(!out.metadata_refresh_needed);
+            assert_eq!((run.offset(0), run.offset(2)), (Some(40 + poll), Some(40 + poll)));
+            add_data(&brokers[0], 0, 40 + poll);
+            add_data(&brokers[1], 2, 40 + poll);
+        }
+        assert_eq!(run.offset(1), None);
+        brokers[0].state.lock().unwrap().fetch_faults.clear();
+        let started = std::time::Instant::now();
+        while run.offset(1) != Some(1) {
+            assert!(started.elapsed() < Duration::from_secs(20), "delivered after recovery");
+            run.driver.poll_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// A broker that is down says nothing about the batch: its tries, and with them
+/// the wait before the next one, stay as they were.
+#[tokio::test]
+async fn a_broker_outage_is_not_counted_as_a_try() {
+    // The broker goes down between two polls, or during the request for the batch.
+    for dies_in_request in [false, true] {
+        let fault = if dies_in_request { FetchFault::BrokerDies } else { FetchFault::FrameTooLarge };
+        let broker = start_mock_broker(state_with_faults(&[0], &[1], fault), false).await;
+        let mut run = FaultRun::new(broker.port, Duration::from_millis(100));
+        let out = run.driver.poll_once().await.unwrap();
+        assert_eq!(run.offset(0), Some(40));
+        assert_eq!(out.metadata_refresh_needed, dies_in_request, "an outage does refresh");
+        broker.state.lock().unwrap().down = true;
+        for _ in 0..12 {
+            assert!(run.driver.poll_once().await.is_err(), "a plain outage is still an error");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let mut st = broker.state.lock().unwrap();
+            st.down = false;
+            st.fetch_faults.clear();
+        }
+        // Twelve counted tries would mean a wait of several minutes.
+        let started = std::time::Instant::now();
+        while run.offset(1) != Some(1) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the outage was counted");
+            run.driver.poll_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Batches that never arrive take a small part of the time, however many there
+/// are, and a stop request does not wait for them.
+#[tokio::test]
+async fn a_slow_request_for_a_cut_off_batch_holds_up_nobody_for_long() {
+    let broker = start_mock_broker(state_with_faults(&[0], &[1, 2, 3], FetchFault::Stall), false).await;
+    let mut run = FaultRun::new(broker.port, Duration::ZERO);
+    let started = std::time::Instant::now();
+    let mut polls = 0;
+    while started.elapsed() < Duration::from_millis(1500) {
+        run.driver.poll_once().await.unwrap();
+        polls += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let lone = broker.state.lock().unwrap().fetches.iter().filter(|f| **f != [0] && f.len() == 1).count();
+    assert_eq!(lone, 1, "one request of 250 ms, then a pause of 2.5 s");
+    assert!(polls > 30, "{polls}");
+
+    for whole_run in [false, true] {
+        let broker = start_mock_broker(state_with_faults(&[0], &[1], FetchFault::Stall), false).await;
+        let mut run = FaultRun::new(broker.port, Duration::ZERO);
+        run.driver = {
+            let mut cfg = plain_config(run.source_id, broker.port, "t");
+            cfg.fetch_max_wait_ms = 10;
+            KafkaPullDriver::new(cfg, run.checkpoints.clone(), Arc::new(RecordingSink::new(0))).unwrap()
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let state = broker.state.clone();
+        tokio::spawn(async move {
+            // Once the request for the cut-off batch is on its way.
+            for _ in 0..600 {
+                if state.lock().unwrap().fetches.contains(&vec![1]) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = stop.send(true);
+        });
+        let started = std::time::Instant::now();
+        if whole_run {
+            run.driver.run(stopped).await.unwrap();
+        } else {
+            run.driver.poll_once_cancellable(&mut stopped).await.unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(run.offset(0), Some(40), "the healthy partition came first");
+    }
+}
+
+/// Topic `t` with 30 batches of about 400 bytes in each of 8 partitions, and
+/// limits so small that every response is full and cuts off a healthy batch.
+fn busy_topic() -> MockBrokerState {
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.enforce_fetch_limits = true;
+    for partition in 0..8 {
+        for offset in 0..30 {
+            state.append_batch("t", partition, offset, 0, &[one_record(vec![b'b'; 330])], Compression::None);
+        }
+    }
+    state
+}
+
+fn small_limits(cfg: &mut KafkaPullConfig) {
+    cfg.partition_max_bytes = 900;
+    cfg.fetch_max_bytes = 2000;
+}
+
+/// Every partition of [`busy_topic`] arrived once and in order.
+fn assert_busy_topic_delivered(run: &FaultRun) {
+    let events = run.sink.events();
+    for partition in 0..8 {
+        let offsets: Vec<i64> = events.iter().filter(|e| e.partition == partition).map(|e| e.offset).collect();
+        assert_eq!(offsets, (0..30).collect::<Vec<_>>(), "partition {partition}");
+    }
+}
+
+/// A full response cuts off a batch. That is normal: the partition stays in the
+/// normal requests, nothing is reported, and its turn to be first comes.
+#[tokio::test]
+async fn a_batch_cut_off_by_a_full_response_is_not_a_problem() {
+    let broker = start_mock_broker(busy_topic(), false).await;
+    let mut run = FaultRun::with_config(broker.port, Duration::from_secs(60), small_limits);
+    for _ in 0..200 {
+        let out = run.driver.poll_once().await.unwrap();
+        assert_eq!(out.partition_decode_errors, 0, "a healthy batch counted as unreadable");
+    }
+    assert_busy_topic_delivered(&run);
+    assert!(broker.state.lock().unwrap().fetches.iter().all(|f| f.len() == 8), "nothing set apart");
+
+    // One more partition is asked for in some polls only. Still each of the
+    // others comes first in time.
+    let mut state = busy_topic();
+    state.append_raw_batch("t", 8, 0, 1, unknown_codec_batch(0));
+    let broker = start_mock_broker(state, false).await;
+    let mut run = FaultRun::with_config(broker.port, Duration::from_millis(1), small_limits);
+    for _ in 0..200 {
+        run.driver.poll_once().await.unwrap();
+    }
+    assert_busy_topic_delivered(&run);
+    let fetches = broker.state.lock().unwrap().fetches.clone();
+    assert!(fetches.iter().any(|f| f.len() == 8) && fetches.iter().any(|f| f.len() == 9));
+    for polls in fetches.windows(9) {
+        for partition in 0..8 {
+            assert!(polls.iter().any(|f| f[0] == partition), "{partition} was never first: {polls:?}");
+        }
+    }
+}
+
+/// `count` batches of 2 MiB in `partition`: more than a partition may get in a
+/// normal request, so each is cut off unless the partition comes first.
+fn add_large_batches(state: &mut MockBrokerState, partition: i32, count: i64) {
+    state.enforce_fetch_limits = true;
+    for offset in 0..count {
+        let record = one_record(vec![b'l'; 2 * 1024 * 1024]);
+        state.append_batch("t", partition, offset, 0, &[record], Compression::None);
+    }
+}
+
+/// One partition stalls for ever. Another one has large batches only, each of
+/// which needs a request of its own: it does not wait for the first one's pause.
+#[tokio::test]
+async fn a_stalling_partition_does_not_slow_down_one_with_large_batches() {
+    let mut state = state_with_faults(&[0, 2, 3], &[1], FetchFault::Stall);
+    add_large_batches(&mut state, 4, 12);
+    let broker = start_mock_broker(state, false).await;
+    let mut run = FaultRun::new(broker.port, Duration::ZERO);
+    let started = std::time::Instant::now();
+    let mut tick = 40;
+    while run.offset(4) != Some(12) {
+        assert!(started.elapsed() < Duration::from_secs(10), "stopped at {:?}", run.offset(4));
+        // The other partitions stay busy.
+        for partition in [0, 2, 3] {
+            add_data(&broker, partition, tick);
+        }
+        tick += 1;
+        run.driver.poll_once().await.unwrap();
+    }
+    assert_eq!(run.offset(1), None);
+    let offsets: Vec<i64> = run.sink.events().iter().filter(|e| e.partition == 4).map(|e| e.offset).collect();
+    assert_eq!(offsets, (0..12).collect::<Vec<_>>());
+}
+
+/// Five partitions stall. While that is new, the healthy one still gets most of
+/// the time; later, a readable cut-off batch does not queue behind them.
+#[tokio::test]
+async fn a_new_cut_off_batch_goes_before_those_that_failed() {
+    let stalling = [1, 2, 3, 4, 5];
+    let mut state = state_with_faults(&[0, 7, 8], &stalling, FetchFault::Stall);
+    state.add_partition("t", 6, 0, 0);
+    let broker = start_mock_broker(state, false).await;
+    let mut run = FaultRun::new(broker.port, Duration::ZERO);
+    let started = std::time::Instant::now();
+    let mut lost = Duration::ZERO;
+    loop {
+        let poll = std::time::Instant::now();
+        run.driver.poll_once().await.unwrap();
+        if poll.elapsed() >= Duration::from_millis(200) {
+            lost += poll.elapsed();
+        }
+        let tried = |p: &i32| broker.state.lock().unwrap().fetches.contains(&vec![*p]);
+        if stalling.iter().all(tried) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(40), "each one gets its first try");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(lost < started.elapsed() / 2, "{lost:?} of {:?}", started.elapsed());
+
+    add_large_batches(&mut broker.state.lock().unwrap(), 6, 4);
+    let added = std::time::Instant::now();
+    let mut tick = 40;
+    while run.offset(6) != Some(4) {
+        assert!(added.elapsed() < Duration::from_secs(5), "queued behind the stalling ones");
+        // The healthy partitions stay busy, so partition 6 is often not first.
+        for partition in [0, 7, 8] {
+            add_data(&broker, partition, tick);
+        }
+        tick += 1;
+        run.driver.poll_once().await.unwrap();
+    }
+}
+
+/// The broker goes down during the request for a waiting batch. The wait that
+/// follows ends when the source is connected again.
+#[tokio::test]
+async fn the_pause_after_an_outage_ends_with_the_reconnect() {
+    let broker = start_mock_broker(state_with_faults(&[0], &[1], FetchFault::Stall), false).await;
+    let mut run = FaultRun::with_config(broker.port, Duration::ZERO, |cfg| {
+        cfg.io_timeout = Duration::from_secs(1);
+    });
+    let (stop, stopped) = watch::channel(false);
+    let (checkpoints, source_id) = (run.checkpoints.clone(), run.source_id);
+    let running = tokio::spawn(async move { run.driver.run(stopped).await });
+    let asked = std::time::Instant::now();
+    while !broker.state.lock().unwrap().fetches.contains(&vec![1]) {
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The request runs into its time limit of 1 s, and the broker stays away.
+    broker.state.lock().unwrap().down = true;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    {
+        let mut st = broker.state.lock().unwrap();
+        st.down = false;
+        st.fetch_faults.clear();
+    }
+    let back = std::time::Instant::now();
+    while checkpoints.get_sync(source_id, "t:1") != Some(1) {
+        assert!(back.elapsed() < Duration::from_secs(5), "still in the pause of 10 s");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.send(true).unwrap();
+    running.await.unwrap().unwrap();
+}
+
+/// The admin sees a waiting partition and every skipped batch.
+#[tokio::test]
+#[ignore = "requires a disposable Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+async fn waiting_and_skipped_batches_raise_health_events() {
+    let pool = nanosiem_test_db::require_pg_pool(4).await;
+    let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../migrations/postgres");
+    let mut migrator = sqlx::migrate::Migrator::new(migrations).await.unwrap();
+    migrator.set_ignore_missing(true).run(&pool).await.unwrap();
+    let source_id = Uuid::new_v4();
+    let events = || async {
+        sqlx::query_as::<_, (String, String, Value)>(
+            "SELECT dedup_key, status, diagnostic_context FROM system_health_events \
+              WHERE resource_id = $1 ORDER BY dedup_key",
+        )
+        .bind(source_id.to_string())
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.append_raw_batch("t", 0, 0, 1, unknown_codec_batch(0));
+    state.append_raw_batch("t", 1, 7, 8, damaged_batch(7));
+    let broker = start_mock_broker(state, false).await;
+    let cp = Arc::new(MemoryCheckpointStore::new());
+    cp.save_offset(source_id, "t:1", 7).await.unwrap();
+    let build = |port| {
+        KafkaPullDriver::new(
+            plain_config(source_id, port, "t"),
+            cp.clone(),
+            Arc::new(RecordingSink::new(0)),
+        )
+        .unwrap()
+        .with_auth_circuit_context(source_id, "fp".into(), pool.clone())
+        .with_poison_max_attempts(2)
+        .with_poison_retry_delay(Duration::ZERO)
+    };
+    let mut driver = build(broker.port);
+    for _ in 0..3 {
+        driver.poll_once().await.unwrap();
+    }
+
+    let seen = events().await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, format!("kafka_pull:{source_id}:t:0:waiting"));
+    assert_eq!(seen[1].0, format!("kafka_pull:{source_id}:t:1:skipped:7-7"));
+    let skipped = &seen[1].2;
+    assert_eq!(
+        (&skipped["topic"], &skipped["partition"], &skipped["first_skipped_offset"], &skipped["last_skipped_offset"]),
+        (&json!("t"), &json!(1), &json!(7), &json!(7))
+    );
+    assert_eq!(cp.get_sync(source_id, "t:1"), Some(8));
+
+    // A new run of the source that can read the batch closes the warning.
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.append_batch("t", 0, 0, 0, &[one_record(b"good".to_vec())], Compression::None);
+    let broker = start_mock_broker(state, false).await;
+    build(broker.port).poll_once().await.unwrap();
+    let seen = events().await;
+    assert_eq!((seen[0].1.as_str(), seen[1].1.as_str()), ("resolved", "active"));
+
+    // Without a place to store the health event, nothing is skipped.
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    state.append_raw_batch("t", 1, 8, 9, damaged_batch(8));
+    let broker = start_mock_broker(state, false).await;
+    let mut driver = build(broker.port);
+    let closed = nanosiem_test_db::require_pg_pool(1).await;
+    closed.close().await;
+    driver = driver.with_auth_circuit_context(source_id, "fp".into(), closed);
+    for _ in 0..5 {
+        assert_eq!(driver.poll_once().await.unwrap().poison_batches_skipped, 0);
+    }
+    assert_eq!(cp.get_sync(source_id, "t:1"), Some(8));
+
+    // A batch that a full response cut off opens none.
+    sqlx::query("DELETE FROM system_health_events WHERE resource_id = $1")
+        .bind(source_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let broker = start_mock_broker(busy_topic(), false).await;
+    let mut run = FaultRun::with_config(broker.port, Duration::ZERO, small_limits);
+    run.driver = run.driver.with_auth_circuit_context(source_id, "fp".into(), pool.clone());
+    for _ in 0..200 {
+        run.driver.poll_once().await.unwrap();
+    }
+    assert_busy_topic_delivered(&run);
+    let opened: i64 = sqlx::query_scalar("SELECT count(*) FROM system_health_events WHERE resource_id = $1")
+        .bind(run.source_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(opened, 0);
+
+    // A request that fails for one batch opens the warning; an outage does not.
+    for (fault, healthy, faulty, waiting) in
+        [(FetchFault::Reset, 2, 3, true), (FetchFault::BrokerDies, 4, 5, false)]
+    {
+        sqlx::query("DELETE FROM system_health_events WHERE resource_id = $1")
+            .bind(source_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let broker = start_mock_broker(state_with_faults(&[healthy], &[faulty], fault), false).await;
+        let mut driver = build(broker.port);
+        driver.poll_once().await.unwrap();
+        for _ in 0..2 {
+            let _ = driver.poll_once().await;
+        }
+        let expected = waiting.then(|| (format!("kafka_pull:{source_id}:t:{faulty}:waiting"), "active".to_string()));
+        let seen: Vec<_> = events().await.into_iter().map(|(key, status, _)| (key, status)).collect();
+        assert_eq!(seen, Vec::from_iter(expected));
+    }
+
+    sqlx::query("DELETE FROM system_health_events WHERE resource_id = $1")
+        .bind(source_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn one_poll_never_unpacks_more_than_the_response_budget() {
+    const MIB: usize = 1024 * 1024;
+
+    #[derive(Default)]
+    struct CountingSink {
+        bytes: AtomicUsize,
+        partitions: Mutex<Vec<i32>>,
+    }
+    #[async_trait::async_trait]
+    impl BatchSink for CountingSink {
+        async fn emit_batch(&self, events: Vec<KafkaBatchEvent>) -> Result<(), SinkError> {
+            for ev in events {
+                self.bytes.fetch_add(ev.message.len(), Ordering::SeqCst);
+                self.partitions.lock().unwrap().push(ev.partition);
+            }
+            Ok(())
+        }
+    }
+
+    let mut state = MockBrokerState::new(MockSaslAuth::None);
+    for partition in 0..5 {
+        let record = one_record(vec![b'a'; 100 * MIB]);
+        state.append_batch("t", partition, 0, 0, &[record], Compression::Zstd);
+    }
+    let broker = start_mock_broker(state, false).await;
+    let sink = Arc::new(CountingSink::default());
+    let mut driver = KafkaPullDriver::new(
+        plain_config(Uuid::new_v4(), broker.port, "t"),
+        Arc::new(MemoryCheckpointStore::new()),
+        sink.clone(),
+    )
+    .unwrap();
+
+    for _ in 0..5 {
+        let before = sink.bytes.load(Ordering::SeqCst);
+        let out = driver.poll_once().await.unwrap();
+        assert_eq!(out.partition_decode_errors, 0, "waiting is not an error");
+        assert!(sink.bytes.load(Ordering::SeqCst) - before <= 256 * MIB);
+    }
+    let mut partitions = sink.partitions.lock().unwrap().clone();
+    partitions.sort_unstable();
+    assert_eq!(partitions, vec![0, 1, 2, 3, 4], "each delivered exactly once");
 }

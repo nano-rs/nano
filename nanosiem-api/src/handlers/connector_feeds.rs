@@ -433,6 +433,69 @@ pub(crate) fn ensure_identity_permission(auth: &AuthContext, connector: &str) ->
     Ok(())
 }
 
+fn lane_denied_by_scope(lane: &str, scope: &nanosiem_core::auth::ScopeSet) -> bool {
+    if !scope.is_restricted() {
+        return false;
+    }
+    let lc = lane.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return false;
+    }
+    let base = lc.strip_suffix("_ocsf").unwrap_or(lc.as_str());
+    scope.deny_set().iter().any(|d| {
+        let d_lc = d.trim().to_ascii_lowercase();
+        let d_base = d_lc.strip_suffix("_ocsf").unwrap_or(d_lc.as_str());
+        !d_lc.is_empty() && (d_lc == lc || d_base == base)
+    })
+}
+
+/// Whether per-source RBAC hides a connector from the caller: its own source type, or any lane
+/// it emits into, is denied. `lanes` is `None` when they cannot be worked out from the config;
+/// a caller with per-source denials is then refused, everyone else is not affected.
+pub(crate) fn connector_denied_by_scope(
+    source_type: &str,
+    lanes: Option<&BTreeSet<String>>,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> bool {
+    if !scope.is_restricted() {
+        return false;
+    }
+    (!source_type.contains("{{") && lane_denied_by_scope(source_type, scope))
+        || match lanes {
+            Some(lanes) => lanes.iter().any(|lane| lane_denied_by_scope(lane, scope)),
+            None => scope.is_artifact_restricted(),
+        }
+}
+
+fn feed_visible(feed: &FeedSummary, scope: &nanosiem_core::auth::ScopeSet) -> bool {
+    if !scope.is_restricted() {
+        return true;
+    }
+    let lanes = first_party::plan(&feed.connector)
+        .ok()
+        .and_then(|plan| admin::lanes(&plan, &feed.config).ok());
+    !connector_denied_by_scope(&feed.source_type, lanes.as_ref(), scope)
+}
+
+/// Load a feed the caller may see. A feed of a denied source answers like a missing one.
+async fn visible_feed(store: &PgFeedStore, auth: &AuthContext, id: Uuid) -> Result<FeedSummary, ApiError> {
+    let feed = store.get_feed(id).await.map_err(admin_error)?;
+    if !feed_visible(&feed, &auth.effective_viewer_scope()) {
+        return Err(admin_error(AdminError::FeedNotFound(id)));
+    }
+    Ok(feed)
+}
+
+/// A new feed (or its plan) must not reach a lane whose source is denied to the caller.
+fn ensure_new_feed_in_scope(auth: &AuthContext, source_type: &str, lanes: &BTreeSet<String>) -> Result<(), ApiError> {
+    if connector_denied_by_scope(source_type, Some(lanes), &auth.effective_viewer_scope()) {
+        return Err(ApiError::Forbidden(
+            "Access denied for one or more log source lanes of this connector".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `nano_ocsf` (`nanostore`) mode is active for connector feed operations.
 fn is_nano_ocsf(state: &AppState) -> bool {
     state.nano_ocsf.is_some() || nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode()
@@ -701,7 +764,8 @@ pub async fn list_connector_feeds(
 ) -> Result<Json<Vec<ConnectorFeedView>>, ApiError> {
     ensure_permission(&auth, VIEW)?;
     let feeds = store(&state).list_feeds().await.map_err(admin_error)?;
-    Ok(Json(feeds.into_iter().map(view).collect()))
+    let scope = auth.effective_viewer_scope();
+    Ok(Json(feeds.into_iter().filter(|feed| feed_visible(feed, &scope)).map(view).collect()))
 }
 
 #[utoipa::path(get, path = "/api/connector-feeds/{id}", tag = "connector_feeds",
@@ -715,7 +779,7 @@ pub async fn get_connector_feed(
 ) -> Result<Json<ConnectorFeedDetail>, ApiError> {
     ensure_permission(&auth, VIEW)?;
     let store = store(&state);
-    let feed = store.get_feed(*id).await.map_err(admin_error)?;
+    let feed = visible_feed(&store, &auth, *id).await?;
     let runs = store.list_runs(*id, 20).await.map_err(admin_error)?;
     let checkpoints = store.list_checkpoints(*id).await.map_err(admin_error)?;
     Ok(Json(ConnectorFeedDetail {
@@ -733,7 +797,7 @@ pub async fn get_connector_feed(
 #[utoipa::path(post, path = "/api/connector-feeds/plan", tag = "connector_feeds", request_body = PlanConnectorFeed,
     responses((status = 200, description = "What a create would set up", body = ConnectorFeedSetupPlan),
         (status = 400, description = "Invalid config, or no catalog parser matches the connector"),
-        (status = 403, description = "Requires log_sources:view + log_sources:deploy + (log_sources:create or log_sources:edit) (+ enrichments:configure for an identity connector). What the plan itself needs is listed in required_permissions / missing_permissions"),
+        (status = 403, description = "Requires log_sources:view + log_sources:deploy + (log_sources:create or log_sources:edit) (+ enrichments:configure for an identity connector), or a lane of the connector is a log source hidden from you. What the plan itself needs is listed in required_permissions / missing_permissions"),
         (status = 404, description = "Unknown connector"),
         (status = 409, description = "A lane is held by a log source that is not deployed")),
     security(("api_key" = [])))]
@@ -756,6 +820,7 @@ pub async fn plan_connector_feed(
     ensure_identity_permission(&auth, spec.slug)?;
     let plan = first_party::plan(spec.slug).map_err(admin_error)?;
     let lanes = admin::lanes(&plan, &request.config).map_err(admin_error)?;
+    ensure_new_feed_in_scope(&auth, &plan.source_type, &lanes)?;
     let empty = ConnectorFeedSetupPlan {
         lanes: lanes.iter().cloned().collect(),
         log_sources: Vec::new(),
@@ -790,7 +855,7 @@ pub async fn plan_connector_feed(
 #[utoipa::path(post, path = "/api/connector-feeds", tag = "connector_feeds", request_body = CreateConnectorFeed,
     responses((status = 201, description = "Connector feed created (with set_up_log_sources, after setting up its lanes' log sources)", body = ConnectorFeedCreated),
         (status = 400, description = "Invalid input; a lane with no log source without set_up_log_sources; no catalog parser matches the connector; or a set-up log source did not go live"),
-        (status = 403, description = "Requires log_sources:create + log_sources:deploy, credentials:use (+ credentials:create for an inline credential), and enrichments:configure for an identity feed. Setting up lane sources also needs what that takes by hand: parser_repositories:import (+ source_configs:edit when the import binds a source configuration) to create one, log_sources:edit to widen one"),
+        (status = 403, description = "Requires log_sources:create + log_sources:deploy, credentials:use (+ credentials:create for an inline credential), and enrichments:configure for an identity feed; also returned when a lane of the connector is a log source hidden from you. Setting up lane sources also needs what that takes by hand: parser_repositories:import (+ source_configs:edit when the import binds a source configuration) to create one, log_sources:edit to widen one"),
         (status = 409, description = "Name already in use, or a lane is held by a log source that is not deployed")),
     security(("api_key" = [])))]
 pub async fn create_connector_feed(
@@ -831,6 +896,7 @@ pub async fn create_connector_feed(
     }
     admin::check_inputs(&plan, &feed).map_err(admin_error)?;
     let lanes = admin::lanes(&plan, &feed.config).map_err(admin_error)?;
+    ensure_new_feed_in_scope(&auth, &plan.source_type, &lanes)?;
     let store = store(&state);
     // NAN-5903: everything a create can refuse without a write is refused
     // before any log source is set up: a name in use, an unserved lane
@@ -1016,7 +1082,7 @@ pub async fn set_connector_feed_enabled(
 ) -> Result<Json<ConnectorFeedView>, ApiError> {
     ensure_permission(&auth, EDIT)?;
     let store = store(&state);
-    let feed = store.get_feed(*id).await.map_err(admin_error)?;
+    let feed = visible_feed(&store, &auth, *id).await?;
     ensure_identity_permission(&auth, &feed.connector)?;
     if request.enabled {
         ensure_permission(&auth, DEPLOY)?;
@@ -1061,7 +1127,7 @@ pub async fn delete_connector_feed(
 ) -> Result<StatusCode, ApiError> {
     ensure_permission(&auth, DELETE)?;
     let store = store(&state);
-    let feed = store.get_feed(*id).await.map_err(admin_error)?;
+    let feed = visible_feed(&store, &auth, *id).await?;
     ensure_identity_permission(&auth, &feed.connector)?;
     // G22: an identity feed's users leave the directory with it. Fence the
     // feed first (pause bumps the lease generation, waiting for any directory
@@ -1100,7 +1166,7 @@ pub async fn reset_connector_feed_stream(
 ) -> Result<Json<ConnectorFeedResetResult>, ApiError> {
     ensure_permission(&auth, EDIT)?;
     let store = store(&state);
-    let feed = store.get_feed(*id).await.map_err(admin_error)?;
+    let feed = visible_feed(&store, &auth, *id).await?;
     ensure_identity_permission(&auth, &feed.connector)?;
     let outcome = store.reset_stream(*id, request.stream.trim()).await.map_err(admin_error)?;
     audit(
@@ -1161,7 +1227,7 @@ pub async fn adopt_connector_feed_spec(
     ensure_permission(&auth, DEPLOY)?;
     let request = body.map(|Json(b)| b).unwrap_or_default();
     let store = store(&state);
-    let feed = store.get_feed(*id).await.map_err(admin_error)?;
+    let feed = visible_feed(&store, &auth, *id).await?;
     ensure_identity_permission(&auth, &feed.connector)?;
     // NAN-5903: an updated spec may emit into lanes the current one does not
     // (a new stream). An enabled feed must not start dropping them.

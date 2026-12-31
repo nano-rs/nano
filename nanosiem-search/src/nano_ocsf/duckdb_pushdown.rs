@@ -318,13 +318,24 @@ pub fn eval_expr_pushable_to_duckdb(expr: &EvalExpression) -> bool {
                 | "to_string"
                 | "tonumber"
                 | "to_number"
+                | "tofloat"
+                | "to_float"
+                | "tofloatorzero"
+                | "tofloat64orzero"
+                | "to_float_or_zero"
                 | "tolong"
                 | "toint"
                 | "to_int"
+                | "tointorzero"
+                | "to_int_or_zero"
+                | "toint64orzero"
+                | "toint32orzero"
+                | "to_int32_or_zero"
                 | "typeof"
                 | "type"
                 | "now"
                 | "strftime"
+                | "to_char"
                 | "strptime" => true,
                 "date_trunc" | "datetrunc" | "date_part" | "datepart" => {
                     args.len() == 2
@@ -6020,18 +6031,8 @@ pub fn execute_duckdb_deep_page_raw_over_live(
         let mut seg_visible_cols: HashSet<&str> = HashSet::new();
         for seg in &winning_readers {
             seg_visible_cols.clear();
-            let masked_visible_cols = rbac
-                .segment_row_mask(
-                    &seg.meta().segment_id,
-                    seg.file_len(),
-                    seg.expected_sha256(),
-                )
-                .map(|m| {
-                    m.visible_columns
-                        .as_ref()
-                        .map(|c| c.as_ref().clone())
-                        .unwrap_or_else(|| seg.compute_visible_columns_for_row_mask(m))
-                });
+            let masked_visible_cols =
+                nano_spool::query::gear1::visible_columns_for_scope(seg, rbac);
             for c in seg.scalar_columns() {
                 if !is_internal_envelope_disk_col(c)
                     && masked_visible_cols
@@ -6341,18 +6342,8 @@ fn execute_duckdb_pushdown_inner_paged(
         let mut seg_visible_cols: HashSet<&str> = HashSet::new();
         for seg in segments {
             seg_visible_cols.clear();
-            let masked_visible_cols = rbac
-                .segment_row_mask(
-                    &seg.meta().segment_id,
-                    seg.file_len(),
-                    seg.expected_sha256(),
-                )
-                .map(|m| {
-                    m.visible_columns
-                        .as_ref()
-                        .map(|c| c.as_ref().clone())
-                        .unwrap_or_else(|| seg.compute_visible_columns_for_row_mask(m))
-                });
+            let masked_visible_cols =
+                nano_spool::query::gear1::visible_columns_for_scope(seg, rbac);
             for c in seg.scalar_columns() {
                 if !is_internal_envelope_disk_col(c)
                     && masked_visible_cols
@@ -7771,18 +7762,8 @@ fn execute_single_pass_federated_raw_inner(
         }
     } else {
         for seg in hot_segments {
-            let masked_visible_cols = rbac
-                .segment_row_mask(
-                    &seg.meta().segment_id,
-                    seg.file_len(),
-                    seg.expected_sha256(),
-                )
-                .map(|m| {
-                    m.visible_columns
-                        .as_ref()
-                        .map(|c| c.as_ref().clone())
-                        .unwrap_or_else(|| seg.compute_visible_columns_for_row_mask(m))
-                });
+            let masked_visible_cols =
+                nano_spool::query::gear1::visible_columns_for_scope(seg, rbac);
             for c in seg.scalar_columns() {
                 if !is_internal_envelope_disk_col(c)
                     && masked_visible_cols
@@ -13259,9 +13240,14 @@ fn compile_eval_math_and_cast_funccall_sql(
             let a = args.first().ok_or("tostring() requires 1 argument")?;
             Ok(Some((eval_expr_as_varchar_sql(st, a)?, SqlValType::Str)))
         }
-        "tonumber" | "to_number" => {
+        "tonumber" | "to_number" | "tofloat" | "to_float" | "tofloatorzero"
+        | "tofloat64orzero" | "to_float_or_zero" => {
             let a = args.first().ok_or("tonumber() requires 1 argument")?;
-            Ok(Some((eval_expr_as_double_sql(st, a)?, SqlValType::Float)))
+            let d = eval_expr_as_double_sql(st, a)?;
+            Ok(Some((
+                format!("(CASE WHEN isfinite({d}) THEN ({d}) ELSE 0.0 END)"),
+                SqlValType::Float,
+            )))
         }
         "tolong" | "toint" | "to_int" => {
             let a = args.first().ok_or("tolong() requires 1 argument")?;
@@ -13272,6 +13258,34 @@ fn compile_eval_math_and_cast_funccall_sql(
                 ),
                 SqlValType::Int,
             )))
+        }
+        "tointorzero" | "to_int_or_zero" | "toint64orzero" => {
+            let a = args.first().ok_or("toIntOrZero() requires 1 argument")?;
+            let (sql, ty) = eval_expr_to_duckdb_sql(st, a)?;
+            let out = match ty {
+                SqlValType::Bool => format!("(CASE WHEN ({sql}) THEN 1::BIGINT ELSE 0::BIGINT END)"),
+                SqlValType::Int | SqlValType::Float => format!(
+                    "COALESCE((CASE WHEN isfinite(CAST(({sql}) AS DOUBLE)) THEN TRY_CAST(trunc(CAST(({sql}) AS DOUBLE)) AS BIGINT) ELSE NULL END), 0::BIGINT)"
+                ),
+                _ => format!(
+                    "COALESCE(TRY_CAST(trim(COALESCE(CAST(({sql}) AS VARCHAR), '')) AS BIGINT), 0::BIGINT)"
+                ),
+            };
+            Ok(Some((out, SqlValType::Int)))
+        }
+        "toint32orzero" | "to_int32_or_zero" => {
+            let a = args.first().ok_or("toInt32OrZero() requires 1 argument")?;
+            let (sql, ty) = eval_expr_to_duckdb_sql(st, a)?;
+            let out = match ty {
+                SqlValType::Bool => format!("(CASE WHEN ({sql}) THEN 1::BIGINT ELSE 0::BIGINT END)"),
+                SqlValType::Int | SqlValType::Float => format!(
+                    "CAST(COALESCE((CASE WHEN isfinite(CAST(({sql}) AS DOUBLE)) THEN TRY_CAST(trunc(CAST(({sql}) AS DOUBLE)) AS INTEGER) ELSE NULL END), 0::INTEGER) AS BIGINT)"
+                ),
+                _ => format!(
+                    "CAST(COALESCE(TRY_CAST(trim(COALESCE(CAST(({sql}) AS VARCHAR), '')) AS INTEGER), 0::INTEGER) AS BIGINT)"
+                ),
+            };
+            Ok(Some((out, SqlValType::Int)))
         }
         "typeof" | "type" => {
             let a = args.first().ok_or("typeof() requires 1 argument")?;
@@ -13834,7 +13848,7 @@ fn compile_eval_string_and_misc_funccall_sql(
                         SqlValType::Float,
                     ))
                 }
-                "strftime" => {
+                "strftime" | "to_char" => {
                     if args.len() != 2 {
                         return Err("strftime() requires 2 arguments".to_string());
                     }
@@ -22103,5 +22117,91 @@ mod tests {
         for row in &res_ms.rows {
             assert_eq!(row["lag_ms"].as_f64(), Some(2500.0), "{row}");
         }
+    }
+
+    #[test]
+    fn nan6432_duckdb_pushdown_or_zero_conversions_and_to_char_parity() {
+        use super::super::adapter::compile_core_query;
+        use nano_spool::storage::{MemoryByteReader, SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord};
+        use serde_json::json;
+
+        let ts_ms = 1_700_003_661_000i64;
+        let ev = json!({
+            "class_uid": 1007,
+            "activity_id": 1,
+            "time": ts_ms,
+            "metadata": { "log_source": "edr", "version": "1.10.0" },
+            "process": { "name": "curl" },
+            "unmapped": {
+                "good_i": "42",
+                "big_i": "9999999999",
+                "bad_i": "oops",
+                "good_f": "3.25",
+                "nan_s": "NaN",
+                "inf_s": "inf"
+            }
+        });
+        let rec = OcsfRecord {
+            id: mint_uuidv8(ts_ms, 1007, 1, 1),
+            event_time_ms: ts_ms,
+            ingest_time_ms: ts_ms,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "edr".to_string(),
+            wire_bytes: serde_json::to_vec(&ev).unwrap().len(),
+            payload: ev,
+            matched_rule_ids: Vec::new(),
+        };
+        let (seg_bytes, _) =
+            SegmentWriter::write_to_vec(vec![rec], WriterConfig::default()).unwrap();
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes))).unwrap(),
+        );
+        fn extract_cmds(q: &nanosiem_core::query::Query) -> Vec<nanosiem_core::query::Command> {
+            match q {
+                nanosiem_core::query::Query::Search(_) => Vec::new(),
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    let mut cmds = extract_cmds(source);
+                    cmds.push(command.clone());
+                    cmds
+                }
+            }
+        }
+        let q = r#"class_uid=1007 | eval i1=toIntOrZero(unmapped.good_i), i2=toInt64OrZero(unmapped.big_i), i3=toInt32OrZero(unmapped.big_i), i4=to_int_or_zero(unmapped.bad_i), i5=toIntOrZero(unmapped.missing), f1=toFloatOrZero(unmapped.good_f), f2=toFloat64OrZero(unmapped.nan_s), f3=to_float_or_zero(unmapped.inf_s), f4=to_float(unmapped.missing), tc=to_char(event_time_ms, "%Y-%m-%d %H:%M:%S")"#;
+        let comp = compile_core_query(q, None, ts_ms).unwrap();
+        let cmds = extract_cmds(&nanosiem_core::query::parse_query(q).unwrap());
+        let res = execute_duckdb_pushdown(
+            &comp.plan.scan_filter,
+            &cmds,
+            std::slice::from_ref(&seg),
+            &[],
+            None,
+            None,
+            &RbacScope::unrestricted(),
+            &ScopeSet::unrestricted(),
+            DuckDbConfig::default(),
+            ts_ms,
+            None,
+            None,
+            comp.class_uid_hint,
+            true,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        let row = &res.rows[0];
+        assert_eq!(row["i1"], json!(42), "{row}");
+        assert_eq!(row["i2"], json!(9_999_999_999i64), "{row}");
+        assert_eq!(row["i3"], json!(0), "toInt32OrZero must return 0 on i32 overflow: {row}");
+        assert_eq!(row["i4"], json!(0), "{row}");
+        assert_eq!(row["i5"], json!(0), "{row}");
+        assert_eq!(row["f1"].as_f64(), Some(3.25), "{row}");
+        assert_eq!(row["f2"].as_f64(), Some(0.0), "{row}");
+        assert_eq!(row["f3"].as_f64(), Some(0.0), "{row}");
+        assert_eq!(row["f4"].as_f64(), Some(0.0), "{row}");
+        assert_eq!(row["tc"], json!("2023-11-14 23:14:21"), "{row}");
     }
 }

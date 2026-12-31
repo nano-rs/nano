@@ -43,13 +43,20 @@ import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import { formatUTC } from '@/lib/date-utils';
-import { cn } from '@/lib/utils';
 import type { ReportArtifactMeta, ReportDefinition, ReportRun } from '@/lib/api';
 import { Term } from '@/components/ui/term';
 import { FilterTabs } from '@/components/ui/filter-tabs';
 import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Empty } from '@/components/ui/empty';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 
 type FilterTab = 'mine' | 'all';
 
@@ -127,11 +134,11 @@ function RunRow({ run }: { run: ReportRun }) {
 
   return (
     <>
-      <tr
-        className={cn('hover:bg-card/50 transition-colors', canExpand && 'cursor-pointer')}
+      <TableRow
+        interactive={canExpand}
         onClick={canExpand ? toggle : undefined}
       >
-        <td className="px-3 py-1.5 w-6">
+        <TableCell className="w-8">
           {canExpand ? (
             expanded ? (
               <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />
@@ -139,40 +146,32 @@ function RunRow({ run }: { run: ReportRun }) {
               <ChevronRight className="w-3.5 h-3.5 text-muted-foreground/70" />
             )
           ) : null}
-        </td>
-        <td className="px-3 py-1.5">
+        </TableCell>
+        <TableCell>
           <RunStatus status={run.status} />
-        </td>
-        <td className="px-3 py-1.5">
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            {formatUTC(run.started_at)}
-          </span>
-        </td>
-        <td className="px-3 py-1.5">
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            {formatDuration(run.duration_ms)}
-          </span>
-        </td>
-        <td className="px-3 py-1.5">
-          <span className="font-mono text-[11px] text-foreground tabular-nums">
-            {run.row_count != null ? run.row_count.toLocaleString() : '-'}
-          </span>
-        </td>
-        <td className="px-3 py-1.5">
-          <span className="text-[11px] text-muted-foreground">
-            {run.triggered_by}
-          </span>
-        </td>
-        <td className="px-3 py-1.5">
+        </TableCell>
+        <TableCell mono className="text-[11px] text-muted-foreground">
+          {formatUTC(run.started_at)}
+        </TableCell>
+        <TableCell mono className="text-[11px] text-muted-foreground">
+          {formatDuration(run.duration_ms)}
+        </TableCell>
+        <TableCell mono className="text-[11px] text-foreground">
+          {run.row_count != null ? run.row_count.toLocaleString() : '-'}
+        </TableCell>
+        <TableCell className="text-[11px] text-muted-foreground">
+          {run.triggered_by}
+        </TableCell>
+        <TableCell>
           {(run.truncated || run.artifact_truncated) && (
             <span className="text-[11px] font-medium text-warning">truncated</span>
           )}
-        </td>
-      </tr>
+        </TableCell>
+      </TableRow>
       {expanded && (
-        <tr className="bg-foreground/[0.015]">
-          <td />
-          <td colSpan={6} className="px-3 py-2">
+        <TableRow className="bg-foreground/[0.015] hover:bg-foreground/[0.015]">
+          <TableCell />
+          <TableCell colSpan={6} wrap className="py-2">
             {loading ? (
               <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
                 <LoadingIcon variant="stripes" className="w-3.5 h-3.5" />
@@ -215,8 +214,8 @@ function RunRow({ run }: { run: ReportRun }) {
                 No <Term id="report-artifact">artifacts</Term> for this run.
               </div>
             )}
-          </td>
-        </tr>
+          </TableCell>
+        </TableRow>
       )}
     </>
   );
@@ -273,24 +272,24 @@ function ReportRunHistory({ reportId, refreshKey }: { reportId: string; refreshK
 
   return (
     <div className="pb-3 pl-9">
-      <table className="w-full">
-        <thead>
-          <tr className="border-b border-border">
-            <th className="w-6 px-3 py-2" />
-            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Status</th>
-            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-56">Started</th>
-            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Duration</th>
-            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Rows</th>
-            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Trigger</th>
-            <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Flags</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/60">
+      <Table density="compact">
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-8" />
+            <TableHead className="w-24">Status</TableHead>
+            <TableHead className="w-56">Started</TableHead>
+            <TableHead className="w-24">Duration</TableHead>
+            <TableHead className="w-24">Rows</TableHead>
+            <TableHead className="w-24">Trigger</TableHead>
+            <TableHead>Flags</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
           {runs.map((run) => (
             <RunRow key={run.id} run={run} />
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
     </div>
   );
 }
@@ -509,155 +508,149 @@ export function Reports() {
           )}
         </Empty>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full">
-            <thead>
-              <tr className="border-b border-border">
-                <th className="w-6 px-3 py-2" />
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Name</th>
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Source</th>
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-40">Schedule</th>
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-56">Last run</th>
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-32">Owner</th>
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-20">Enabled</th>
-                <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24"></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {reports.map((r) => {
-                const isExpanded = expandedId === r.id;
-                const isHighlighted = targetReportId === r.id;
-                const canManage = canManageReport(r);
-                return (
-                  <Fragment key={r.id}>
-                    <tr
-                      className={cn(
-                        'hover:bg-card/50 cursor-pointer transition-colors',
-                        isHighlighted && 'bg-primary/[0.06]',
+        <Table density="comfortable" bleed>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-8" />
+              <TableHead>Name</TableHead>
+              <TableHead className="w-24">Source</TableHead>
+              <TableHead className="w-40">Schedule</TableHead>
+              <TableHead className="w-56">Last run</TableHead>
+              <TableHead className="w-32">Owner</TableHead>
+              <TableHead className="w-20">Enabled</TableHead>
+              <TableHead className="w-24" aria-label="Actions" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {reports.map((r) => {
+              const isExpanded = expandedId === r.id;
+              const isHighlighted = targetReportId === r.id;
+              const canManage = canManageReport(r);
+              return (
+                <Fragment key={r.id}>
+                  <TableRow
+                    interactive
+                    selected={isHighlighted}
+                    onClick={() => setExpandedId(isExpanded ? null : r.id)}
+                  >
+                    <TableCell className="w-8">
+                      {isExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-muted-foreground/70" />
                       )}
-                      onClick={() => setExpandedId(isExpanded ? null : r.id)}
-                    >
-                      <td className="px-3 py-1.5 w-6">
-                        {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-muted-foreground/70" />
+                    </TableCell>
+                    <TableCell>
+                      <div className="text-[12.5px] text-foreground font-medium break-words">
+                        {r.name}
+                      </div>
+                      <div className="font-mono text-[11px] text-muted-foreground/70">{r.id}</div>
+                    </TableCell>
+                    <TableCell>
+                      <span className="text-[12px] text-muted-foreground">
+                        {r.source_type}
+                      </span>
+                    </TableCell>
+                    <TableCell mono className="text-[11px] text-foreground">
+                      {formatSchedule(r.cron_expression)}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-2">
+                        <RunStatus status={r.last_run_status} />
+                        {r.last_run_at && (
+                          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                            {formatUTC(r.last_run_at)}
+                          </span>
                         )}
-                      </td>
-                      <td className="px-3 py-1.5">
-                        <div className="text-[12.5px] text-foreground font-medium break-words">
-                          {r.name}
+                      </div>
+                      {r.last_run_error && (
+                        <div
+                          className="mt-1 truncate max-w-[240px] font-mono text-[11px] text-destructive"
+                          title={r.last_run_error}
+                        >
+                          {r.last_run_error}
                         </div>
-                        <div className="font-mono text-[11px] text-muted-foreground/70">{r.id}</div>
-                      </td>
-                      <td className="px-3 py-1.5">
-                        <span className="text-[12px] text-muted-foreground">
-                          {r.source_type}
-                        </span>
-                      </td>
-                      <td className="px-3 py-1.5">
-                        <span className="font-mono text-[11px] text-foreground tabular-nums">
-                          {formatSchedule(r.cron_expression)}
-                        </span>
-                      </td>
-                      <td className="px-3 py-1.5">
-                        <div className="flex items-center gap-2">
-                          <RunStatus status={r.last_run_status} />
-                          {r.last_run_at && (
-                            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                              {formatUTC(r.last_run_at)}
-                            </span>
-                          )}
-                        </div>
-                        {r.last_run_error && (
-                          <div
-                            className="mt-1 truncate max-w-[240px] font-mono text-[11px] text-destructive"
-                            title={r.last_run_error}
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <span className="font-mono text-[11px] text-muted-foreground truncate max-w-[110px] inline-block align-bottom">
+                        {r.owner_name || '-'}
+                      </span>
+                    </TableCell>
+                    <TableCell onClick={(e) => e.stopPropagation()}>
+                      <Switch
+                        checked={r.enabled}
+                        disabled={busyId === r.id || !canManage}
+                        onCheckedChange={() => handleToggleEnabled(r)}
+                        className="h-4 w-7"
+                        aria-label={r.enabled ? 'Disable report' : 'Enable report'}
+                      />
+                    </TableCell>
+                    <TableCell onClick={(e) => e.stopPropagation()}>
+                      {canManage ? (
+                        <div className="flex items-center gap-1 justify-end">
+                          <button
+                            type="button"
+                            onClick={() => handleRunNow(r)}
+                            disabled={busyId === r.id}
+                            className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground disabled:opacity-50"
+                            title="Run now"
+                            aria-label="Run now"
                           >
-                            {r.last_run_error}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3 py-1.5">
-                        <span className="font-mono text-[11px] text-muted-foreground truncate max-w-[110px] inline-block align-bottom">
-                          {r.owner_name || '-'}
-                        </span>
-                      </td>
-                      <td className="px-3 py-1.5" onClick={(e) => e.stopPropagation()}>
-                        <Switch
-                          checked={r.enabled}
-                          disabled={busyId === r.id || !canManage}
-                          onCheckedChange={() => handleToggleEnabled(r)}
-                          className="h-4 w-7"
-                          aria-label={r.enabled ? 'Disable report' : 'Enable report'}
-                        />
-                      </td>
-                      <td className="px-3 py-1.5" onClick={(e) => e.stopPropagation()}>
-                        {canManage ? (
-                          <div className="flex items-center gap-1 justify-end">
-                            <button
-                              type="button"
-                              onClick={() => handleRunNow(r)}
-                              disabled={busyId === r.id}
-                              className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                              title="Run now"
-                              aria-label="Run now"
-                            >
-                              {busyId === r.id ? (
-                                <LoadingIcon variant="stripes" className="w-[13px] h-[13px]" />
-                              ) : (
-                                <Play className="w-[13px] h-[13px]" />
-                              )}
-                            </button>
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <button
-                                  type="button"
-                                  className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
-                                  aria-label="More actions"
-                                >
-                                  <MoreHorizontal className="w-[13px] h-[13px]" strokeWidth={1.5} />
-                                </button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end" className="bg-popover border-border">
-                                <DropdownMenuItem
-                                  onClick={() => setEditTarget(r)} className="cursor-pointer"
-                                >
-                                  <Pencil className="w-[12px] h-[12px] mr-2" />
-                                  Edit
-                                </DropdownMenuItem>
-                                <DropdownMenuItem
-                                  onClick={() => handleToggleEnabled(r)} className="cursor-pointer"
-                                >
-                                  <RefreshCw className="w-[12px] h-[12px] mr-2" />
-                                  {r.enabled ? 'Disable' : 'Enable'}
-                                </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                  onClick={() => setDeleteTarget(r)} className="text-destructive focus:text-destructive focus:bg-destructive/10 cursor-pointer"
-                                >
-                                  <Trash2 className="w-[12px] h-[12px] mr-2" />
-                                  Delete
-                                </DropdownMenuItem>
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                          </div>
-                        ) : null}
-                      </td>
-                    </tr>
-                    {isExpanded && (
-                      <tr>
-                        <td colSpan={8} className="p-0">
-                          <ReportRunHistory reportId={r.id} refreshKey={runHistoryRefreshKey} />
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                            {busyId === r.id ? (
+                              <LoadingIcon variant="stripes" className="w-[13px] h-[13px]" />
+                            ) : (
+                              <Play className="w-[13px] h-[13px]" />
+                            )}
+                          </button>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <button
+                                type="button"
+                                className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+                                aria-label="More actions"
+                              >
+                                <MoreHorizontal className="w-[13px] h-[13px]" strokeWidth={1.5} />
+                              </button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="bg-popover border-border">
+                              <DropdownMenuItem
+                                onClick={() => setEditTarget(r)} className="cursor-pointer"
+                              >
+                                <Pencil className="w-[12px] h-[12px] mr-2" />
+                                Edit
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => handleToggleEnabled(r)} className="cursor-pointer"
+                              >
+                                <RefreshCw className="w-[12px] h-[12px] mr-2" />
+                                {r.enabled ? 'Disable' : 'Enable'}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onClick={() => setDeleteTarget(r)} className="text-destructive focus:text-destructive focus:bg-destructive/10 cursor-pointer"
+                              >
+                                <Trash2 className="w-[12px] h-[12px] mr-2" />
+                                Delete
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      ) : null}
+                    </TableCell>
+                  </TableRow>
+                  {isExpanded && (
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell colSpan={8} className="p-0 first:pl-0 last:pr-0">
+                        <ReportRunHistory reportId={r.id} refreshKey={runHistoryRefreshKey} />
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Fragment>
+              );
+            })}
+          </TableBody>
+        </Table>
       )}
 
       {/* Create dialog — SEARCH report (user types the query) */}

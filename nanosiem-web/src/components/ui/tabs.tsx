@@ -18,7 +18,7 @@ function TabsList({
     <TabsPrimitive.List
       ref={ref}
       className={cn(
-        'inline-flex h-8 items-end gap-1 border-b border-border bg-transparent text-muted-foreground',
+        'inline-flex max-w-full overflow-x-auto overflow-y-hidden md:overflow-visible h-8 items-end gap-1 border-b border-border bg-transparent text-muted-foreground',
         className
       )}
       {...props}

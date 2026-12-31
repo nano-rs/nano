@@ -17,6 +17,8 @@ pub(crate) mod gear1_ext_aggs;
 pub mod gear2_duckdb;
 pub mod npl;
 pub mod spill_cleanup;
+pub mod sql_ast;
+pub mod sql_functions;
 
 pub use compat::{
     iso3166_continent_code, iso3166_continent_name, iso3166_country_name, lookup_iso3166,
@@ -53,7 +55,7 @@ pub use npl::{
     analyze_pure_meta_filter, compile_cached_rex_regex, extract_rex_capture_names,
     extract_source_type_hint,
     is_gear1_fast_path_eligible, is_pre_agg_prefix_stage, is_single_key_time_sort, optimize_plan,
-    parse_and_optimize, parse_filter_expr, parse_npl, source_type_hint_matches_names, AggFunc,
+    parse_and_optimize, parse_filter_expr, parse_npl, risk_stage_fields, source_type_hint_matches_names, AggFunc,
     AggSpec, BinOp, BinSpec, CiCompiledFilter, CiFilterNode, EvalAggKind, EvalExpr, ExecutionGear,
     JoinKind, NplPlan, OptimizedNplPlan, PipeStage, PrevalenceStageCondition, PrevalenceStageField,
     PrevalenceStageOp, PrevalenceStageThreshold, PureMetaFilter, SortKey, UnaryOp,

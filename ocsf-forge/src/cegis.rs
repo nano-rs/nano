@@ -14,11 +14,12 @@ use crate::types::{
     SubClusterProfile, TokenUsage, VerificationReport,
 };
 use crate::verifier::{
-    build_counterexample_diff, compile_vrl_safe, compile_vrl_shared, execute_vrl_on_sample,
+    build_counterexample_diff, compile_vrl_checked, compile_vrl_safe, compile_vrl_shared,
+    execute_vrl_on_sample,
     failed_compile_verification_report, verify_compiled_parser_with_contract_and_outputs,
     verify_compiled_parser_with_contract_holdout_and_outputs,
     verify_parser_with_contract_and_outputs, verify_parser_with_contract_holdout_and_outputs,
-    CompiledVrl,
+    CompileError, CompiledVrl,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -234,7 +235,7 @@ impl ForgeEngine {
         if let Some(custom) = self.custom_compiler {
             custom(ir)
         } else {
-            crate::vrl_compiler::compile_ir_to_vrl_with_contract(ir, contract)
+            crate::vrl_compiler::compile_own_ir(ir, contract)
         }
     }
 
@@ -1868,7 +1869,7 @@ impl ForgeEngine {
         for &i in dead.iter().rev() {
             ir.router.branches.remove(i);
         }
-        let Ok(vrl) = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&ir, contract) else {
+        let Ok(vrl) = crate::vrl_compiler::compile_own_ir(&ir, contract) else {
             return;
         };
         let (mut verif, _) = verify_parser_with_contract_and_outputs(
@@ -2011,25 +2012,32 @@ impl ForgeEngine {
         let mut v1_leaf_values: Vec<BTreeMap<String, Vec<String>>> = vec![BTreeMap::new(); golden_total];
         let mut v1_drift_parsed_ok = 0usize;
         let mut v1_drift_total = 0usize;
-        if let Ok(v1_compiled) = compile_vrl_safe(&parsed.parser_vrl) {
-            for (idx, g) in golden.iter().enumerate() {
-                if let Ok(v1_out) = execute_vrl_on_sample(&v1_compiled.program, &g.raw) {
-                    collect_mapped_ocsf_leaf_paths(&v1_out, "", &mut v1_mapped_fields);
-                    v1_critical_values[idx] = extract_critical_golden_values(&v1_out);
-                    v1_leaf_values[idx] = collect_mapped_ocsf_leaf_values(&v1_out);
-                }
-            }
-            for s in drifted_samples {
-                if s.trim().is_empty() {
-                    continue;
-                }
-                v1_drift_total += 1;
-                if let Ok(v1_out) = execute_vrl_on_sample(&v1_compiled.program, s) {
-                    let uid = extract_u32(&v1_out, "class_uid").unwrap_or(0);
-                    if uid > 0 && !crate::verifier::has_truthy_parse_fallback(&v1_out) {
-                        v1_drift_parsed_ok += 1;
+        // Set when a limit kept v1 from running on some sample: then nobody can say what v2 lost.
+        let mut v1_not_checked: Option<String> = None;
+        match compile_vrl_checked(&parsed.parser_vrl) {
+            Err(CompileError::Rejected(_)) => {}
+            Err(CompileError::NotChecked(error)) => v1_not_checked = Some(error),
+            Ok(v1_compiled) => {
+                for (idx, g) in golden.iter().enumerate() {
+                    if let Ok(v1_out) = execute_vrl_on_sample(&v1_compiled, &g.raw) {
+                        collect_mapped_ocsf_leaf_paths(&v1_out, "", &mut v1_mapped_fields);
+                        v1_critical_values[idx] = extract_critical_golden_values(&v1_out);
+                        v1_leaf_values[idx] = collect_mapped_ocsf_leaf_values(&v1_out);
                     }
                 }
+                for s in drifted_samples {
+                    if s.trim().is_empty() {
+                        continue;
+                    }
+                    v1_drift_total += 1;
+                    if let Ok(v1_out) = execute_vrl_on_sample(&v1_compiled, s) {
+                        let uid = extract_u32(&v1_out, "class_uid").unwrap_or(0);
+                        if uid > 0 && !crate::verifier::has_truthy_parse_fallback(&v1_out) {
+                            v1_drift_parsed_ok += 1;
+                        }
+                    }
+                }
+                v1_not_checked = v1_compiled.stopped();
             }
         }
         let v1_drift_parsed_ratio = if v1_drift_total == 0 {
@@ -2197,6 +2205,12 @@ impl ForgeEngine {
             );
         }
 
+        if let Some(error) = v1_not_checked {
+            regression_errors.push(format!(
+                "drift repair refused: the existing parser did not run on every sample ({error}); retry"
+            ));
+        }
+
         let mut golden_upgraded_from_base = 0usize;
         let mut upgraded_golden_indices: BTreeSet<usize> = BTreeSet::new();
         let mut upgraded_goldens: Vec<GoldenSample> = Vec::new();
@@ -2208,7 +2222,7 @@ impl ForgeEngine {
             }
             Ok(compiled) => {
                 for (idx, g) in golden.iter().enumerate() {
-                    match execute_vrl_on_sample(&compiled.program, &g.raw) {
+                    match execute_vrl_on_sample(&compiled, &g.raw) {
                         Err(run_err) => {
                             regression_errors.push(format!(
                                 "golden[{idx}] runtime error (expected class_uid={}): {run_err}",
@@ -3146,7 +3160,7 @@ impl ForgeEngine {
                     return true;
                 }
                 let upgraded_to_concrete = compiled_working.as_ref().is_some_and(|c| {
-                    execute_vrl_on_sample(&c.program, &g.raw)
+                    execute_vrl_on_sample(&c, &g.raw)
                         .ok()
                         .is_some_and(|out| {
                             let uid_ok = extract_u32(&out, "class_uid").is_some_and(|uid| uid > 0);
@@ -3966,7 +3980,7 @@ fn partition_drift_samples_against_prior_ir(
                 );
             }
             if let Some(ref c) = v1_compiled {
-                if let Ok(out) = execute_vrl_on_sample(&c.program, raw) {
+                if let Ok(out) = execute_vrl_on_sample(&c, raw) {
                     golden_unmapped_by_branch
                         .entry(b_idx)
                         .or_default()
@@ -4022,7 +4036,7 @@ fn partition_drift_samples_against_prior_ir(
 
         let v1_out = v1_compiled
             .as_ref()
-            .and_then(|c| execute_vrl_on_sample(&c.program, raw).ok());
+            .and_then(|c| execute_vrl_on_sample(&c, raw).ok());
         let hit_fallback = v1_out
             .as_ref()
             .is_some_and(crate::verifier::has_truthy_parse_fallback);
@@ -4259,7 +4273,7 @@ fn try_prepare_delta_drift_samples(
     if !seen_samples.is_empty() {
         let compiled = compile_vrl_safe(v1_vrl).ok()?;
         for sample in &seen_samples {
-            let out = execute_vrl_on_sample(&compiled.program, sample).ok()?;
+            let out = execute_vrl_on_sample(&compiled, sample).ok()?;
             let uid = extract_u32(&out, "class_uid").unwrap_or(0);
             if uid == 0 {
                 return None;
@@ -4867,7 +4881,7 @@ fn extract_stratified_golden_samples(
 
     let mut raw_goldens = Vec::new();
     for raw in selected_raws {
-        if let Ok(out) = execute_vrl_on_sample(&compiled.program, &raw) {
+        if let Ok(out) = execute_vrl_on_sample(&compiled, &raw) {
             if crate::verifier::has_truthy_parse_fallback(&out) {
                 continue;
             }
@@ -7541,7 +7555,7 @@ parser_vrl: |
         let compiled =
             crate::verifier::compile_vrl_safe(&parsed.parser_vrl).expect("compile persisted vrl");
         for g in &parsed.golden_samples {
-            let out = crate::verifier::execute_vrl_on_sample(&compiled.program, &g.raw)
+            let out = crate::verifier::execute_vrl_on_sample(&compiled, &g.raw)
                 .expect("sanitized golden must execute cleanly");
             assert_eq!(
                 out.get("class_uid").and_then(serde_json::Value::as_u64),
@@ -8199,7 +8213,7 @@ parser_vrl: |
             repair.artifact.verification.errors
         );
         let compiled = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile v2");
-        let ev_out = execute_vrl_on_sample(&compiled.program, &events_golden).expect("exec golden[1]");
+        let ev_out = execute_vrl_on_sample(&compiled, &events_golden).expect("exec golden[1]");
         assert_eq!(ev_out["class_uid"], serde_json::json!(6003));
         assert_eq!(
             ev_out["src_endpoint"]["hostname"],
@@ -8207,7 +8221,7 @@ parser_vrl: |
             "golden[1] src_endpoint.hostname MUST remain 100% intact!"
         );
         let stdout_out =
-            execute_vrl_on_sample(&compiled.program, &stdout_sample_2).expect("exec stdout");
+            execute_vrl_on_sample(&compiled, &stdout_sample_2).expect("exec stdout");
         assert_eq!(
             stdout_out["class_uid"],
             serde_json::json!(6002),
@@ -8259,7 +8273,7 @@ parser_vrl: |
                 .expect("compile merged events");
         let merged_compiled = compile_vrl_safe(&merged_ev_vrl).expect("compile merged");
         let merged_ev_out =
-            execute_vrl_on_sample(&merged_compiled.program, &events_golden).expect("exec merged");
+            execute_vrl_on_sample(&merged_compiled, &events_golden).expect("exec merged");
         assert_eq!(
             merged_ev_out["src_endpoint"]["hostname"],
             serde_json::json!("host-23e4c2.example.invalid"),
@@ -8463,7 +8477,7 @@ parser_vrl: |
         // Verify ALL embedded goldens pass exact expect_class_uid AND contract validation.
         let compiled = cold_compiled.expect("compiled v2");
         for (idx, g) in parsed_v2.golden_samples.iter().enumerate() {
-            let out = execute_vrl_on_sample(&compiled.program, &g.raw).expect("exec golden");
+            let out = execute_vrl_on_sample(&compiled, &g.raw).expect("exec golden");
             assert_eq!(
                 extract_u32(&out, "class_uid"),
                 Some(g.expect_class_uid),
@@ -8474,10 +8488,10 @@ parser_vrl: |
         }
 
         // Verify postgres.log stayed untouched at class_uid=0 while stdout upgraded to class_uid=6002!
-        let pg_out = execute_vrl_on_sample(&compiled.program, &postgres_golden).expect("exec pg");
+        let pg_out = execute_vrl_on_sample(&compiled, &postgres_golden).expect("exec pg");
         assert_eq!(pg_out["class_uid"], serde_json::json!(0));
         let stdout_out =
-            execute_vrl_on_sample(&compiled.program, &stdout_drift).expect("exec stdout");
+            execute_vrl_on_sample(&compiled, &stdout_drift).expect("exec stdout");
         assert_eq!(stdout_out["class_uid"], serde_json::json!(6002));
         assert!(
             parsed_v2.golden_samples.iter().any(|g| g.raw.contains("postgres.log") && g.expect_class_uid == 0),
@@ -8683,7 +8697,7 @@ parser_vrl: |
         );
         let compiled = cold_compiled.expect("compiled v2");
         for (idx, g) in parsed_v2.golden_samples.iter().enumerate() {
-            let out = execute_vrl_on_sample(&compiled.program, &g.raw).expect("exec golden");
+            let out = execute_vrl_on_sample(&compiled, &g.raw).expect("exec golden");
             assert_eq!(extract_u32(&out, "class_uid"), Some(g.expect_class_uid), "golden[{idx}]");
             let val = contract.validate_event(&out);
             assert!(val.valid && val.errors.is_empty(), "golden[{idx}] contract failed");

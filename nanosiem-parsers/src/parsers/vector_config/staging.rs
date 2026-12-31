@@ -563,7 +563,7 @@ impl VectorConfigManager {
         // NAN-1150: same deploy-time guardrails as the active writer, so a
         // malformed enrichment parser is rejected at the stage→validate→promote
         // path too — never promoted to the active lane.
-        Self::guard_enrichment_lane(enrichment_parsers, &content)?;
+        Self::guard_enrichment_lane(enrichment_parsers, &content).await?;
         let content = Self::shard_route_clickhouse_sinks(
             content,
             &Self::clickhouse_shard_endpoints(),

@@ -49,9 +49,9 @@ function openWith(children: (state: DialogState) => ReactNode) {
   return opener;
 }
 
-const save = (onSave: (values: SaveQueryValues) => Promise<void> = async () => {}) =>
+const save = (onSave: (values: SaveQueryValues) => Promise<void> = async () => {}, canShare = true) =>
   function SaveCase(state: DialogState) {
-    return <SaveQueryDialog {...state} timeRangeLabel="-24h" onSave={onSave} />;
+    return <SaveQueryDialog {...state} canShare={canShare} timeRangeLabel="-24h" onSave={onSave} />;
   };
 
 describe('Search dialogs', () => {
@@ -105,6 +105,19 @@ describe('Search dialogs', () => {
     expect(screen.getByRole('dialog')).toBeTruthy();
     await act(async () => fail(new Error('Server is busy')));
     expect(screen.getByRole('alert').textContent).toContain('Server is busy');
+  });
+
+  it.each([true, false])('offers sharing only to a user who may share (canShare=%s)', async (canShare) => {
+    const onSave = vi.fn(async () => {});
+    openWith(save(onSave, canShare));
+    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'failed logins' } });
+    const share = screen.queryByRole('checkbox');
+    expect(share !== null).toBe(canShare);
+    if (share) fireEvent.click(share);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save query' }));
+    });
+    expect(onSave).toHaveBeenCalledWith({ name: 'failed logins', description: '', shared: canShare });
   });
 
   it('does not save a query without a name', async () => {

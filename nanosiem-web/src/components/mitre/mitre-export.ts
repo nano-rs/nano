@@ -7,6 +7,7 @@
  * - Print / PDF trigger
  */
 
+import { csvCell } from '../../lib/csv-safe.ts';
 import type { TacticCoverage, TechniqueCoverage } from './types';
 import {
   type CoverageClass,
@@ -171,18 +172,6 @@ export function buildAttackNavigatorLayer({
     },
     legendItems,
   };
-}
-
-/** Escape a CSV field and neutralize spreadsheet formula prefixes. */
-function csvCell(value: string | number): string {
-  let str = String(value);
-  if (/^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 export function buildTechniqueCsv({

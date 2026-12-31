@@ -123,6 +123,66 @@ fn check_google_endpoint(raw: &str, kind: GoogleEndpoint) -> Result<(), String> 
     Ok(())
 }
 
+/// The one rule for where a Google access token may be exchanged, for save,
+/// deploy, preview and the running source: `https://<host>.googleapis.com/token`.
+pub fn check_oauth_token_uri(raw: &str) -> Result<(), String> {
+    check_google_endpoint(raw, GoogleEndpoint::OAuthToken)
+}
+
+/// True for a host that serves the Pub/Sub API and nothing else:
+/// `pubsub.googleapis.com`, `<region>-pubsub.googleapis.com`,
+/// `pubsub.<region>.rep.googleapis.com`, and the Private Service Connect names
+/// `pubsub.p.googleapis.com` and `pubsub-<name>.p.googleapis.com`.
+fn is_pubsub_host(host: &str) -> bool {
+    let is_label = |l: &str| {
+        !l.is_empty() && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    let Some(name) = host.strip_suffix(".googleapis.com") else {
+        return false;
+    };
+    match name.split('.').collect::<Vec<_>>()[..] {
+        [api] => {
+            api == "pubsub"
+                || api.strip_suffix("-pubsub").is_some_and(|region| is_label(region))
+        }
+        [api, "p"] => {
+            api == "pubsub" || api.strip_prefix("pubsub-").is_some_and(|name| is_label(name))
+        }
+        ["pubsub", region, "rep"] => is_label(region),
+        _ => false,
+    }
+}
+
+/// The one rule for a Pub/Sub source's `endpoint`, for save, deploy, preview
+/// and the running source. Every request to it carries the source's Google
+/// access token, so only Google's Pub/Sub API may receive it.
+pub fn check_pubsub_endpoint(raw: &str) -> Result<Url, String> {
+    let bad = |why: &str| {
+        Err(format!(
+            "the Pub/Sub endpoint {why}. Leave it empty to use https://pubsub.googleapis.com, \
+             or use a regional or Private Service Connect Pub/Sub address"
+        ))
+    };
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return bad("is not a valid URL");
+    };
+    if url.scheme() != "https" || url.port().is_some() {
+        return bad("must use https on the default port");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return bad("must not contain a user name or password");
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return bad("must be a host name only, without a path or query");
+    }
+    match url.host() {
+        Some(Host::Domain(host)) if is_pubsub_host(host) => Ok(url),
+        _ => bad("must be a Google Pub/Sub host"),
+    }
+}
+
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| {
         matches!(

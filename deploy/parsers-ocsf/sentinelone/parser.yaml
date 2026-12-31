@@ -1,6 +1,6 @@
 name: sentinelone_ocsf
 display_name: SentinelOne (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses SentinelOne Singularity EDR JSON into complete OCSF 1.10.0
   records, routed by payload shape:
@@ -319,14 +319,12 @@ parser_vrl: |
           ocsf.status = status
 
           # indicators[] carry MITRE techniques and tactics
-          mitre_ids = []
-          tactic_names = []
           indicators = []
           if is_array(p.indicators) { indicators = array(p.indicators) ?? [] }
-          for_each(indicators) -> |_i, ind| {
+          marks = map_values(indicators) -> |ind| {
               techs = []
               if is_array(get(ind, ["techniques"]) ?? null) { techs = array(get(ind, ["techniques"]) ?? []) ?? [] }
-              for_each(techs) -> |_j, tq| {
+              tech_marks = map_values(techs) -> |tq| {
                   tq_str = ""
                   if is_object(tq) {
                       tq_str = to_string(get(tq, ["name"]) ?? "") ?? ""
@@ -335,39 +333,47 @@ parser_vrl: |
                   }
                   tm2, tm2err = parse_regex(tq_str, r'(?P<tid>[tT]\d{4}(?:\.\d{3})?)')
                   if tm2err == null {
-                      mitre_ids = push(mitre_ids, upcase(string(tm2.tid) ?? ""))
-                  } else if tq_str != "" {
-                      tactic_names = push(tactic_names, tq_str)
+                      { "tid": upcase(string(tm2.tid) ?? ""), "tactic": "" }
+                  } else {
+                      { "tid": "", "tactic": tq_str }
                   }
               }
               tacs = []
               if is_array(get(ind, ["tactics"]) ?? null) { tacs = array(get(ind, ["tactics"]) ?? []) ?? [] }
-              for_each(tacs) -> |_k, ta| {
+              tac_marks = map_values(tacs) -> |ta| {
                   ta_str = ""
                   if is_object(ta) {
                       ta_str = to_string(get(ta, ["name"]) ?? "") ?? ""
                   } else {
                       ta_str = to_string(ta) ?? ""
                   }
-                  if ta_str != "" { tactic_names = push(tactic_names, ta_str) }
+                  { "tid": "", "tactic": ta_str }
               }
+              [tech_marks, tac_marks]
           }
+          marks = flatten(marks)
+          mitre_ids = filter(map_values(marks) -> |mk| { mk.tid }) -> |_i, tid| { tid != "" }
+          tactic_names = filter(map_values(marks) -> |mk| { mk.tactic }) -> |_i, tac| { tac != "" }
           mitre_ids = unique(mitre_ids)
           if length(mitre_ids) > 0 {
-              attacks = []
-              for_each(mitre_ids) -> |_i, tid| {
-                  attacks = push(attacks, { "technique": { "uid": tid } })
+              rows = map_values(mitre_ids) -> |tid| {
+                  row = null
+                  row = { "technique": { "uid": tid } }
+                  row
               }
+              attacks = filter(rows) -> |_ri, row| { row != null }
               ocsf.attacks = attacks
           }
 
           engines_str = ""
           if is_array(p.engines) {
-              engine_strs = []
-              for_each(array(p.engines) ?? []) -> |_i, e| {
+              rows = map_values(array(p.engines) ?? []) -> |e| {
+                  row = null
                   es = to_string(e) ?? ""
-                  if es != "" { engine_strs = push(engine_strs, es) }
+                  if es != "" { row = es }
+                  row
               }
+              engine_strs = filter(rows) -> |_ri, row| { row != null }
               if length(engine_strs) > 0 { engines_str = join!(engine_strs, ",") }
           }
           tactics_str = ""

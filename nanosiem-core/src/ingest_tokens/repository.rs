@@ -8,6 +8,7 @@ use sqlx::{PgPool, Row};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::log_sources::repository::may_receive_sql;
 use super::{
     is_push_capable, route_key, BindableSource, IngestToken, IngestTokenPolicy, IngestTokenSettings,
     InstallTokenMode, TokenFileEntry, MULTIPLEX_ROUTE,
@@ -47,10 +48,17 @@ const TOKEN_SELECT: &str = "SELECT t.id, t.name, t.token_prefix, t.created_at, t
    FROM ingest_tokens t
    LEFT JOIN log_sources ls ON ls.id = t.source_id";
 
-const SOURCE_COLUMNS: &str = "id, name, source_type, match_values, enabled, deployed";
+const SOURCE_COLUMNS: &str = concat!(
+    "ls.id, ls.name, ls.source_type, ls.match_values, ls.enabled, ls.deployed, ",
+    may_receive_sql!(),
+    " AS may_receive"
+);
 
+/// Before migration 455 has run the last flag reads as true: keep existing senders working.
 const SETTINGS_COLUMNS: &str = "install_token_enabled, install_token_mode, install_token_source_id,
-        install_token_source_bound_at, updated_at, updated_by";
+        install_token_source_bound_at, updated_at, updated_by,
+        COALESCE((to_jsonb(ingest_token_settings) ->> 'install_token_upgrade_grace')::boolean, TRUE)
+            AS install_token_upgrade_grace";
 
 /// A bound source's route key, or `None` when the source cannot carry one: it
 /// cannot receive pushed events, or its route key would collide with the
@@ -139,6 +147,7 @@ fn row_to_source(row: &sqlx::postgres::PgRow) -> Result<BindableSource, sqlx::Er
         source_type: row.try_get("source_type")?,
         enabled: row.try_get("enabled")?,
         deployed: row.try_get("deployed")?,
+        may_receive: row.try_get("may_receive")?,
     })
 }
 
@@ -153,6 +162,7 @@ fn row_to_settings(row: &sqlx::postgres::PgRow) -> Result<IngestTokenSettings, s
         install_token_mode: InstallTokenMode::parse(&mode),
         install_token_source_id: row.try_get("install_token_source_id")?,
         install_token_source_bound_at: row.try_get("install_token_source_bound_at")?,
+        install_token_upgrade_grace: row.try_get("install_token_upgrade_grace")?,
         updated_at: row.try_get("updated_at")?,
         updated_by: row.try_get("updated_by")?,
     })
@@ -195,7 +205,7 @@ impl IngestTokenRepository {
     /// Log sources a token can be bound to (push-capable transports), by name.
     pub async fn bindable_sources(&self) -> Result<Vec<BindableSource>, IngestTokenRepositoryError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SOURCE_COLUMNS} FROM log_sources ORDER BY lower(name), id"
+            "SELECT {SOURCE_COLUMNS} FROM log_sources ls ORDER BY lower(ls.name), ls.id"
         )))
         .fetch_all(&self.pool)
         .await?;
@@ -219,7 +229,7 @@ impl IngestTokenRepository {
         source_id: Uuid,
     ) -> Result<Option<BindableSource>, IngestTokenRepositoryError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SOURCE_COLUMNS} FROM log_sources WHERE id = $1"
+            "SELECT {SOURCE_COLUMNS} FROM log_sources ls WHERE ls.id = $1"
         )))
         .bind(source_id)
         .fetch_optional(&mut *conn)
@@ -448,7 +458,8 @@ impl IngestTokenRepository {
 
     /// The tokens Vector's file lists: active and bound to a source that can
     /// still receive pushed events, each with that source's route key. An
-    /// unbound token is not listed, so Vector refuses it.
+    /// unbound token is not listed, so Vector refuses it; neither is the token
+    /// of a source that is switched off or undeployed (`may_receive_sql`).
     pub async fn active_entries(&self) -> Result<Vec<TokenFileEntry>, IngestTokenRepositoryError> {
         let mut conn = self.pool.acquire().await?;
         self.active_entries_on_conn(&mut conn).await
@@ -458,15 +469,16 @@ impl IngestTokenRepository {
         &self,
         conn: &mut sqlx::PgConnection,
     ) -> Result<Vec<TokenFileEntry>, IngestTokenRepositoryError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT t.id, t.token_sha256, t.ingest_mode, t.skip_enrichment, t.skip_pipelines,
                     ls.name AS source_name, ls.source_type AS source_transport,
                     ls.match_values AS source_match_values
                FROM ingest_tokens t
                JOIN log_sources ls ON ls.id = t.source_id
-              WHERE t.revoked_at IS NULL
-              ORDER BY t.id",
-        )
+              WHERE t.revoked_at IS NULL AND ",
+            may_receive_sql!(),
+            " ORDER BY t.id",
+        ))
         .fetch_all(&mut *conn)
         .await?;
         let mut entries = Vec::with_capacity(rows.len());
@@ -625,11 +637,10 @@ impl IngestTokenRepository {
 }
 
 
-/// The OTLP edge's credential lookup. A token bound to an undeployed (draft)
+/// The OTLP edge's credential lookup. A token bound to a never deployed (draft)
 /// source authenticates, exactly as HEC and HTTP do through Vector's tokens
 /// file: connect-first sources receive before their parser exists
-/// (NAN-4912/NAN-4922). `enabled` refuses only a deployed source, the same rule
-/// as `log_sources::connect::connect_state`.
-pub const OTLP_CREDENTIAL_SQL: &str = "SELECT t.id, ls.name, ls.source_type, ls.match_values FROM ingest_tokens t
+/// (NAN-4912/NAN-4922), by the same rule (`may_receive_sql`).
+pub const OTLP_CREDENTIAL_SQL: &str = concat!("SELECT t.id, ls.name, ls.source_type, ls.match_values FROM ingest_tokens t
              JOIN log_sources ls ON ls.id = t.source_id
-             WHERE t.token_sha256 = $1 AND t.revoked_at IS NULL AND (ls.enabled OR NOT ls.deployed)";
+             WHERE t.token_sha256 = $1 AND t.revoked_at IS NULL AND ", may_receive_sql!());

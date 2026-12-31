@@ -188,6 +188,29 @@ fn build_detection_service_with_search(
     ))
 }
 
+/// Construct a fail-closed user-traffic [`NanoOcsfCoreSearchExecutor`]
+/// (`QueryLane::Interactive`, `allow_priority0 = false`) sharing `shared_sql_executor`
+/// when available so user/AI paths can never self-elevate to Priority 0 or multiply
+/// DuckDB SQL pools.
+fn build_user_nano_search_executor(
+    nano_backend: &Arc<nanosiem_search::NanoOcsfBackend>,
+    shared_sql_executor: Option<&Arc<nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor>>,
+) -> super::nano_search_executor::NanoOcsfCoreSearchExecutor {
+    match shared_sql_executor {
+        Some(shared) => {
+            super::nano_search_executor::NanoOcsfCoreSearchExecutor::with_shared_sql_executor(
+                Arc::clone(nano_backend),
+                Arc::clone(shared),
+                nanosiem_search::QueryLane::Interactive,
+                false,
+            )
+        }
+        None => super::nano_search_executor::NanoOcsfCoreSearchExecutor::for_user_traffic(
+            Arc::clone(nano_backend),
+        ),
+    }
+}
+
 /// Ensure a user/AI-facing [`SearchService`] (used by `ShadowInvestigationService`,
 /// notebook chat, and in-process hunts) has [`NanoOcsfCoreSearchExecutor`] installed
 /// whenever `nanostore` mode is active (`A8.4`), guaranteeing zero ClickHouse queries
@@ -199,22 +222,7 @@ fn build_user_search_service_for_nanostore_with_sql_executor(
 ) -> SearchService {
     let mut service = base_search_service.clone();
     if let Some(nano_backend) = nano_ocsf {
-        // Always replace the internal spine executor on `user_search_service` with the
-        // fail-closed `for_user_traffic` executor so user-facing paths can never self-elevate
-        // to the reserved Priority 0 detection/scorer lane.
-        let exec = match shared_sql_executor {
-            Some(shared) => {
-                super::nano_search_executor::NanoOcsfCoreSearchExecutor::with_shared_sql_executor(
-                    Arc::clone(nano_backend),
-                    Arc::clone(shared),
-                    nanosiem_search::QueryLane::Interactive,
-                    false,
-                )
-            }
-            None => super::nano_search_executor::NanoOcsfCoreSearchExecutor::for_user_traffic(
-                Arc::clone(nano_backend),
-            ),
-        };
+        let exec = build_user_nano_search_executor(nano_backend, shared_sql_executor);
         service.set_external_executor(Arc::new(exec));
     }
     service
@@ -228,36 +236,249 @@ fn build_user_search_service_for_nanostore(
     build_user_search_service_for_nanostore_with_sql_executor(base_search_service, nano_ocsf, None)
 }
 
-/// Compute the bounded concurrency ceiling for `ShadowInvestigationService`.
+/// Default LLM-bound Tier-2 shadow investigation concurrency ceiling on `nano/spool`
+/// (`NAN-6440`). Decoupled from `nano/spool` search concurrency via
+/// [`SemaphoreBoundedSearchExecutor`], because shadow investigations spend >95% of
+/// wall time awaiting LLM HTTP responses.
+#[cfg(feature = "enterprise")]
+const DEFAULT_SHADOW_MAX_CONCURRENT_NANOSTORE: usize = 16;
+
+/// Conservative default Tier-2 shadow investigation concurrency ceiling on ClickHouse
+/// (`nano_ocsf.is_none()`), where `SemaphoreBoundedSearchExecutor` is not installed.
+#[cfg(feature = "enterprise")]
+const DEFAULT_SHADOW_MAX_CONCURRENT_CLICKHOUSE: usize = 3;
+
+/// Default fast Tier-1 Decision AI pre-triage concurrency ceiling (`NAN-6440`).
+#[cfg(feature = "enterprise")]
+const DEFAULT_DECISION_AI_MAX_CONCURRENT: usize = 32;
+
+#[cfg(feature = "enterprise")]
+fn parse_clamped_concurrency_override(
+    env_override: Option<&str>,
+    default: usize,
+    max: usize,
+) -> usize {
+    env_override
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&parsed| parsed >= 1)
+        .map(|parsed| parsed.clamp(1, max))
+        .unwrap_or(default)
+}
+
+/// Compute the bounded LLM-bound concurrency ceiling for `ShadowInvestigationService`
+/// Tier-2 investigations (`NAN-6440`).
 ///
-/// In nanostore mode, shadow investigation hunts execute in `QueryLane::Background`.
-/// Pinning `max_concurrent` strictly below the active `background_max_concurrent` lane
-/// capacity (`bg_cap - 1`, clamped `1..=3`) ensures automated case triage never fills
-/// 100% of the background lane on small-memory nodes (which previously tripped
-/// `CRITICAL capacity headroom alert (>=95%): Query lane 'background'` and rejected
-/// sibling background analytics queries). Overridable via `NANO_SHADOW_MAX_CONCURRENT`.
+/// Defaults to [`DEFAULT_SHADOW_MAX_CONCURRENT_NANOSTORE`] (`16`) on `nano/spool`
+/// (where [`SemaphoreBoundedSearchExecutor`] bounds search queries independently)
+/// and preserves [`DEFAULT_SHADOW_MAX_CONCURRENT_CLICKHOUSE`] (`3`) on ClickHouse
+/// so ClickHouse queries are never left unbounded by default. When
+/// `NANO_SHADOW_MAX_CONCURRENT` is set to a positive integer, honors it clamped
+/// to `1..=64` on either backend.
 #[cfg(feature = "enterprise")]
 fn resolve_shadow_investigation_max_concurrent(
+    is_nanostore: bool,
+    env_override: Option<&str>,
+) -> usize {
+    let default = if is_nanostore {
+        DEFAULT_SHADOW_MAX_CONCURRENT_NANOSTORE
+    } else {
+        DEFAULT_SHADOW_MAX_CONCURRENT_CLICKHOUSE
+    };
+    parse_clamped_concurrency_override(env_override, default, 64)
+}
+
+/// Compute the bounded concurrency ceiling for fast Tier-1 Decision AI pre-triage
+/// (`NAN-6440`). Defaults to [`DEFAULT_DECISION_AI_MAX_CONCURRENT`] (`32`),
+/// overridable via `NANO_DECISION_AI_MAX_CONCURRENT`, clamped to `1..=64`.
+#[cfg(feature = "enterprise")]
+fn resolve_decision_ai_max_concurrent(env_override: Option<&str>) -> usize {
+    parse_clamped_concurrency_override(env_override, DEFAULT_DECISION_AI_MAX_CONCURRENT, 64)
+}
+
+/// Compute the bounded `nano/spool` search concurrency ceiling shared across all
+/// concurrent shadow investigations via [`SemaphoreBoundedSearchExecutor`]
+/// (`NAN-6440`, `nano/spool` only — not installed on ClickHouse).
+///
+/// When `NANO_SHADOW_SEARCH_MAX_CONCURRENT` is set to a positive integer, honors
+/// it clamped to `1..=32`. Otherwise pins search permits strictly below
+/// `background_max_concurrent` (`bg_cap - 1`, clamped `1..=16`) so 16–64
+/// concurrent LLM-bound Tier-2 investigations never saturate
+/// `QueryLane::Background` on small-memory nodes or trip headroom alerts. Falls
+/// back to `4` when no nanostore lane controller capacity is supplied.
+#[cfg(feature = "enterprise")]
+fn resolve_shadow_search_max_concurrent(
     background_lane_capacity: Option<usize>,
     env_override: Option<&str>,
 ) -> usize {
-    if let Some(raw) = env_override {
-        if let Ok(parsed) = raw.trim().parse::<usize>() {
-            if parsed >= 1 {
-                return parsed.clamp(1, 16);
-            }
+    let default = match background_lane_capacity {
+        Some(bg_cap) => bg_cap.saturating_sub(1).clamp(1, 16),
+        None => 4,
+    };
+    parse_clamped_concurrency_override(env_override, default, 32)
+}
+
+/// [`nanosiem_core::search::ExternalSearchExecutor`] decorator that bounds
+/// concurrent async query execution against `nano/spool` to a dedicated
+/// [`tokio::sync::Semaphore`] permit pool (`NAN-6440`).
+///
+/// Permits are acquired ONLY around async query execution calls and dropped
+/// immediately on completion or future cancellation — never held while
+/// investigations wait on LLM HTTP round-trips. Control and zero-I/O metadata
+/// calls (`cancel_queries`, `explain`, `resolve_window_source_types_from_metadata`)
+/// pass straight through so cancellation can never deadlock behind saturated queries.
+#[cfg(feature = "enterprise")]
+struct SemaphoreBoundedSearchExecutor {
+    inner: Arc<dyn nanosiem_core::search::ExternalSearchExecutor>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(feature = "enterprise")]
+impl SemaphoreBoundedSearchExecutor {
+    fn new(
+        inner: Arc<dyn nanosiem_core::search::ExternalSearchExecutor>,
+        max_concurrent: usize,
+    ) -> Self {
+        Self {
+            inner,
+            permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
         }
     }
-    match background_lane_capacity {
-        Some(bg_cap) => bg_cap.saturating_sub(1).clamp(1, 3),
-        None => 3,
+
+    async fn acquire_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, nanosiem_core::search::SearchError> {
+        self.permits.clone().acquire_owned().await.map_err(|_| {
+            nanosiem_core::search::SearchError::Unavailable(
+                "shadow investigation search concurrency semaphore closed".to_string(),
+            )
+        })
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[async_trait::async_trait]
+impl nanosiem_core::search::ExternalSearchExecutor for SemaphoreBoundedSearchExecutor {
+    async fn execute_search(
+        &self,
+        request: nanosiem_core::search::SearchRequest,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<nanosiem_core::search::SearchResponse, nanosiem_core::search::SearchError> {
+        let _permit = self.acquire_permit().await?;
+        self.inner.execute_search(request, scope).await
+    }
+
+    async fn get_field_stats(
+        &self,
+        query: &str,
+        time_range: &nanosiem_core::search::TimeRangeInput,
+        requested_columns: Option<&[String]>,
+        dataset: Option<&str>,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<
+        nanosiem_core::search::service::FieldStatsOutcome,
+        nanosiem_core::search::SearchError,
+    > {
+        let _permit = self.acquire_permit().await?;
+        self.inner
+            .get_field_stats(query, time_range, requested_columns, dataset, scope)
+            .await
+    }
+
+    async fn get_field_values(
+        &self,
+        field: &str,
+        query: &str,
+        time_range: &nanosiem_core::search::TimeRangeInput,
+        limit: usize,
+        dataset: Option<&str>,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_core::search::FieldValueInfo>, nanosiem_core::search::SearchError> {
+        let _permit = self.acquire_permit().await?;
+        self.inner
+            .get_field_values(field, query, time_range, limit, dataset, scope)
+            .await
+    }
+
+    async fn fetch_log_by_id(
+        &self,
+        id: &str,
+        time_range: Option<&nanosiem_core::search::TimeRangeInput>,
+        source_type: Option<&str>,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Option<serde_json::Value>, nanosiem_core::search::SearchError> {
+        let _permit = self.acquire_permit().await?;
+        self.inner
+            .fetch_log_by_id(id, time_range, source_type, scope)
+            .await
+    }
+
+    async fn get_dynamic_field_inventory(
+        &self,
+        bucket: nanosiem_core::search::service::DynamicFieldBucket,
+        query: Option<&str>,
+        time_range: Option<&nanosiem_core::search::TimeRangeInput>,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<
+        nanosiem_core::search::service::DynamicFieldInventory,
+        nanosiem_core::search::SearchError,
+    > {
+        let _permit = self.acquire_permit().await?;
+        self.inner
+            .get_dynamic_field_inventory(bucket, query, time_range, scope)
+            .await
+    }
+
+    async fn explain(
+        &self,
+        query: &str,
+        time_range: &nanosiem_core::search::TimeRangeInput,
+        table_view: bool,
+        dataset: Option<&str>,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<String, nanosiem_core::search::SearchError> {
+        self.inner
+            .explain(query, time_range, table_view, dataset, scope)
+            .await
+    }
+
+    async fn execute_raw_sql(
+        &self,
+        request: nanosiem_core::search::RawSqlRequest,
+        scope: &nanosiem_core::auth::ScopeSet,
+        audit: nanosiem_core::search::service::RawSqlAuditAccess,
+    ) -> Result<nanosiem_core::search::SearchResponse, nanosiem_core::search::SearchError> {
+        let _permit = self.acquire_permit().await?;
+        self.inner.execute_raw_sql(request, scope, audit).await
+    }
+
+    async fn cancel_queries(
+        &self,
+        query_ids: &[String],
+    ) -> Result<bool, nanosiem_core::search::SearchError> {
+        self.inner.cancel_queries(query_ids).await
+    }
+
+    async fn resolve_window_source_types_from_metadata(
+        &self,
+        query: &str,
+        time_range: &nanosiem_core::search::TimeRangeInput,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<
+        Option<nanosiem_core::search::external_executor::MetadataProvenanceResolution>,
+        nanosiem_core::search::SearchError,
+    > {
+        self.inner
+            .resolve_window_source_types_from_metadata(query, time_range, scope)
+            .await
     }
 }
 
 /// Construct [`ShadowInvestigationService`] with explicit nanostore `external_executor`
-/// verification so automated SOC triage hunts execute against `NanoOcsfBackend` rather
-/// than a dead ClickHouse client (`A8.4`).
+/// verification and independent search-concurrency bounding so automated SOC triage
+/// hunts execute against `NanoOcsfBackend` rather than a dead ClickHouse client (`A8.4`)
+/// without saturating `QueryLane::Background` under high LLM concurrency (`NAN-6440`).
 #[cfg(feature = "enterprise")]
+#[allow(clippy::too_many_arguments)]
 fn build_shadow_investigation_service_with_sql_executor(
     pg_pool: sqlx::PgPool,
     dual_pool: &DualPool,
@@ -267,20 +488,31 @@ fn build_shadow_investigation_service_with_sql_executor(
     ai_client: Arc<dyn nanosiem_core::extensions::AiClient>,
     tool_bridge: Option<Arc<nanosiem_enterprise::melod::MelodAiClientBridge>>,
     max_concurrent: usize,
+    decision_ai_max_concurrent: usize,
+    search_max_concurrent: usize,
 ) -> Arc<ShadowInvestigationService> {
-    let shadow_search = build_user_search_service_for_nanostore_with_sql_executor(
-        user_search_service,
-        nano_ocsf,
-        shared_sql_executor,
-    );
-    if nano_ocsf.is_some() {
+    let mut shadow_search = user_search_service.clone();
+    if let Some(nano_backend) = nano_ocsf {
+        let inner_exec: Arc<dyn nanosiem_core::search::ExternalSearchExecutor> =
+            Arc::new(build_user_nano_search_executor(
+                nano_backend,
+                shared_sql_executor,
+            ));
+        let bounded_exec = Arc::new(SemaphoreBoundedSearchExecutor::new(
+            inner_exec,
+            search_max_concurrent,
+        ));
+        shadow_search.set_external_executor(bounded_exec);
         tracing::info!(
             external_executor = shadow_search.has_external_executor(),
             max_concurrent,
-            "ShadowInvestigationService wired with NanoOcsfCoreSearchExecutor (zero ClickHouse)"
+            decision_ai_max_concurrent,
+            search_max_concurrent,
+            "ShadowInvestigationService wired with SemaphoreBoundedSearchExecutor over NanoOcsfCoreSearchExecutor (zero ClickHouse)"
         );
     }
     let mut svc = ShadowInvestigationService::new(pg_pool, shadow_search, ai_client, max_concurrent)
+        .with_decision_ai_concurrency(decision_ai_max_concurrent)
         .with_audit_emitter(AuditEmitter::new(dual_pool.clone()));
     if let Some(bridge) = tool_bridge {
         svc = svc.with_tool_bridge(bridge);
@@ -297,6 +529,10 @@ fn build_shadow_investigation_service(
     ai_client: Arc<dyn nanosiem_core::extensions::AiClient>,
     max_concurrent: usize,
 ) -> Arc<ShadowInvestigationService> {
+    let search_max_concurrent = resolve_shadow_search_max_concurrent(
+        nano_ocsf.map(|b| b.lane_controller().config().background_max_concurrent),
+        None,
+    );
     build_shadow_investigation_service_with_sql_executor(
         pg_pool,
         dual_pool,
@@ -306,6 +542,8 @@ fn build_shadow_investigation_service(
         ai_client,
         None,
         max_concurrent,
+        DEFAULT_DECISION_AI_MAX_CONCURRENT,
+        search_max_concurrent,
     )
 }
 
@@ -911,8 +1149,17 @@ impl AppState {
                 .as_ref()
                 .map(|b| b.lane_controller().config().background_max_concurrent);
             let shadow_max_concurrent = resolve_shadow_investigation_max_concurrent(
-                shadow_bg_cap,
+                nano_ocsf.is_some(),
                 std::env::var("NANO_SHADOW_MAX_CONCURRENT").ok().as_deref(),
+            );
+            let decision_ai_max_concurrent = resolve_decision_ai_max_concurrent(
+                std::env::var("NANO_DECISION_AI_MAX_CONCURRENT").ok().as_deref(),
+            );
+            let shadow_search_max_concurrent = resolve_shadow_search_max_concurrent(
+                shadow_bg_cap,
+                std::env::var("NANO_SHADOW_SEARCH_MAX_CONCURRENT")
+                    .ok()
+                    .as_deref(),
             );
             build_shadow_investigation_service_with_sql_executor(
                 pg_pool.clone(),
@@ -923,6 +1170,8 @@ impl AppState {
                 shadow_ai_client,
                 Some(shadow_bridge),
                 shadow_max_concurrent,
+                decision_ai_max_concurrent,
+                shadow_search_max_concurrent,
             )
         };
 
@@ -2037,32 +2286,387 @@ mod license_witness_dir_tests {
 
     #[cfg(feature = "enterprise")]
     #[test]
-    fn shadow_investigation_concurrency_scales_below_background_lane_capacity() {
-        // Small-memory node (e.g. path: background_max_concurrent=2) must cap shadow
-        // investigations at 1 so automated triage cannot saturate 2/2 slots on its own.
-        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(1), None), 1);
-        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(2), None), 1);
-        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(3), None), 2);
-        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(4), None), 3);
-        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(12), None), 3);
-        // ClickHouse-only mode keeps default 3.
-        assert_eq!(super::resolve_shadow_investigation_max_concurrent(None, None), 3);
-        // Explicit NANO_SHADOW_MAX_CONCURRENT override takes precedence (clamped 1..=16).
-        assert_eq!(
-            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("2")),
-            2
+    fn shadow_investigation_and_decision_ai_concurrency_defaults_and_clamps() {
+        // LLM-bound Tier-2 investigations default to 16 on nano/spool (decoupled from search lane),
+        // while keeping conservative 3 on ClickHouse where SemaphoreBoundedSearchExecutor is not installed.
+        assert_eq!(super::DEFAULT_SHADOW_MAX_CONCURRENT_NANOSTORE, 16);
+        assert_eq!(super::DEFAULT_SHADOW_MAX_CONCURRENT_CLICKHOUSE, 3);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, None), 16);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some("")), 16);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some("0")), 16);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some("invalid")), 16);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some("1")), 1);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some(" 24 ")), 24);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some("64")), 64);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(true, Some("99")), 64);
+
+        // ClickHouse default remains 3 unless explicitly overridden via NANO_SHADOW_MAX_CONCURRENT (1..=64).
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(false, None), 3);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(false, Some("0")), 3);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(false, Some("invalid")), 3);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(false, Some("12")), 12);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(false, Some("99")), 64);
+
+        // Fast Tier-1 Decision AI defaults to 32, clamped 1..=64.
+        assert_eq!(super::DEFAULT_DECISION_AI_MAX_CONCURRENT, 32);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(None), 32);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some("   ")), 32);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some("0")), 32);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some("invalid")), 32);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some("1")), 1);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some(" 48 ")), 48);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some("64")), 64);
+        assert_eq!(super::resolve_decision_ai_max_concurrent(Some("128")), 64);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn shadow_search_concurrency_scales_below_background_lane_capacity_and_honors_override() {
+        // Small-memory node (e.g. background_max_concurrent=2) caps concurrent nano/spool shadow
+        // search queries at 1 so 16-64 LLM-bound investigations never saturate 2/2 slots.
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(0), None), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(1), None), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), None), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(3), None), 2);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(4), None), 3);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(12), None), 11);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(17), None), 16);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(64), None), 16);
+        // Fallback when no lane controller capacity is supplied defaults to 4.
+        assert_eq!(super::resolve_shadow_search_max_concurrent(None, None), 4);
+
+        // Explicit NANO_SHADOW_SEARCH_MAX_CONCURRENT override honored, clamped 1..=32.
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some("")), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some("0")), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some("invalid")), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some("1")), 1);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some(" 8 ")), 8);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some("32")), 32);
+        assert_eq!(super::resolve_shadow_search_max_concurrent(Some(2), Some("99")), 32);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn semaphore_bounded_search_executor_caps_concurrency_releases_on_cancel_and_never_blocks_cancel() {
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::search::service::{
+            DynamicFieldBucket, DynamicFieldInventory, FieldStatsOutcome, RawSqlAuditAccess,
+        };
+        use nanosiem_core::search::{
+            ExternalSearchExecutor, FieldValueInfo, RawSqlRequest, SearchError, SearchRequest,
+            SearchResponse, TimeRangeInput,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::{Notify, Semaphore};
+
+        struct StubExecutor {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            completed: AtomicUsize,
+            cancelled_calls: AtomicUsize,
+            entered_ids: std::sync::Mutex<Vec<usize>>,
+            entered: Notify,
+            release: Semaphore,
+        }
+
+        impl StubExecutor {
+            fn new() -> Self {
+                Self {
+                    active: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                    completed: AtomicUsize::new(0),
+                    cancelled_calls: AtomicUsize::new(0),
+                    entered_ids: std::sync::Mutex::new(Vec::new()),
+                    entered: Notify::new(),
+                    release: Semaphore::new(0),
+                }
+            }
+
+            async fn wait_for_entered_count(&self, target: usize) {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let notified = self.entered.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.entered_ids.lock().unwrap().len() >= target {
+                            return;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {target} entered queries"));
+            }
+
+            async fn run_guarded(&self, task_id: Option<usize>) -> Result<SearchResponse, SearchError> {
+                struct ActiveGuard<'a>(&'a AtomicUsize);
+                impl Drop for ActiveGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _guard = ActiveGuard(&self.active);
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                if let Some(id) = task_id {
+                    self.entered_ids.lock().unwrap().push(id);
+                }
+                self.entered.notify_waiters();
+                let permit = self.release.acquire().await.expect("release semaphore open");
+                permit.forget();
+                self.completed.fetch_add(1, Ordering::SeqCst);
+                Ok(SearchResponse {
+                    results: Vec::new(),
+                    total_count: 0,
+                    execution_time_ms: 1,
+                    server_wall_ms: Some(1),
+                    queue_wait_ms: None,
+                    fields: Vec::new(),
+                    generated_sql: None,
+                    histogram: None,
+                    warnings: None,
+                    cost_score: None,
+                    display_type: None,
+                    column_order: None,
+                    truncated: false,
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ExternalSearchExecutor for StubExecutor {
+            async fn execute_search(
+                &self,
+                request: SearchRequest,
+                _scope: &ScopeSet,
+            ) -> Result<SearchResponse, SearchError> {
+                let id = request
+                    .request_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<usize>().ok());
+                self.run_guarded(id).await
+            }
+
+            async fn get_field_stats(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _requested_columns: Option<&[String]>,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<FieldStatsOutcome, SearchError> {
+                let _ = self.run_guarded(None).await?;
+                Ok(FieldStatsOutcome {
+                    fields: Vec::new(),
+                    rows_examined: Some(0),
+                    row_cap: Some(0),
+                    columns_dropped: false,
+                })
+            }
+
+            async fn get_field_values(
+                &self,
+                _field: &str,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _limit: usize,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<Vec<FieldValueInfo>, SearchError> {
+                let _ = self.run_guarded(None).await?;
+                Ok(Vec::new())
+            }
+
+            async fn fetch_log_by_id(
+                &self,
+                _id: &str,
+                _time_range: Option<&TimeRangeInput>,
+                _source_type: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<Option<serde_json::Value>, SearchError> {
+                let _ = self.run_guarded(None).await?;
+                Ok(None)
+            }
+
+            async fn get_dynamic_field_inventory(
+                &self,
+                _bucket: DynamicFieldBucket,
+                _query: Option<&str>,
+                _time_range: Option<&TimeRangeInput>,
+                _scope: &ScopeSet,
+            ) -> Result<DynamicFieldInventory, SearchError> {
+                let _ = self.run_guarded(None).await?;
+                Ok(DynamicFieldInventory {
+                    names: Vec::new(),
+                    partial: false,
+                    reason: None,
+                    rows_examined: Some(0),
+                    row_limit: Some(0),
+                })
+            }
+
+            async fn explain(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _table_view: bool,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<String, SearchError> {
+                Ok("SELECT 1".to_string())
+            }
+
+            async fn execute_raw_sql(
+                &self,
+                _request: RawSqlRequest,
+                _scope: &ScopeSet,
+                _audit: RawSqlAuditAccess,
+            ) -> Result<SearchResponse, SearchError> {
+                self.run_guarded(Some(999)).await
+            }
+
+            async fn cancel_queries(&self, _query_ids: &[String]) -> Result<bool, SearchError> {
+                self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let stub = Arc::new(StubExecutor::new());
+        let bounded = Arc::new(super::SemaphoreBoundedSearchExecutor::new(
+            Arc::clone(&stub) as Arc<dyn ExternalSearchExecutor>,
+            2,
+        ));
+        assert_eq!(bounded.permits.available_permits(), 2);
+
+        let mk_req = |idx: usize| SearchRequest {
+            query: "*".to_string(),
+            time_range: TimeRangeInput::new(
+                chrono::Utc::now() - chrono::Duration::minutes(5),
+                chrono::Utc::now(),
+            ),
+            limit: Some(10),
+            offset: None,
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: Some(idx.to_string()),
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+
+        // Launch 6 concurrent queries against a cap of 2.
+        let mut handles: Vec<(usize, tokio::task::JoinHandle<Result<SearchResponse, SearchError>>)> =
+            Vec::new();
+        for idx in 0..6 {
+            let exec = Arc::clone(&bounded);
+            let req = mk_req(idx);
+            handles.push((
+                idx,
+                tokio::spawn(async move {
+                    exec.execute_search(req, &ScopeSet::unrestricted()).await
+                }),
+            ));
+        }
+
+        // Wait until 2 queries are actively executing inside the inner executor.
+        stub.wait_for_entered_count(2).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(stub.active.load(Ordering::SeqCst), 2);
+        assert_eq!(stub.peak.load(Ordering::SeqCst), 2);
+        assert_eq!(bounded.permits.available_permits(), 0);
+
+        // `cancel_queries` and `explain` must NEVER block when query permits are saturated.
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            bounded.cancel_queries(&["q-1".to_string()]),
+        )
+        .await
+        .expect("cancel_queries must not deadlock behind saturated search permits")
+        .expect("cancel ok");
+        assert!(cancelled);
+        assert_eq!(stub.cancelled_calls.load(Ordering::SeqCst), 1);
+
+        let explained = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            bounded.explain(
+                "*",
+                &TimeRangeInput::new(
+                    chrono::Utc::now() - chrono::Duration::minutes(5),
+                    chrono::Utc::now(),
+                ),
+                false,
+                None,
+                &ScopeSet::unrestricted(),
+            ),
+        )
+        .await
+        .expect("explain must not block behind saturated search permits")
+        .expect("explain ok");
+        assert_eq!(explained, "SELECT 1");
+
+        // Deterministically abort one IN-FLIGHT task and one QUEUED task — the permit
+        // from the aborted in-flight task must immediately wake a 3rd queued query.
+        let (inflight_id, queued_id) = {
+            let entered = stub.entered_ids.lock().unwrap();
+            let inflight = entered[0];
+            let queued = (0..6).find(|id| !entered.contains(id)).expect("queued id");
+            (inflight, queued)
+        };
+        if let Some(pos) = handles.iter().position(|(id, _)| *id == inflight_id) {
+            handles.remove(pos).1.abort();
+        }
+        if let Some(pos) = handles.iter().position(|(id, _)| *id == queued_id) {
+            handles.remove(pos).1.abort();
+        }
+        stub.wait_for_entered_count(3).await;
+        assert_eq!(stub.peak.load(Ordering::SeqCst), 2);
+
+        // Release remaining 4 tasks deterministically and verify peak never exceeds 2.
+        stub.release.add_permits(4);
+        for (_, handle) in handles {
+            handle.await.expect("join").expect("search ok");
+        }
+        assert_eq!(stub.peak.load(Ordering::SeqCst), 2);
+        assert_eq!(stub.completed.load(Ordering::SeqCst), 4);
+        assert_eq!(bounded.permits.available_permits(), 2);
+
+        // Verify `execute_raw_sql` shares the same bounded permit pool and releases on completion.
+        let before_raw = stub.entered_ids.lock().unwrap().len();
+        let raw_handle = {
+            let exec = Arc::clone(&bounded);
+            tokio::spawn(async move {
+                exec.execute_raw_sql(
+                    RawSqlRequest {
+                        sql: "SELECT 1".to_string(),
+                        time_range: TimeRangeInput::new(
+                            chrono::Utc::now() - chrono::Duration::minutes(5),
+                            chrono::Utc::now(),
+                        ),
+                        limit: Some(10),
+                        offset: None,
+                    },
+                    &ScopeSet::unrestricted(),
+                    RawSqlAuditAccess::Hidden,
+                )
+                .await
+            })
+        };
+        stub.wait_for_entered_count(before_raw + 1).await;
+        assert_eq!(bounded.permits.available_permits(), 1);
+        stub.release.add_permits(1);
+        raw_handle.await.expect("raw join").expect("raw sql ok");
+        assert_eq!(bounded.permits.available_permits(), 2);
+
+        // Verify zero-clamping constructor floor of 1.
+        let floor_one = super::SemaphoreBoundedSearchExecutor::new(
+            Arc::clone(&stub) as Arc<dyn ExternalSearchExecutor>,
+            0,
         );
-        assert_eq!(
-            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("0")),
-            1
-        );
-        assert_eq!(
-            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("invalid")),
-            1
-        );
-        assert_eq!(
-            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("99")),
-            16
-        );
+        assert_eq!(floor_one.permits.available_permits(), 1);
     }
 }

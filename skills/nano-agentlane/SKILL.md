@@ -122,6 +122,12 @@ and `FROM main.ocsf_events` are both rejected by the SQL sandbox):
   `TABLE <rel>`, no file/URL table functions (`read_parquet`, `read_csv`,
   `httpfs`), and no ClickHouse-only syntax (`DESCRIBE TABLE`, `SETTINGS
   log_comment`, `toStartOfHour()`, `arrayJoin()`, `system.*`).
+- **Functions**: common scalar, aggregate, window, date, regex, JSON, list and
+  map functions work. Write plain calls: `lower(x)`, not `x.lower()` or
+  `main.lower(x)`. Functions that read files, settings or the catalog are
+  refused, and the error names the function. Write lambdas as
+  `lambda x: upper(x)`, and recent times as
+  `now()::TIMESTAMP - INTERVAL '10 minutes'`.
 - **Audit isolation**: nano's own audit trail (`source_type = 'audit'`) is
   hidden without `audit:view`.
 

@@ -599,7 +599,7 @@ def resolve_effective_lookup_backend(
         or os.environ.get("LOOKUP_STORAGE_BACKEND", "")
         or env_map.get("LOOKUP_STORAGE_BACKEND", "")
     ).strip().lower()
-    if raw in ("postgres", "pg"):
+    if raw in ("postgres", "postgresql", "pg"):
         return "postgres"
     if raw in ("clickhouse", "ch"):
         return "clickhouse"

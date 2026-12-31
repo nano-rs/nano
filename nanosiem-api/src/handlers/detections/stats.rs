@@ -131,9 +131,12 @@ pub async fn get_detection_stats(
         scoped_daily_stats(&state.pool, days, &scope).await?
     };
 
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
+
     // Convert to JSON-friendly format
     let result: std::collections::HashMap<String, Vec<serde_json::Value>> = stats
         .into_iter()
+        .filter(|(rule_id, _)| visible.as_ref().is_none_or(|v| v.contains(rule_id)))
         .map(|(rule_id, daily_stats)| {
             let stats_json: Vec<serde_json::Value> = daily_stats
                 .into_iter()
@@ -263,7 +266,11 @@ pub async fn get_today_counts(
 
     let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
 
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
     for (rule_id, firings) in rows {
+        if visible.as_ref().is_some_and(|v| !v.contains(&rule_id)) {
+            continue;
+        }
         counts.insert(nanosiem_core::typeid::encode("rule", &rule_id), firings);
     }
 
@@ -298,6 +305,8 @@ pub async fn get_detection_matches(
     Query(query): Query<DetectionMatchesQuery>,
 ) -> Result<Json<DetectionMatchesResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
 
     // NAN-1808: per-source RBAC — detection_matches stores the full matched
     // events, a sibling surface to alerts NOT covered by alerts.source_types.
@@ -741,7 +750,8 @@ fn find_top_level_by_keyword(stage: &str) -> Option<usize> {
             b'(' => paren_depth += 1,
             b')' => paren_depth = paren_depth.saturating_sub(1),
             _ if paren_depth == 0 && i + 2 <= bytes.len() => {
-                if stage[i..i + 2].eq_ignore_ascii_case("by") {
+                // Compare bytes: `i` can be inside a multi-byte character of an alias.
+                if bytes[i..i + 2].eq_ignore_ascii_case(b"by") {
                     let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
                     let next_ok =
                         i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace();
@@ -1134,15 +1144,23 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
 
     let is_risk_dataset = resolved_dataset
         .is_some_and(|d| d.eq_ignore_ascii_case("risk"));
+    // NAN-6320 f059: `earliest=` / `latest=` in the rule are resolved once, here. The search and
+    // the lookup of its log sources then read exactly the same time range.
+    let (untimed_query, read_range) = nanosiem_core::engine_support::apply_query_time_bounds_at(
+        resolved_query,
+        &nanosiem_core::TimeRangeInput::new(start, end),
+        chrono::Utc::now(),
+    )
+    .map_err(|e| ApiError::InternalError(format!("Failed to evaluate dataset rule: {e}")))?;
     let exec_query = if is_risk_dataset {
-        resolved_query.to_string()
+        untimed_query.clone()
     } else {
-        inject_internal_max_ts_into_dataset_query(resolved_query)
+        inject_internal_max_ts_into_dataset_query(&untimed_query)
     };
     let priority = (lane == SearchLane::Priority0).then(|| PRIORITY_DETECTION_VALUE.to_string());
     let req = nanosiem_core::SearchRequest {
         query: exec_query,
-        time_range: nanosiem_core::TimeRangeInput::new(start, end),
+        time_range: read_range.clone(),
         limit: Some(DATASET_RULE_EVAL_LIMIT),
         offset: Some(0),
         include_sql: Some(false),
@@ -1270,6 +1288,17 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
             scan_truncated,
         );
     }
+
+    super::nano_dataset_origins::stamp_dataset_alert_origins(
+        nano,
+        &untimed_query,
+        resolved_dataset,
+        &read_range,
+        tenant_id,
+        lane,
+        &mut alerts,
+    )
+    .await;
 
     Ok(alerts)
 }
@@ -1580,7 +1609,7 @@ const DATASET_RULE_EVAL_LIMIT: usize = 1_000;
 /// request's `limit` cut the candidate set (a full page came back AND `total_count` is larger;
 /// requiring the full page keeps view responses whose `total_count` counts something other than
 /// rows from false-positiving, matching the nano job runner's check).
-fn dataset_rule_truncation_reasons(
+pub(super) fn dataset_rule_truncation_reasons(
     warnings: Option<&[nanosiem_core::search::QueryWarningOutput]>,
     total_count: u64,
     returned: usize,
@@ -1650,6 +1679,12 @@ async fn trigger_detection_nano_ocsf(
         &resolved_query,
     )?;
 
+    let scope = nanosiem_core::search::tenant_findings::rule_test_scope(
+        &scope,
+        resolved_dataset.as_deref(),
+        &resolved_query,
+    )?;
+
     let effective_dataset = Dataset::parse_optional(resolved_dataset.as_deref())
         .map_err(|e| ApiError::ValidationError(e.to_string()))?;
     if effective_dataset == Dataset::Risk {
@@ -1705,6 +1740,9 @@ async fn trigger_detection_nano_ocsf(
             dedup_bucket_secs: None,
             last_run_at_ms: None,
             claimed_in_flight: false,
+            last_run_partial: false,
+            next_run_at_ms: None,
+            findings_denied: scope.signals_denied(),
         };
 
         evaluate_nano_trigger_window(
@@ -2342,6 +2380,31 @@ mod matches_page_tests {
         assert_eq!(b[23], 1);
         assert_eq!(b.iter().sum::<i64>(), 11);
         assert_eq!(hourly_buckets(vec![]), vec![0; 24]);
+    }
+
+    /// f036: a multi-byte alias must not panic the detection scheduler.
+    #[test]
+    fn non_ascii_aliases_do_not_panic_the_max_ts_rewrite() {
+        for alias in ["é", "日本", "x\u{1F600}y", "\u{212A}by", "bу", "ü by"] {
+            for query in [
+                format!("severity_id>=4 | stats count as \"{alias}\" by actor.user.name"),
+                format!("severity_id>=4 | stats count as {alias} by actor.user.name"),
+                format!("severity_id>=4 | stats count by {alias}"),
+                format!("severity_id>=4 | chart count as {alias}"),
+                format!("severity_id>=4 | top 5 {alias}"),
+            ] {
+                let _ = inject_internal_max_ts_into_dataset_query(&query);
+            }
+            for stage in [
+                format!("stats count as {alias} by host"),
+                format!("stats count as {alias}"),
+            ] {
+                let by = find_top_level_by_keyword(&stage);
+                assert!(by.is_none_or(|i| stage.is_char_boundary(i)), "{stage}");
+            }
+        }
+        assert_eq!(find_top_level_by_keyword("stats count as é by host"), Some(18));
+        assert_eq!(find_top_level_by_keyword("stats count as 日本"), None);
     }
 
     #[test]

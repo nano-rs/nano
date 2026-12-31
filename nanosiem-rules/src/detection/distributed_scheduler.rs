@@ -206,7 +206,7 @@ impl DistributedDetectionScheduler {
 
                 if lag_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
                     lag_checked_at = Some(std::time::Instant::now());
-                    match super::schedule_lag::read_dedicated_schedule_lag(&scheduler.pool).await {
+                    match super::schedule_lag::read_dedicated_schedule_lag(&scheduler.pool, None).await {
                         Ok(lag) => super::schedule_lag::record_schedule_lag(&lag),
                         Err(e) => warn!("Detection scheduling-lag check failed: {}", e),
                     }

@@ -160,6 +160,8 @@ fn main() -> Result<()> {
             .map_err(|error| anyhow::anyhow!("{error}"));
     }
     nanosiem_parsers::parsers::test_sandbox::register_current_executable();
+    // NAN-6314: the same for submitted parser.yaml VRL that Parser Forge verifies.
+    ocsf_forge::vrl_sandbox::run_worker_if_requested();
     // NAN-4917 + cgroup-bounded Tokio runtime: preserve the 8 MiB AST stack while
     // bounding worker + blocking thread pools to container CPU/RAM instead of
     // Tokio's default 512 blocking threads.

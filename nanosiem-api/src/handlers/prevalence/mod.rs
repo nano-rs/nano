@@ -30,13 +30,11 @@ use nanosiem_core::prevalence::{
     ArtifactDetailResponse, ArtifactExplorerResponse, ArtifactType, PrevalenceData,
     PrevalenceScatterData, TimeWindow,
 };
+use nanosiem_core::search::external_executor::GdprRedactor;
 
-async fn load_gdpr_tombstones_for_tenant(
+async fn load_gdpr_redactor_for_tenant(
     tenant_id: Option<&str>,
-) -> Option<(
-    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
-    Option<String>,
-)> {
+) -> Option<GdprRedactor> {
     use nanosiem_core::search::external_executor::{
         current_gdpr_tenant, global_gdpr_redaction_cache, normalize_gdpr_tenant_id,
         resolve_default_gdpr_tenant_id,
@@ -51,40 +49,29 @@ async fn load_gdpr_tombstones_for_tenant(
     if tombstones.is_empty() {
         return None;
     }
-    Some((tombstones, cache.salt()))
+    Some(GdprRedactor::new(&tombstones, cache.salt().as_deref()))
 }
 
-#[inline]
-fn matches_gdpr_erasure(
-    value: &str,
-    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
-    salt: Option<&str>,
-) -> bool {
-    let scrubbed = nanosiem_core::search::external_executor::redact_string(value, tombstones, salt);
-    scrubbed != value
-}
-
-#[inline]
-fn scrub_gdpr_string(
-    value: &mut String,
-    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
-    salt: Option<&str>,
-) {
-    let scrubbed = nanosiem_core::search::external_executor::redact_string(value, tombstones, salt);
-    if scrubbed != *value {
-        *value = scrubbed;
+fn scrub_gdpr_string(value: &mut String, redactor: &GdprRedactor) {
+    if let Some(masked) = redactor.mask(value) {
+        *value = masked;
     }
 }
 
-#[inline]
-fn scrub_gdpr_opt_string(
-    value: &mut Option<String>,
-    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
-    salt: Option<&str>,
-) {
+fn scrub_gdpr_opt_string(value: &mut Option<String>, redactor: &GdprRedactor) {
     if let Some(s) = value.as_mut() {
-        scrub_gdpr_string(s, tombstones, salt);
+        scrub_gdpr_string(s, redactor);
     }
+}
+
+/// Whether an item with this label stays. It goes only when the label certainly names an erased
+/// subject. Otherwise the label is masked where it could.
+fn keep_with_masked_label(label: &mut String, redactor: &GdprRedactor) -> bool {
+    let keep = !redactor.names_subject(label);
+    if keep {
+        scrub_gdpr_string(label, redactor);
+    }
+    keep
 }
 
 /// Apply tenant-scoped GDPR Art. 17 read-time PII redaction to a single [`PrevalenceData`].
@@ -96,10 +83,10 @@ pub(super) async fn redact_prevalence_data_for_tenant(
     data: &mut PrevalenceData,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
-    if matches_gdpr_erasure(&data.artifact, &tombstones, salt.as_deref()) {
+    if !keep_with_masked_label(&mut data.artifact, &redactor) {
         *data = PrevalenceData::empty(
             nanosiem_core::search::external_executor::GDPR_REDACTED_PLACEHOLDER.to_string(),
             data.artifact_type,
@@ -113,11 +100,10 @@ pub(super) async fn redact_prevalence_data_list_for_tenant(
     items: &mut Vec<PrevalenceData>,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
-    let salt_ref = salt.as_deref();
-    items.retain(|item| !matches_gdpr_erasure(&item.artifact, &tombstones, salt_ref));
+    items.retain_mut(|item| keep_with_masked_label(&mut item.artifact, &redactor));
 }
 
 /// Apply tenant-scoped GDPR Art. 17 read-time PII redaction to [`ArtifactExplorerResponse`]
@@ -130,10 +116,9 @@ pub(super) async fn redact_explorer_response_for_tenant(
     resp: &mut ArtifactExplorerResponse,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
-    let salt_ref = salt.as_deref();
     let cutoff_24h = chrono::Utc::now() - chrono::Duration::hours(24);
     let mut dropped_total = 0usize;
     let mut dropped_rare = 0usize;
@@ -141,7 +126,7 @@ pub(super) async fn redact_explorer_response_for_tenant(
     let mut dropped_high_risk = 0usize;
 
     resp.artifacts.retain_mut(|item| {
-        if matches_gdpr_erasure(&item.artifact, &tombstones, salt_ref) {
+        if !keep_with_masked_label(&mut item.artifact, &redactor) {
             dropped_total += 1;
             let is_rare = item.is_rare || item.host_count < resp.rarity_threshold;
             if is_rare {
@@ -156,13 +141,13 @@ pub(super) async fn redact_explorer_response_for_tenant(
             return false;
         }
         if let Some(ctx) = item.context.as_mut() {
-            scrub_gdpr_opt_string(&mut ctx.top_file_name, &tombstones, salt_ref);
-            scrub_gdpr_opt_string(&mut ctx.top_process_name, &tombstones, salt_ref);
-            scrub_gdpr_opt_string(&mut ctx.top_command_line, &tombstones, salt_ref);
-            scrub_gdpr_opt_string(&mut ctx.country, &tombstones, salt_ref);
-            scrub_gdpr_opt_string(&mut ctx.asn, &tombstones, salt_ref);
-            scrub_gdpr_opt_string(&mut ctx.asn_org, &tombstones, salt_ref);
-            scrub_gdpr_opt_string(&mut ctx.top_source_type, &tombstones, salt_ref);
+            scrub_gdpr_opt_string(&mut ctx.top_file_name, &redactor);
+            scrub_gdpr_opt_string(&mut ctx.top_process_name, &redactor);
+            scrub_gdpr_opt_string(&mut ctx.top_command_line, &redactor);
+            scrub_gdpr_opt_string(&mut ctx.country, &redactor);
+            scrub_gdpr_opt_string(&mut ctx.asn, &redactor);
+            scrub_gdpr_opt_string(&mut ctx.asn_org, &redactor);
+            scrub_gdpr_opt_string(&mut ctx.top_source_type, &redactor);
         }
         true
     });
@@ -189,11 +174,10 @@ pub(super) async fn redact_detail_response_for_tenant(
     resp: &mut ArtifactDetailResponse,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
-    let salt_ref = salt.as_deref();
-    if matches_gdpr_erasure(&resp.artifact, &tombstones, salt_ref) {
+    if !keep_with_masked_label(&mut resp.artifact, &redactor) {
         resp.artifact =
             nanosiem_core::search::external_executor::GDPR_REDACTED_PLACEHOLDER.to_string();
         resp.top_hosts.clear();
@@ -207,35 +191,31 @@ pub(super) async fn redact_detail_response_for_tenant(
         return;
     }
     resp.top_hosts
-        .retain(|h| !matches_gdpr_erasure(&h.host, &tombstones, salt_ref));
+        .retain_mut(|h| keep_with_masked_label(&mut h.host, &redactor));
     resp.top_users
-        .retain(|u| !matches_gdpr_erasure(&u.user, &tombstones, salt_ref));
+        .retain_mut(|u| keep_with_masked_label(&mut u.user, &redactor));
     for s in &mut resp.source_types {
-        scrub_gdpr_string(&mut s.source_type, &tombstones, salt_ref);
+        scrub_gdpr_string(&mut s.source_type, &redactor);
     }
     for p in &mut resp.processes {
-        scrub_gdpr_string(&mut p.process_name, &tombstones, salt_ref);
-        scrub_gdpr_string(&mut p.command_line, &tombstones, salt_ref);
+        scrub_gdpr_string(&mut p.process_name, &redactor);
+        scrub_gdpr_string(&mut p.command_line, &redactor);
     }
     for f in &mut resp.top_file_names {
-        scrub_gdpr_string(&mut f.file_name, &tombstones, salt_ref);
+        scrub_gdpr_string(&mut f.file_name, &redactor);
     }
     for n in &mut resp.network {
-        scrub_gdpr_string(&mut n.protocol, &tombstones, salt_ref);
+        scrub_gdpr_string(&mut n.protocol, &redactor);
     }
     for g in &mut resp.geo {
-        scrub_gdpr_string(&mut g.country, &tombstones, salt_ref);
-        scrub_gdpr_string(&mut g.asn, &tombstones, salt_ref);
+        scrub_gdpr_string(&mut g.country, &redactor);
+        scrub_gdpr_string(&mut g.asn, &redactor);
     }
     for t in &mut resp.threat_intel {
-        scrub_gdpr_string(&mut t.source, &tombstones, salt_ref);
-        scrub_gdpr_string(&mut t.verdict, &tombstones, salt_ref);
+        scrub_gdpr_string(&mut t.source, &redactor);
+        scrub_gdpr_string(&mut t.verdict, &redactor);
         if let Some(details) = t.details.as_mut() {
-            nanosiem_core::search::external_executor::redact_json_value(
-                details,
-                &tombstones,
-                salt_ref,
-            );
+            nanosiem_core::search::external_executor::redact_json(details, &redactor);
         }
     }
 }
@@ -246,10 +226,9 @@ pub(super) async fn redact_scatter_data_for_tenant(
     resp: &mut PrevalenceScatterData,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
-    let salt_ref = salt.as_deref();
     for list in [
         &mut resp.hash_points,
         &mut resp.domain_points,
@@ -260,7 +239,7 @@ pub(super) async fn redact_scatter_data_for_tenant(
         &mut resp.process_points,
         &mut resp.parent_child_points,
     ] {
-        list.retain(|pt| !matches_gdpr_erasure(&pt.artifact, &tombstones, salt_ref));
+        list.retain_mut(|pt| keep_with_masked_label(&mut pt.artifact, &redactor));
     }
 }
 
@@ -270,10 +249,9 @@ pub(super) async fn redact_query_artifacts_response_for_tenant(
     resp: &mut QueryArtifactsResponse,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
-    let salt_ref = salt.as_deref();
     for list in [
         &mut resp.hash_points,
         &mut resp.domain_points,
@@ -284,7 +262,7 @@ pub(super) async fn redact_query_artifacts_response_for_tenant(
         &mut resp.process_points,
         &mut resp.parent_child_points,
     ] {
-        list.retain(|pt| !matches_gdpr_erasure(&pt.artifact, &tombstones, salt_ref));
+        list.retain_mut(|pt| keep_with_masked_label(&mut pt.artifact, &redactor));
     }
 }
 
@@ -577,6 +555,35 @@ mod scope_tests {
         }
         assert_eq!(parse_artifact_type(Some("unknown_kind")), None);
         assert_eq!(parse_artifact_type(None), None);
+    }
+
+    /// NAN-6331: an artifact with an erased name inside a longer one keeps its numbers.
+    #[tokio::test]
+    async fn an_erased_name_does_not_wipe_other_artifacts() {
+        use super::{redact_prevalence_data_for_tenant, redact_prevalence_data_list_for_tenant};
+        use nanosiem_core::prevalence::{ArtifactType, PrevalenceData};
+        use nanosiem_core::search::external_executor::{record_active_gdpr_tombstone, GdprTombstone};
+
+        let tenant = format!("nan6331-prev-{}", Uuid::new_v4());
+        record_active_gdpr_tombstone(GdprTombstone {
+            tenant_id: tenant.clone(),
+            subject_identifier: "web".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: Uuid::new_v4(),
+        });
+        let item = |label: &str| {
+            let mut data = PrevalenceData::empty(label.to_string(), ArtifactType::Domain);
+            data.total_occurrences = 7;
+            data
+        };
+        let mut one = item("web-prod-01");
+        redact_prevalence_data_for_tenant(&mut one, Some(&tenant)).await;
+        assert_eq!((one.artifact.as_str(), one.total_occurrences), ("[REDACTED:GDPR]-prod-01", 7));
+        let mut list = vec![item("web"), item("web-prod-01"), item("webhook.example")];
+        redact_prevalence_data_list_for_tenant(&mut list, Some(&tenant)).await;
+        let labels: Vec<&str> = list.iter().map(|item| item.artifact.as_str()).collect();
+        assert_eq!(labels, ["[REDACTED:GDPR]-prod-01", "webhook.example"]);
     }
 
     #[tokio::test]

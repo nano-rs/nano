@@ -82,6 +82,35 @@ pub fn is_reserved_source_type(source_type: &str) -> bool {
     source_type.trim().to_lowercase() == UNRESOLVED_SOURCE_SENTINEL
 }
 
+/// Prefix of the root keys the detection engine writes onto a matched row
+/// (`_nano_source_types`, `_nano_tier`, `_nano_detected_at`, …).
+pub const ENGINE_STAMP_PREFIX: &str = "_nano_";
+
+/// Is `key` a root key that only the engine may write?
+///
+/// An event can carry any key its sender likes, so a `_nano_*` key that arrives
+/// INSIDE an event says nothing about what the engine decided (NAN-6320 f056,
+/// f213). Every path that turns an event into a detection match drops these keys
+/// first, then writes the engine's own values.
+///
+/// The two size-cap markers are kept: nano writes them when it shortens an event
+/// on its way to the engine, and they are only shown to people, never used to
+/// decide anything.
+pub fn is_engine_stamp_key(key: &str) -> bool {
+    key.starts_with(ENGINE_STAMP_PREFIX)
+        && !matches!(key, "_nano_truncated" | "_nano_original_bytes")
+}
+
+/// Drop every root key of `event` that only the engine may write. Call this on an
+/// event BEFORE the engine adds its own stamps. See [`is_engine_stamp_key`].
+pub fn strip_sender_engine_stamps(event: &mut serde_json::Value) {
+    if let Some(obj) = event.as_object_mut() {
+        if obj.keys().any(|k| is_engine_stamp_key(k)) {
+            obj.retain(|k, _| !is_engine_stamp_key(k));
+        }
+    }
+}
+
 /// Does a stored source manifest carry [`UNRESOLVED_SOURCE_SENTINEL`]?
 ///
 /// The counterpart to [`deny_bind_values`] for the surfaces that decide

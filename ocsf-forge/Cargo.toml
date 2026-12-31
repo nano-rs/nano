@@ -21,6 +21,7 @@ chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.1"
 regex = "1.12"
+regex-automata = "0.4"
 regex-syntax = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -33,6 +34,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.19", features = ["v4", "serde"] }
 vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(unix)'.dependencies]
+# Resource limits of the VRL worker process (vrl_sandbox).
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.15"

@@ -5,6 +5,7 @@
  * Handles detection rules, alerts, and related operations
  */
 
+import { pathSegment } from './path-segment';
 import type {
   DetectionRule,
   CreateDetectionRequest,
@@ -78,7 +79,7 @@ export class DetectionsApi {
    * unarchive them, and alert/signal links still resolve to their rule.
    */
   async getDetection(id: string): Promise<DetectionRule> {
-    return this.request(`/api/rules/${id}?include_archived=true`);
+    return this.request(`/api/rules/${pathSegment(id)}?include_archived=true`);
   }
 
   async createDetection(request: CreateDetectionRequest): Promise<DetectionResponse> {
@@ -89,14 +90,14 @@ export class DetectionsApi {
   }
 
   async updateDetection(id: string, request: UpdateDetectionRequest): Promise<DetectionResponse> {
-    return this.request(`/api/rules/${id}`, {
+    return this.request(`/api/rules/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteDetection(id: string): Promise<void> {
-    return this.request(`/api/rules/${id}`, {
+    return this.request(`/api/rules/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -118,7 +119,7 @@ export class DetectionsApi {
 
   /** Get a rule's retro-hunt config + current delta state. */
   async getRetroHunt(id: string): Promise<RetroHuntRuleView> {
-    return this.request(`/api/rules/${id}/retro-hunt`);
+    return this.request(`/api/rules/${pathSegment(id)}/retro-hunt`);
   }
 
   /** Update a rule's retro-hunt config. */
@@ -126,7 +127,7 @@ export class DetectionsApi {
     id: string,
     request: UpdateRetroHuntConfigRequest,
   ): Promise<RetroHuntConfig> {
-    return this.request(`/api/rules/${id}/retro-hunt`, {
+    return this.request(`/api/rules/${pathSegment(id)}/retro-hunt`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
@@ -134,18 +135,18 @@ export class DetectionsApi {
 
   /** List a retro-hunt rule's recent run history. */
   async listRetroHuntRuns(id: string): Promise<RetroHuntRun[]> {
-    return this.request(`/api/rules/${id}/retro-hunt/runs`);
+    return this.request(`/api/rules/${pathSegment(id)}/retro-hunt/runs`);
   }
 
   async pauseDetection(id: string, expectedMode: DetectionRule['mode']): Promise<DetectionRule> {
-    return this.request(`/api/rules/${id}/pause`, {
+    return this.request(`/api/rules/${pathSegment(id)}/pause`, {
       method: 'POST',
       body: JSON.stringify({ expected_mode: expectedMode }),
     });
   }
 
   async resumeDetection(id: string, expectedMode: DetectionRule['mode']): Promise<DetectionRule> {
-    return this.request(`/api/rules/${id}/resume`, {
+    return this.request(`/api/rules/${pathSegment(id)}/resume`, {
       method: 'POST',
       body: JSON.stringify({ expected_mode: expectedMode }),
     });
@@ -163,7 +164,7 @@ export class DetectionsApi {
     } else {
       body.days = options?.days ?? 7;
     }
-    return this.request(`/api/rules/${id}/test`, {
+    return this.request(`/api/rules/${pathSegment(id)}/test`, {
       method: 'POST',
       body: JSON.stringify(body),
     });
@@ -227,21 +228,21 @@ export class DetectionsApi {
   }
 
   async promoteDetection(id: string, expectedMode: DetectionRule['mode']): Promise<DetectionRule> {
-    return this.request(`/api/rules/${id}/promote`, {
+    return this.request(`/api/rules/${pathSegment(id)}/promote`, {
       method: 'POST',
       body: JSON.stringify({ expected_mode: expectedMode }),
     });
   }
 
   async demoteDetection(id: string, expectedMode: DetectionRule['mode']): Promise<DetectionRule> {
-    return this.request(`/api/rules/${id}/demote`, {
+    return this.request(`/api/rules/${pathSegment(id)}/demote`, {
       method: 'POST',
       body: JSON.stringify({ expected_mode: expectedMode }),
     });
   }
 
   async listRuleVersions(id: string): Promise<RuleVersionResponse[]> {
-    return this.request(`/api/rules/${id}/versions`);
+    return this.request(`/api/rules/${pathSegment(id)}/versions`);
   }
 
   async revertRuleVersion(
@@ -254,7 +255,7 @@ export class DetectionsApi {
     changed?: boolean;
     replayed?: boolean;
   }> {
-    return this.request(`/api/rules/${id}/versions/${versionId}/revert`, {
+    return this.request(`/api/rules/${pathSegment(id)}/versions/${pathSegment(versionId)}/revert`, {
       method: 'POST',
     });
   }
@@ -304,7 +305,7 @@ export class DetectionsApi {
     if (params?.end_time) searchParams.set('end_time', params.end_time);
 
     const query = searchParams.toString();
-    return this.request(`/api/rules/${id}/matches${query ? `?${query}` : ''}`);
+    return this.request(`/api/rules/${pathSegment(id)}/matches${query ? `?${query}` : ''}`);
   }
 
   /**
@@ -319,7 +320,7 @@ export class DetectionsApi {
       reviewed: options?.reviewed ?? true,
     };
     if (options?.note !== undefined) body.note = options.note;
-    return this.request(`/api/matches/${id}/review`, {
+    return this.request(`/api/matches/${pathSegment(id)}/review`, {
       method: 'POST',
       body: JSON.stringify(body),
     });
@@ -327,7 +328,7 @@ export class DetectionsApi {
 
   /** NAN-494 — clear the reviewed flag on a match. */
   async unmarkMatchReviewed(id: string): Promise<MatchReviewResponse> {
-    return this.request(`/api/matches/${id}/review`, {
+    return this.request(`/api/matches/${pathSegment(id)}/review`, {
       method: 'DELETE',
     });
   }
@@ -340,7 +341,7 @@ export class DetectionsApi {
     ruleId: string,
     days: number = 28,
   ): Promise<DispositionStatsResponse> {
-    return this.request(`/api/rules/${ruleId}/disposition-stats?days=${days}`);
+    return this.request(`/api/rules/${pathSegment(ruleId)}/disposition-stats?days=${days}`);
   }
 
   /** NAN-498 — set the disposition on a single match. detections:edit. */
@@ -348,7 +349,7 @@ export class DetectionsApi {
     id: string,
     disposition: MatchDisposition,
   ): Promise<MatchDispositionResponse> {
-    return this.request(`/api/matches/${id}/disposition`, {
+    return this.request(`/api/matches/${pathSegment(id)}/disposition`, {
       method: 'POST',
       body: JSON.stringify({ disposition }),
     });
@@ -356,7 +357,7 @@ export class DetectionsApi {
 
   /** NAN-501 — fetch parsed nPL predicates for a rule (detections:view). */
   async getRulePredicates(ruleId: string): Promise<RulePredicatesResponse> {
-    return this.request(`/api/rules/${ruleId}/predicates`);
+    return this.request(`/api/rules/${pathSegment(ruleId)}/predicates`);
   }
 
   /** Import a rule file (an export file, a `rules:` document, or one rule). */
@@ -413,7 +414,7 @@ export class DetectionsApi {
   }
 
   async getAlert(id: string): Promise<Alert> {
-    return this.request(`/api/alerts/${id}`);
+    return this.request(`/api/alerts/${pathSegment(id)}`);
   }
 
   async getAlertCounts(kinds?: string[]): Promise<AlertCounts> {
@@ -434,20 +435,20 @@ export class DetectionsApi {
   }
 
   async acknowledgeAlert(id: string): Promise<Alert> {
-    return this.request(`/api/alerts/${id}/acknowledge`, {
+    return this.request(`/api/alerts/${pathSegment(id)}/acknowledge`, {
       method: 'POST',
     });
   }
 
   async closeAlert(id: string, request: CloseAlertRequest): Promise<Alert> {
-    return this.request(`/api/alerts/${id}/close`, {
+    return this.request(`/api/alerts/${pathSegment(id)}/close`, {
       method: 'POST',
       body: JSON.stringify(request),
     });
   }
 
   async assignAlert(id: string, assignedTo: string): Promise<Alert> {
-    return this.request(`/api/alerts/${id}/assign`, {
+    return this.request(`/api/alerts/${pathSegment(id)}/assign`, {
       method: 'POST',
       body: JSON.stringify({ assigned_to: assignedTo }),
     });

@@ -1600,6 +1600,8 @@ export interface TestDetectionResult {
   failed_windows?: number;
   /** A representative error message when `failed_windows > 0`. */
   error_sample?: string | null;
+  /** Optional non-fatal caveat warning for the backtest (e.g. `| prevalence` semantics). */
+  warning?: string | null;
 }
 
 export interface ValidateDetectionResult {
@@ -2205,6 +2207,89 @@ export interface AiAvailability {
 }
 
 export type AiAvailabilityResponse = AiAvailability;
+
+// Tier-1 Decision AI Settings & Provenance types (NAN-6284)
+export type DecisionAiProviderKind =
+  | 'cloudflare_workers_ai'
+  | 'google_gemini'
+  | 'decisions_api'
+  | 'openai_compatible'
+  | 'anthropic'
+  | 'azure'
+  | 'self_hosted';
+
+export type DecisionAiVerdict = 'suppress' | 'watch' | 'escalate';
+
+export interface DecisionAiProbabilities {
+  suppress: number;
+  watch: number;
+  escalate: number;
+}
+
+export interface DecisionAiProvenance {
+  model: string;
+  provider: string;
+  verdict: DecisionAiVerdict;
+  confidence: number;
+  probabilities?: DecisionAiProbabilities | null;
+  prompt_injection_score?: number | null;
+  latency_ms: number;
+  handed_off_to_main_ai: boolean;
+  guardrail_override?: string | null;
+  decided_at: string;
+}
+
+export interface DecisionAiSettings {
+  enabled: boolean;
+  provider: DecisionAiProviderKind;
+  model: string;
+  baseline_model?: string | null;
+  base_url?: string | null;
+  has_api_key: boolean;
+  api_version?: string | null;
+  deployment?: string | null;
+  enable_baselines: boolean;
+  enable_hunts: boolean;
+  enable_cases: boolean;
+  suppression_threshold: number;
+  managed_by_platform: boolean;
+  suggested_models: string[];
+}
+
+export interface UpdateDecisionAiSettingsRequest {
+  enabled?: boolean;
+  provider?: DecisionAiProviderKind;
+  model?: string;
+  baseline_model?: string;
+  base_url?: string;
+  api_key?: string;
+  api_version?: string;
+  deployment?: string;
+  enable_baselines?: boolean;
+  enable_hunts?: boolean;
+  enable_cases?: boolean;
+  suppression_threshold?: number;
+}
+
+export interface TestDecisionAiRequest {
+  provider?: DecisionAiProviderKind;
+  model?: string;
+  base_url?: string;
+  api_key?: string;
+  api_version?: string;
+  deployment?: string;
+}
+
+export interface TestDecisionAiResponse {
+  success: boolean;
+  message: string;
+  verdict?: DecisionAiVerdict | null;
+  confidence?: number | null;
+  prompt_injection_score?: number | null;
+  latency_ms?: number | null;
+  model?: string | null;
+  provider?: string | null;
+}
 
 export interface ProviderCredentials {
   provider: string;
@@ -3958,6 +4043,10 @@ export interface CurrentUser {
   is_api_key?: boolean;
   /** NAN-5328: the role's data scope hides some sources from live data. */
   data_scope_restricted?: boolean;
+  /** NAN-6318: the user's roles hide some log sources; they cannot create or change hunts. */
+  source_restricted?: boolean;
+  /** NAN-6308: belongs to one tenant of a deployment that hosts several. */
+  tenant_limited?: boolean;
 }
 
 export interface OidcProviderInfo {
@@ -4086,6 +4175,14 @@ export interface UserDetail {
   groups: GroupSummary[];
   oidc_provider?: string;
   last_login_at?: string;
+  /** True when the user has a pending single-use onboarding invite awaiting acceptance (NAN-6301). */
+  invite_pending?: boolean;
+  /** True when the pending onboarding invite has expired (NAN-6301). */
+  invite_expired?: boolean;
+  /** Expiration timestamp of a pending invite link, if any. */
+  invite_expires_at?: string | null;
+  /** Timestamp when the invite link was accepted, if any. */
+  invite_accepted_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -4100,6 +4197,38 @@ export interface CreateUserRequest {
   name: string;
   password: string;
   group_ids?: string[];
+}
+
+export interface InviteUserRequest {
+  email: string;
+  name: string;
+  group_ids?: string[];
+  expires_in_hours?: number;
+}
+
+export interface InviteUserResponse {
+  user: UserDetail;
+  groups: GroupSummary[];
+  invite_token: string;
+  invite_path: string;
+  expires_at: string;
+}
+
+export interface InvitePreviewResponse {
+  email: string;
+  name: string;
+  expires_at: string;
+}
+
+export interface AcceptInviteRequest {
+  token: string;
+  password: string;
+  name?: string;
+}
+
+export interface AcceptInviteResponse {
+  message: string;
+  email: string;
 }
 
 export interface UpdateUserRequest {
@@ -4670,6 +4799,25 @@ export interface UpdatePrevalenceSettingsRequest {
   cache_ttl_seconds?: number;
 }
 
+// Snapshot of YAML frontmatter settings and AI triage hints captured on a rule version (NAN-6288).
+export interface RuleVersionMetadataSnapshot {
+  author?: string | null;
+  mode?: string | null;
+  detection_mode?: string | null;
+  dataset?: string | null;
+  baseline_version?: number | null;
+  folder?: string | null;
+  alert_mode?: string | null;
+  mitre_tactics?: string[] | null;
+  mitre_techniques?: string[] | null;
+  tags?: string[] | null;
+  playbook?: string | null;
+  schedule?: string | null;
+  lookback?: string | null;
+  reference_url?: string | null;
+  ai_triage_hints?: AiTriageHints | null;
+}
+
 // Detection rule version history — returned from GET /api/rules/:id/versions
 export interface RuleVersionResponse {
   id: number;
@@ -4687,6 +4835,7 @@ export interface RuleVersionResponse {
   change_reason?: string;
   tuning_proposal_id?: string;
   reverted_from_version?: number;
+  metadata_snapshot?: RuleVersionMetadataSnapshot | null;
 }
 
 // Auto-Tuning Settings
@@ -4826,6 +4975,8 @@ export interface Case {
   ai_recommended_severity?: string;
   ai_key_evidence?: string[];
   ai_triaged_at?: string;
+  /** Tier-1 Decision AI provenance (NAN-6284). */
+  decision_ai_provenance?: DecisionAiProvenance | null;
   // NAN-1251 (P3): set when a later case escalated a shared entity this case
   // had closed as FP/benign — suggests re-review.
   needs_review?: boolean;
@@ -7979,7 +8130,8 @@ export interface UpdateTierLimitsRequest {
 // ============================================================================
 
 export interface DetectionHealthSummary {
-  needs_tuning: number;
+  /** Absent when the caller may not see every log source. */
+  needs_tuning?: number;
   noisy_count: number;
   silent_count: number;
 }

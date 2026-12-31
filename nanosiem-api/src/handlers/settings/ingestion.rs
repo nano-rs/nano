@@ -453,6 +453,7 @@ pub async fn pause_ingestion(
     body: Option<Json<PauseIngestionRequest>>,
 ) -> Result<Json<IngestionPauseStatusResponse>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_RETENTION)?;
+    super::ensure_not_tenant_limited(&auth)?;
     let request = body.map(|Json(b)| b).unwrap_or_default();
     let (pause, changed) = if is_nano_ocsf(&state) {
         let reason = request
@@ -542,6 +543,7 @@ pub async fn resume_ingestion(
     Extension(client): Extension<ClientContext>,
 ) -> Result<Json<IngestionPauseStatusResponse>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_RETENTION)?;
+    super::ensure_not_tenant_limited(&auth)?;
     let (before, changed) = if is_nano_ocsf(&state) {
         let before = state.ingestion_pause.state().await.map_err(unavailable)?;
         let rows = sqlx::query(

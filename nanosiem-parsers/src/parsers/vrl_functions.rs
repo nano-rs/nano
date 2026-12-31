@@ -127,11 +127,18 @@ pub fn parser_vrl_functions() -> Vec<Box<dyn vrl::compiler::Function>> {
     VrlRegistry::Parser.functions()
 }
 
+/// Arguments of allowed functions that read files from the host. The vendored
+/// VRL refuses them in every build (NAN-6314, see `vendor/README.md`), so the
+/// catalog does not offer them. The other functions with such an argument are
+/// excluded as a whole above.
+pub const REFUSED_FILE_ARGUMENTS: &[(&str, &str)] = &[("parse_groks", "alias_sources")];
+
 /// One line per function: `name(arg:kind,opt?:kind) -> |arg1,arg2| { ... } : return_kind`.
 fn signature(f: &dyn vrl::compiler::Function) -> String {
     let args = f
         .parameters()
         .iter()
+        .filter(|p| !REFUSED_FILE_ARGUMENTS.contains(&(f.identifier(), p.keyword)))
         .map(|p| {
             format!(
                 "{}{}:{}",

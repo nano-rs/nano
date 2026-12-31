@@ -96,6 +96,8 @@ pub async fn get_rule_disposition_stats(
 ) -> Result<Json<DispositionStatsResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
 
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
+
     let days = params.days.unwrap_or(28).clamp(1, 365);
     let window_end = Utc::now();
     let window_start = window_end - chrono::Duration::days(days);
@@ -149,6 +151,8 @@ pub async fn set_match_disposition(
             ALLOWED_DISPOSITIONS.join(", ")
         )));
     }
+
+    super::crud::ensure_match_visible(&state.pool, &auth, *id).await?;
 
     // NAN-2071: the source-scope predicate is part of the UPDATE, so a match
     // stamped with a denied source is never written — this was an IDOR that let

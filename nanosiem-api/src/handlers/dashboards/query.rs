@@ -329,17 +329,6 @@ async fn execute_single_panel_query(
                 nanosiem_core::search::RawSqlAuditAccess::Hidden
             };
             let allow_enrichment_views = auth.has_permission(permissions::ENRICHMENTS_VIEW);
-            if !allow_enrichment_views
-                && matches!(
-                    nanosiem_search::nano_ocsf::agentlane::sql_references_entity_directory(&query),
-                    Ok(true)
-                )
-            {
-                return Err(ApiError::Forbidden(
-                    "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
-                        .to_string(),
-                ));
-            }
             let sql_request = nanosiem_core::RawSqlRequest {
                 sql: query,
                 time_range: request.time_range,
@@ -555,6 +544,14 @@ fn prepare_piped_panel_request(
     // NAN-708 / NAN-712: parse once, reject surface-bound commands and unscoped prevalence.
     let parsed = parse_query(&search_request.query)
         .map_err(|e| ApiError::ParseError(format!("{e}")))?;
+    // The embedded `nano/spool` path runs the panel without the search service, which would check
+    // an AI caller's query itself.
+    nanosiem_core::search::ai_command_policy::enforce(
+        &search_request.query,
+        &parsed,
+        &[],
+        "dashboard_panel",
+    )?;
     if let Err(blocked) = validate_panel_query_commands(&parsed) {
         return Err(ApiError::ValidationError(format!(
             "The `| {}` command isn't supported in dashboard panels — {}.",
@@ -1062,7 +1059,10 @@ fn map_agentlane_sql_error(err: nanosiem_search::nano_ocsf::agentlane::AgentLane
         AgentLaneError::SqlRejected(msg) | AgentLaneError::BadRequest(msg) => {
             ApiError::SqlValidationError(msg)
         }
-        AgentLaneError::RateLimited { .. } | AgentLaneError::PoolBusy { .. } => {
+        AgentLaneError::PermissionDenied(msg) => ApiError::Forbidden(msg),
+        AgentLaneError::RateLimited { .. }
+        | AgentLaneError::PoolBusy { .. }
+        | AgentLaneError::SqlCheckerBusy => {
             ApiError::TooManyRequests(err.to_string())
         }
         AgentLaneError::QueryTimeout { timeout_secs } => ApiError::Timeout(format!(
@@ -1077,16 +1077,11 @@ fn map_agentlane_sql_error(err: nanosiem_search::nano_ocsf::agentlane::AgentLane
 
 /// Prepare and validate a `nano/spool` raw SQL panel request, returning
 /// `(cleaned_sql, allow_enrichment_views, caller_tenant, principal)`.
-fn prepare_sql_panel_nano_ocsf(
+async fn prepare_sql_panel_nano_ocsf(
     auth: &AuthContext,
     raw_sql: &str,
     time_range: &nanosiem_core::TimeRangeInput,
-    scope: &nanosiem_core::auth::ScopeSet,
 ) -> Result<(String, bool, Option<String>, String), ApiError> {
-    use nanosiem_search::nano_ocsf::agentlane::{
-        sql_references_detection_finding, sql_references_entity_directory,
-    };
-
     ensure_permission(auth, permissions::SEARCH_SQL)?;
 
     if auth.denied_sources.is_restricted() {
@@ -1107,24 +1102,8 @@ fn prepare_sql_panel_nano_ocsf(
         nanosiem_core::sql_hygiene::rewrite_legacy_ocsf_table_refs(expanded.trim());
     let cleaned_sql = rewritten_sql.trim().to_string();
 
-    if scope.signals_denied()
-        && matches!(sql_references_detection_finding(&cleaned_sql), Ok(true))
-    {
-        return Err(ApiError::Forbidden(
-            "Permission 'detections:view' is required to query ocsf_detection_finding".to_string(),
-        ));
-    }
-
+    // The executor checks the SQL, `detections:view` and `enrichments:view`, after its rate limit.
     let allow_enrichment_views = auth.has_permission(permissions::ENRICHMENTS_VIEW);
-    if !allow_enrichment_views
-        && matches!(sql_references_entity_directory(&cleaned_sql), Ok(true))
-    {
-        return Err(ApiError::Forbidden(
-            "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
-                .to_string(),
-        ));
-    }
-
     let caller_tenant = auth.explicit_tenant_id();
     let principal = format!("dashboard-sql:{}", auth.source_scope_principal());
     Ok((cleaned_sql, allow_enrichment_views, caller_tenant, principal))
@@ -1149,7 +1128,7 @@ async fn execute_sql_panel_nano_ocsf(
     use nanosiem_search::nano_ocsf::agentlane::AgentLaneSqlRequest;
 
     let (cleaned_sql, allow_enrichment_views, caller_tenant, principal) =
-        prepare_sql_panel_nano_ocsf(auth, raw_sql, time_range, scope)?;
+        prepare_sql_panel_nano_ocsf(auth, raw_sql, time_range).await?;
 
     if let Some((base_url, internal_token)) = resolve_dashboard_search_proxy(nano) {
         let query_class = nanosiem_core::search::admission::current_query_class();
@@ -1633,7 +1612,7 @@ async fn execute_batch_via_multi_vm_proxy_with_deps(
             };
 
         if is_sql {
-            match prepare_sql_panel_nano_ocsf(auth, &substituted, &single_req.time_range, &scope) {
+            match prepare_sql_panel_nano_ocsf(auth, &substituted, &single_req.time_range).await {
                 Ok((cleaned_sql, allow_ev, tenant, principal)) => {
                     let rpc_req = InternalDashboardPanelQueryRequest {
                         is_sql: true,
@@ -1921,7 +1900,7 @@ async fn execute_single_panel_local_nano_fallback_with_deps(
 
     if is_sql {
         let (cleaned_sql, allow_ev, tenant, principal) =
-            prepare_sql_panel_nano_ocsf(auth, &query, &request.time_range, &scope)?;
+            prepare_sql_panel_nano_ocsf(auth, &query, &request.time_range).await?;
         let scoped_nano = nano
             .for_tenant(tenant.clone())
             .with_identity_enrichment(allow_ev);
@@ -4077,5 +4056,91 @@ mod tests {
                 .contains(subject),
             "unrelated tenant must not be redacted by another tenant's tombstone"
         );
+    }
+
+    /// NAN-6308: both ways the API runs a SQL panel itself, under the viewer's scope.
+    #[tokio::test]
+    async fn sql_panels_withhold_findings_from_users_of_one_tenant() {
+        use crate::findings_sql_fixture as fx;
+        use chrono::{Duration, Utc};
+        use std::sync::Arc;
+        use uuid::Uuid;
+        if !fx::in_enclave_process(concat!(
+            module_path!(),
+            "::sql_panels_withhold_findings_from_users_of_one_tenant"
+        )) {
+            return;
+        }
+        let dir = fx::store();
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let now = Utc::now();
+        let range = nanosiem_core::TimeRangeInput::new(
+            now - Duration::hours(1),
+            now + Duration::minutes(5),
+        );
+        for (who, tenant, reads) in fx::CALLERS {
+            let auth = AuthContext::from_jwt(nanosiem_core::auth::TokenClaims {
+                sid: None,
+                iss: "nanosiem".to_string(),
+                aud: "nanosiem".to_string(),
+                sub: Uuid::now_v7(),
+                roles: fx::roles(tenant),
+                permissions: [
+                    permissions::DASHBOARDS_VIEW,
+                    permissions::SEARCH_SQL,
+                    permissions::DETECTIONS_VIEW,
+                ]
+                .map(str::to_string)
+                .to_vec(),
+                exp: i64::MAX,
+                iat: 0,
+                jti: Uuid::now_v7(),
+                purpose: "access".to_string(),
+            });
+            for (sql, named, seen) in [
+                (fx::NAMED, true, reads),
+                (fx::UNNAMED[0], false, reads),
+                (fx::UNNAMED[1], false, reads),
+                (fx::LOGS, false, true),
+            ] {
+                let panel = execute_sql_panel_nano_ocsf(
+                    &nano,
+                    &auth,
+                    sql,
+                    &range,
+                    &auth.effective_viewer_scope(),
+                )
+                .await
+                .map(|(resp, _)| resp.results);
+                let batch = execute_single_panel_local_nano_fallback_with_deps(
+                    None,
+                    None,
+                    &auth,
+                    &nano,
+                    PanelQueryRequest {
+                        query: sql.to_string(),
+                        query_mode: "sql".to_string(),
+                        time_range: range.clone(),
+                        variables: None,
+                        bypass_cache: None,
+                        dataset: None,
+                    },
+                )
+                .await
+                .map(|resp| resp.results);
+                for result in [panel, batch] {
+                    if named && !reads {
+                        let Err(ApiError::Forbidden(message)) = result else {
+                            panic!("{who} {sql}: {result:?}");
+                        };
+                        assert!(message.contains(fx::TENANT_REFUSAL), "{message}");
+                    } else {
+                        let rows = result.unwrap_or_else(|e| panic!("{who} {sql}: {e:?}"));
+                        assert_eq!(rows[0]["cnt"].as_i64().unwrap() > 0, seen, "{who} {sql}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

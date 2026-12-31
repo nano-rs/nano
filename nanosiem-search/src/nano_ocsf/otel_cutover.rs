@@ -27,6 +27,7 @@ use nano_spool::storage::otel_store::{
 };
 use nano_spool::storage::SegmentReader;
 use nano_spool::types::{CmpOp, FilterExpr};
+use nanosiem_core::search::external_executor::hidden_rules_for_scope;
 use nanosiem_core::auth::{deny_bind_values, ScopeSet};
 use nanosiem_core::observability::eval::metric_breach;
 use nanosiem_core::observability::evaluation_state::{
@@ -979,6 +980,7 @@ impl NanoOcsfBackend {
         let svc = service.to_string();
         let tr = time_range.clone();
         let scope = scope.clone();
+        let hidden = hidden_rules_for_scope(&scope).await?;
         let worker_cancel = Arc::clone(&cancel_token);
         let res = tokio::task::spawn_blocking(move || {
             this.otel_service_security_signals_for_tenant_sync_with_cancel(
@@ -987,6 +989,7 @@ impl NanoOcsfBackend {
                 &tr,
                 limit,
                 &scope,
+                hidden.as_deref(),
                 Some(worker_cancel.as_ref()),
             )
         })
@@ -998,29 +1001,6 @@ impl NanoOcsfBackend {
         res
     }
 
-    pub fn otel_service_security_signals_sync(
-        &self,
-        service: &str,
-        time_range: &TimeRange,
-        limit: Option<u32>,
-        scope: &ScopeSet,
-    ) -> Result<(usize, usize, u64, Vec<Value>), SearchError> {
-        self.otel_service_security_signals_for_tenant_sync(None, service, time_range, limit, scope)
-    }
-
-    pub fn otel_service_security_signals_for_tenant_sync(
-        &self,
-        tenant_id: Option<&str>,
-        service: &str,
-        time_range: &TimeRange,
-        limit: Option<u32>,
-        scope: &ScopeSet,
-    ) -> Result<(usize, usize, u64, Vec<Value>), SearchError> {
-        self.otel_service_security_signals_for_tenant_sync_with_cancel(
-            tenant_id, service, time_range, limit, scope, None,
-        )
-    }
-
     pub fn otel_service_security_signals_for_tenant_sync_with_cancel(
         &self,
         tenant_id: Option<&str>,
@@ -1028,6 +1008,7 @@ impl NanoOcsfBackend {
         time_range: &TimeRange,
         limit: Option<u32>,
         scope: &ScopeSet,
+        hidden: Option<&nanosiem_core::auth::HiddenRules>,
         cancel: Option<&super::agentlane::AgentLaneCancelToken>,
     ) -> Result<(usize, usize, u64, Vec<Value>), SearchError> {
         let cancel = cancel.or_else(|| self.default_cancel_token());
@@ -1186,6 +1167,12 @@ impl NanoOcsfBackend {
                 ],
             )
             .unwrap_or_else(|| "Detection Finding".to_string());
+            let rule_name = match hidden {
+                Some(hidden) if super::cutover::finding_rule_is_hidden(row, hidden) => {
+                    nanosiem_core::auth::PLATFORM_RULE_LABEL.to_string()
+                }
+                _ => rule_name,
+            };
             let severity = first_row_str(row, &["severity", "unmapped.severity"])
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "medium".to_string());
@@ -1303,6 +1290,28 @@ impl NanoOcsfBackend {
         subsearch_depth: usize,
         cancel: Option<&super::agentlane::AgentLaneCancelToken>,
     ) -> Result<SearchResponse, SearchError> {
+        self.execute_otel_spans_dataset_for_tenant_sync_with_cancel_and_prevalence_ref(
+            tenant_id,
+            req,
+            parsed,
+            scope,
+            subsearch_depth,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_otel_spans_dataset_for_tenant_sync_with_cancel_and_prevalence_ref(
+        &self,
+        tenant_id: Option<&str>,
+        req: &SearchRequest,
+        parsed: &nanosiem_core::Query,
+        scope: &ScopeSet,
+        subsearch_depth: usize,
+        cancel: Option<&super::agentlane::AgentLaneCancelToken>,
+        prevalence_reference_ms: Option<i64>,
+    ) -> Result<SearchResponse, SearchError> {
         let cancel = cancel.or_else(|| self.default_cancel_token());
         if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled) {
             return Err(SearchError::Cancelled);
@@ -1351,6 +1360,7 @@ impl NanoOcsfBackend {
             &tenant,
             scan_truncated,
             cancel,
+            prevalence_reference_ms,
         )
     }
 
@@ -1382,6 +1392,28 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         subsearch_depth: usize,
         cancel: Option<&super::agentlane::AgentLaneCancelToken>,
+    ) -> Result<SearchResponse, SearchError> {
+        self.execute_otel_metrics_dataset_for_tenant_sync_with_cancel_and_prevalence_ref(
+            tenant_id,
+            req,
+            parsed,
+            scope,
+            subsearch_depth,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_otel_metrics_dataset_for_tenant_sync_with_cancel_and_prevalence_ref(
+        &self,
+        tenant_id: Option<&str>,
+        req: &SearchRequest,
+        parsed: &nanosiem_core::Query,
+        scope: &ScopeSet,
+        subsearch_depth: usize,
+        cancel: Option<&super::agentlane::AgentLaneCancelToken>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         let cancel = cancel.or_else(|| self.default_cancel_token());
         if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled) {
@@ -1429,6 +1461,7 @@ impl NanoOcsfBackend {
             &tenant,
             scan_truncated,
             cancel,
+            prevalence_reference_ms,
         )
     }
 
@@ -1447,6 +1480,7 @@ impl NanoOcsfBackend {
         tenant_id: &str,
         scan_truncated: bool,
         cancel: Option<&super::agentlane::AgentLaneCancelToken>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled) {
             return Err(SearchError::Cancelled);
@@ -1505,6 +1539,7 @@ impl NanoOcsfBackend {
                     next_depth,
                     cancel,
                     Some(&sub_warnings),
+                    prevalence_reference_ms,
                 )
             };
             let lookup_provider = self.lookup_provider();
@@ -1515,6 +1550,7 @@ impl NanoOcsfBackend {
                 subsearch_depth,
                 tenant_id,
                 prevalence: None,
+                prevalence_reference_ms,
                 lookups: None,
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
@@ -1861,6 +1897,8 @@ fn service_signal_projection_columns() -> Vec<String> {
         "severity",
         "finding_info.title",
         "finding_info.analytic.name",
+        "finding_info.analytic.uid",
+        "unmapped.rule_id",
         "finding_info.data_sources",
         "observables.value",
         "resources.uid",
@@ -3200,6 +3238,7 @@ mod tests {
                 &tr,
                 Some(50),
                 &ScopeSet::unrestricted(),
+                None,
                 Some(&cancel),
             )
             .expect_err("cancelled service signals must return Cancelled");

@@ -31,6 +31,14 @@ import { CodeBlock } from '@/components/ui/code-block';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { SuggestionInput } from '@/components/ui/suggestion-input';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Term } from '@/components/ui/term';
 import { detectCodeLanguage } from '@/lib/code-highlight';
 import { api } from '@/lib/api';
@@ -1315,161 +1323,160 @@ export function EasyModeParserEditor({
             </div>
 
             {/* Field Mappings Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-[11px]" data-testid="easy-mode-bindings-table">
-                <thead>
-                  <tr className="border-b border-border text-left text-[11.5px] text-muted-foreground">
-                    <th className="py-1.5 pr-3 font-medium w-[30%]">Source field / value</th>
-                    <th className="py-1.5 pr-3 font-medium w-[22%]">Transform</th>
-                    <th className="py-1.5 pr-3 font-medium w-[36%]">OCSF target path</th>
-                    <th className="py-1.5 px-2 font-medium text-center w-[8%]">Omit</th>
-                    <th className="py-1.5 px-2 font-medium text-right w-[4%]">
-                      <span className="sr-only">Remove</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/60">
-                  {branch.bindings.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-3 text-[12px] text-muted-foreground">
-                        No field mappings yet. Click <strong>Add mapping</strong> below. Auto-normalize places
-                        any leftover keys in <Term id="unmapped-field">unmapped</Term>.
-                      </td>
-                    </tr>
-                  ) : (
-                    branch.bindings.map((binding, idx) => {
-                      const parsed = inspectTransform(binding.transform);
-                      const targetMeta = fieldByPath.get(binding.target_path);
-                      return (
-                        <tr
-                          key={idx}
-                          className="hover:bg-card/50"
-                          data-testid={`easy-mode-binding-row-${idx}`}
-                        >
-                          <td className="py-1 pr-3">
-                            {parsed.kind === 'complex' ? (
-                              <span
-                                className="inline-block font-mono text-[11.5px] text-muted-foreground truncate max-w-full"
-                                title={parsed.summary}
-                              >
-                                {parsed.summary}
-                              </span>
-                            ) : (
-                              <SuggestionInput
-                                aria-label={`Source field row ${idx + 1}`}
-                                value={parsed.sourceExpr}
-                                onValueChange={(val) =>
-                                  handleUpdateBinding(idx, (b) => ({
-                                    ...b,
-                                    transform: buildSimpleTransform(
-                                      parsed.kind as SimpleTransformKind,
-                                      val,
-                                      true,
-                                    ),
-                                  }))
-                                }
-                                options={
-                                  parsed.kind === 'constant'
-                                    ? EMPTY_SUGGESTIONS
-                                    : sourceFieldSuggestions
-                                }
-                                placeholder={parsed.kind === 'constant' ? 'literal value' : 'e.g. src_ip'}
-                                autoCorrect="off"
-                                autoCapitalize="off"
-                                spellCheck={false}
-                                className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11.5px] text-foreground focus:outline-none focus:border-primary"
-                                optionClassName="font-mono text-[11.5px]"
-                              />
-                            )}
-                          </td>
-                          <td className="py-1 pr-3">
-                            {parsed.kind === 'complex' ? (
-                              <span className="font-mono text-[11.5px] text-muted-foreground">
-                                {binding.transform.op}
-                              </span>
-                            ) : (
-                              <Select
-                value={parsed.kind}
-                onValueChange={(kind) =>
-                                  handleUpdateBinding(idx, (b) => ({
-                                    ...b,
-                                    transform: buildSimpleTransform(kind as SimpleTransformKind, parsed.sourceExpr),
-                                  }))
-                                }
-              >
-                <SelectTrigger aria-label={`Transform row ${idx + 1}`} className="h-7 w-full font-mono text-[11.5px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SIMPLE_TRANSFORM_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value} className="font-mono text-[11.5px]">
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-                            )}
-                          </td>
-                          <td className="py-1 pr-3">
-                            <div className="flex items-center gap-1.5">
-                              <SuggestionInput
-                                aria-label={`OCSF target row ${idx + 1}`}
-                                value={binding.target_path}
-                                onValueChange={(val) =>
-                                  handleUpdateBinding(idx, (b) => ({
-                                    ...b,
-                                    target_path: val,
-                                  }))
-                                }
-                                options={targetFieldOptions}
-                                placeholder="e.g. src_endpoint.ip"
-                                autoCorrect="off"
-                                autoCapitalize="off"
-                                spellCheck={false}
-                                className="flex-1 min-w-0 h-7 rounded-md border border-border bg-background px-2 font-mono text-[11.5px] text-foreground focus:outline-none focus:border-primary"
-                                optionClassName="font-mono text-[11.5px]"
-                              />
-                              {targetMeta && (
-                                <span
-                                  className="shrink-0 font-mono text-[11px] text-muted-foreground"
-                                  title={`${targetMeta.type_name} (${targetMeta.requirement})`}
-                                >
-                                  {targetMeta.type_name}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-1 px-2 text-center">
-                            <Checkbox
-                              aria-label={`Omit if empty row ${idx + 1}`}
-                              checked={binding.omit_if_empty !== false}
-                              onCheckedChange={(checked) =>
+            <div>
+              <Table density="compact" bleed testId="easy-mode-bindings-table" tableClassName="text-[11px]">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-[30%]">Source field / value</TableHead>
+                  <TableHead className="w-[22%]">Transform</TableHead>
+                  <TableHead className="w-[36%]">OCSF target path</TableHead>
+                  <TableHead className="text-center w-[8%]">Omit</TableHead>
+                  <TableHead className="text-right w-[4%]">
+                    <span className="sr-only">Remove</span>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {branch.bindings.length === 0 ? (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={5} wrap className="py-3 text-[12px] text-muted-foreground">
+                      No field mappings yet. Click <strong>Add mapping</strong> below. Auto-normalize places
+                      any leftover keys in <Term id="unmapped-field">unmapped</Term>.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  branch.bindings.map((binding, idx) => {
+                    const parsed = inspectTransform(binding.transform);
+                    const targetMeta = fieldByPath.get(binding.target_path);
+                    return (
+                      <TableRow
+                        key={idx}
+                        data-testid={`easy-mode-binding-row-${idx}`}
+                      >
+                        <TableCell wrap className="py-1">
+                          {parsed.kind === 'complex' ? (
+                            <span
+                              className="inline-block font-mono text-[11.5px] text-muted-foreground truncate max-w-full"
+                              title={parsed.summary}
+                            >
+                              {parsed.summary}
+                            </span>
+                          ) : (
+                            <SuggestionInput
+                              aria-label={`Source field row ${idx + 1}`}
+                              value={parsed.sourceExpr}
+                              onValueChange={(val) =>
                                 handleUpdateBinding(idx, (b) => ({
                                   ...b,
-                                  omit_if_empty: checked === true,
+                                  transform: buildSimpleTransform(
+                                    parsed.kind as SimpleTransformKind,
+                                    val,
+                                    true,
+                                  ),
                                 }))
                               }
-                              className="h-3.5 w-3.5"
+                              options={
+                                parsed.kind === 'constant'
+                                  ? EMPTY_SUGGESTIONS
+                                  : sourceFieldSuggestions
+                              }
+                              placeholder={parsed.kind === 'constant' ? 'literal value' : 'e.g. src_ip'}
+                              autoCorrect="off"
+                              autoCapitalize="off"
+                              spellCheck={false}
+                              className="w-full h-7 rounded-md border border-border bg-background px-2 font-mono text-[11.5px] text-foreground focus:outline-none focus:border-primary"
+                              optionClassName="font-mono text-[11.5px]"
                             />
-                          </td>
-                          <td className="py-1 px-2 text-right">
-                            <button
-                              type="button"
-                              aria-label={`Remove mapping row ${idx + 1}`}
-                              onClick={() => handleRemoveBinding(idx)}
-                              className="p-0.5 text-muted-foreground hover:text-destructive rounded"
+                          )}
+                        </TableCell>
+                        <TableCell className="py-1">
+                          {parsed.kind === 'complex' ? (
+                            <span className="font-mono text-[11.5px] text-muted-foreground">
+                              {binding.transform.op}
+                            </span>
+                          ) : (
+                            <Select
+                              value={parsed.kind}
+                              onValueChange={(kind) =>
+                                handleUpdateBinding(idx, (b) => ({
+                                  ...b,
+                                  transform: buildSimpleTransform(kind as SimpleTransformKind, parsed.sourceExpr),
+                                }))
+                              }
                             >
-                              <Trash2 className="w-3 h-3" strokeWidth={1.5} />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+                              <SelectTrigger aria-label={`Transform row ${idx + 1}`} className="h-7 w-full font-mono text-[11.5px]">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {SIMPLE_TRANSFORM_OPTIONS.map((opt) => (
+                                  <SelectItem key={opt.value} value={opt.value} className="font-mono text-[11.5px]">
+                                    {opt.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          )}
+                        </TableCell>
+                        <TableCell wrap className="py-1">
+                          <div className="flex items-center gap-1.5">
+                            <SuggestionInput
+                              aria-label={`OCSF target row ${idx + 1}`}
+                              value={binding.target_path}
+                              onValueChange={(val) =>
+                                handleUpdateBinding(idx, (b) => ({
+                                  ...b,
+                                  target_path: val,
+                                }))
+                              }
+                              options={targetFieldOptions}
+                              placeholder="e.g. src_endpoint.ip"
+                              autoCorrect="off"
+                              autoCapitalize="off"
+                              spellCheck={false}
+                              className="flex-1 min-w-0 h-7 rounded-md border border-border bg-background px-2 font-mono text-[11.5px] text-foreground focus:outline-none focus:border-primary"
+                              optionClassName="font-mono text-[11.5px]"
+                            />
+                            {targetMeta && (
+                              <span
+                                className="shrink-0 font-mono text-[11px] text-muted-foreground"
+                                title={`${targetMeta.type_name} (${targetMeta.requirement})`}
+                              >
+                                {targetMeta.type_name}
+                              </span>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="py-1 text-center">
+                          <Checkbox
+                            aria-label={`Omit if empty row ${idx + 1}`}
+                            checked={binding.omit_if_empty !== false}
+                            onCheckedChange={(checked) =>
+                              handleUpdateBinding(idx, (b) => ({
+                                ...b,
+                                omit_if_empty: checked === true,
+                              }))
+                            }
+                            className="h-3.5 w-3.5"
+                          />
+                        </TableCell>
+                        <TableCell className="py-1 text-right">
+                          <button
+                            type="button"
+                            aria-label={`Remove mapping row ${idx + 1}`}
+                            onClick={() => handleRemoveBinding(idx)}
+                            className="p-0.5 text-muted-foreground hover:text-destructive rounded"
+                          >
+                            <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+                          </button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
 
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border py-2">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border py-2">
                 <Button
                   type="button"
                   size="sm"

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type {
   WebhookConfig,
   CreateWebhookRequest,
@@ -37,24 +38,24 @@ export class WebhooksApi {
   }
 
   async getWebhook(id: string): Promise<WebhookConfig> {
-    return this.request(`/api/settings/webhooks/${id}`);
+    return this.request(`/api/settings/webhooks/${pathSegment(id)}`);
   }
 
   async updateWebhook(id: string, request: UpdateWebhookRequest): Promise<WebhookConfig> {
-    return this.request(`/api/settings/webhooks/${id}`, {
+    return this.request(`/api/settings/webhooks/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteWebhook(id: string): Promise<{ deleted: boolean }> {
-    return this.request(`/api/settings/webhooks/${id}`, {
+    return this.request(`/api/settings/webhooks/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async testWebhook(id: string): Promise<WebhookTestResult> {
-    return this.request(`/api/settings/webhooks/${id}/test`, {
+    return this.request(`/api/settings/webhooks/${pathSegment(id)}/test`, {
       method: 'POST',
     });
   }
@@ -63,7 +64,7 @@ export class WebhooksApi {
     const params = new URLSearchParams();
     if (limit) params.set('limit', String(limit));
     const query = params.toString();
-    return this.request(`/api/settings/webhooks/${id}/deliveries${query ? `?${query}` : ''}`);
+    return this.request(`/api/settings/webhooks/${pathSegment(id)}/deliveries${query ? `?${query}` : ''}`);
   }
 
   // Notification deep-link base URL config (NAN-1790).

@@ -5,7 +5,7 @@
 
 use super::vrl_functions::{
     parser_vrl_functions, vrl_function_catalog, VrlRegistry, ENRICHMENT_EXTRA_VRL_FUNCTIONS,
-    PARSER_EXCLUDED_VRL_FUNCTIONS, PARSER_VRL_FUNCTIONS,
+    PARSER_EXCLUDED_VRL_FUNCTIONS, PARSER_VRL_FUNCTIONS, REFUSED_FILE_ARGUMENTS,
 };
 
 #[test]
@@ -25,7 +25,8 @@ fn catalog_lists_exactly_the_safe_compiler_registry() {
                 if parameter.required { "" } else { "?" },
                 parameter.kind()
             );
-            assert!(signature.contains(&rendered), "{signature} lacks {rendered}");
+            let refused = REFUSED_FILE_ARGUMENTS.contains(&(function.identifier(), parameter.keyword));
+            assert_eq!(signature.contains(&rendered), !refused, "{signature} / {rendered}");
         }
     }
     let mut sorted: Vec<&str> = catalog.lines().collect();
@@ -158,6 +159,43 @@ async fn log_and_env_reads_fail_to_compile_in_every_parser_path() {
         "[transforms.x]\ntype = \"remap\"\ninputs = [\"y\"]\nsource = \'\'\'\n{LOGGING_PARSER}\'\'\'\n"
     );
     assert!(crate::source_configs::SourceConfigService::validate_generated_config(&generated).is_err());
+}
+
+/// NAN-6314 (f006): `parse_groks` stays, its `alias_sources` argument, which
+/// opened files on the host at compile time, does not.
+#[tokio::test]
+async fn parse_groks_cannot_read_host_files_in_any_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aliases.json");
+    std::fs::write(&file, r#"{"SECRET":"%{DATA:leaked}"}"#).unwrap();
+    let missing = dir.path().join("missing.json");
+    let program = |path: &std::path::Path| {
+        format!(
+            ".a = parse_groks(string!(.message), patterns: [\"%{{SECRET}}\"], alias_sources: [\"{}\"]) ?? {{}}\n",
+            path.display()
+        )
+    };
+    for registry in [VrlRegistry::Parser, VrlRegistry::Enrichment] {
+        let compile = |code: &str| {
+            super::vrl_guard::compile_formatted(code, &registry.functions())
+                .map(|_| ())
+                .map_err(|errors| errors.join("\n"))
+        };
+        let present = compile(&program(&file)).expect_err("an existing file must not be read");
+        let absent = compile(&program(&missing)).expect_err("a missing file is refused too");
+        assert!(present.contains("alias_sources is disabled"), "{present}");
+        // The answer must not tell whether a path exists.
+        let hide = |text: &str, path: &std::path::Path| text.replace(&path.display().to_string(), "<path>");
+        assert_eq!(
+            hide(&present, &file).lines().next(),
+            hide(&absent, &missing).lines().next()
+        );
+        compile(
+            ".a = parse_groks(string!(.message), patterns: [\"%{P}\"], aliases: {\"P\": \"%{DATA:x}\"}) ?? {}\n",
+        )
+        .expect("inline aliases keep working");
+    }
+    assert!(!super::VrlValidator::new().validate_vrl(&program(&file)).await.unwrap().valid);
 }
 
 #[tokio::test]

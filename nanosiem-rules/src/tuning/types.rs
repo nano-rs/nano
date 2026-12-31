@@ -23,6 +23,12 @@ pub enum BaselineStatus {
     Established,
 }
 
+/// Canonical rationale prefix identifying deterministic OCSF FP-graduation proposals
+/// (`NAN-6443`) without requiring a schema migration. Enforced at BOTH the orchestrator
+/// and `TuningRepository::ensure_autonomous_policy` DB boundary so FP-graduation proposals
+/// NEVER auto-apply and always require explicit human review.
+pub const FP_GRADUATION_RATIONALE_PREFIX: &str = "OCSF FP graduation:";
+
 /// Type of tuning proposal
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -544,6 +550,178 @@ pub struct RuleVersion {
     pub tuning_proposal_id: Option<Uuid>,
     /// Version this was reverted from (if revert)
     pub reverted_from_version: Option<i32>,
+    /// JSONB snapshot of YAML frontmatter settings and AI triage hints at version time
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_snapshot: Option<serde_json::Value>,
+}
+
+/// Format lookback minutes into the YAML frontmatter duration shorthand
+/// matching frontend `formatMinutesToDuration` (`1440 -> "1d"`, `60 -> "1h"`, `15 -> "15m"`).
+pub fn format_lookback_minutes(minutes: i32) -> String {
+    if minutes >= 1440 && minutes % 1440 == 0 {
+        format!("{}d", minutes / 1440)
+    } else if minutes >= 60 && minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Encode `(playbook_selector_mode, playbook_id)` into the YAML frontmatter
+/// `playbook:` shorthand (`"adaptive"`, `"pb_<typeid>"`, or `None`).
+pub fn encode_playbook_snapshot(
+    selector_mode: &str,
+    playbook_id: Option<Uuid>,
+) -> Option<String> {
+    match selector_mode {
+        "adaptive" => Some("adaptive".to_string()),
+        "specific" => playbook_id.map(|id| {
+            nanosiem_core::typeid::encode(nanosiem_core::typeid::playbook::PREFIX, &id)
+        }),
+        _ => None,
+    }
+}
+
+/// Normalize `detection_mode` database/enum text into YAML frontmatter spelling
+/// (`"realtime"` | `"scheduled"`).
+pub fn normalize_detection_mode_snapshot(raw: &str) -> &'static str {
+    match raw {
+        "real-time" | "realtime" => "realtime",
+        _ => "scheduled",
+    }
+}
+
+/// Inputs for building a version `metadata_snapshot` JSONB payload.
+pub struct RuleMetadataSnapshotInput<'a> {
+    pub author: Option<&'a str>,
+    pub mode: &'a str,
+    pub detection_mode: &'a str,
+    pub dataset: Option<&'a str>,
+    pub baseline_version: Option<i32>,
+    pub folder: Option<&'a str>,
+    pub alert_mode: &'a str,
+    pub mitre_tactics: &'a [String],
+    pub mitre_techniques: &'a [String],
+    pub tags: &'a [String],
+    pub playbook_selector_mode: &'a str,
+    pub playbook_id: Option<Uuid>,
+    pub schedule_cron: Option<&'a str>,
+    pub lookback_minutes: Option<i32>,
+    pub reference_url: Option<&'a str>,
+    pub ai_triage_hints: serde_json::Value,
+}
+
+/// Build the canonical `metadata_snapshot` JSON object stored on
+/// `detection_rule_versions`.
+pub fn build_rule_metadata_snapshot(input: RuleMetadataSnapshotInput<'_>) -> serde_json::Value {
+    let clean_opt = |s: Option<&str>| -> Option<String> {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let dataset = input
+        .dataset
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("logs");
+    let lookback = input
+        .lookback_minutes
+        .filter(|&m| m > 0)
+        .map(format_lookback_minutes);
+    let playbook = encode_playbook_snapshot(input.playbook_selector_mode, input.playbook_id);
+
+    let mut obj = serde_json::Map::new();
+    if let Some(author) = clean_opt(input.author) {
+        obj.insert("author".to_string(), serde_json::Value::String(author));
+    }
+    obj.insert(
+        "mode".to_string(),
+        serde_json::Value::String(input.mode.to_string()),
+    );
+    obj.insert(
+        "detection_mode".to_string(),
+        serde_json::Value::String(normalize_detection_mode_snapshot(input.detection_mode).to_string()),
+    );
+    obj.insert(
+        "dataset".to_string(),
+        serde_json::Value::String(dataset.to_string()),
+    );
+    if let Some(bv) = input.baseline_version {
+        obj.insert("baseline_version".to_string(), serde_json::json!(bv));
+    }
+    if let Some(folder) = clean_opt(input.folder) {
+        obj.insert("folder".to_string(), serde_json::Value::String(folder));
+    }
+    obj.insert(
+        "alert_mode".to_string(),
+        serde_json::Value::String(
+            if input.alert_mode.is_empty() {
+                "grouped"
+            } else {
+                input.alert_mode
+            }
+            .to_string(),
+        ),
+    );
+    obj.insert(
+        "mitre_tactics".to_string(),
+        serde_json::json!(input.mitre_tactics),
+    );
+    obj.insert(
+        "mitre_techniques".to_string(),
+        serde_json::json!(input.mitre_techniques),
+    );
+    obj.insert("tags".to_string(), serde_json::json!(input.tags));
+    if let Some(pb) = playbook {
+        obj.insert("playbook".to_string(), serde_json::Value::String(pb));
+    }
+    if let Some(schedule) = clean_opt(input.schedule_cron) {
+        obj.insert("schedule".to_string(), serde_json::Value::String(schedule));
+    }
+    if let Some(lb) = lookback {
+        obj.insert("lookback".to_string(), serde_json::Value::String(lb));
+    }
+    if let Some(ref_url) = clean_opt(input.reference_url) {
+        obj.insert("reference_url".to_string(), serde_json::Value::String(ref_url));
+    }
+    obj.insert("ai_triage_hints".to_string(), input.ai_triage_hints);
+    serde_json::Value::Object(obj)
+}
+
+/// Build a canonical `metadata_snapshot` JSON object from a [`DetectionRule`].
+pub fn metadata_snapshot_from_rule(rule: &nanosiem_core::models::DetectionRule) -> serde_json::Value {
+    use nanosiem_core::models::detection_rule::{AlertMode, DetectionMode};
+
+    let mode_str = rule.mode.to_string();
+    let detection_mode_str = match rule.detection_mode {
+        DetectionMode::RealTime => "realtime",
+        DetectionMode::Scheduled => "scheduled",
+    };
+    let alert_mode_str = match rule.alert_mode {
+        AlertMode::Grouped => "grouped",
+        AlertMode::PerEvent => "per_event",
+    };
+    let hints_json = serde_json::to_value(&rule.ai_triage_hints.0)
+        .unwrap_or_else(|_| serde_json::json!({ "ignore_when": [], "suspicious_when": [], "context": null }));
+
+    build_rule_metadata_snapshot(RuleMetadataSnapshotInput {
+        author: rule.author.as_deref(),
+        mode: &mode_str,
+        detection_mode: detection_mode_str,
+        dataset: rule.dataset.as_deref(),
+        baseline_version: rule.baseline_version,
+        folder: rule.folder.as_deref(),
+        alert_mode: alert_mode_str,
+        mitre_tactics: &rule.mitre_tactics,
+        mitre_techniques: &rule.mitre_techniques,
+        tags: &rule.tags,
+        playbook_selector_mode: &rule.playbook_selector_mode,
+        playbook_id: rule.playbook_id,
+        schedule_cron: rule.schedule_cron.as_deref(),
+        lookback_minutes: rule.lookback_minutes,
+        reference_url: rule.reference_url.as_deref(),
+        ai_triage_hints: hints_json,
+    })
 }
 
 impl RuleVersion {
@@ -581,6 +759,7 @@ impl RuleVersion {
             change_reason: change_reason.into(),
             tuning_proposal_id,
             reverted_from_version: None,
+            metadata_snapshot: Some(metadata_snapshot_from_rule(rule)),
         }
     }
 
@@ -1015,5 +1194,115 @@ mod tests {
         assert_eq!(baseline.created_by, None);
         assert_eq!(baseline.tuning_proposal_id, None);
         assert_eq!(baseline.created_at, created_at);
+
+        let snap = baseline
+            .metadata_snapshot
+            .as_ref()
+            .expect("metadata_snapshot populated on from_rule/baseline_from_rule");
+        assert_eq!(snap["mode"], "live");
+        assert_eq!(snap["detection_mode"], "scheduled");
+        assert_eq!(snap["dataset"], "logs");
+        assert_eq!(snap["alert_mode"], "grouped");
+        assert_eq!(snap["lookback"], "15m");
+        assert!(snap["ai_triage_hints"].is_object());
+    }
+
+    #[test]
+    fn metadata_snapshot_captures_frontmatter_and_triage_hints() {
+        use nanosiem_core::models::detection_rule::{AlertMode, DetectionMode, DetectionRule, RuleMode, Severity};
+
+        let pb_id = Uuid::now_v7();
+        let mut rule = DetectionRule {
+            id: Uuid::now_v7(),
+            name: "nano_threatfox_ioc_hit".into(),
+            description: Some("Real-time ThreatFox IOC hit".into()),
+            query: r#"enrichments.provider="threatfox""#.into(),
+            severity: Severity::High,
+            mitre_tactics: vec!["TA0001".into(), "TA0011".into()],
+            mitre_techniques: vec!["T1071.001".into(), "T1190".into()],
+            schedule_cron: Some("*/5 * * * *".into()),
+            mode: RuleMode::Alerting,
+            narrative: None,
+            reference_url: Some("https://example.test/advisory".into()),
+            author: Some("nano.rs".into()),
+            tags: vec!["threatfox".into(), "tier0".into()],
+            ai_generated: false,
+            realtime_enabled: true,
+            detection_mode: DetectionMode::RealTime,
+            materialized_view_name: None,
+            risk_score: None,
+            risk_entity_field: None,
+            risk_modifiers: sqlx::types::Json(vec![]),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_run_at: None,
+            last_match_at: None,
+            match_count: 0,
+            live_match_count: 0,
+            archived: false,
+            folder: Some("nano-threat-intel".into()),
+            ai_triage_hints: sqlx::types::Json(AiTriageHints {
+                ignore_when: vec!["Known scanner IPs with no 2xx response".into()],
+                suspicious_when: vec!["Outbound C2 callback from app host".into()],
+                context: Some("Check Cloudflare edge logs".into()),
+            }),
+            lookback_minutes: Some(60),
+            dataset: Some("logs".into()),
+            baseline_version: None,
+            auto_tuning_enabled: true,
+            auto_tuning_min_confidence: 0.8,
+            auto_tuning_critical: false,
+            auto_tuning_disabled_until: None,
+            case_visibility: "public".into(),
+            case_assigned_group: None,
+            alert_mode: AlertMode::PerEvent,
+            next_run_at: None,
+            claimed_by: None,
+            claimed_at: None,
+            playbook_selector_mode: "specific".into(),
+            playbook_id: Some(pb_id),
+            source_path: None,
+            source_repo_url: None,
+            kind: "standard".into(),
+            alert_cooldown_minutes: None,
+            consecutive_failures: 0,
+            failing_since: None,
+            last_error: None,
+            last_error_at: None,
+        };
+
+        let snap = metadata_snapshot_from_rule(&rule);
+        assert_eq!(snap["author"], "nano.rs");
+        assert_eq!(snap["mode"], "alerting");
+        assert_eq!(snap["detection_mode"], "realtime");
+        assert_eq!(snap["dataset"], "logs");
+        assert_eq!(snap["folder"], "nano-threat-intel");
+        assert_eq!(snap["alert_mode"], "per_event");
+        assert_eq!(snap["mitre_tactics"], serde_json::json!(["TA0001", "TA0011"]));
+        assert_eq!(snap["mitre_techniques"], serde_json::json!(["T1071.001", "T1190"]));
+        assert_eq!(snap["tags"], serde_json::json!(["threatfox", "tier0"]));
+        assert_eq!(snap["schedule"], "*/5 * * * *");
+        assert_eq!(snap["lookback"], "1h");
+        assert_eq!(snap["reference_url"], "https://example.test/advisory");
+        assert_eq!(
+            snap["playbook"],
+            nanosiem_core::typeid::encode(nanosiem_core::typeid::playbook::PREFIX, &pb_id)
+        );
+        assert_eq!(
+            snap["ai_triage_hints"]["ignore_when"],
+            serde_json::json!(["Known scanner IPs with no 2xx response"])
+        );
+        assert_eq!(
+            snap["ai_triage_hints"]["suspicious_when"],
+            serde_json::json!(["Outbound C2 callback from app host"])
+        );
+        assert_eq!(snap["ai_triage_hints"]["context"], "Check Cloudflare edge logs");
+
+        rule.playbook_selector_mode = "adaptive".into();
+        rule.playbook_id = None;
+        rule.lookback_minutes = Some(1440);
+        let snap_adaptive = metadata_snapshot_from_rule(&rule);
+        assert_eq!(snap_adaptive["playbook"], "adaptive");
+        assert_eq!(snap_adaptive["lookback"], "1d");
     }
 }

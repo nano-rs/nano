@@ -569,12 +569,25 @@ impl CredentialRepository {
         &self,
         id: Uuid,
     ) -> Result<serde_json::Value, CredentialRepositoryError> {
+        self.get_decrypted_on(&self.pool, id).await
+    }
+
+    /// [`Self::get_decrypted`] executed on an existing PostgreSQL executor
+    /// (pool or open transaction) with zero secondary pool checkouts (`NAN-6448`).
+    pub async fn get_decrypted_on<'e, E>(
+        &self,
+        executor: E,
+        id: Uuid,
+    ) -> Result<serde_json::Value, CredentialRepositoryError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let row =
             sqlx::query(
                 "SELECT credentials_encrypted, nonce, external_id FROM cloud_credentials WHERE id = $1",
             )
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(executor)
                 .await?
                 .ok_or(CredentialRepositoryError::NotFound(id))?;
 

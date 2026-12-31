@@ -1443,7 +1443,8 @@ fn collapse_delimited_volatile_nums(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'-' {
             let h_start = i + 1;
-            if h_start + 36 <= bytes.len() && is_uuid(&s[h_start..h_start + 36]) {
+            // `get` (not slicing): the 36-byte window can end inside a multibyte character.
+            if s.get(h_start..h_start + 36).is_some_and(is_uuid) {
                 let u_end = h_start + 36;
                 if u_end == bytes.len() || !bytes[u_end].is_ascii_alphanumeric() {
                     out.push_str(&s[last_copy..h_start]);
@@ -4646,5 +4647,26 @@ mod tests {
         }
         assert!(is_privileged_operation_ascii("KMS:Decrypt"));
         assert!(is_privileged_operation_ascii("  iam:CreateAccessKey.  "));
+    }
+
+    #[test]
+    fn skeletonize_cmdline_never_splits_multibyte_chars_after_a_dash() {
+        // The 36-byte GUID window after a `-` used to be sliced by byte offset, so any multibyte
+        // character straddling its end panicked. Sweep every alignment for 2/3/4-byte chars.
+        for ch in ["é", "漢", "🔥"] {
+            for pad in 0..48usize {
+                let tok = format!("run-{}{ch}{}", "z".repeat(pad), "b".repeat(48));
+                assert_eq!(skeletonize_cmdline(&tok), tok);
+                let all_wide = format!("x-{}{}", "z".repeat(pad), ch.repeat(40));
+                assert!(skeletonize_cmdline(&all_wide).starts_with("x-"));
+            }
+        }
+        // Volatile tokens next to non-ASCII text still collapse.
+        assert_eq!(
+            skeletonize_cmdline("é-550e8400-e29b-41d4-a716-446655440000"),
+            "é-<GUID>"
+        );
+        assert_eq!(skeletonize_cmdline("é-0a1b2c3d4e"), "é-<HEX>");
+        assert_eq!(skeletonize_cmdline("é_20261223é"), "é_<NUM>é");
     }
 }

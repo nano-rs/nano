@@ -79,9 +79,11 @@ pub async fn get_lookup_table_usage(
         .await
         .map_err(lookup_error_to_api)?;
 
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
     let token = format!("@{}", name);
     let usage: Vec<LookupUsage> = rule_refs
         .into_iter()
+        .filter(|r| visible.as_ref().is_none_or(|ids| ids.contains(&r.id)))
         .map(|r| build_usage(r, &token))
         .collect();
 

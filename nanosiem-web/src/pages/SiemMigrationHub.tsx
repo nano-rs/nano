@@ -225,6 +225,7 @@ export function SiemMigrationHub() {
   const canViewDetections = hasPermission('detections:view');
   const canCreateDetections = hasPermission('detections:create');
   const canPromoteDetections = hasPermission('detections:promote');
+  const canPullFromPrivateNetwork = hasPermission('settings:system');
   const canDeleteDetections = hasPermission('detections:delete');
   const canViewSources = hasPermission('log_sources:view');
   const canCreateSources = hasPermission('log_sources:create');
@@ -1386,6 +1387,7 @@ export function SiemMigrationHub() {
             hostedEnclave={hostedEnclave}
             allowInsecureTlsPermitted={allowInsecureTlsPermitted}
             privateNetworksPermitted={privateNetworksPermitted}
+            canPullFromPrivateNetwork={canPullFromPrivateNetwork}
             headingRef={headingRef}
             motionClass={motionClass}
             onPull={(req) => pullMutation.mutate(req)}

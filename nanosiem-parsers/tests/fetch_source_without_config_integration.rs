@@ -370,13 +370,13 @@ async fn boot_and_delete_scenario(pool: PgPool, owned: Owned) {
     let sources = LogSourceService::with_dual_pool_and_vector_config(&dual, vector);
     let configs = SourceConfigService::with_publication_vector_config_dir(pool.clone(), dir.path());
 
-    // Boot on a cold tree. Two enabled configurations deploy in name order;
+    // Boot on a cold tree. Two deployed configurations deploy again in name order;
     // a live source reads from the SECOND. When the first one deploys, the
     // second is not on disk yet: that must not page (it used to raise, then
     // resolve, a High condition on every pod start).
     let stem = &Uuid::new_v4().simple().to_string()[..8];
-    let first = config(&pool, &owned, &format!("a0_{stem}"), "http", false).await;
-    let second = config(&pool, &owned, &format!("a1_{stem}"), "http", false).await;
+    let first = config(&pool, &owned, &format!("a0_{stem}"), "http", true).await;
+    let second = config(&pool, &owned, &format!("a1_{stem}"), "http", true).await;
     routing_rule(&pool, first).await;
     routing_rule(&pool, second).await;
     let on_second = live_bound(&pool, &sources, &owned, second).await;
@@ -407,7 +407,7 @@ async fn boot_and_delete_scenario(pool: PgPool, owned: Owned) {
         .await
         .unwrap();
     owned.credentials.lock().unwrap().push(credential.id);
-    let broken = config(&pool, &owned, &format!("a0a_{stem}"), "kafka", false).await;
+    let broken = config(&pool, &owned, &format!("a0a_{stem}"), "kafka", true).await;
     sqlx::query("UPDATE source_configurations SET credential_id = $2 WHERE id = $1")
         .bind(broken)
         .bind(credential.id)

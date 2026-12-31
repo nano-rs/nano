@@ -314,9 +314,10 @@ def test_author_validate_test_lifecycle_mitre_and_matches(
         page.click({"role": "button", "name": "Versions", "exact": True})
         v1 = min(versions, key=lambda v: v["version_number"])
         page.click({"testid": f"rule-version-v{v1['version_number']}"})
-        page.click({"role": "button", "name": f"Revert to v{v1['version_number']}", "exact": True})
-        page.click({"role": "button", "name": "Revert rule", "exact": True})
-        page.wait_text(f"Reverted to v{v1['version_number']}", exact=False, timeout_ms=30_000)
+        page.wait_for({"testid": "rule-version-diff-pane"}, timeout_ms=15_000)
+        page.click({"testid": "diff-restore-button"})
+        page.click({"role": "button", "name": f"Restore v{v1['version_number']}", "exact": True, "within": {"role": "alertdialog"}})
+        page.wait_text(f"Restored v{v1['version_number']}", exact=False, timeout_ms=30_000)
         reverted = eventually(lambda: _rule(client, rule_id), timeout=30, desc="query reverted",
                               ok=lambda r: "198.51.100.99" not in r["query"])
         assert reverted["query"].strip() == v1_query.strip(), (reverted["query"], v1_query)

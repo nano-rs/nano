@@ -14,23 +14,40 @@
 //! does the real normalizing. The sync status is derived from the counts by
 //! [`verdict`].
 
-/// A compiled enrichment normalizer program evaluated in-process over each
-/// identity record before emission (NAN-3483).
+/// What an enrichment normalizer makes of a page of identity records
+/// (NAN-3483).
 ///
-/// Implemented by `nanosiem_parsers::CompiledNormalizer` so `nanosiem-core`
-/// keeps zero upward dependency on the VRL compiler crate.
+/// Implemented by `nanosiem_parsers` so `nanosiem-core` keeps zero upward
+/// dependency on the VRL compiler crate.
+#[async_trait::async_trait]
 pub trait IdentityNormalizer: std::fmt::Debug + Send + Sync {
-    /// Whether the program maps `input` (no abort, no runtime error).
-    fn accepts(&self, input: &serde_json::Value) -> bool;
+    /// Run the program on every record. `Err` means the program could not be
+    /// run to its end (its time or memory limit, no free worker), which is not
+    /// a verdict about any record.
+    async fn check(&self, records: &[serde_json::Value]) -> Result<NormalizerCheck, String>;
+}
 
-    /// Run the program on one record; `Err` carries the dead-letter reason.
-    fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, String>;
+/// The verdict on one page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NormalizerCheck {
+    /// Records the program aborts on.
+    pub rejected: u64,
+    /// The dead-letter reason of the first one.
+    pub first_reason: Option<String>,
 }
 
 /// Compiler port that turns an enrichment `normalize_vrl` program into an
 /// [`IdentityNormalizer`].
+#[async_trait::async_trait]
 pub trait IdentityNormalizerCompiler: Send + Sync {
-    fn compile(&self, normalize_vrl: &str) -> Result<Box<dyn IdentityNormalizer>, String>;
+    /// `origin` decides where the program runs: a built-in one is part of this
+    /// binary, an imported one is somebody's text and must be isolated
+    /// (NAN-6314).
+    async fn compile(
+        &self,
+        normalize_vrl: &str,
+        origin: &NormalizerOrigin,
+    ) -> Result<Box<dyn IdentityNormalizer>, String>;
 }
 
 /// Where a gate's normalizer came from, for status messages.
@@ -63,13 +80,13 @@ impl IdentityRecordGate {
     /// Compile `normalize_vrl` for `source` using `compiler`. An error names
     /// the source so a broken normalizer fails the sync loudly instead of
     /// dead-lettering every record.
-    pub fn new(
+    pub async fn new(
         source: &str,
         origin: NormalizerOrigin,
         normalize_vrl: &str,
         compiler: &dyn IdentityNormalizerCompiler,
     ) -> Result<Self, String> {
-        let normalizer = compiler.compile(normalize_vrl).map_err(|e| {
+        let normalizer = compiler.compile(normalize_vrl, &origin).await.map_err(|e| {
             format!("identity normalizer for source '{source}' ({origin}) does not compile: {e}")
         })?;
         Ok(Self {
@@ -94,18 +111,24 @@ impl IdentityRecordGate {
     /// the real normalizing and dead-lettering; this only predicts it so the
     /// sync status is honest. Records must already carry the lane tags
     /// (`kind`/`source`/`provider_id`) the normalizer reads.
-    pub fn tally(&self, records: &[serde_json::Value], tally: &mut SyncTally) {
-        for record in records {
-            tally.total += 1;
-            if self.normalizer.accepts(record) {
-                continue;
-            }
-            tally.dead_lettered += 1;
-            // Only the first rejection pays for the explained re-run.
-            if tally.first_reason.is_none() {
-                tally.first_reason = self.normalizer.run(record).err();
-            }
+    ///
+    /// `Err` names the normalizer that could not finish; the sync fails with it.
+    pub async fn tally(
+        &self,
+        records: &[serde_json::Value],
+        tally: &mut SyncTally,
+    ) -> Result<(), String> {
+        let check = self
+            .normalizer
+            .check(records)
+            .await
+            .map_err(|e| format!("{} ({}) could not run: {e}", self.transform, self.origin))?;
+        tally.total += records.len() as u64;
+        tally.dead_lettered += check.rejected;
+        if tally.first_reason.is_none() {
+            tally.first_reason = check.first_reason;
         }
+        Ok(())
     }
 }
 

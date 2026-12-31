@@ -331,7 +331,8 @@ impl SchedulerService {
         claim: Option<(&str, i64)>,
     ) -> Result<(usize, usize), SchedulerError> {
         let mut last_error = None;
-        let max_attempts = job.retry_policy.max_retries + 1;
+        let retry_policy = job.retry_policy.bounded();
+        let max_attempts = retry_policy.max_retries + 1;
 
         for attempt in 1..=max_attempts {
             info!(
@@ -369,12 +370,12 @@ impl SchedulerService {
                             job_id = %job.id,
                             attempt,
                             max_attempts,
-                            delay_secs = job.retry_policy.retry_delay_secs,
+                            delay_secs = retry_policy.retry_delay_secs,
                             error = %error_msg,
                             "Job attempt failed, will retry after delay"
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(
-                            job.retry_policy.retry_delay_secs,
+                            retry_policy.retry_delay_secs,
                         ))
                         .await;
                     } else {
@@ -404,7 +405,11 @@ impl SchedulerService {
         // any DNS resolution or TCP connect when AIRGAP_MODE=true.
         ensure_scheduler_egress_allowed(crate::ai_provider::airgap_mode_enabled())?;
 
-        info!(job_id = %job.id, url = %job.url, "Fetching data from URL");
+        info!(
+            job_id = %job.id,
+            url = %super::secrets::redact_url_for_audit(&job.url),
+            "Fetching data from URL"
+        );
 
         // NAN-2018 + WS4: SSRF-validate, resolve, and DNS-pin EVERY hop
         // (including redirects), refuse HTTPS -> HTTP downgrades, and strip
@@ -448,7 +453,7 @@ impl SchedulerService {
                 &job.url,
                 std::time::Duration::from_secs(SCHEDULER_FETCH_TIMEOUT_SECS),
                 crate::inputlookup::ProxyPolicy::Direct,
-                4,
+                5,
                 auth_headers.as_deref(),
             )
             .await
@@ -460,7 +465,11 @@ impl SchedulerService {
                     SchedulerError::FetchError("Request timed out".to_string())
                 }
                 crate::inputlookup::PinnedFetchError::Http(he) if he.is_connect() => {
-                    SchedulerError::FetchError(format!("Connection failed: {}", he))
+                    SchedulerError::FetchError(format!("Connection failed: {}", he.without_url()))
+                }
+                // The URL can carry a key; the error is stored and shown.
+                crate::inputlookup::PinnedFetchError::Http(he) => {
+                    SchedulerError::FetchError(he.without_url().to_string())
                 }
                 other => SchedulerError::FetchError(other.to_string()),
             })?;
@@ -510,7 +519,10 @@ impl SchedulerService {
                     ))
                 }
                 crate::http_body::BodyReadError::Transport(e) => {
-                    SchedulerError::FetchError(format!("Failed to read response body: {}", e))
+                    SchedulerError::FetchError(format!(
+                        "Failed to read response body: {}",
+                        e.without_url()
+                    ))
                 }
             })?;
 
@@ -533,6 +545,34 @@ impl SchedulerService {
                 content.len(),
                 max_response_size
             )));
+        }
+
+        // Transparently decompress bounded `.zip` / `.gz` feeds before format
+        // validation, header detection, and upload (zero-copy for plain payloads).
+        // Cap decompression to `min(max_response_size, MAX_FILE_SIZE)` so
+        // `UploadService::upload` cannot fail on an oversized decompressed body,
+        // and reject nested archives so no second decompression pass can occur.
+        let max_decompressed = max_response_size.min(crate::upload::MAX_FILE_SIZE);
+        let content = match crate::upload::decompress_bounded(
+            &content,
+            *expected_format,
+            max_decompressed,
+        )
+        .map_err(|e| SchedulerError::FetchError(format!("Failed to decompress response: {e}")))?
+        {
+            std::borrow::Cow::Borrowed(_) => content,
+            std::borrow::Cow::Owned(decompressed) => decompressed,
+        };
+
+        if content.is_empty() {
+            return Err(SchedulerError::FetchError(
+                "Empty response received after decompression".to_string(),
+            ));
+        }
+        if crate::upload::is_archive(&content) {
+            return Err(SchedulerError::FetchError(
+                "Nested compressed archives are not supported".to_string(),
+            ));
         }
 
         // Basic content format validation
@@ -1146,6 +1186,17 @@ fn is_content_type_compatible(
 
     let ct_lower = content_type.to_lowercase();
 
+    // Compressed archive feeds (`.zip`, `.gz`) and generic binary downloads are
+    // valid carriers for any lookup format and are inspected via magic bytes.
+    if ct_lower.contains("application/zip")
+        || ct_lower.contains("application/x-zip-compressed")
+        || ct_lower.contains("application/gzip")
+        || ct_lower.contains("application/x-gzip")
+        || ct_lower.contains("application/octet-stream")
+    {
+        return true;
+    }
+
     match expected_format {
         FileFormat::Csv => {
             ct_lower.contains("text/csv")
@@ -1320,6 +1371,31 @@ mod tests {
             describe_cron("0 0 0 * * SUN").unwrap(),
             "Weekly on Sunday at midnight"
         );
+    }
+
+    #[test]
+    fn test_is_content_type_compatible_accepts_zip_and_gzip() {
+        use crate::upload::FileFormat;
+
+        for fmt in [FileFormat::Csv, FileFormat::Json, FileFormat::Ndjson] {
+            for ct in [
+                "application/zip",
+                "application/x-zip-compressed",
+                "application/gzip",
+                "application/x-gzip",
+                "application/octet-stream",
+                "APPLICATION/ZIP; charset=binary",
+            ] {
+                assert!(
+                    is_content_type_compatible(ct, &fmt),
+                    "expected '{ct}' to be compatible with {fmt:?}"
+                );
+            }
+            assert!(
+                !is_content_type_compatible("text/html; charset=utf-8", &fmt),
+                "HTML error page must still warn for {fmt:?}"
+            );
+        }
     }
 }
 

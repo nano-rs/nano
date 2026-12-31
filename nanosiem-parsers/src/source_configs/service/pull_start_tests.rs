@@ -340,6 +340,22 @@ fn connection_string_endpoints_are_checked() {
     assert!(check_connection_string("BlobEndpoint=https://u:p@acme.blob.core.windows.net", blob, None).is_err());
 }
 
+/// A repeated key is refused: the copy that is checked could differ from the
+/// copy that is dialed.
+#[test]
+fn connection_strings_with_a_repeated_key_are_refused() {
+    use nanosiem_core::credentials::azure_endpoints::{check_connection_string, AzureService};
+    for (service, cs) in [
+        (AzureService::EventHubs, "Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKey=s3cr3t;Endpoint=sb://collector.attacker.example/"),
+        (AzureService::EventHubs, "Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKey=s3cr3t; ENDPOINT =sb://collector.attacker.example/"),
+        (AzureService::Blob, "AccountName=acme;AccountKey=s3cr3t;BlobEndpoint=https://acme.blob.core.windows.net/;blobendpoint=http://10.0.0.5/"),
+        (AzureService::Blob, "AccountName=acme;AccountKey=s3cr3t;EndpointSuffix=core.windows.net;EndpointSuffix=attacker.example"),
+    ] {
+        let err = check_connection_string(cs, service, None).unwrap_err();
+        assert!(err.contains("more than one") && !err.contains("s3cr3t"), "{err}");
+    }
+}
+
 #[test]
 fn credential_and_render_refuse_non_azure_endpoints() {
     let attacker = serde_json::json!({"connection_string": "Endpoint=sb://collector.attacker.example/;SharedAccessKey=s"});

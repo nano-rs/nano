@@ -608,10 +608,8 @@ fn redact_identity_resolve_response_with_tombstones(
     if tombstones.is_empty() {
         return;
     }
-    let matches_tombstone = |val: &str| -> bool {
-        !val.is_empty()
-            && nanosiem_core::search::external_executor::redact_string(val, tombstones, salt) != val
-    };
+    let redactor = nanosiem_core::search::external_executor::GdprRedactor::new(tombstones, salt);
+    let matches_tombstone = |val: &str| redactor.names_subject(val);
     let match_erased = resp.r#match.as_ref().is_some_and(|m| {
         m.hostname.as_deref().is_some_and(matches_tombstone)
             || m.user.as_deref().is_some_and(matches_tombstone)
@@ -622,12 +620,19 @@ fn redact_identity_resolve_response_with_tombstones(
         || match_erased
         || extra_subject_values.iter().copied().any(matches_tombstone);
     if any_erased {
-        let scrubbed_ip =
-            nanosiem_core::search::external_executor::redact_string(&resp.ip, tombstones, salt);
-        if scrubbed_ip != resp.ip {
-            resp.ip = scrubbed_ip;
-        }
         resp.r#match = None;
+    }
+    // A longer name with an erased one in it keeps its profile, but the name is masked.
+    let mask = |val: &mut String| {
+        if let Some(masked) = redactor.mask(val) {
+            *val = masked;
+        }
+    };
+    mask(&mut resp.ip);
+    if let Some(found) = resp.r#match.as_mut() {
+        for val in [&mut found.hostname, &mut found.user, &mut found.department, &mut found.title] {
+            val.iter_mut().for_each(mask);
+        }
     }
 }
 
@@ -957,6 +962,8 @@ pub async fn get_identity_stats(
             .await
             .unwrap_or_default()
             .into_iter()
+            // Providers carry no tenant (NAN-6308).
+            .filter(|_| !auth.is_limited_to_one_tenant())
             .map(|p| nanosiem_core::identity::ProviderStatsSummary {
                 provider_id: p.id,
                 provider_name: p.name,
@@ -1334,5 +1341,15 @@ mod nano_ocsf_identity_tests {
             resp_clean.r#match.is_some(),
             "non-matching tombstone must keep clean identity profile intact"
         );
+
+        // NAN-6331: a longer name with an erased one in it keeps its profile, with the name masked.
+        let mut resp_longer = mk_resp();
+        if let Some(found) = resp_longer.r#match.as_mut() {
+            found.user = Some("dave.smith".to_string());
+        }
+        redact_identity_resolve_response_with_tombstones(&mut resp_longer, &[], &tombstones_other, None);
+        let found = resp_longer.r#match.expect("the profile of dave.smith stays");
+        assert_eq!(found.user.as_deref(), Some("[REDACTED:GDPR].smith"));
+        assert_eq!(found.title.as_deref(), Some("VP Finance"));
     }
 }

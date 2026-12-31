@@ -9,10 +9,10 @@
 //! - Follows redirects safely
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use url::Url;
 use governor::{
     clock::DefaultClock,
@@ -71,7 +71,7 @@ pub enum FetchError {
 /// Cached response entry
 struct CacheEntry {
     /// The response body
-    body: String,
+    body: Arc<str>,
     /// When this entry was created
     created_at: Instant,
     /// TTL for this entry
@@ -84,6 +84,60 @@ impl CacheEntry {
     }
 }
 
+/// Most responses the cache holds.
+const MAX_CACHE_ENTRIES: usize = 256;
+/// Most text (URLs plus bodies) the cache holds.
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// URL -> response, bounded by entry count and by total size. Every new URL a
+/// caller asks for adds an entry, so without a bound the cache grows for as
+/// long as the process lives.
+#[derive(Default)]
+struct ResponseCache {
+    entries: HashMap<String, CacheEntry>,
+    bytes: usize,
+}
+
+impl ResponseCache {
+    fn remove(&mut self, url: &str) {
+        if let Some((url, entry)) = self.entries.remove_entry(url) {
+            self.bytes = self.bytes.saturating_sub(url.len() + entry.body.len());
+        }
+    }
+
+    fn drop_expired(&mut self) {
+        self.entries.retain(|_, entry| !entry.is_expired());
+        self.bytes = self.entries.iter().map(|(url, e)| url.len() + e.body.len()).sum();
+    }
+
+    /// Store `entry`, dropping expired entries first and then the oldest ones
+    /// to make room. A response too big for the whole cache is not kept.
+    fn insert(&mut self, url: &str, entry: CacheEntry) {
+        self.remove(url);
+        let size = url.len() + entry.body.len();
+        if size > MAX_CACHE_BYTES {
+            return;
+        }
+        let full = |c: &Self| c.entries.len() >= MAX_CACHE_ENTRIES || c.bytes + size > MAX_CACHE_BYTES;
+        if full(self) {
+            self.drop_expired();
+        }
+        while full(self) {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.created_at)
+                .map(|(url, _)| url.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.bytes += size;
+        self.entries.insert(url.to_string(), entry);
+    }
+}
+
 /// HTTP fetcher with SSRF protection, caching, and rate limiting
 pub struct UrlFetcher {
     /// HTTP client
@@ -91,7 +145,7 @@ pub struct UrlFetcher {
     /// SSRF validator
     validator: SsrfValidator,
     /// Response cache (URL -> cached response)
-    cache: Arc<DashMap<String, CacheEntry>>,
+    cache: Arc<Mutex<ResponseCache>>,
     /// Rate limiter (requests per minute)
     rate_limiter: Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>,
     /// Configuration
@@ -149,7 +203,7 @@ impl UrlFetcher {
         let rate_limiter = Arc::new(RateLimiter::direct(quota));
 
         // Create cache
-        let cache = Arc::new(DashMap::new());
+        let cache = Arc::new(Mutex::new(ResponseCache::default()));
 
         let host_policy = HostPolicy::Static(config.allowed_domains.clone());
         Self {
@@ -458,43 +512,42 @@ impl UrlFetcher {
             .map_err(|e| FetchError::BodyReadError(format!("Invalid UTF-8: {}", e)))
     }
 
+    fn cache(&self) -> MutexGuard<'_, ResponseCache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Get a cached response if available and not expired
     fn get_cached(&self, url: &str) -> Option<String> {
-        self.cache.get(url).and_then(|entry| {
-            if entry.is_expired() {
-                None
-            } else {
-                Some(entry.body.clone())
-            }
-        })
+        let body = self
+            .cache()
+            .entries
+            .get(url)
+            .filter(|entry| !entry.is_expired())
+            .map(|entry| Arc::clone(&entry.body))?;
+        Some(body.to_string())
     }
 
     /// Set a cached response
     fn set_cached(&self, url: &str, body: &str, ttl: Duration) {
-        self.cache.insert(
-            url.to_string(),
-            CacheEntry {
-                body: body.to_string(),
-                created_at: Instant::now(),
-                ttl,
-            },
-        );
+        let entry = CacheEntry { body: body.into(), created_at: Instant::now(), ttl };
+        self.cache().insert(url, entry);
     }
 
     /// Clean up expired cache entries
     pub fn cleanup_cache(&self) {
-        self.cache.retain(|_, entry| !entry.is_expired());
+        self.cache().drop_expired();
     }
 
     /// Clear all cached entries
     pub fn clear_cache(&self) {
-        self.cache.clear();
+        *self.cache() = ResponseCache::default();
     }
 
     /// Get cache statistics
     pub fn cache_stats(&self) -> CacheStats {
-        let total = self.cache.len();
-        let expired = self.cache.iter().filter(|e| e.is_expired()).count();
+        let cache = self.cache();
+        let total = cache.entries.len();
+        let expired = cache.entries.values().filter(|e| e.is_expired()).count();
         CacheStats {
             total_entries: total,
             expired_entries: expired,
@@ -552,14 +605,14 @@ mod tests {
     #[test]
     fn test_cache_entry_expiration() {
         let entry = CacheEntry {
-            body: "test".to_string(),
+            body: "test".into(),
             created_at: Instant::now() - Duration::from_secs(10),
             ttl: Duration::from_secs(5),
         };
         assert!(entry.is_expired());
 
         let fresh_entry = CacheEntry {
-            body: "test".to_string(),
+            body: "test".into(),
             created_at: Instant::now(),
             ttl: Duration::from_secs(60),
         };
@@ -724,6 +777,50 @@ mod tests {
         let hit = fetcher.fetch("https://good.example/x", None, 60).await.unwrap();
         assert!(hit.from_cache);
         assert_eq!(hit.body, "fresh");
+    }
+
+    /// Asking for ever-new URLs must not grow the cache without end.
+    #[test]
+    fn cache_is_bounded_by_entries_and_by_size() {
+        let ttl = Duration::from_secs(3600);
+        let fetcher = UrlFetcher::new(InputLookupConfig::default());
+        for i in 0..MAX_CACHE_ENTRIES * 3 {
+            fetcher.set_cached(&format!("https://a.example/{i}"), "x", ttl);
+        }
+        assert_eq!(fetcher.cache_stats().total_entries, MAX_CACHE_ENTRIES);
+        let newest = format!("https://a.example/{}", MAX_CACHE_ENTRIES * 3 - 1);
+        assert_eq!(fetcher.get_cached(&newest).as_deref(), Some("x"), "newest is kept");
+        assert!(fetcher.get_cached("https://a.example/0").is_none(), "oldest goes first");
+
+        let body = "y".repeat(MAX_CACHE_BYTES / 4);
+        for i in 0..12 {
+            fetcher.set_cached(&format!("https://b.example/{i}"), &body, ttl);
+        }
+        let held: usize = fetcher.cache().entries.iter().map(|(u, e)| u.len() + e.body.len()).sum();
+        assert!(held <= MAX_CACHE_BYTES, "{held}");
+        assert_eq!(held, fetcher.cache().bytes);
+        assert!(fetcher.get_cached("https://b.example/11").is_some());
+
+        // Refreshing one URL does not count twice; a too-big body is skipped.
+        fetcher.clear_cache();
+        for _ in 0..50 {
+            fetcher.set_cached("https://c.example/", "zz", ttl);
+        }
+        assert_eq!(fetcher.cache().bytes, "https://c.example/zz".len());
+        fetcher.set_cached("https://d.example/", &"z".repeat(MAX_CACHE_BYTES), ttl);
+        assert!(fetcher.get_cached("https://d.example/").is_none());
+        assert!(fetcher.get_cached("https://c.example/").is_some());
+
+        // Expired entries make room before live ones do.
+        fetcher.clear_cache();
+        fetcher.set_cached("https://live.example/", "keep", ttl);
+        for i in 0..MAX_CACHE_ENTRIES - 1 {
+            fetcher.set_cached(&format!("https://e.example/{i}"), "x", Duration::ZERO);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        fetcher.set_cached("https://new.example/", "x", ttl);
+        assert_eq!(fetcher.get_cached("https://live.example/").as_deref(), Some("keep"));
+        assert_eq!(fetcher.cache_stats().total_entries, 2);
     }
 
     #[tokio::test]

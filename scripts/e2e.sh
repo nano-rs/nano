@@ -780,7 +780,7 @@ write_app_env() {
                 mkdir -p "$RUN_DIR/data/spool" "$RUN_DIR/data/spool-scratch" "$RUN_DIR/data/forge-profiles"
                 for kv in \
                     CLICKHOUSE_URL= \
-                    LOOKUP_STORAGE_BACKEND=nanostore \
+                    LOOKUP_STORAGE_BACKEND=postgres \
                     NANO_INGEST_TOKENS_DELIVERY=http \
                     "NANO_OCSF_DATA_DIR=$RUN_DIR/data/spool" \
                     "NANO_OCSF_SCRATCH_DIR=$RUN_DIR/data/spool-scratch" \

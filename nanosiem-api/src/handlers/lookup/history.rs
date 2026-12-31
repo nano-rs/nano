@@ -113,7 +113,7 @@ pub async fn get_lookup_table_ingestion_history(
     // notes can be rendered as `"+N rows · −M rows · K total"`.
     // ---------------------------------------------------------------------
     let scheduler_service = SchedulerService::new(state.pool.clone());
-    if let Some(job) = scheduler_service
+    if let Some(mut job) = scheduler_service
         .get_job_for_lookup_table(&name)
         .await
         .map_err(|e| {
@@ -121,6 +121,11 @@ pub async fn get_lookup_table_ingestion_history(
             ApiError::InternalError("Failed to load ingestion history".to_string())
         })?
     {
+        // The last error can quote the job's URL, which can hold a key.
+        nanosiem_core::scheduler::redact_job_for_response(
+            &mut job,
+            auth.has_permission(permissions::LOOKUP_EDIT),
+        );
         if let (Some(when), Some(status)) = (job.last_run_at, job.last_run_status) {
             let note = format_refresh_note(status.as_str(), job.last_run_error.as_deref());
             entries.push(LookupHistoryEntry {

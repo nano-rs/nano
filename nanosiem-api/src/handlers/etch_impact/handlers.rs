@@ -27,6 +27,7 @@ use utoipa::OpenApi;
 use uuid::Uuid;
 
 use super::diff::compute_parser_field_diff;
+use crate::handlers::principal_admission::principal_key;
 use super::migrator::{
     apply_validated_migrations, generate_and_validate_item_migration, is_pivt_migration_ready,
     item_needs_rollback, raw_sha256_hex, rollback_claimed_proposal_and_items,
@@ -38,7 +39,7 @@ use super::scanner::scan_downstream_impact_with_context;
 use super::types::{
     ApproveProposalRequest, ApproveProposalResponse, EtchChangeProposal, EtchClassChange,
     EtchFieldDiff, EtchImpactItem, EtchMovedField, EtchTypeChange, EtchValidationReport,
-    ListProposalsQuery, ListProposalsResponse, MigrateProposalRequest, MigrateProposalResponse,
+    HuntLeftUnchanged, ListProposalsQuery, ListProposalsResponse, MigrateProposalRequest, MigrateProposalResponse,
     PreviewImpactRequest, PreviewImpactResponse, ProposalDetailResponse, RejectProposalRequest,
     RejectProposalResponse, RollbackProposalRequest, RollbackProposalResponse,
     UpdateImpactItemQueryRequest, UpdateImpactItemQueryResponse,
@@ -170,6 +171,9 @@ pub(crate) fn check_surface_mutation_permission(
     object_type: &str,
     owner_id: Option<Uuid>,
 ) -> Result<(), ApiError> {
+    if object_type == "hunt" {
+        crate::handlers::repository_target_authz::ensure_may_write_hunts(auth)?;
+    }
     if auth.has_permission(permissions::SETTINGS_SYSTEM) {
         return match object_type {
             "detection_rule" | "hunt" | "dashboard" | "dashboard_panel" | "saved_search"
@@ -256,6 +260,91 @@ pub(crate) fn check_surface_mutation_permission(
     }
 }
 
+/// Why a hunt was left alone, for the item row and the response.
+pub(crate) const HUNT_NEEDS_FULL_SOURCE_ACCESS: &str =
+    "This hunt still uses the old fields. Someone with access to every log source needs to update it.";
+
+/// The same after a rollback: the parser is back on the old fields.
+pub(crate) const HUNT_ROLLBACK_NEEDS_FULL_SOURCE_ACCESS: &str =
+    "This hunt still uses the new fields. Someone with access to every log source needs to run the rollback again.";
+
+/// NAN-6318: a parser editor whose roles hide some log sources may change the
+/// parser but not a hunt, so the hunts it breaks are skipped and reported
+/// instead of blocking the change. Only the source restriction is skipped:
+/// a caller without `hunts:manage` is refused as before.
+pub(crate) fn leaves_hunt_unchanged(auth: &AuthContext, item: &EtchImpactItem) -> bool {
+    item.object_type == "hunt"
+        && item.impact_severity == "breaking"
+        && crate::handlers::repository_target_authz::is_source_restricted(auth)
+        && (auth.has_permission(permissions::SETTINGS_SYSTEM) || auth.has_permission(permissions::HUNTS_MANAGE))
+}
+
+/// The skipped hunts among `items`, once each.
+pub(crate) fn hunts_left_unchanged(auth: &AuthContext, items: &[EtchImpactItem]) -> Vec<HuntLeftUnchanged> {
+    let mut hunts: Vec<HuntLeftUnchanged> = Vec::new();
+    for item in items.iter().filter(|i| leaves_hunt_unchanged(auth, i)) {
+        // On its original query (rolled back) or already rewritten: nothing left to do.
+        if matches!(item.apply_status.as_str(), "applied" | "rolled_back")
+            || hunts.iter().any(|h| h.hunt_id == item.object_id)
+        {
+            continue;
+        }
+        hunts.push(HuntLeftUnchanged {
+            hunt_id: item.object_id,
+            name: item.object_name.clone(),
+            reason: if item.apply_status == "rollback_failed" {
+                HUNT_ROLLBACK_NEEDS_FULL_SOURCE_ACCESS
+            } else {
+                HUNT_NEEDS_FULL_SOURCE_ACCESS
+            }
+            .to_string(),
+        });
+    }
+    hunts
+}
+
+/// Breaking items that stop a promotion because their rewrite has not passed.
+pub(crate) fn unvalidated_breaking_items(auth: &AuthContext, items: &[EtchImpactItem]) -> Vec<Uuid> {
+    items
+        .iter()
+        .filter(|i| i.impact_severity == "breaking" && i.validation_status != "passed")
+        .filter(|i| !leaves_hunt_unchanged(auth, i))
+        .map(|i| i.id)
+        .collect()
+}
+
+/// Pure saved-search mutation authorization check enforcing NAN-2145 / NAN-6425
+/// API-key isolation (an API key without `settings:system` may mutate only saved
+/// searches it created, never its human owner's UI searches or sibling keys' searches).
+pub(crate) fn check_saved_search_mutation_permission(
+    auth: &AuthContext,
+    user_id: Option<Uuid>,
+    created_by_api_key_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if auth.has_permission(permissions::SETTINGS_SYSTEM) {
+        return Ok(());
+    }
+    if !auth.has_permission(permissions::SEARCH_SAVE) {
+        return Err(ApiError::Forbidden(
+            "Missing required permission: search:save (or settings:system) to modify saved searches"
+                .to_string(),
+        ));
+    }
+    let principal = nanosiem_core::db::repository::SavedSearchPrincipal::from_parts(
+        auth.claims.sub,
+        auth.is_api_key,
+        auth.api_key_id,
+    );
+    if principal.owns_row(user_id, created_by_api_key_id) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "Missing required permission: settings:system or saved search ownership to modify another user's saved search"
+                .to_string(),
+        ))
+    }
+}
+
 /// Enforce per-surface mutation authorization against live DB ownership (`P1-1`).
 async fn ensure_item_mutation_permission(
     state: &AppState,
@@ -266,6 +355,21 @@ async fn ensure_item_mutation_permission(
         return check_surface_mutation_permission(auth, &item.object_type, item.owner_id);
     }
 
+    if item.object_type == "saved_search" {
+        let repo = SavedSearchRepository::new(state.pool.clone());
+        return match repo.find_by_id(item.object_id).await {
+            Ok(s) => {
+                check_saved_search_mutation_permission(auth, s.user_id, s.created_by_api_key_id)
+            }
+            Err(_) if auth.is_api_key || auth.api_key_id.is_some() => {
+                // Fail closed: proposal snapshot lacks `created_by_api_key_id`, so an API
+                // key must never pass ownership via fallback `item.owner_id`.
+                check_saved_search_mutation_permission(auth, None, None)
+            }
+            Err(_) => check_saved_search_mutation_permission(auth, item.owner_id, None),
+        };
+    }
+
     // Resolve live owner_id from DB for owner-scoped surfaces so transferred
     // ownership cannot be bypassed with a stale proposal snapshot.
     let live_owner = match item.object_type.as_str() {
@@ -273,13 +377,6 @@ async fn ensure_item_mutation_permission(
             let repo = DashboardRepository::new(state.pool.clone());
             match repo.find_by_id(item.object_id).await {
                 Ok(d) => d.owner_id,
-                Err(_) => item.owner_id,
-            }
-        }
-        "saved_search" => {
-            let repo = SavedSearchRepository::new(state.pool.clone());
-            match repo.find_by_id(item.object_id).await {
-                Ok(s) => s.user_id,
                 Err(_) => item.owner_id,
             }
         }
@@ -335,12 +432,36 @@ async fn redact_impact_items_for_viewer(
     auth: &AuthContext,
     mut items: Vec<EtchImpactItem>,
 ) -> Vec<EtchImpactItem> {
+    // NAN-6308: a tenant-scoped caller, administrator or not, sees only its own
+    // tenant's rules. Fail closed when they cannot be loaded.
+    let visible_rules = auth
+        .rule_read_scope()
+        .visible_rule_ids(&state.pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "visible rule lookup failed; redacting rule impact items");
+            Some(Vec::new())
+        });
+    if let Some(visible) = &visible_rules {
+        for item in &mut items {
+            if item.object_type == "detection_rule" && !visible.contains(&item.object_id) {
+                redact_impact_item(item);
+            }
+        }
+    }
     if auth.has_permission(permissions::SETTINGS_SYSTEM) {
         return items;
     }
 
     let dash_repo = DashboardRepository::new(state.pool.clone());
     let saved_repo = SavedSearchRepository::new(state.pool.clone());
+    let readable_accounts = auth
+        .readable_accounts(&state.pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "readable accounts lookup failed; redacting saved search impact items");
+            Some(Vec::new())
+        });
     let report_svc = ReportService::with_node_id(
         state.pool.clone(),
         state.search_service.clone(),
@@ -361,10 +482,19 @@ async fn redact_impact_items_for_viewer(
                     .unwrap_or(false),
                 Err(_) => false,
             },
-            "saved_search" => saved_repo
-                .user_can_view_by_id(item.object_id, auth.user_id())
-                .await
-                .unwrap_or(false),
+            "saved_search" => {
+                let principal = nanosiem_core::db::repository::SavedSearchPrincipal::from_parts(
+                    auth.claims.sub,
+                    auth.is_api_key,
+                    auth.api_key_id,
+                );
+                match saved_repo.find_by_id_for_principal(item.object_id, principal).await {
+                    Ok(ss) => readable_accounts.as_ref().is_none_or(|accounts| {
+                        ss.is_owner || ss.user_id.is_some_and(|owner| accounts.contains(&owner))
+                    }),
+                    Err(_) => false,
+                }
+            }
             "report" => match report_svc.get_definition(item.object_id).await {
                 Ok(def) => def.owner_id == auth.user_id(),
                 Err(_) => item.owner_id == Some(auth.user_id()),
@@ -514,7 +644,8 @@ pub async fn get_etch_proposal(
         (status = 200, description = "Computed field diff and downstream impact items", body = PreviewImpactResponse),
         (status = 400, description = "Invalid parser YAML or name", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
-        (status = 403, description = "Forbidden", body = ErrorResponse)
+        (status = 403, description = "Forbidden", body = ErrorResponse),
+        (status = 503, description = "The parser could not be checked now; try again", body = ErrorResponse)
     ),
     security(("bearer_auth" = []), ("api_key" = []))
 )]
@@ -592,7 +723,8 @@ pub async fn preview_etch_proposal_impact(
     };
 
     let (field_diff, _outputs) =
-        compute_parser_field_diff(prior_yaml.as_deref(), &req.candidate_yaml, &req.samples).await?;
+        compute_parser_field_diff(&principal_key(&auth), prior_yaml.as_deref(), &req.candidate_yaml, &req.samples)
+            .await?;
     let drafts = scan_downstream_impact_with_context(
         &state,
         &tenant_id,
@@ -642,7 +774,7 @@ pub async fn preview_etch_proposal_impact(
     ),
     request_body = MigrateProposalRequest,
     responses(
-        (status = 200, description = "Updated proposal and validated impact items", body = MigrateProposalResponse),
+        (status = 200, description = "Updated proposal and validated impact items. Hunts a source-restricted caller may not change are skipped and listed in hunts_left_unchanged", body = MigrateProposalResponse),
         (status = 202, description = "Prefer: respond-async accepted; poll GET /api/parsers/forge/jobs/{job_id}", body = AsyncJobStartResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Forbidden", body = ErrorResponse),
@@ -688,7 +820,10 @@ pub async fn migrate_etch_proposal(
         ensure_item_mutation_permission(&state, &auth, target).await?;
     } else {
         // P1-1: Verify caller has permission for every breaking item that will be migrated.
-        for item in items.iter().filter(|i| i.impact_severity == "breaking") {
+        for item in items
+            .iter()
+            .filter(|i| i.impact_severity == "breaking" && !leaves_hunt_unchanged(&auth, i))
+        {
             ensure_item_mutation_permission(&state, &auth, item).await?;
         }
     }
@@ -806,6 +941,7 @@ async fn execute_etch_proposal_migration(
 
     // Extract candidate VRL outputs for sanitized schema context (keys + types only).
     let candidate_outputs = compute_parser_field_diff(
+        &principal_key(auth),
         proposal.prior_yaml.as_deref(),
         &proposal.candidate_yaml,
         &[],
@@ -826,7 +962,7 @@ async fn execute_etch_proposal_migration(
     for item in &items {
         let should_migrate = match req.item_id {
             Some(target_id) => item.id == target_id,
-            None => item.impact_severity == "breaking",
+            None => item.impact_severity == "breaking" && !leaves_hunt_unchanged(auth, item),
         };
         if !should_migrate {
             refreshed_items.push(item.clone());
@@ -896,17 +1032,19 @@ async fn execute_etch_proposal_migration(
         refreshed_items.push(updated_item);
     }
 
+    let left = hunts_left_unchanged(auth, &refreshed_items);
     let breaking_total = refreshed_items
         .iter()
-        .filter(|i| i.impact_severity == "breaking")
+        .filter(|i| i.impact_severity == "breaking" && !leaves_hunt_unchanged(auth, i))
         .count();
     let breaking_passed = refreshed_items
         .iter()
-        .filter(|i| i.impact_severity == "breaking" && i.validation_status == "passed")
+        .filter(|i| i.impact_severity == "breaking" && !leaves_hunt_unchanged(auth, i))
+        .filter(|i| i.validation_status == "passed")
         .count();
     let all_breaking_validated = breaking_passed == breaking_total;
 
-    let summary = if all_breaking_validated {
+    let mut summary = if all_breaking_validated {
         format!(
             "All {breaking_total} breaking downstream item(s) passed 4-gate validation and are ready to promote."
         )
@@ -916,6 +1054,13 @@ async fn execute_etch_proposal_migration(
             breaking_total.saturating_sub(breaking_passed)
         )
     };
+
+    if !left.is_empty() {
+        summary.push_str(&format!(
+            " {} hunt(s) were left out and need someone with access to every log source.",
+            left.len()
+        ));
+    }
 
     // P1-3: Never overwrite `status`; only update `pivt_summary` while row is STILL `pending_review`.
     let updated_proposal = repo::update_proposal_summary_if_pending(
@@ -949,6 +1094,7 @@ async fn execute_etch_proposal_migration(
     let visible_items = redact_impact_items_for_viewer(state, auth, refreshed_items).await;
     Ok(MigrateProposalResponse {
         proposal: updated_proposal,
+        hunts_left_unchanged: hunts_left_unchanged(auth, &visible_items),
         items: visible_items,
         all_breaking_validated,
     })
@@ -1126,7 +1272,7 @@ pub async fn update_etch_impact_item(
     ),
     request_body = ApproveProposalRequest,
     responses(
-        (status = 200, description = "Proposal promoted and validated migrations applied", body = ApproveProposalResponse),
+        (status = 200, description = "Proposal promoted and validated migrations applied. Hunts a source-restricted caller may not change are skipped and listed in hunts_left_unchanged", body = ApproveProposalResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Forbidden", body = ErrorResponse),
         (status = 404, description = "Proposal not found", body = ErrorResponse),
@@ -1161,11 +1307,7 @@ pub async fn approve_etch_proposal(
     let force = req.force_promote_without_migrations.unwrap_or(false);
     let apply_migrations = req.apply_migrations.unwrap_or(!force);
 
-    let unvalidated_breaking: Vec<Uuid> = items
-        .iter()
-        .filter(|i| i.impact_severity == "breaking" && i.validation_status != "passed")
-        .map(|i| i.id)
-        .collect();
+    let unvalidated_breaking = unvalidated_breaking_items(&auth, &items);
     if !unvalidated_breaking.is_empty() && !force {
         return Err(ApiError::UnprocessableWithDetails {
             code: "UNVALIDATED_BREAKING_ITEMS",
@@ -1189,6 +1331,7 @@ pub async fn approve_etch_proposal(
             i.impact_severity == "breaking"
                 && i.apply_status != "applied"
                 && (!force || (i.validation_status == "passed" && i.proposed_query.is_some()))
+                && !leaves_hunt_unchanged(&auth, i)
         }) {
             ensure_item_mutation_permission(&state, &auth, item).await?;
         }
@@ -1264,11 +1407,7 @@ pub async fn approve_etch_proposal(
         }
     };
 
-    let fresh_unvalidated: Vec<Uuid> = items
-        .iter()
-        .filter(|i| i.impact_severity == "breaking" && i.validation_status != "passed")
-        .map(|i| i.id)
-        .collect();
+    let fresh_unvalidated = unvalidated_breaking_items(&auth, &items);
     if !fresh_unvalidated.is_empty() && !force {
         let _ = repo::cas_update_proposal_status(
             &state.pool,
@@ -1306,6 +1445,7 @@ pub async fn approve_etch_proposal(
                 && i.apply_status != "applied"
                 && i.apply_status != "skipped"
                 && (!force || (i.validation_status == "passed" && i.proposed_query.is_some()))
+                && !leaves_hunt_unchanged(&auth, i)
         }) {
             if let Err(err) = ensure_item_mutation_permission(&state, &auth, item).await {
                 let _ = repo::cas_update_proposal_status(
@@ -1559,7 +1699,17 @@ pub async fn approve_etch_proposal(
     ));
 
     // 2. Apply validated downstream migrations fail-closed (`P1-4`), or mark skipped if forced.
-    let final_items = if apply_migrations {
+    // Hunts the caller may not change stay out of the apply, and are marked
+    // skipped only once it succeeded: a failed approval must leave them pending.
+    let (left_hunts, items): (Vec<EtchImpactItem>, Vec<EtchImpactItem>) = if apply_migrations {
+        items.into_iter().partition(|i| {
+            leaves_hunt_unchanged(&auth, i)
+                && matches!(i.apply_status.as_str(), "pending" | "failed" | "modified_since")
+        })
+    } else {
+        (Vec::new(), items)
+    };
+    let mut final_items = if apply_migrations {
         let applied_res = apply_validated_migrations(
             &state,
             &promoting_proposal,
@@ -1765,6 +1915,25 @@ pub async fn approve_etch_proposal(
         }
         skipped_items
     };
+    for item in left_hunts {
+        // The parser and the other queries are live by now, so a failed label
+        // must not strand the proposal in `promoting`: the hunt stays pending.
+        let marked = repo::cas_update_impact_item_apply_status(
+            &state.pool,
+            &tenant_id,
+            item.id,
+            &["pending", "failed", "modified_since"],
+            "skipped",
+            Some(HUNT_NEEDS_FULL_SOURCE_ACCESS),
+            None,
+        )
+        .await;
+        final_items.push(marked.unwrap_or_else(|err| {
+            tracing::warn!(proposal_id = %promoting_proposal.id, item_id = %item.id, error = %err, "could not mark a left-out hunt as skipped");
+            item
+        }));
+    }
+    let left_count = hunts_left_unchanged(&auth, &final_items).len();
 
     // 3. Finalize proposal status `promoting -> promoted_after_review` and supersede older pending proposals.
     let updated_proposal = repo::cas_update_proposal_status(
@@ -1812,6 +1981,7 @@ pub async fn approve_etch_proposal(
                 "apply_migrations": apply_migrations,
                 "force_promote_without_migrations": force,
                 "applied_migrations": applied_count,
+                "hunts_left_unchanged": left_count,
             }))
             .build(),
     );
@@ -1823,12 +1993,17 @@ pub async fn approve_etch_proposal(
         "proposal_promoted_after_review",
         format!("Parser `{}` promoted", updated_proposal.parser_name),
         format!(
-            "Parser `{}` promoted{} ({} downstream migration(s) applied).",
+            "Parser `{}` promoted{} ({} downstream migration(s) applied).{}",
             updated_proposal.parser_name,
             promoted_revision
                 .map(|r| format!(" to rev {r}"))
                 .unwrap_or_default(),
-            applied_count
+            applied_count,
+            if left_count > 0 {
+                format!(" {left_count} hunt(s) still use the old fields and need someone with access to every log source.")
+            } else {
+                String::new()
+            }
         ),
     )
     .await;
@@ -1836,6 +2011,7 @@ pub async fn approve_etch_proposal(
     let visible_items = redact_impact_items_for_viewer(&state, &auth, final_items).await;
     Ok(Json(ApproveProposalResponse {
         proposal: updated_proposal,
+        hunts_left_unchanged: hunts_left_unchanged(&auth, &visible_items),
         items: visible_items,
         promoted: true,
         promoted_revision,
@@ -1979,7 +2155,7 @@ pub(crate) fn is_proposal_rollbackable_at(
     ),
     request_body = RollbackProposalRequest,
     responses(
-        (status = 200, description = "Proposal and migrated items rolled back", body = RollbackProposalResponse),
+        (status = 200, description = "Proposal and migrated items rolled back. Hunts a source-restricted caller may not change are skipped and listed in hunts_left_unchanged", body = RollbackProposalResponse),
         (status = 400, description = "Invalid or oversized reason", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Forbidden", body = ErrorResponse),
@@ -2014,7 +2190,10 @@ pub async fn rollback_etch_proposal(
 
     // P1-1: Fast pre-claim check verifying caller has per-surface + owner edit
     // permission for every migrated or mid-apply item before claiming.
-    for item in items.iter().filter(|i| item_needs_rollback(&i.apply_status)) {
+    for item in items
+        .iter()
+        .filter(|i| item_needs_rollback(&i.apply_status) && !leaves_hunt_unchanged(&auth, i))
+    {
         ensure_item_mutation_permission(&state, &auth, item).await?;
     }
 
@@ -2090,7 +2269,7 @@ pub async fn rollback_etch_proposal(
 
     for item in fresh_items
         .iter()
-        .filter(|i| item_needs_rollback(&i.apply_status))
+        .filter(|i| item_needs_rollback(&i.apply_status) && !leaves_hunt_unchanged(&auth, i))
     {
         if let Err(err) = ensure_item_mutation_permission(&state, &auth, item).await {
             let _ = repo::cas_update_proposal_status(
@@ -2230,6 +2409,16 @@ pub async fn rollback_etch_proposal(
     let visible_items = redact_impact_items_for_viewer(&state, &auth, outcome.items).await;
     Ok(Json(RollbackProposalResponse {
         proposal: outcome.proposal,
+        // Only hunts this rollback had to restore: one that was never
+        // rewritten matches the restored parser again.
+        hunts_left_unchanged: hunts_left_unchanged(
+            &auth,
+            &visible_items
+                .iter()
+                .filter(|i| item_needs_rollback(&i.apply_status))
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
         items: visible_items,
         rolled_back_items: outcome.rolled_back_items,
         parser_rolled_back: outcome.parser_rolled_back,
@@ -2257,6 +2446,7 @@ pub async fn rollback_etch_proposal(
         EtchValidationReport,
         EtchChangeProposal,
         EtchImpactItem,
+        HuntLeftUnchanged,
         ListProposalsResponse,
         ProposalDetailResponse,
         PreviewImpactRequest,

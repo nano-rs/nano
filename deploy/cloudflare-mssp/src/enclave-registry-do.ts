@@ -279,14 +279,15 @@ export class EnclaveRegistryDO extends DurableObject<CloudflareWorkerEnv> {
         if (!item || typeof item.token_sha256 !== "string") continue;
         const hash = item.token_sha256.trim().toLowerCase();
         if (!/^[0-9a-f]{64}$/.test(hash) || seenHashes.has(hash)) continue;
+        // Only a missing source_type means "not bound". A blank one is refused, as nano-spool does.
+        const boundSource = typeof item.source_type === "string" ? item.source_type.trim() : null;
+        if (boundSource === "") continue;
         seenHashes.add(hash);
         sanitized.push({
           id: typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 128) : hash.slice(0, 16),
           token_sha256: hash,
-          source_type:
-            typeof item.source_type === "string" && item.source_type.trim()
-              ? item.source_type.trim().slice(0, 128)
-              : null,
+          // Never cut short: a cut name is another source.
+          source_type: boundSource,
           ingest_mode:
             typeof item.ingest_mode === "string" && item.ingest_mode.trim()
               ? item.ingest_mode.trim().slice(0, 32)

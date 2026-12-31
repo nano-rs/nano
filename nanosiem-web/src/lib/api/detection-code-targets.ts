@@ -20,6 +20,7 @@
 // Types
 // =============================================================================
 
+import { pathSegment } from './path-segment';
 export interface DetectionCodeTarget {
   id: string;
   name: string;
@@ -84,7 +85,7 @@ export class DetectionCodeTargetsApi {
   }
 
   async getTarget(id: string): Promise<DetectionCodeTarget> {
-    return this.request(`/api/detection-code-targets/${id}`);
+    return this.request(`/api/detection-code-targets/${pathSegment(id)}`);
   }
 
   async createTarget(req: CreateDetectionCodeTargetRequest): Promise<DetectionCodeTarget> {
@@ -98,21 +99,21 @@ export class DetectionCodeTargetsApi {
     id: string,
     req: UpdateDetectionCodeTargetRequest,
   ): Promise<DetectionCodeTarget> {
-    return this.request(`/api/detection-code-targets/${id}`, {
+    return this.request(`/api/detection-code-targets/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(req),
     });
   }
 
   async deleteTarget(id: string): Promise<void> {
-    return this.request(`/api/detection-code-targets/${id}`, {
+    return this.request(`/api/detection-code-targets/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   /** Set (or replace) the write-only PAT. The token is never returned. */
   async setToken(id: string, token: string): Promise<DetectionCodeTarget> {
-    return this.request(`/api/detection-code-targets/${id}/token`, {
+    return this.request(`/api/detection-code-targets/${pathSegment(id)}/token`, {
       method: 'POST',
       body: JSON.stringify({ token }),
     });
@@ -120,7 +121,7 @@ export class DetectionCodeTargetsApi {
 
   /** Probe read/write access to the repo with the stored PAT. Requires a saved token. */
   async testConnection(id: string): Promise<TestConnectionResult> {
-    return this.request(`/api/detection-code-targets/${id}/test`, {
+    return this.request(`/api/detection-code-targets/${pathSegment(id)}/test`, {
       method: 'POST',
     });
   }

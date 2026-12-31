@@ -26,6 +26,9 @@ pub enum MarketplaceError {
     #[error("Enrichment already installed: {0}")]
     AlreadyInstalled(String),
 
+    #[error("{0}")]
+    Conflict(String),
+
     #[error("Invalid repository URL: {0}")]
     InvalidUrl(String),
 
@@ -75,6 +78,7 @@ impl MarketplaceError {
             MarketplaceError::RepositoryAlreadyExists(_) => 409,
             MarketplaceError::NotInstalled(_) => 400,
             MarketplaceError::AlreadyInstalled(_) => 409,
+            MarketplaceError::Conflict(_) => 409,
             MarketplaceError::InvalidUrl(_) => 400,
             MarketplaceError::CredentialRequired => 400,
             MarketplaceError::EnterpriseRequired(_) => 403,

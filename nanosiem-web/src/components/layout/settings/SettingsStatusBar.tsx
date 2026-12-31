@@ -45,7 +45,7 @@ export function SettingsStatusBar() {
 
   return (
     <div
-      className="col-start-1 md:col-start-2 row-start-3 flex items-center px-3.5 border-t border-border text-[11px] text-muted-foreground gap-[18px] h-[22px]"
+      className="hidden md:flex col-start-1 md:col-start-2 row-start-3 items-center px-3.5 border-t border-border text-[11px] text-muted-foreground gap-[18px] h-[22px]"
       style={{ background: 'var(--panel)' }}
     >
       {showHealth && (

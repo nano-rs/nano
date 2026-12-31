@@ -12,6 +12,11 @@ mod constructors;
 mod credential_keys;
 mod freshness_monitor;
 pub(crate) mod headroom_monitor;
+pub(crate) mod late_arrivals;
+#[cfg(test)]
+pub(crate) mod nano_test_store;
+#[cfg(test)]
+mod one_alert_per_event_tests;
 mod lifecycle;
 #[cfg(feature = "enterprise")]
 mod license_workers;
@@ -1639,6 +1644,13 @@ impl nanosiem_enterprise::handlers::cases::CasesAppState for AppState {
         resource_type: nanosiem_core::demo::DemoResourceType,
     ) -> std::collections::HashSet<uuid::Uuid> {
         AppState::get_demo_exclude_ids(self, user_id, resource_type).await
+    }
+    async fn try_get_demo_exclude_ids(
+        &self,
+        user_id: uuid::Uuid,
+        resource_type: nanosiem_core::demo::DemoResourceType,
+    ) -> Result<std::collections::HashSet<uuid::Uuid>, String> {
+        AppState::try_get_demo_exclude_ids(self, user_id, resource_type).await
     }
 }
 

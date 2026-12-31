@@ -288,12 +288,27 @@ pub struct MigrateProposalRequest {
     pub use_pivt: Option<bool>,
 }
 
+/// A hunt a parser change did not touch, because the caller's roles hide some
+/// log sources and only someone with access to every source may change hunts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HuntLeftUnchanged {
+    pub hunt_id: Uuid,
+    /// `[redacted]` when the caller may not view hunts.
+    pub name: String,
+    pub reason: String,
+}
+
 /// Response body for `POST /api/parsers/forge/proposals/{id}/migrate`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MigrateProposalResponse {
     pub proposal: EtchChangeProposal,
     pub items: Vec<EtchImpactItem>,
+    /// Hunts left out of the count above are listed in `hunts_left_unchanged`.
     pub all_breaking_validated: bool,
+    /// Hunts that use the changed fields and still need someone with access to
+    /// every log source.
+    #[serde(default)]
+    pub hunts_left_unchanged: Vec<HuntLeftUnchanged>,
 }
 
 /// Request body for `PUT /api/parsers/forge/proposals/{id}/items/{item_id}`.
@@ -329,6 +344,10 @@ pub struct ApproveProposalResponse {
     pub items: Vec<EtchImpactItem>,
     pub promoted: bool,
     pub promoted_revision: Option<i32>,
+    /// Hunts that use the changed fields and still need someone with access to
+    /// every log source. The parser change itself went through.
+    #[serde(default)]
+    pub hunts_left_unchanged: Vec<HuntLeftUnchanged>,
 }
 
 /// Request body for `POST /api/parsers/forge/proposals/{id}/reject`.
@@ -361,4 +380,8 @@ pub struct RollbackProposalResponse {
     pub items: Vec<EtchImpactItem>,
     pub rolled_back_items: usize,
     pub parser_rolled_back: bool,
+    /// Hunts still on the rewritten query. Someone with access to every log
+    /// source finishes them by running the rollback again.
+    #[serde(default)]
+    pub hunts_left_unchanged: Vec<HuntLeftUnchanged>,
 }

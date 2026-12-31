@@ -116,6 +116,8 @@ pub const MAX_WORKERS: usize = 8;
 pub const ADMISSION_WAIT: Duration = Duration::from_secs(2);
 /// Programs (stages) in one chained test: parser + extension in practice.
 pub const MAX_STAGES: usize = 4;
+/// Identity records in one [`Work::NormalizeCheck`] (a provider page).
+pub const MAX_NORMALIZE_RECORDS: usize = 1000;
 /// The serialized worker request: every sample plus up to 8 MiB of program.
 pub const MAX_REQUEST_BYTES: usize = MAX_TEST_TOTAL_SAMPLE_BYTES + 8 * 1024 * 1024;
 /// The serialized worker reply (outputs for every sample).
@@ -245,6 +247,66 @@ pub enum Work {
         extension: Option<String>,
         inputs: Vec<Value>,
     },
+    /// NAN-6314: the encoding contract of an enrichment normalize program,
+    /// checked before the lane is deployed.
+    EnrichmentContract { kind: String, code: String },
+    /// NAN-6314: whether tenant programs may be compiled in a service process.
+    Compiles(Vec<CompileCheck>),
+    /// NAN-6314: how many identity records a normalize program rejects. No
+    /// records: compile only.
+    NormalizeCheck { code: String, inputs: Vec<Value> },
+}
+
+/// One program of a [`Work::Compiles`] job, by how the service compiles it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CompileCheck {
+    /// Parser or extension VRL as it is saved ([`super::vrl_safety::check_program`]).
+    Program(String),
+    /// A sampling condition ([`super::vrl_safety::check_condition`]).
+    Condition(String),
+    /// A stored Nano Pipe plan, step by step ([`super::pipe::stored_plan`]).
+    Plan(String),
+    /// The program made of a plan ([`super::pipe::compile_plan_program`]).
+    PlanProgram(String),
+}
+
+impl CompileCheck {
+    fn run(&self) -> Result<(), String> {
+        match self {
+            Self::Program(code) => super::vrl_safety::program_verdict(code),
+            Self::Condition(code) => super::vrl_safety::condition_verdict(code),
+            Self::Plan(code) => super::pipe::stored_plan(code).map(|_| ()),
+            Self::PlanProgram(code) => {
+                super::pipe::compile_plan_program(code).map(|_| ()).map_err(|error| error.render(code))
+            }
+        }
+    }
+}
+
+/// The first program that did not pass a [`Work::Compiles`] job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompileRefusal {
+    /// Its place in the job; `None`: a limit stopped the job, or all of them take too much.
+    pub index: Option<usize>,
+    pub reason: String,
+}
+
+/// Memory that compiling tenant VRL may take in a service process, as measured by the worker that
+/// compiled it first (NAN-6314). The largest parsers shipped with nano take about a fifth.
+/// `ocsf_forge::vrl_sandbox` has the same limit.
+pub const MAX_INSTALL_BYTES: u64 = 128 * 1024 * 1024;
+
+fn over_install_limit(before: Option<u64>) -> Option<String> {
+    let used = worker_process::peak_memory_bytes()?.saturating_sub(before?);
+    (used > MAX_INSTALL_BYTES).then(|| {
+        format!(
+            "this program needs {} MiB of memory to compile; the limit for live parsers is {} MiB. \
+             Use fewer regular expressions or shorter repeats, for example {{1,20}} instead of {{1,64}}. \
+             If a version of this parser is already published, it keeps running",
+            used / (1024 * 1024),
+            MAX_INSTALL_BYTES / (1024 * 1024)
+        )
+    })
 }
 
 /// One native-plan row.
@@ -267,19 +329,34 @@ pub enum Outcome {
     Validate(super::VrlValidationResult),
     /// A verdict plus each diagnostic on its own (NAN-5401).
     ValidateCollect(super::VrlValidationResult, Vec<String>),
+    EnrichmentContract(Result<(), String>),
+    NormalizeCheck(Result<nanosiem_core::identity::gate::NormalizerCheck, String>),
+    Compiles(Result<(), CompileRefusal>),
 }
 
 impl ParserTestJob {
     fn inputs(&self) -> usize {
         match &self.work {
             Work::Each { inputs, .. } | Work::Native { inputs, .. } => inputs.len(),
-            Work::Chain { .. } | Work::Validate { .. } | Work::ValidateCollect { .. } => 1,
+            Work::NormalizeCheck { inputs, .. } => inputs.len(),
+            Work::Compiles(checks) => checks.len(),
+            Work::Chain { .. }
+            | Work::Validate { .. }
+            | Work::ValidateCollect { .. }
+            | Work::EnrichmentContract { .. } => 1,
         }
     }
 
     /// Shape bounds (sizes are bounded by [`MAX_REQUEST_BYTES`]).
     pub fn validate(&self) -> Result<(), String> {
         let inputs = self.inputs();
+        if matches!(self.work, Work::NormalizeCheck { .. }) {
+            return if inputs <= MAX_NORMALIZE_RECORDS {
+                Ok(())
+            } else {
+                Err(format!("A normalizer check takes at most {MAX_NORMALIZE_RECORDS} records"))
+            };
+        }
         if inputs == 0 || inputs > exec_bounds::MAX_TEST_SAMPLES {
             return Err(format!(
                 "A parser test takes 1–{} sample events",
@@ -303,6 +380,12 @@ impl ParserTestJob {
             (Work::Native { .. }, Outcome::Native(Err(_))) => true,
             (Work::Validate { .. }, Outcome::Validate(_)) => true,
             (Work::ValidateCollect { .. }, Outcome::ValidateCollect(..)) => true,
+            (Work::EnrichmentContract { .. }, Outcome::EnrichmentContract(_)) => true,
+            (Work::NormalizeCheck { inputs, .. }, Outcome::NormalizeCheck(Ok(check))) => {
+                check.rejected <= inputs.len() as u64
+            }
+            (Work::NormalizeCheck { .. }, Outcome::NormalizeCheck(Err(_))) => true,
+            (Work::Compiles(_), Outcome::Compiles(_)) => true,
             _ => false,
         }
     }
@@ -665,6 +748,11 @@ pub fn execute_phased(job: &ParserTestJob, on_compiled: impl FnOnce()) -> Outcom
                 }),
             )
         }
+        Work::Compiles(checks) => Outcome::Compiles(checks.iter().enumerate().try_for_each(
+            |(index, check)| {
+                check.run().map_err(|reason| CompileRefusal { index: Some(index), reason })
+            },
+        )),
         Work::ValidateCollect { code } => {
             let validator = super::VrlValidator::for_registry(job.registry).inside_worker();
             match futures::executor::block_on(validator.validate_vrl_collect_errors(code)) {
@@ -712,6 +800,15 @@ pub fn execute_phased(job: &ParserTestJob, on_compiled: impl FnOnce()) -> Outcom
             }
             Outcome::Chain(Ok(current))
         }
+        Work::EnrichmentContract { kind, code } => Outcome::EnrichmentContract(
+            super::validator::validate_enrichment_contract_phased(kind, code, on_compiled),
+        ),
+        Work::NormalizeCheck { code, inputs } => Outcome::NormalizeCheck(
+            super::validator::CompiledNormalizer::compile(code).and_then(|program| {
+                on_compiled();
+                program.check_page(inputs)
+            }),
+        ),
         Work::Native {
             plan,
             extension,
@@ -776,9 +873,26 @@ fn worker_reply(input: Vec<u8>, limits: &WorkerLimits) -> WorkerReply {
     // WORKER_EXECUTION_CPU_SECONDS on top of what start-up and compiling used,
     // under the fixed hard ceiling. If moving the limit fails, the
     // compile-phase soft limit stays in force, which is still a bound.
-    WorkerReply::Done(execute_phased(&job, || {
+    let before = worker_process::peak_memory_bytes();
+    let mut outcome = execute_phased(&job, || {
         let _ = worker_process::extend_cpu_soft_limit(limits, WORKER_EXECUTION_CPU_SECONDS);
-    }))
+    });
+    // What passes here is compiled in a service process later.
+    match &mut outcome {
+        Outcome::Validate(result) if result.valid => {
+            if let Some(reason) = over_install_limit(before) {
+                result.valid = false;
+                result.error = Some(reason);
+            }
+        }
+        Outcome::Compiles(result @ Ok(())) => {
+            if let Some(reason) = over_install_limit(before) {
+                *result = Err(CompileRefusal { index: None, reason });
+            }
+        }
+        _ => {}
+    }
+    WorkerReply::Done(outcome)
 }
 
 /// Entry point for `nanosiem-api --parser-test-worker [--deploy-gate]`. Call

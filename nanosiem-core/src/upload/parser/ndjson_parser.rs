@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use super::limits::{Meter, LIMITS};
 use super::types::{ParseError, ParseResult, ParsedRecord, ParserConfig, RecordError};
 use super::FileParser;
 
@@ -18,10 +19,11 @@ impl FileParser {
     ) -> Result<ParseResult, ParseError> {
         let mut result = ParseResult::new();
 
-        let lines: Vec<&str> = text.lines().collect();
-        result.total_lines = lines.iter().filter(|l| !l.trim().is_empty()).count();
+        let mut meter = Meter::new(LIMITS);
 
-        for (index, line) in lines.iter().enumerate() {
+        result.total_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+
+        for (index, line) in text.lines().enumerate() {
             let line_number = index + 1;
             let trimmed = line.trim();
 
@@ -37,6 +39,7 @@ impl FileParser {
                 }
             }
 
+            meter.charge_json(trimmed)?;
             match serde_json::from_str::<serde_json::Value>(trimmed) {
                 Ok(serde_json::Value::Object(obj)) => {
                     let fields: HashMap<String, serde_json::Value> = obj.into_iter().collect();
@@ -70,7 +73,7 @@ impl FileParser {
             }
         }
 
-        if result.records.is_empty() && result.errors.is_empty() {
+        if result.records.is_empty() && result.failed == 0 {
             return Err(ParseError::EmptyFile);
         }
 

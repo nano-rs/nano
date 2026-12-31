@@ -100,8 +100,10 @@ pub struct MitreReconcileOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct MitreQuarantinedMapping {
     pub id: i64,
-    pub rule_id: uuid::Uuid,
-    /// `None` when the rule has since been deleted.
+    /// `None` when the caller may not read detection rules.
+    pub rule_id: Option<uuid::Uuid>,
+    /// `None` when the rule has since been deleted, or when the caller may not
+    /// read detection rules.
     pub rule_name: Option<String>,
     pub original_tactics: Vec<String>,
     pub original_techniques: Vec<String>,

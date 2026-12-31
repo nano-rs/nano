@@ -132,7 +132,7 @@ describe('sections.ts RBAC & copy alignment (P1)', () => {
     const providers = ai.children!.find((c) => c.id === 'ai-providers')!;
     const models = ai.children!.find((c) => c.id === 'ai-models')!;
     expect(providers.permissions).toEqual(['settings:ai_providers', 'settings:system']);
-    expect(models.permissions).toEqual(['settings:agent_models', 'settings:ai']);
+    expect(models.permissions).toEqual(['settings:agent_models']);
     expect(ai.children!.find((c) => c.id === 'ai-monitoring')).toBeUndefined();
 
     const storage = SETTINGS_SECTIONS.find((s) => s.id === 'storage')!;

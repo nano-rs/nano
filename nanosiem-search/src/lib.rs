@@ -221,6 +221,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod nano_ocsf;
 pub mod openapi;
+pub mod tenant_routes;
 
 use axum::http::{
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
@@ -661,12 +662,11 @@ impl SearchState {
         nano_ocsf: Arc<NanoOcsfBackend>,
         standalone: bool,
     ) -> Self {
-        let lookup_backend = match std::env::var("LOOKUP_STORAGE_BACKEND") {
-            Ok(v) if !v.trim().is_empty() => {
-                nanosiem_core::lookup::LookupStorageBackend::from_env()
-            }
-            _ => nanosiem_core::lookup::LookupStorageBackend::Postgres,
-        };
+        // NAN-6426: nano/spool mode runs without ClickHouse, so unrecognized or
+        // spool-aliased values (e.g. `nanostore`, `spool`) must fall back to
+        // Postgres just like `nanosiem-api`'s `effective_lookup_storage_backend`.
+        let lookup_backend =
+            nanosiem_core::lookup::LookupStorageBackend::from_env_for_mode(true);
         let lookup = Arc::new(LookupService::with_backend(
             lookup_backend,
             dual_pool.postgres().clone(),
@@ -1526,47 +1526,44 @@ pub(crate) async fn load_gdpr_redaction_context(
 }
 
 /// Redact a slice of JSON event/row values strictly scoped to `tenant_id`.
+///
+/// NAN-6312: a `tenant_id` or `metadata.tenant_uid` inside a row comes from the log sender. It
+/// must not switch redaction off, here or in the helpers below.
 pub(crate) async fn redact_gdpr_values_for_tenant(
     rows: &mut [serde_json::Value],
     tenant_id: Option<&str>,
 ) {
-    use nanosiem_core::search::external_executor::{
-        extract_row_tenant_id, normalize_gdpr_tenant_id, redact_json_value,
-    };
+    use nanosiem_core::search::external_executor::{redact_json, GdprRedactor};
 
-    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
     else {
         return;
     };
+    let redactor = GdprRedactor::new(&tombstones, salt.as_deref());
     for row in rows {
-        if let Some(row_tenant) = extract_row_tenant_id(row) {
-            if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
-                continue;
-            }
-        }
-        redact_json_value(row, &tombstones, salt.as_deref());
+        redact_json(row, &redactor);
     }
 }
 
 /// Return `true` when any string leaf inside `value` (excluding structural tenant routing keys)
-/// matches an active GDPR Art. 17 erasure tombstone.
-fn json_value_matches_gdpr_tombstone(
+/// certainly names an erased subject. The caller drops the whole row, so a longer name with this
+/// one in it does not count.
+fn json_value_names_erased_subject(
     value: &serde_json::Value,
-    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
-    salt: Option<&str>,
+    redactor: &nanosiem_core::search::external_executor::GdprRedactor,
 ) -> bool {
-    use nanosiem_core::search::external_executor::redact_string;
+    use nanosiem_core::search::external_executor::object_key_names_subject;
 
     match value {
-        serde_json::Value::String(s) => !s.is_empty() && redact_string(s, tombstones, salt) != *s,
+        serde_json::Value::String(s) => redactor.names_subject(s),
         serde_json::Value::Array(items) => items
             .iter()
-            .any(|item| json_value_matches_gdpr_tombstone(item, tombstones, salt)),
+            .any(|item| json_value_names_erased_subject(item, redactor)),
         serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
             if k == "tenant_id" || k == "metadata.tenant_uid" || k == "tenant_uid" {
                 return false;
             }
-            json_value_matches_gdpr_tombstone(v, tombstones, salt)
+            object_key_names_subject(k, redactor) || json_value_names_erased_subject(v, redactor)
         }),
         _ => false,
     }
@@ -1722,23 +1719,15 @@ pub(crate) async fn drop_gdpr_matching_rows_for_tenant(
     rows: &mut Vec<serde_json::Value>,
     tenant_id: Option<&str>,
 ) -> usize {
-    use nanosiem_core::search::external_executor::{
-        extract_row_tenant_id, normalize_gdpr_tenant_id,
-    };
+    use nanosiem_core::search::external_executor::GdprRedactor;
 
-    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
     else {
         return 0;
     };
+    let redactor = GdprRedactor::new(&tombstones, salt.as_deref());
     let before = rows.len();
-    rows.retain(|row| {
-        if let Some(row_tenant) = extract_row_tenant_id(row) {
-            if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
-                return true;
-            }
-        }
-        !json_value_matches_gdpr_tombstone(row, &tombstones, salt.as_deref())
-    });
+    rows.retain(|row| !json_value_names_erased_subject(row, &redactor));
     before.saturating_sub(rows.len())
 }
 
@@ -1773,19 +1762,12 @@ pub(crate) async fn redact_gdpr_value_for_tenant(
     val: &mut serde_json::Value,
     tenant_id: Option<&str>,
 ) {
-    use nanosiem_core::search::external_executor::{
-        extract_row_tenant_id, normalize_gdpr_tenant_id, redact_json_value,
-    };
+    use nanosiem_core::search::external_executor::redact_json_value;
 
-    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
     else {
         return;
     };
-    if let Some(row_tenant) = extract_row_tenant_id(val) {
-        if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
-            return;
-        }
-    }
     redact_json_value(val, &tombstones, salt.as_deref());
 }
 
@@ -1795,29 +1777,19 @@ pub(crate) async fn redact_gdpr_btree_rows_for_tenant(
     rows: &mut [std::collections::BTreeMap<String, serde_json::Value>],
     tenant_id: Option<&str>,
 ) {
-    use nanosiem_core::search::external_executor::{normalize_gdpr_tenant_id, redact_json_value};
+    use nanosiem_core::search::external_executor::{redact_json, GdprRedactor};
 
-    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
     else {
         return;
     };
+    let redactor = GdprRedactor::new(&tombstones, salt.as_deref());
     for row in rows {
-        let row_tenant = row
-            .get("tenant_id")
-            .or_else(|| row.get("metadata.tenant_uid"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(rt) = row_tenant {
-            if normalize_gdpr_tenant_id(rt) != caller_tenant {
-                continue;
-            }
-        }
         for (k, v) in row.iter_mut() {
             if k == "tenant_id" || k == "metadata.tenant_uid" || k == "tenant_uid" {
                 continue;
             }
-            redact_json_value(v, &tombstones, salt.as_deref());
+            redact_json(v, &redactor);
         }
     }
 }
@@ -1827,16 +1799,16 @@ pub(crate) async fn redact_gdpr_string_slice_for_tenant(
     values: &mut [String],
     tenant_id: Option<&str>,
 ) {
-    use nanosiem_core::search::external_executor::redact_string;
+    use nanosiem_core::search::external_executor::GdprRedactor;
 
     let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
     else {
         return;
     };
+    let redactor = GdprRedactor::new(&tombstones, salt.as_deref());
     for item in values {
-        let scrubbed = redact_string(item, &tombstones, salt.as_deref());
-        if scrubbed != *item {
-            *item = scrubbed;
+        if let Some(masked) = redactor.mask(item) {
+            *item = masked;
         }
     }
 }
@@ -1849,15 +1821,22 @@ pub(crate) fn apply_gdpr_redaction_to_serde<T>(
 ) where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
-    use nanosiem_core::search::external_executor::redact_json_value;
+    use nanosiem_core::search::external_executor::{
+        redact_json_value, redact_json_value_keeping_keys,
+    };
 
     if tombstones.is_empty() {
         return;
     }
-    if let Ok(mut json_val) = serde_json::to_value(&*item) {
-        redact_json_value(&mut json_val, tombstones, salt);
-        if let Ok(redacted) = serde_json::from_value(json_val) {
-            *item = redacted;
+    // Free-form maps inside the struct can hold an erased subject as a key, so keys are redacted
+    // too. If that renamed a field of the struct itself, keep the keys instead.
+    for redact in [redact_json_value, redact_json_value_keeping_keys] {
+        if let Ok(mut json_val) = serde_json::to_value(&*item) {
+            redact(&mut json_val, tombstones, salt);
+            if let Ok(redacted) = serde_json::from_value(json_val) {
+                *item = redacted;
+                return;
+            }
         }
     }
 }
@@ -1974,6 +1953,9 @@ pub fn create_router(
         // Add middleware
         // M9: Limit request body size to 256KB to prevent DoS via oversized payloads
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
+        // NAN-6308: a caller limited to one tenant reaches only classified
+        // routes (inside auth: needs the AuthContext).
+        .layer(axum_middleware::from_fn(tenant_routes::tenant_route_middleware))
         // M10: Catch panics to prevent search service crashes from taking down the process
         // NAN-5102: shared panic responder (JSON INTERNAL_ERROR, panic text
         // logged server-side only).
@@ -2070,7 +2052,15 @@ pub fn create_router(
 mod admission_wiring_tests;
 
 #[cfg(test)]
+pub(crate) mod findings_sql_fixture;
+
+#[cfg(test)]
 mod ai_search_policy_wiring_tests;
+
+#[cfg(test)]
+mod agent_permit_tests;
+#[cfg(test)]
+mod query_route_policy_tests;
 
 #[cfg(test)]
 mod ip_allowlist_wiring_tests;
@@ -2149,6 +2139,30 @@ mod trace_classifier_tests {
         assert!(!is_failure(ok));
     }
 
+    /// NAN-6331: rows of other people stay when a short name is erased. Only the name is masked.
+    #[tokio::test]
+    async fn an_erased_name_does_not_drop_the_rows_of_other_people() {
+        let tenant = format!("nan6331-{}", uuid::Uuid::now_v7());
+        for subject in ["bob", "web"] {
+            nanosiem_core::search::external_executor::record_active_gdpr_tombstone(nanosiem_core::search::external_executor::GdprTombstone {
+            tenant_id: tenant.clone(),
+            subject_identifier: subject.to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: uuid::Uuid::now_v7(),
+        });
+        }
+        let row = |user: &str, host: &str| serde_json::json!({ "user.name": user, "device.hostname": host });
+        let mut rows =
+            vec![row("bob", "pc-1"), row("bob.smith", "pc-2"), row("mar\u{ed}a", "web-prod-01"), row("carol", "pc-3")];
+        assert_eq!(crate::drop_gdpr_matching_rows_for_tenant(&mut rows, Some(&tenant)).await, 1);
+        crate::redact_gdpr_values_for_tenant(&mut rows, Some(&tenant)).await;
+        assert_eq!(
+            rows,
+            [row("[REDACTED:GDPR].smith", "pc-2"), row("mar\u{ed}a", "[REDACTED:GDPR]-prod-01"), row("carol", "pc-3")]
+        );
+    }
+
     #[test]
     fn gdpr_redaction_scrubs_cached_cloud_dossier_overview_and_retro_responses() {
         use nanosiem_core::search::external_executor::GdprTombstone;
@@ -2225,5 +2239,64 @@ mod trace_classifier_tests {
             retro_json.contains("bob.keep@example.test"),
             "non-erased subjects must remain intact"
         );
+    }
+}
+
+#[cfg(test)]
+mod gdpr_row_tenant_tests {
+    use super::*;
+    use nanosiem_core::search::external_executor::{
+        global_gdpr_redaction_cache, redact_log_row_for_tenant, GdprTombstone,
+    };
+    use serde_json::{json, Value};
+
+    /// NAN-6312: a tenant name inside a row comes from the log sender. No helper may use it to
+    /// leave an erased person in a row, or to keep a row that must be dropped.
+    #[tokio::test]
+    async fn a_tenant_name_inside_a_row_does_not_switch_redaction_off() {
+        let tenant = format!("t{}", uuid::Uuid::now_v7().simple());
+        let person = "nan6312.alice@corp.local";
+        global_gdpr_redaction_cache().record_active_tombstone(GdprTombstone {
+            tenant_id: tenant.clone(),
+            subject_identifier: person.to_string(),
+            subject_hash: None,
+            subject_type: "email".to_string(),
+            request_id: uuid::Uuid::now_v7(),
+        });
+        let tenant = Some(tenant.as_str());
+        let rows: Vec<Value> = vec![
+            json!({ "tenant_id": "other", "user.name": person }),
+            json!({ "metadata.tenant_uid": "other", "user.name": person }),
+            json!({ "metadata": { "tenant_uid": "other" }, "user.name": person }),
+        ];
+
+        let mut got = rows.clone();
+        redact_gdpr_values_for_tenant(&mut got, tenant).await;
+        for row in &rows {
+            let mut one = row.clone();
+            redact_gdpr_value_for_tenant(&mut one, tenant).await;
+            got.push(one);
+            let mut one = row.clone();
+            redact_log_row_for_tenant(&mut one, tenant).await;
+            got.push(one);
+        }
+        assert!(!json!(got).to_string().contains(person), "{got:?}");
+
+        let mut sql_rows: Vec<std::collections::BTreeMap<String, Value>> = rows
+            .iter()
+            .map(|r| r.as_object().unwrap().clone().into_iter().collect())
+            .collect();
+        redact_gdpr_btree_rows_for_tenant(&mut sql_rows, tenant).await;
+        assert!(!json!(sql_rows).to_string().contains(person), "{sql_rows:?}");
+
+        let mut kept = rows.clone();
+        kept.push(json!({ "tenant_id": "other", "user.name": "bob" }));
+        assert_eq!(drop_gdpr_matching_rows_for_tenant(&mut kept, tenant).await, 3);
+        assert_eq!(kept, vec![json!({ "tenant_id": "other", "user.name": "bob" })]);
+
+        // Another tenant's caller still sees its own rows as stored.
+        let mut other = rows.clone();
+        redact_gdpr_values_for_tenant(&mut other, Some("nan6312-other")).await;
+        assert_eq!(other, rows);
     }
 }

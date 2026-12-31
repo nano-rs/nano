@@ -4,6 +4,7 @@
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { api } from '@/lib/api';
 import { getEnclaveBasePath, registerEnclaveCleanup } from '@/lib/enclave-isolation';
+import { registerSessionCleanup } from '@/lib/session-cleanup';
 import { PIPE_COMMANDS, EVAL_FUNCTIONS, COMMAND_PARAMS } from '@/lib/query-tokens';
 import {
   CURATED_DATASET_FIELDS,
@@ -184,6 +185,8 @@ export function resetQueryAutocompleteCache(): void {
 }
 
 registerEnclaveCleanup(resetQueryAutocompleteCache);
+// Source and field names are scoped to the signed-in user.
+registerSessionCleanup(resetQueryAutocompleteCache);
 
 /** Drop cached field usage so the next suggestion re-reads it (call after a
  *  search lands in history, or history is cleared). */
@@ -306,17 +309,20 @@ async function fetchSourceTypes(): Promise<string[]> {
   sourceTypesFetchPromise = null;
   sourceTypesCacheKey = cacheKey;
 
-  sourceTypesFetchPromise = dataSource.getSourceTypes(_currentTimeRange)
+  // A response that lands after a reset belongs to the previous user: not cached.
+  const promise: Promise<string[]> = dataSource.getSourceTypes(_currentTimeRange)
     .then(values => {
-      sourceTypesCache = values.map(([value]) => value);
-      return sourceTypesCache;
+      const names = values.map(([value]) => value);
+      if (sourceTypesFetchPromise === promise) sourceTypesCache = names;
+      return names;
     })
     .catch(() => {
-      sourceTypesFetchPromise = null;
+      if (sourceTypesFetchPromise === promise) sourceTypesFetchPromise = null;
       return [];
     });
+  sourceTypesFetchPromise = promise;
 
-  return sourceTypesFetchPromise;
+  return promise;
 }
 
 /**
@@ -327,7 +333,7 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
   if (udmFieldsCache) return udmFieldsCache;
   if (udmFieldsFetchPromise) return udmFieldsFetchPromise;
 
-  udmFieldsFetchPromise = dataSource
+  const promise: Promise<UdmFieldInfo[]> = dataSource
     .getSchemaFields()
     .then(async (resp) => {
       if (resp) {
@@ -367,15 +373,16 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
     })
     .catch(() => [...DEFAULT_OCSF_FIELD_INFOS])
     .then((fields) => {
-      udmFieldsCache = fields;
+      if (udmFieldsFetchPromise === promise) udmFieldsCache = fields;
       return fields;
     })
     .catch(() => {
-      udmFieldsFetchPromise = null;
+      if (udmFieldsFetchPromise === promise) udmFieldsFetchPromise = null;
       return [...DEFAULT_OCSF_FIELD_INFOS];
     });
+  udmFieldsFetchPromise = promise;
 
-  return udmFieldsFetchPromise;
+  return promise;
 }
 
 /**

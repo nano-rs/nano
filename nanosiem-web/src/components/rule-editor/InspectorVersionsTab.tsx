@@ -1,264 +1,131 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-489 — Inspector Versions tab.
+// NAN-6288 — Clean right-rail Versions list.
 //
-// Full timeline + inline diff + revert. Replaces the earlier Versions card
-// in the BottomTray that showed only the top 4 with no diff and no action.
-// Stays in the redesign — no redirect-to-legacy escape hatch.
-//
-// NAN-3023: timeline rows (marker · version + message · time/author) with the
-// diff + revert expanding inline under the selected row, per the "Rules Pivt
-// Panel" handoff mapped onto the app type scale.
+// Plain newest-first list with zero inline diff, expander, or Revert button.
+// Clicking an older version opens the read-only side-by-side / inline diff in
+// the main editor pane; clicking Current (or Draft when dirty) returns to code.
 
-import { useEffect, useMemo, useState } from 'react';
-import { diffLines, type Change } from 'diff';
-import { RotateCcw } from 'lucide-react';
+import { useEffect, useMemo, useRef, type KeyboardEvent, type RefObject } from 'react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { useRevertRuleVersion, useRuleVersions } from '@/hooks/use-api';
+import { useRuleVersions } from '@/hooks/use-api';
 import type { RuleVersionResponse } from '@/lib/api/types';
-import { cn } from '@/lib/utils';
 import {
-  EmptyState,
-  SectionHeading,
-  inspectorSecondaryButtonClass,
-} from './InspectorPrimitives';
-import { toast } from 'sonner';
+  formatRelativeVersionTime,
+  formatVersionChangeReason,
+} from '@/lib/npl-condition-diff';
+import { cn } from '@/lib/utils';
+import { EmptyState } from './InspectorPrimitives';
 
-interface InspectorVersionsTabProps {
+export interface InspectorVersionsTabProps {
   ruleId: string | undefined;
-  /** Current editor body — diffed against the selected version. */
-  currentQuery: string;
-  /** Called after a successful revert so the editor can refetch + reseed. */
-  onReverted?: () => void;
-  disabled?: boolean;
+  /** Externally fetched versions list (when parent coordinates diff pane + BottomTray). */
+  versions?: RuleVersionResponse[] | null;
+  loading?: boolean;
+  error?: { message: string } | null;
+  onRetry?: () => void;
+  /** Currently compared version ID (`null` when editing code). */
+  selectedVersionId?: number | null;
+  /** Select a version to compare, or `null` to close comparison and return to editor. */
+  onSelectVersion?: (version: RuleVersionResponse | null) => void;
+  /** True when the editor has unsaved edits. */
+  dirty?: boolean;
   /**
-   * Externally requested version selection — when set (e.g. user clicked a
-   * chip in the BottomTray), select the matching version once it loads.
-   * Caller should clear the request via `onFocusConsumed` after we react.
+   * Externally requested version selection (e.g. `?version=<id>` deep link).
+   * Resolved once versions load; caller clears via `onFocusConsumed`.
    */
   focusVersionId?: number | string | null;
   onFocusConsumed?: () => void;
-}
-
-function relativeTime(iso: string): string {
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return iso;
-  const diffMs = Date.now() - then;
-  const sec = Math.max(1, Math.floor(diffMs / 1000));
-  if (sec < 60) return 'just now';
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
-  const day = Math.floor(hr / 24);
-  if (day < 30) return `${day}d ago`;
-  const mo = Math.floor(day / 30);
-  if (mo < 12) return `${mo}mo ago`;
-  return `${Math.floor(mo / 12)}y ago`;
-}
-
-function normalizeQuery(query: string | null | undefined = ''): string {
-  // Pipe stages on their own lines so a reformat doesn't read as a full diff.
-  return (query ?? '')
-    .replace(/\s*\|\s*/g, '\n| ')
-    .split('\n')
-    .map((l) => l.trimEnd())
-    .filter((l) => l.length > 0)
-    .join('\n');
-}
-
-type DiffCompareMode = 'prev' | 'current';
-
-function SnapshotView({ query, versionNumber }: { query: string; versionNumber: number }) {
-  const normalized = useMemo(() => normalizeQuery(query), [query]);
-  const lines = useMemo(() => (normalized ? normalized.split('\n') : []), [normalized]);
-
-  return (
-    <div
-      data-testid="version-initial-snapshot"
-      className="rounded-md border border-border overflow-hidden bg-input"
-    >
-      <div className="h-6 px-2 border-b border-border flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-        <span>Initial snapshot</span>
-        <span className="normal-case tracking-normal">v{versionNumber}</span>
-      </div>
-      <div data-code-block="" className="max-h-60 overflow-auto py-1 text-[11px] font-mono leading-[16px]">
-        {lines.length === 0 ? (
-          <div className="px-2 py-1 text-muted-foreground">Empty query.</div>
-        ) : (
-          lines.map((line, i) => (
-            <div key={i} className="px-2 whitespace-pre text-foreground/90">
-              {line || '\u00A0'}
-            </div>
-          ))
-        )}
-      </div>
-    </div>
-  );
-}
-
-interface DiffViewProps {
-  original: string;
-  current: string;
-  label: string;
-  diffMode?: DiffCompareMode;
-  onDiffModeChange?: (mode: DiffCompareMode) => void;
-}
-
-function DiffView({ original, current, label, diffMode, onDiffModeChange }: DiffViewProps) {
-  const changes = useMemo<Change[]>(
-    () => diffLines(normalizeQuery(original), normalizeQuery(current)),
-    [original, current],
-  );
-  const hasDiff = useMemo(() => changes.some((c) => c.added || c.removed), [changes]);
-
-  return (
-    <div data-testid="version-diff-view" className="rounded-md border border-border overflow-hidden bg-input">
-      <div className="min-h-6 px-2 py-0.5 border-b border-border flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground">
-        <span className="flex items-center gap-1">
-          <span className="inline-block w-2 h-2 rounded-sm bg-[var(--destructive)]/20 border border-[var(--destructive)]/40" />
-          Removed
-        </span>
-        <span className="flex items-center gap-1">
-          <span className="inline-block w-2 h-2 rounded-sm bg-[var(--success)]/20 border border-[var(--success)]/40" />
-          Added
-        </span>
-        <span className="ml-auto flex items-center gap-1.5">
-          <span data-testid="version-diff-label" className="normal-case tracking-normal text-muted-foreground">
-            {label}
-          </span>
-          {diffMode && onDiffModeChange && (
-            <span
-              role="group"
-              aria-label="Diff comparison mode"
-              className="inline-flex items-center rounded border border-border bg-background/60 p-px normal-case tracking-normal"
-            >
-              <button
-                type="button"
-                aria-pressed={diffMode === 'prev'}
-                onClick={() => onDiffModeChange('prev')}
-                className={cn(
-                  'px-1.5 py-0.5 rounded-[2px] text-[10px] font-mono leading-none transition-colors cursor-pointer',
-                  diffMode === 'prev'
-                    ? 'bg-foreground/10 text-foreground font-semibold'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                vs prev
-              </button>
-              <button
-                type="button"
-                aria-pressed={diffMode === 'current'}
-                onClick={() => onDiffModeChange('current')}
-                className={cn(
-                  'px-1.5 py-0.5 rounded-[2px] text-[10px] font-mono leading-none transition-colors cursor-pointer',
-                  diffMode === 'current'
-                    ? 'bg-foreground/10 text-foreground font-semibold'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                vs current
-              </button>
-            </span>
-          )}
-        </span>
-      </div>
-      <div data-code-block="" className="max-h-60 overflow-auto py-1 text-[11px] font-mono leading-[16px]">
-        {changes.length === 0 && (
-          <div className="px-2 py-1 text-muted-foreground">No differences.</div>
-        )}
-        {changes.length > 0 && !hasDiff && (
-          <div className="px-2 py-1 mb-0.5 border-b border-border/60 text-[10.5px] text-muted-foreground">
-            No query changes (metadata, hints, or lifecycle update).
-          </div>
-        )}
-        {changes.map((change, i) => {
-          const lines = change.value.replace(/\n$/, '').split('\n');
-          const tone = change.added
-            ? 'text-[var(--success)] bg-[var(--success)]/10'
-            : change.removed
-              ? 'text-[var(--destructive)] bg-[var(--destructive)]/10'
-              : 'text-muted-foreground/80';
-          const prefix = change.added ? '+' : change.removed ? '−' : ' ';
-          return (
-            <div key={i}>
-              {lines.map((line, j) => (
-                <div key={`${i}-${j}`} className={cn('px-1.5 whitespace-pre', tone)}>
-                  <span className="inline-block w-3 text-center select-none opacity-60">{prefix}</span>
-                  {line || '\u00A0'}
-                </div>
-              ))}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
+  /** Ref attached to the active editor row ("Current", or "Draft" when dirty) so Exit returns focus. */
+  currentRowRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function InspectorVersionsTab({
   ruleId,
-  currentQuery,
-  onReverted,
-  disabled,
+  versions: externalVersions,
+  loading: externalLoading,
+  error: externalError,
+  onRetry,
+  selectedVersionId = null,
+  onSelectVersion,
+  dirty = false,
   focusVersionId,
   onFocusConsumed,
+  currentRowRef,
 }: InspectorVersionsTabProps) {
-  const { data: versions, loading, refetch } = useRuleVersions(ruleId);
-  const { mutate: revert, loading: reverting } = useRevertRuleVersion();
-  const [selected, setSelected] = useState<RuleVersionResponse | null>(null);
-  const [diffMode, setDiffMode] = useState<DiffCompareMode>('prev');
-  const [confirming, setConfirming] = useState<RuleVersionResponse | null>(null);
+  const managedExternally = externalVersions !== undefined;
+  const internalQuery = useRuleVersions(managedExternally ? undefined : ruleId);
+
+  const versions = managedExternally ? externalVersions : internalQuery.data;
+  const loading = managedExternally ? Boolean(externalLoading) : internalQuery.loading;
+  const error = managedExternally ? (externalError ?? null) : internalQuery.error;
+  const retry = managedExternally ? onRetry : internalQuery.refetch;
+
+  const listRef = useRef<HTMLOListElement | null>(null);
 
   const list = useMemo(
     () => [...(versions ?? [])].sort((a, b) => b.version_number - a.version_number),
     [versions],
   );
 
-  useEffect(() => {
-    setSelected(null);
-    setDiffMode('prev');
-    setConfirming(null);
-  }, [ruleId]);
+  const currentVersionId = useMemo(() => {
+    const active = list.find((v) => v.is_active);
+    return active?.id ?? list[0]?.id ?? null;
+  }, [list]);
 
+  // Memoize per-row reason computation so focus/selection/dirty toggles never
+  // re-run the condition diff engine across every version in the list.
+  const rowReasons = useMemo(() => {
+    const reasons = new Map<number, string>();
+    for (let idx = 0; idx < list.length; idx++) {
+      const v = list[idx];
+      const prev = list[idx + 1] ?? null;
+      reasons.set(v.id, formatVersionChangeReason(v, prev, list));
+    }
+    return reasons;
+  }, [list]);
+
+  // Resolve external `?version=<id>` deep-link once versions finish loading.
+  // Always consume the focus request once loaded, even if the ID is absent, so
+  // deleted/unknown deep-link targets never stay stuck pending.
   useEffect(() => {
-    if (focusVersionId == null) return;
+    if (focusVersionId == null || loading || error) return;
     const match = list.find((v) => String(v.id) === String(focusVersionId));
     if (match) {
-      setSelected(match);
-      setDiffMode('prev');
-      onFocusConsumed?.();
-    }
-    // If list hasn't loaded yet, wait — the request stays pending until the
-    // versions arrive, then this effect re-runs and resolves it.
-  }, [focusVersionId, list, onFocusConsumed]);
-
-  const handleRevert = async () => {
-    if (!ruleId || !confirming) return;
-    try {
-      const res = await revert({ ruleId, versionId: confirming.id });
-      if (res?.changed === false) {
-        toast.info(
-          `Rule query and metadata already match v${confirming.version_number} (triage hints and pause state are managed separately).`,
-        );
+      if (match.id === currentVersionId && !dirty) {
+        onSelectVersion?.(null);
       } else {
-        toast.success(`Reverted to v${confirming.version_number}`);
+        onSelectVersion?.(match);
       }
-      setConfirming(null);
-      setSelected(null);
-      refetch();
-      onReverted?.();
-    } catch {
-      toast.error('Failed to revert rule');
     }
+    onFocusConsumed?.();
+  }, [focusVersionId, loading, error, list, currentVersionId, dirty, onSelectVersion, onFocusConsumed]);
+
+  const handleListKeyDown = (e: KeyboardEvent<HTMLOListElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') {
+      return;
+    }
+    const buttons = Array.from(
+      listRef.current?.querySelectorAll<HTMLButtonElement>('button[data-version-row]') ?? [],
+    );
+    if (buttons.length === 0) return;
+    const currentIdx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (currentIdx === -1) return;
+
+    e.preventDefault();
+    let nextIdx = currentIdx;
+    if (e.key === 'ArrowDown') nextIdx = Math.min(buttons.length - 1, currentIdx + 1);
+    else if (e.key === 'ArrowUp') nextIdx = Math.max(0, currentIdx - 1);
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = buttons.length - 1;
+    buttons[nextIdx]?.focus();
   };
 
   if (!ruleId) {
     return (
-      <div className="flex-1 min-h-0 p-3 flex flex-col gap-3">
-        <SectionHeading badge={0}>History</SectionHeading>
+      <div className="flex-1 min-h-0 p-3 flex flex-col gap-2">
         <EmptyState title="No versions yet">Version history appears after the first save.</EmptyState>
       </div>
     );
@@ -266,9 +133,7 @@ export function InspectorVersionsTab({
 
   return (
     <ScrollArea className="flex-1 min-h-0">
-      <div className="p-3 flex flex-col gap-3">
-        <SectionHeading badge={loading ? undefined : list.length}>History</SectionHeading>
-
+      <div className="p-3 flex flex-col gap-2.5">
         {loading && (
           <div className="flex items-center gap-2 h-7 text-[11.5px] text-muted-foreground">
             <LoadingIcon className="w-3.5 h-3.5" />
@@ -276,128 +141,139 @@ export function InspectorVersionsTab({
           </div>
         )}
 
-        {!loading && list.length === 0 && (
-          <EmptyState title="No versions yet">
-            Each save records a version you can diff and revert.
-          </EmptyState>
-        )}
-
-        {!loading && list.length > 0 && (
-          <div className="flex flex-col">
-            {list.map((v, idx) => {
-              const active = selected?.id === v.id;
-              // `list` is sorted newest-first ([v3, v2, v1]), so the predecessor of list[idx] is list[idx + 1].
-              const prev = list[idx + 1] ?? null;
-              const differsFromCurrent = normalizeQuery(v.query) !== normalizeQuery(currentQuery);
-              const showInitialSnapshot = prev === null && !differsFromCurrent;
-              const canToggleCompare = prev !== null && differsFromCurrent;
-              const activeMode: DiffCompareMode =
-                prev !== null && (!canToggleCompare || diffMode === 'prev') ? 'prev' : 'current';
-              return (
-                <div key={v.id} className="flex flex-col">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (active) {
-                        setSelected(null);
-                      } else {
-                        setSelected(v);
-                        setDiffMode('prev');
-                      }
-                    }}
-                    aria-expanded={active}
-                    data-testid={`rule-version-v${v.version_number}`}
-                    className={cn(
-                      'grid grid-cols-[14px_minmax(0,1fr)_auto] items-start gap-2.5 -mx-2 px-2 py-1.5 rounded-md text-left transition-colors cursor-pointer',
-                      active ? 'bg-foreground/[0.05]' : 'hover:bg-foreground/[0.04]',
-                    )}
-                  >
-                    <span
-                      aria-hidden
-                      className={cn(
-                        'mt-[5px] w-2 h-2 rounded-full justify-self-center',
-                        v.is_active ? 'bg-[var(--success)]' : 'border-[1.5px] border-border-2',
-                      )}
-                    />
-                    <span className="min-w-0 flex flex-col gap-0.5">
-                      <span className="flex items-center gap-1.5">
-                        <span className="font-mono text-[12px] font-semibold text-foreground">
-                          v{v.version_number}
-                        </span>
-                        {v.is_active && (
-                          <span className="text-[11px] font-medium text-success">
-                            Current
-                          </span>
-                        )}
-                      </span>
-                      {v.change_reason && (
-                        <span className="truncate text-[11.5px] leading-[16px] text-muted-foreground">
-                          {v.change_reason}
-                        </span>
-                      )}
-                    </span>
-                    <span className="flex flex-col items-end gap-0.5 font-mono text-[10.5px] leading-[16px] text-muted-foreground">
-                      <span>{relativeTime(v.created_at)}</span>
-                      {v.created_by_name && (
-                        <span className="max-w-[96px] truncate">{v.created_by_name}</span>
-                      )}
-                    </span>
-                  </button>
-
-                  {active && (
-                    <div className="ml-6 mt-1 mb-2 flex flex-col gap-2 py-1">
-                      {showInitialSnapshot ? (
-                        <SnapshotView query={v.query} versionNumber={v.version_number} />
-                      ) : activeMode === 'prev' && prev !== null ? (
-                        <DiffView
-                          original={prev.query}
-                          current={v.query}
-                          label={`v${prev.version_number} → v${v.version_number}`}
-                          diffMode={canToggleCompare ? diffMode : undefined}
-                          onDiffModeChange={canToggleCompare ? setDiffMode : undefined}
-                        />
-                      ) : (
-                        <DiffView
-                          original={v.query}
-                          current={currentQuery}
-                          label={`v${v.version_number} vs current`}
-                          diffMode={canToggleCompare ? diffMode : undefined}
-                          onDiffModeChange={canToggleCompare ? setDiffMode : undefined}
-                        />
-                      )}
-                      {!v.is_active && (
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setConfirming(v)}
-                            disabled={disabled || reverting}
-                            className={inspectorSecondaryButtonClass}
-                          >
-                            <RotateCcw className="w-3 h-3" strokeWidth={1.5} />
-                            Revert to v{v.version_number}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+        {!loading && error && (
+          <div role="alert" className="flex flex-col gap-2 py-2">
+            <p className="text-[12px] font-medium text-foreground">Could not load versions</p>
+            <p className="text-[11.5px] text-muted-foreground break-words">{error.message}</p>
+            {retry && (
+              <div>
+                <Button type="button" variant="outline" size="xs" onClick={() => retry()}>
+                  Retry
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
-        <ConfirmDialog
-          open={confirming !== null}
-          onOpenChange={(open) => {
-            if (!open) setConfirming(null);
-          }}
-          variant="warning"
-          title={`Revert to v${confirming?.version_number}?`}
-          description="Replaces the current rule body. The revert is recorded as a new version."
-          confirmLabel="Revert rule"
-          loading={reverting}
-          onConfirm={handleRevert}
-        />
+        {!loading && !error && list.length === 0 && (
+          <EmptyState title="No versions yet">
+            Each save records a version you can compare and restore.
+          </EmptyState>
+        )}
+
+        {!loading && !error && list.length > 0 && (
+          <>
+            <p className="px-1 text-[11.5px] leading-[16px] text-muted-foreground">
+              Select a version to compare it with current.
+            </p>
+
+            <ol
+              ref={listRef}
+              onKeyDown={handleListKeyDown}
+              aria-label="Rule versions"
+              className="flex flex-col gap-1 list-none m-0 p-0"
+            >
+              {dirty && (
+                <li>
+                  {/* deslop-allow: raw-button - version list row */}
+                  <button
+                    ref={currentRowRef}
+                    type="button"
+                    data-version-row=""
+                    data-testid="rule-version-draft"
+                    aria-current={selectedVersionId == null ? 'true' : undefined}
+                    aria-pressed={selectedVersionId == null}
+                    onClick={() => onSelectVersion?.(null)}
+                    className={cn(
+                      'w-full px-2.5 py-2 rounded-md text-left flex flex-col gap-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                      selectedVersionId == null
+                        ? 'bg-foreground/[0.08]'
+                        : 'hover:bg-foreground/[0.04]',
+                    )}
+                  >
+                    <span className="flex items-baseline gap-2 w-full">
+                      <span className="text-[12.5px] font-semibold text-foreground">
+                        Draft (unsaved)
+                      </span>
+                      <span className="text-[11px] font-medium text-warning">
+                        {selectedVersionId == null ? 'Editing' : 'Unsaved'}
+                      </span>
+                    </span>
+                    <span className="text-[11.5px] leading-[16px] text-muted-foreground">
+                      Local edits not yet saved
+                    </span>
+                  </button>
+                </li>
+              )}
+
+              {list.map((v) => {
+                const isCurrent = v.id === currentVersionId;
+                const isComparing = selectedVersionId === v.id;
+                const isSelected = isComparing || (selectedVersionId == null && !dirty && isCurrent);
+                const reasonText = rowReasons.get(v.id) ?? 'Edited';
+                const author = v.created_by_name || v.created_by || '';
+
+                return (
+                  <li key={v.id}>
+                    {/* deslop-allow: raw-button - version list row */}
+                    <button
+                      ref={!dirty && isCurrent ? currentRowRef : undefined}
+                      type="button"
+                      data-version-row=""
+                      data-testid={`rule-version-v${v.version_number}`}
+                      aria-current={isSelected ? 'true' : undefined}
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        if (isCurrent && !dirty) {
+                          onSelectVersion?.(null);
+                        } else {
+                          onSelectVersion?.(v);
+                        }
+                      }}
+                      className={cn(
+                        'w-full px-2.5 py-2 rounded-md text-left flex flex-col gap-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        isSelected
+                          ? 'bg-foreground/[0.08]'
+                          : 'hover:bg-foreground/[0.04]',
+                      )}
+                    >
+                      <span className="flex items-baseline gap-2 w-full">
+                        <span className="font-mono text-[12.5px] font-semibold text-foreground">
+                          v{v.version_number}
+                        </span>
+                        {isComparing ? (
+                          <span className="text-[11px] font-medium text-primary">Comparing</span>
+                        ) : isCurrent ? (
+                          <span className="text-[11px] font-medium text-success">Current</span>
+                        ) : null}
+                        <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums shrink-0">
+                          {formatRelativeVersionTime(v.created_at)}
+                        </span>
+                      </span>
+                      <span className="text-[12px] leading-[17px] text-foreground/90 break-words">
+                        {reasonText}
+                      </span>
+                      {author && (
+                        <span className="text-[11px] leading-[15px] text-muted-foreground truncate">
+                          {author}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+
+            {list.length === 1 && !dirty && (
+              <p
+                data-testid="no-earlier-versions"
+                className="px-2 pt-1 text-[11.5px] text-muted-foreground"
+              >
+                No earlier versions to compare.
+              </p>
+            )}
+          </>
+        )}
       </div>
     </ScrollArea>
   );

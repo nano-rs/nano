@@ -474,7 +474,17 @@ fn discard_condition(step: &Step) -> Result<String, String> {
     })
 }
 
+/// The VRL of one step, checked on its own. Compiles advanced VRL, so only a worker or the render
+/// may call it (NAN-6314); a request uses [`lower_step`].
 pub fn compile_step(step: &Step) -> Result<String, String> {
+    if step.kind == "vrl" {
+        refuse_metadata_writes(text(step, "code", "")?)?;
+    }
+    lower_step(step)
+}
+
+/// The VRL of one step, as text. Nothing is compiled.
+pub fn lower_step(step: &Step) -> Result<String, String> {
     if native::KINDS.contains(&step.kind.as_str()) {
         native::parse(step)?;
         return Ok(format!("# Native Vector {} transform", step.kind));
@@ -521,7 +531,6 @@ pub fn compile_step(step: &Step) -> Result<String, String> {
             if code.trim().is_empty() {
                 return Err("Add VRL code".into());
             }
-            refuse_metadata_writes(code)?;
             code.to_string()
         }
         "parse" => {
@@ -664,7 +673,7 @@ fn sequence(steps: &[&Step], depth: usize) -> Result<String, String> {
         let child = format!("if {prefix}_run {{\n{}\n  {output} = {prefix}_item\n}} else {{\n  . = {prefix}_parent\n}}\n{tail}\n{prefix}_out = if is_array(.) {{ append({prefix}_out, array!(.)) }} else {{ push({prefix}_out, .) }}\nif length({prefix}_out) > {MAX_OUTPUTS} {{ abort }}", indent(&context));
         format!("{prefix}_run = {gate}\n{prefix}_parent = .\n{prefix}_items = if {prefix}_run {{ array!({path}) }} else {{ [null] }}\nif length({prefix}_items) > {max} {{ abort }}\n{prefix}_out = []\nfor_each({prefix}_items) -> |{prefix}_index, {prefix}_item| {{\n{}\n}}\n. = {prefix}_out", indent(&child))
     } else {
-        let head = compile_step(step)?;
+        let head = lower_step(step)?;
         if ["filter", "sample"].contains(&step.kind.as_str()) && !rest.is_empty() {
             format!("{head}\nif is_object(.) {{\n{}\n}}", indent(&tail))
         } else if rest.is_empty() {

@@ -16,6 +16,7 @@ import {
 
 const RUST_POLICY = new URL('../../../nanosiem-core/src/auth/password.rs', import.meta.url);
 const SETUP_PAGE = new URL('../pages/Setup.tsx', import.meta.url);
+const ACCEPT_INVITE_PAGE = new URL('../pages/AcceptInvite.tsx', import.meta.url);
 
 async function rustPolicySource(): Promise<string> {
   return readFile(fileURLToPath(RUST_POLICY), 'utf8');
@@ -143,17 +144,19 @@ test('the hint names the policy', () => {
   assert.match(PASSWORD_HINT, /special character/);
 });
 
-test('the setup page uses the shared mirror instead of its own rules', async () => {
-  const page = await readFile(fileURLToPath(SETUP_PAGE), 'utf8');
-  assert.match(page, /unmetPasswordRequirements/);
-  assert.match(page, /from '@\/lib\/password'/);
-  // The old narrower class, and any hand-rolled re-derivation of the rules.
-  assert.doesNotMatch(page, /\[!@#\$%\^&\*\(\),\.\?":\{\}\|<>\]/);
-  assert.doesNotMatch(page, /password\.length < 12/);
-  assert.doesNotMatch(page, /\/\[A-Z\]\/\.test\(password\)/);
-  assert.doesNotMatch(page, /minLength=\{12\}|maxLength=\{1024\}/);
-  assert.match(page, /minLength=\{PASSWORD_MIN_BYTES\}/);
-  assert.match(page, /maxLength=\{PASSWORD_MAX_BYTES\}/);
+test('the setup and invite pages use the shared mirror instead of their own rules', async () => {
+  for (const pageUrl of [SETUP_PAGE, ACCEPT_INVITE_PAGE]) {
+    const page = await readFile(fileURLToPath(pageUrl), 'utf8');
+    assert.match(page, /unmetPasswordRequirements/);
+    assert.match(page, /from '@\/lib\/password'/);
+    // The old narrower class, and any hand-rolled re-derivation of the rules.
+    assert.doesNotMatch(page, /\[!@#\$%\^&\*\(\),\.\?":\{\}\|<>\]/);
+    assert.doesNotMatch(page, /password\.length < 12/);
+    assert.doesNotMatch(page, /\/\[A-Z\]\/\.test\(password\)/);
+    assert.doesNotMatch(page, /minLength=\{12\}|maxLength=\{1024\}/);
+    assert.match(page, /minLength=\{PASSWORD_MIN_BYTES\}/);
+    assert.match(page, /maxLength=\{PASSWORD_MAX_BYTES\}/);
+  }
 });
 
 test('generated admin passwords always satisfy the policy', () => {
@@ -186,14 +189,19 @@ test('generated passwords are not class-ordered and vary between calls', () => {
   assert.ok(samples.some((s) => !'!@#$%'.includes(s[3])), 'fourth character is always special');
 });
 
-test('the admin user dialogs use the shared generator, not their own', async () => {
-  for (const relative of [
-    '../components/settings/access-control/InviteUserDialog.tsx',
-    '../components/settings/access-control/EditUserDialog.tsx',
-  ]) {
-    const source = await readFile(fileURLToPath(new URL(relative, import.meta.url)), 'utf8');
-    assert.match(source, /generateSecurePassword/);
-    assert.match(source, /from '@\/lib\/password'/);
-    assert.doesNotMatch(source, /getRandomValues/, `${relative} must not roll its own generator`);
-  }
+test('EditUserDialog uses the shared generator while InviteUserDialog uses invite links (no temp password)', async () => {
+  const editSource = await readFile(
+    fileURLToPath(new URL('../components/settings/access-control/EditUserDialog.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.match(editSource, /generateSecurePassword/);
+  assert.match(editSource, /from '@\/lib\/password'/);
+  assert.doesNotMatch(editSource, /getRandomValues/, 'EditUserDialog.tsx must not roll its own generator');
+
+  const inviteSource = await readFile(
+    fileURLToPath(new URL('../components/settings/access-control/InviteUserDialog.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.doesNotMatch(inviteSource, /generateSecurePassword/, 'InviteUserDialog must use invite links, not temp passwords');
+  assert.doesNotMatch(inviteSource, /getRandomValues/, 'InviteUserDialog must not generate passwords client-side');
 });

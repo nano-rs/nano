@@ -109,4 +109,12 @@ describe('NotificationSettings (P1/P2)', () => {
     expect(screen.getAllByRole('button', { name: /Add channel/i })).toHaveLength(1);
     expect(screen.getAllByTestId('add-channel')).toHaveLength(1);
   });
+
+  it('explains that View in nano links require configuring Deep link base URL when unset (NAN-6366)', async () => {
+    render(<NotificationSettings />);
+    fireEvent.click(await screen.findByTestId('add-channel'));
+    const hint = await screen.findByTestId('channel-missing-base-url-hint');
+    expect(hint.textContent).toContain('View in nano');
+    expect(hint.textContent).toContain('Deep link base URL');
+  });
 });

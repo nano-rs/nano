@@ -31,6 +31,8 @@ on:
       - "scripts/tests/nano-restart.test.sh"
       - "config/**"
       - "deploy/helm/nano/**"
+      # NAN-6339: copies that deploy/helm/nano/scripts/sync-files.sh keeps equal.
+      - "deploy/helm/nanosiem/files/**"
       - "deploy/release/**"
       - ".github/workflows/build-and-push.yml"
       - ".github/workflows/publish-customer-images.yml"
@@ -91,6 +93,8 @@ on:
       - "scripts/tests/nano-restart.test.sh"
       - "config/**"
       - "deploy/helm/nano/**"
+      # NAN-6339: copies that deploy/helm/nano/scripts/sync-files.sh keeps equal.
+      - "deploy/helm/nanosiem/files/**"
       - "deploy/release/**"
       - ".github/workflows/build-and-push.yml"
       - ".github/workflows/publish-customer-images.yml"

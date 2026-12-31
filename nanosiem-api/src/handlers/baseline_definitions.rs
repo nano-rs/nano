@@ -552,7 +552,8 @@ pub async fn create_baseline_definition(
             .build(),
     );
 
-    let push_warnings = best_effort_push_definitions(&state, "create_baseline_definition").await;
+    let push_warnings =
+        shown_push_errors(&auth, best_effort_push_definitions(&state, "create_baseline_definition").await);
     let item: BaselineDefinitionItem = created.into();
     Ok(attach_push_warning_header(
         (StatusCode::CREATED, Json(item)).into_response(),
@@ -627,7 +628,8 @@ pub async fn update_baseline_definition(
             .build(),
     );
 
-    let push_warnings = best_effort_push_definitions(&state, "update_baseline_definition").await;
+    let push_warnings =
+        shown_push_errors(&auth, best_effort_push_definitions(&state, "update_baseline_definition").await);
     let item: BaselineDefinitionItem = updated.into();
     Ok(attach_push_warning_header(
         (StatusCode::OK, Json(item)).into_response(),
@@ -685,7 +687,8 @@ pub async fn delete_baseline_definition(
             .build(),
     );
 
-    let push_warnings = best_effort_push_definitions(&state, "delete_baseline_definition").await;
+    let push_warnings =
+        shown_push_errors(&auth, best_effort_push_definitions(&state, "delete_baseline_definition").await);
     Ok(attach_push_warning_header(
         StatusCode::NO_CONTENT.into_response(),
         &push_warnings,
@@ -720,9 +723,16 @@ pub async fn sync_baseline_definitions(
     let repo = BaselineDefinitionRepository::new(state.pool.clone());
     let content_store = ContentStore::new(state.pool.clone());
 
-    let refresh_result = crate::handlers::content_channels::consumer(&state)
-        .refresh_channel_snapshot(BASELINES_CONTENT_CHANNEL_ID)
-        .await;
+    // NAN-6308: the channel is shared, so a caller limited to one tenant applies
+    // the content already installed and leaves the channel itself alone.
+    let one_tenant = auth.is_limited_to_one_tenant();
+    let refresh_result = if one_tenant {
+        Ok(ChannelOutcome::Skipped { reason: "shared channel".into() })
+    } else {
+        crate::handlers::content_channels::consumer(&state)
+            .refresh_channel_snapshot(BASELINES_CONTENT_CHANNEL_ID)
+            .await
+    };
 
     let refreshed_outcome: Option<&'static str> = match &refresh_result {
         Ok(ChannelOutcome::Installed { .. }) => Some("installed"),
@@ -783,15 +793,17 @@ pub async fn sync_baseline_definitions(
             "+{} added, ~{} updated, {} unchanged",
             stats.added, stats.updated, stats.unchanged
         );
-        if let Err(err) = content_store
-            .record_apply(BASELINES_CONTENT_CHANNEL_ID, Ok(&summary))
-            .await
-        {
-            tracing::debug!(
-                channel = BASELINES_CONTENT_CHANNEL_ID,
-                error = %err,
-                "Could not record apply timestamp on content_channel_state"
-            );
+        if !one_tenant {
+            if let Err(err) = content_store
+                .record_apply(BASELINES_CONTENT_CHANNEL_ID, Ok(&summary))
+                .await
+            {
+                tracing::debug!(
+                    channel = BASELINES_CONTENT_CHANNEL_ID,
+                    error = %err,
+                    "Could not record apply timestamp on content_channel_state"
+                );
+            }
         }
         let outcome = refreshed_outcome.unwrap_or("applied").to_string();
         (outcome, stats)
@@ -852,8 +864,17 @@ pub async fn sync_baseline_definitions(
         updated: stats.updated,
         unchanged: stats.unchanged,
         pushed_endpoints,
-        push_errors,
+        push_errors: shown_push_errors(&auth, push_errors),
     }))
+}
+
+/// The errors name internal hosts, so a tenant-limited caller learns only that
+/// there were some.
+fn shown_push_errors(auth: &AuthContext, errors: Vec<String>) -> Vec<String> {
+    if errors.is_empty() || !auth.is_limited_to_one_tenant() {
+        return errors;
+    }
+    vec!["Saved, but not every search node has the change yet".to_string()]
 }
 
 #[derive(OpenApi)]

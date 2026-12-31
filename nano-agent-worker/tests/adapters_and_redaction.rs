@@ -988,3 +988,31 @@ fn discovered_models_redacts_secrets_and_claude_scrub_helper_is_deterministic() 
     assert_eq!(first, second);
     assert!(first == "0" || first == "1");
 }
+
+/// NAN-6321: the one-shot bridge answers prompts that can hold log text. Codex kept
+/// its shell (`-s read-only` only limits writes), and agy ignored `deny: ["*"]` in a
+/// file it does not read.
+#[test]
+fn one_shot_runs_have_no_tools() {
+    let args = CodexAdapter::build_one_shot_args(Some("gpt-5"), None);
+    let has_pair = |flag: &str, value: &str| args.windows(2).any(|p| p[0] == flag && p[1] == value);
+    for feature in ["shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "multi_agent", "view_image"] {
+        assert!(has_pair("--disable", feature), "{feature} still on");
+    }
+    assert!(has_pair("-c", "web_search=\"disabled\""));
+    assert!(has_pair("-c", "agents.enabled=false"));
+    assert!(has_pair("-s", "read-only"));
+    assert!(args.contains(&"--strict-config".to_string()));
+    assert_eq!(args.last().map(String::as_str), Some("-"));
+
+    let files = AgyAdapter::build_home_files(&serde_json::json!({ "mcpServers": {} }), true).unwrap();
+    let settings = files
+        .iter()
+        .find(|f| f.rel_path == ".gemini/antigravity-cli/settings.json")
+        .expect("agy reads its settings from antigravity-cli/");
+    let settings: serde_json::Value = serde_json::from_slice(&settings.decode_bytes().unwrap()).unwrap();
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    for rule in ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] {
+        assert!(deny.iter().any(|d| d == rule), "{rule} missing");
+    }
+}

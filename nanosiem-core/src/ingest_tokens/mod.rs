@@ -71,7 +71,10 @@ pub use readiness::{
     NOT_READY_RETRY_AFTER_SECS, READY_WAIT_ENV,
 };
 pub use repository::{BindableSourceCredential, IngestTokenRepository, IngestTokenRepositoryError};
-pub use service::{file_extra_entries, IngestTokenService, IngestTokenServiceError, ROTATION_PENDING_TTL};
+pub use service::{
+    file_extra_entries, report_kept_install_token, IngestTokenService, IngestTokenServiceError,
+    InstallTokenOnNanostore, InstallTokenProblem, INSTALL_TOKEN_HEALTH_KEY, ROTATION_PENDING_TTL,
+};
 pub use usage::{parse_credential_request_counts, CREDENTIAL_REQUESTS_METRIC};
 
 use chrono::{DateTime, Utc};
@@ -326,9 +329,14 @@ pub struct BindableSource {
     /// The `.source_type` every event of a bound token is routed on.
     pub route_key: String,
     pub enabled: bool,
-    /// Whether the source's parser is deployed. Events for an undeployed
-    /// source still arrive (unparsed, in `logs` as `source_type=<route_key>`).
+    /// Whether the source's parser is deployed. Events for a source that was
+    /// never deployed still arrive (unparsed, in `logs` as
+    /// `source_type=<route_key>`).
     pub deployed: bool,
+    /// Whether its tokens are accepted: it is enabled or was never deployed.
+    /// Internal to the token checks, not part of the API.
+    #[serde(skip)]
+    pub may_receive: bool,
 }
 
 /// One issued token, as listed. Never carries the value or its hash.
@@ -381,6 +389,10 @@ pub struct IngestTokenSettings {
     /// The log source the install token is bound to (strict mode).
     pub install_token_source_id: Option<Uuid>,
     pub install_token_source_bound_at: Option<DateTime<Utc>>,
+    /// This installation is older than the rule that nanostore refuses a
+    /// publicly known or unbound install token, so nanostore still accepts one
+    /// here, with a system health warning (migration 455, NAN-6309).
+    pub install_token_upgrade_grace: bool,
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<Uuid>,
 }
@@ -393,6 +405,7 @@ impl Default for IngestTokenSettings {
             install_token_mode: InstallTokenMode::Strict,
             install_token_source_id: None,
             install_token_source_bound_at: None,
+            install_token_upgrade_grace: false,
             updated_at: None,
             updated_by: None,
         }

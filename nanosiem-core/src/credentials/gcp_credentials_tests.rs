@@ -241,3 +241,48 @@ fn generation_fails_closed_on_legacy_payloads() {
         good["credentials_json"].as_str().unwrap()
     );
 }
+
+#[test]
+fn only_pubsub_hosts_are_accepted_as_a_pubsub_endpoint() {
+    use super::gcp_credentials::check_pubsub_endpoint;
+    for ok in [
+        "https://pubsub.googleapis.com",
+        " https://PubSub.GoogleApis.com/ ",
+        "https://pubsub.googleapis.com.",
+        "https://pubsub.googleapis.com:443",
+        "https://us-central1-pubsub.googleapis.com",
+        "https://pubsub.europe-west3.rep.googleapis.com",
+        "https://pubsub.p.googleapis.com",
+        "https://pubsub-nano.p.googleapis.com",
+    ] {
+        check_pubsub_endpoint(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in [
+        "",
+        "pubsub.googleapis.com",
+        "http://pubsub.googleapis.com",
+        "https://pubsub.googleapis.com:8443",
+        "https://user@pubsub.googleapis.com",
+        "https://user:pw@pubsub.googleapis.com",
+        "https://pubsub.googleapis.com/v1",
+        "https://pubsub.googleapis.com?alt=json",
+        "https://pubsub.googleapis.com#x",
+        "https://storage.googleapis.com",
+        "https://storage-nano.p.googleapis.com",
+        "https://p.googleapis.com",
+        "https://googleapis.com",
+        "https://-pubsub.googleapis.com",
+        "https://pubsub-.p.googleapis.com",
+        "https://a.b-pubsub.googleapis.com",
+        "https://pubsub.googleapis.com..",
+        "https://pubsub.googleapis.com.attacker.example",
+        "https://evilpubsub.googleapis.com",
+        "https://pubsub.evilgoogleapis.com",
+        "https://googleapis.com@attacker.example",
+        "https://127.0.0.1",
+        "https://[::1]",
+    ] {
+        let err = check_pubsub_endpoint(bad).expect_err(bad);
+        assert!(err.starts_with("the Pub/Sub endpoint "), "{bad}: {err}");
+    }
+}

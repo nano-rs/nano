@@ -41,8 +41,15 @@ import { isListenerConfigType, sourceConfigPath } from '@/lib/ingestion-paths';
 import { isPlatformHecProfile } from '@/lib/delivery-attention';
 import { useAuth } from '@/contexts/AuthContext';
 import { formatCompactNumber, formatRelativeCompact, formatUTC } from '@/lib/date-utils';
-import { cn } from '@/lib/utils';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Term } from '@/components/ui/term';
 
 const LABEL = 'text-[11.5px] font-medium text-muted-foreground';
@@ -149,59 +156,59 @@ export function LogSourceDelivery({
         )}
       </div>
 
-      <table className="w-full text-left text-[11.5px]" data-testid="delivery-table">
-        <thead>
-          <tr className={cn(LABEL, 'border-b border-border')}>
-            <th className="pr-4 py-1.5 font-medium">Path</th>
-            <th className="pr-4 py-1.5 font-medium">State</th>
-            <th className="pr-4 py-1.5 font-medium">Last success</th>
-            <th className="pr-4 py-1.5 font-medium">Detail</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/60">
+      <Table density="compact" bleed testId="delivery-table" tableClassName="text-left text-[11.5px]">
+        <TableHeader>
+          <TableRow>
+            <TableHead>Path</TableHead>
+            <TableHead>State</TableHead>
+            <TableHead>Last success</TableHead>
+            <TableHead>Detail</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
           {pushState && (
-            <tr className="h-8 hover:bg-card/50" data-testid="delivery-row-push">
-              <td className="pr-4 py-1.5 text-foreground">Push: <Term id="ingest-credential">ingest tokens</Term></td>
-              <td className="pr-4 py-1.5"><StateBadge state={pushState} /></td>
-              <td className="pr-4 py-1.5"><When at={lastUsed} testId="delivery-push-last" /></td>
-              <td className="pr-4 py-1.5 text-muted-foreground">
+            <TableRow data-testid="delivery-row-push">
+              <TableCell className="text-foreground">Push: <Term id="ingest-credential">ingest tokens</Term></TableCell>
+              <TableCell><StateBadge state={pushState} /></TableCell>
+              <TableCell><When at={lastUsed} testId="delivery-push-last" /></TableCell>
+              <TableCell wrap className="text-muted-foreground">
                 <span className="tabular-nums">{tokens.length} active</span>
                 {', '}<Term id="hec">HEC</Term> / HTTP JSON / <Term id="otlp">OTLP</Term> as <span className="font-mono text-[11px] text-foreground/80">source_type={detail?.route_key}</span>
                 <Link className="ml-3 text-primary hover:underline" to={INGEST_CREDENTIALS_PATH}>Credentials</Link>
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           )}
           {dispatchSourceConfigId && !dispatchIsListener && (
-            <tr className="h-8 hover:bg-card/50" data-testid="delivery-row-pull">
-              <td className="pr-4 py-1.5 text-foreground">
+            <TableRow data-testid="delivery-row-pull">
+              <TableCell className="text-foreground">
                 Pull: {config.data ? (PROVIDER_LABEL[config.data.config_type] ?? config.data.config_type) : 'source configuration'}
-              </td>
-              <td className="pr-4 py-1.5">
+              </TableCell>
+              <TableCell>
                 {config.data ? <StateBadge state={errors.length > 0 && config.data.enabled ? 'failing' : pullState(config.data)} /> : <span className="font-mono text-[11px] text-muted-foreground">-</span>}
-              </td>
-              <td className="pr-4 py-1.5"><When at={config.data?.last_event_at ?? health?.last_event_at ?? null} /></td>
-              <td className="pr-4 py-1.5 text-muted-foreground">
+              </TableCell>
+              <TableCell><When at={config.data?.last_event_at ?? health?.last_event_at ?? null} /></TableCell>
+              <TableCell wrap className="text-muted-foreground">
                 {config.data ? (
                   <Link className="text-primary hover:underline" to={sourceConfigPath(config.data.id)}>{config.data.name}</Link>
                 ) : config.error ? 'unavailable' : 'loading…'}
                 {config.data && !config.data.deployed && <span className="ml-2 text-warning">not deployed</span>}
                 <Link className="ml-3 text-primary hover:underline" to={CLOUD_PULL_PATH}><Term nested id="cloud-pull">Cloud pull</Term></Link>
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           )}
           {listenerConfigs.map((c) => {
             const hec = isPlatformHecProfile(c);
             const profileOff = !c.enabled || !c.deployed;
             return (
-              <tr key={c.id} className="h-8 hover:bg-card/50" data-testid="delivery-row-listener">
-                <td className="pr-4 py-1.5 text-foreground">Push: {LISTENER_LABEL[c.config_type] ?? c.config_type}</td>
-                <td className="pr-4 py-1.5">
+              <TableRow key={c.id} data-testid="delivery-row-listener">
+                <TableCell className="text-foreground">Push: {LISTENER_LABEL[c.config_type] ?? c.config_type}</TableCell>
+                <TableCell>
                   <StateBadge state={hec ? (arriving ? 'receiving' : 'idle') : pullState(c)} />
-                </td>
-                <td className="pr-4 py-1.5">
+                </TableCell>
+                <TableCell>
                   <When at={c.last_event_at ?? (hec ? lastUsed ?? health?.last_event_at ?? null : null)} />
-                </td>
-                <td className="pr-4 py-1.5 text-muted-foreground">
+                </TableCell>
+                <TableCell wrap className="text-muted-foreground">
                   <Link className="text-primary hover:underline" to={sourceConfigPath(c.id)}>{c.name}</Link>
                   {hec && profileOff ? (
                     <span className="ml-2" data-testid="delivery-hec-profile-off">routing profile off, listener routes by sourcetype</span>
@@ -209,19 +216,19 @@ export function LogSourceDelivery({
                     !c.deployed && <span className="ml-2 text-warning">not deployed</span>
                   )}
                   {c.id === dispatchSourceConfigId ? ', dispatches into this source' : ', routing rule into this source'}
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             );
           })}
           {!pushState && !dispatchSourceConfigId && listenerConfigs.length === 0 && (
-            <tr className="h-8 hover:bg-card/50">
-              <td colSpan={4} className="pr-4 py-1.5 text-muted-foreground">
+            <TableRow>
+              <TableCell colSpan={4} wrap className="text-muted-foreground">
                 No push path or source configuration feeds this source.
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           )}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
 
       <div className="border-t border-border/60 py-2 flex flex-wrap items-baseline gap-x-6 gap-y-1" data-testid="delivery-accepted">
         <span className={LABEL}>Accepted</span>

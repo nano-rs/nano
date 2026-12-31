@@ -14,6 +14,7 @@ use thiserror::Error;
 use tracing::instrument;
 use uuid::Uuid;
 
+use super::archive::{decompress_bounded, ArchiveError};
 use super::parser::{FileParser, ParseError, ParseResult, ParserConfig, RecordError};
 use super::repository::{UploadRepository, UploadRepositoryError};
 use super::types::*;
@@ -93,17 +94,24 @@ impl UploadService {
     #[instrument(skip(self, request), fields(filename = %request.filename))]
     pub async fn upload(&self, request: UploadRequest) -> Result<UploadResult, UploadError> {
         let start = Instant::now();
+        let UploadRequest {
+            filename,
+            content: raw_content,
+            destination,
+            config,
+            idempotency_key,
+        } = request;
 
         // Validate file size
-        if request.content.len() > MAX_FILE_SIZE {
+        if raw_content.len() > MAX_FILE_SIZE {
             return Err(UploadError::FileTooLarge {
-                size: request.content.len(),
+                size: raw_content.len(),
                 max: MAX_FILE_SIZE,
             });
         }
 
         // Validate file is not empty
-        if request.content.is_empty() {
+        if raw_content.is_empty() {
             return Err(UploadError::EmptyFile);
         }
 
@@ -111,26 +119,55 @@ impl UploadService {
         let upload_record = self
             .repository
             .create_upload(
-                &request.filename,
-                request.content.len() as i64,
-                request.config.format,
-                &request.destination,
+                &filename,
+                raw_content.len() as i64,
+                config.format,
+                &destination,
             )
             .await?;
 
+        // Transparently decompress bounded `.zip` / `.gz` uploads (zero-copy for plain files),
+        // dropping the compressed buffer immediately so compressed + decompressed payloads are
+        // never retained simultaneously during parsing.
+        let content: Vec<u8> = match decompress_bounded(&raw_content, config.format, MAX_FILE_SIZE)
+        {
+            Ok(std::borrow::Cow::Borrowed(_)) => raw_content,
+            Ok(std::borrow::Cow::Owned(decompressed)) => {
+                drop(raw_content);
+                decompressed
+            }
+            Err(e) => {
+                self.repository
+                    .fail_upload(upload_record.id, &e.to_string())
+                    .await?;
+                return Err(map_archive_error(e));
+            }
+        };
+        if content.is_empty() {
+            self.repository
+                .fail_upload(upload_record.id, "Empty file")
+                .await?;
+            return Err(UploadError::EmptyFile);
+        }
+        if super::archive::is_archive(&content) {
+            let msg = "Nested compressed archives are not supported";
+            self.repository.fail_upload(upload_record.id, msg).await?;
+            return Err(UploadError::InvalidFormat(msg.to_string()));
+        }
+
         // Existing one-column jobs may predate header detection. Preserve their
         // stored column name while reading every indicator as a data row.
-        let UploadDestination::LookupTable { table_name, .. } = &request.destination;
+        let UploadDestination::LookupTable { table_name, .. } = &destination;
         let lookup_service = LookupService::new(LookupRepository::new(self.pool.clone()));
         let existing_table = lookup_service.get_table(table_name).await.ok();
         let parse_config = match existing_table.as_ref() {
-            Some(table) if table.columns.len() == 1 => FileParser::config_for_existing_column(
-                &request.content, &request.config, &table.columns[0].name,
-            ),
-            _ => request.config.clone(),
+            Some(table) if table.columns.len() == 1 => {
+                FileParser::config_for_existing_column(&content, &config, &table.columns[0].name)
+            }
+            _ => config.clone(),
         };
         // Parse the file
-        let parse_result = match self.parser.parse(&request.content, &parse_config) {
+        let parse_result = match self.parser.parse(&content, &parse_config) {
             Ok(result) => result,
             Err(e) => {
                 // Mark upload as failed
@@ -140,13 +177,14 @@ impl UploadService {
                 return Err(e.into());
             }
         };
+        drop(content);
 
         // Process lookup table upload
         let UploadDestination::LookupTable {
             table_name,
             primary_key,
             mode,
-        } = &request.destination;
+        } = &destination;
 
         let records: Vec<HashMap<String, serde_json::Value>> =
             parse_result.records.into_iter().map(|r| r.fields).collect();
@@ -226,7 +264,7 @@ impl UploadService {
                         .map_err(|e| UploadError::IngestionError(e.to_string()))?;
                 }
 
-                if let Some(idempotency_key) = request.idempotency_key {
+                if let Some(idempotency_key) = idempotency_key {
                     lookup_service
                         .insert_records_idempotent(table_name, records, idempotency_key)
                         .await
@@ -294,8 +332,19 @@ impl UploadService {
         // `limit` can't reflect the whole file back into the response (NAN-1392).
         let limit = limit.unwrap_or(DEFAULT_PREVIEW_ROWS).min(MAX_PREVIEW_ROWS);
 
+        let decompressed =
+            decompress_bounded(content, config.format, MAX_FILE_SIZE).map_err(map_archive_error)?;
+        if decompressed.is_empty() {
+            return Err(UploadError::EmptyFile);
+        }
+        if super::archive::is_archive(decompressed.as_ref()) {
+            return Err(UploadError::InvalidFormat(
+                "Nested compressed archives are not supported".to_string(),
+            ));
+        }
+
         // Parse first N rows
-        let parse_result = self.parser.preview(content, config, limit)?;
+        let parse_result = self.parser.preview(decompressed.as_ref(), config, limit)?;
 
         // Detect column types from sample data
         let columns = self.detect_columns(&parse_result);
@@ -315,8 +364,8 @@ impl UploadService {
 
         // Estimate total rows (rough estimate based on file size and sample)
         let total_rows_estimate = if !parse_result.records.is_empty() {
-            let avg_record_size = content.len() / parse_result.records.len().max(1);
-            content.len() / avg_record_size.max(1)
+            let avg_record_size = decompressed.len() / parse_result.records.len().max(1);
+            decompressed.len() / avg_record_size.max(1)
         } else {
             0
         };
@@ -544,6 +593,16 @@ struct ColumnStats {
     sample_values: Vec<String>,
     null_count: usize,
     type_counts: HashMap<ColumnType, usize>,
+}
+
+fn map_archive_error(err: ArchiveError) -> UploadError {
+    match err {
+        ArchiveError::DecompressedTooLarge { limit } => UploadError::FileTooLarge {
+            size: limit.saturating_add(1),
+            max: limit,
+        },
+        other => UploadError::InvalidFormat(other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -781,5 +840,45 @@ mod tests {
         let raw = errors[0].raw.as_ref().expect("raw content preserved");
         assert!(raw.ends_with(PREVIEW_TRUNCATION_SUFFIX));
         assert!(raw.len() <= MAX_PREVIEW_CELL_BYTES + PREVIEW_TRUNCATION_SUFFIX.len());
+    }
+
+    #[tokio::test]
+    async fn preview_supports_zip_headerless_csv_with_custom_headers_and_max_records() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            zw.start_file(
+                "top-1m.csv",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+            zw.write_all(b"1,google.com\n2,microsoft.com\n3,cloudflare.com\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+
+        let svc = preview_service();
+        let config = ParserConfig::csv()
+            .with_headers(false)
+            .with_custom_headers(vec!["rank".to_string(), "domain".to_string()])
+            .with_max_records(2);
+
+        let result = svc.preview(&zip_bytes, &config, Some(2)).await.expect("zip preview");
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0].get("rank"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            result.rows[0].get("domain"),
+            Some(&serde_json::json!("google.com"))
+        );
+        assert_eq!(result.rows[1].get("rank"), Some(&serde_json::json!(2)));
+        assert_eq!(
+            result.rows[1].get("domain"),
+            Some(&serde_json::json!("microsoft.com"))
+        );
     }
 }

@@ -90,7 +90,7 @@ async fn run_holdout(engine: &ForgeEngine, feed: &CorpusFeed) -> Option<HoldoutC
     let mut outputs = Vec::new();
     if let Some(compiled) = art.as_ref().and_then(|a| compile_vrl_safe(&a.parser_vrl).ok()) {
         for raw in test {
-            if let Ok(v) = execute_vrl_on_sample(&compiled.program, raw) {
+            if let Ok(v) = execute_vrl_on_sample(&compiled, raw) {
                 outputs.push(v);
             }
         }
@@ -603,7 +603,7 @@ async fn run_single_feed(
         let exec_start = Instant::now();
         for iter in 0..BENCH_EXEC_ITERS {
             for sample in &feed.samples {
-                if let Ok(val) = execute_vrl_on_sample(&compiled.program, sample) {
+                if let Ok(val) = execute_vrl_on_sample(&compiled, sample) {
                     if iter == 0 {
                         first_pass_outputs.push(val);
                     }
@@ -615,7 +615,7 @@ async fn run_single_feed(
         outputs = first_pass_outputs;
 
         for g in &artifact.ir.golden_samples {
-            match execute_vrl_on_sample(&compiled.program, &g.raw) {
+            match execute_vrl_on_sample(&compiled, &g.raw) {
                 Ok(out) => {
                     let uid = out.get("class_uid").and_then(Value::as_u64);
                     if uid != Some(u64::from(g.expect_class_uid)) {
@@ -738,7 +738,7 @@ async fn run_drift_repair(
     let mut v2_outputs = Vec::with_capacity(drift_v2_samples.len());
     if let Ok(compiled) = compile_vrl_safe(&repair.artifact.parser_vrl) {
         for raw in drift_v2_samples {
-            if let Ok(val) = execute_vrl_on_sample(&compiled.program, raw) {
+            if let Ok(val) = execute_vrl_on_sample(&compiled, raw) {
                 v2_outputs.push(val);
             }
         }

@@ -61,7 +61,34 @@ pub fn normalize_quarantine_source_hint(raw: Option<&str>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    Some(bound_quarantine_hint(trimmed).to_ascii_lowercase())
+}
+
+/// Longest structural fingerprint kept (the 64-bit hash comes first, only the preview is cut).
+pub const MAX_STRUCTURAL_FINGERPRINT_BYTES: usize = 512;
+/// Longest source hint kept as a quarantine key.
+pub const MAX_QUARANTINE_SOURCE_HINT_BYTES: usize = 256;
+
+/// Bound a sender-supplied source hint before it becomes a quarantine key. A longer hint is cut
+/// and gets a hash of the full value, so two long hints with one prefix stay separate feeds.
+fn bound_quarantine_hint(trimmed: &str) -> Cow<'_, str> {
+    if trimmed.len() <= MAX_QUARANTINE_SOURCE_HINT_BYTES {
+        return Cow::Borrowed(trimmed);
+    }
+    let hash = xxh3_64(trimmed.to_ascii_lowercase().as_bytes());
+    let prefix = cap_utf8_prefix(trimmed, MAX_QUARANTINE_SOURCE_HINT_BYTES - 17);
+    Cow::Owned(format!("{prefix}~{hash:016x}"))
+}
+
+/// Cut a fingerprint's preview to [`MAX_STRUCTURAL_FINGERPRINT_BYTES`]. The kind and hash prefix
+/// is untouched, so bounded fingerprints stay distinct; cutting twice changes nothing.
+fn bound_fingerprint(mut fp: String) -> String {
+    let end = cap_utf8_prefix(&fp, MAX_STRUCTURAL_FINGERPRINT_BYTES).len();
+    if end < fp.len() {
+        fp.truncate(end);
+        fp.shrink_to_fit();
+    }
+    fp
 }
 
 fn cgroup_derived_quarantine_sample_budget() -> usize {
@@ -210,8 +237,13 @@ pub fn split_json_batch_envelope(
 /// Single-line events (including NDJSON batches) are returned as zero-copy `Cow::Borrowed` slices
 /// into `text`; heap allocation only occurs when a continuation line is actually appended (`NAN-6235`).
 pub fn coalesce_multiline_text_events<'a>(text: &'a str) -> Vec<Cow<'a, str>> {
+    const TRACEBACK_MARKER: &str = "Traceback (most recent call last):";
     let mut events: Vec<Cow<'a, str>> = Vec::new();
     let mut last_was_blank = false;
+    // Traceback search state of the LAST event: `(marker found, bytes already searched)`. Each
+    // byte of an event is searched at most once, so one long merged event stays linear (f009).
+    // Searches start at a line boundary and the marker holds no newline, so none is missed.
+    let mut traceback_seen = (false, 0usize);
     let mut lines = text.lines().peekable();
 
     while let Some(raw_line) = lines.next() {
@@ -243,7 +275,12 @@ pub fn coalesce_multiline_text_events<'a>(text: &'a str) -> Vec<Cow<'a, str>> {
                                 || nt.starts_with("at ")
                                 || nt.starts_with("File \""))
                     }) || events.last().is_some_and(|prev| {
-                        prev.contains("Traceback (most recent call last):")
+                        let (found, searched) = &mut traceback_seen;
+                        if !*found {
+                            *found = prev[*searched..].contains(TRACEBACK_MARKER);
+                            *searched = prev.len();
+                        }
+                        *found
                     }))));
 
         if is_cont {
@@ -254,6 +291,7 @@ pub fn coalesce_multiline_text_events<'a>(text: &'a str) -> Vec<Cow<'a, str>> {
             }
         } else {
             events.push(Cow::Borrowed(trimmed));
+            traceback_seen = (false, 0);
         }
         last_was_blank = false;
     }
@@ -2830,7 +2868,7 @@ pub(crate) fn structural_fingerprint_inner(raw: &str) -> String {
                 .copied()
                 .collect::<Vec<_>>()
                 .join(",");
-            return format!("json:{hash:016x}:{preview}");
+            return bound_fingerprint(format!("json:{hash:016x}:{preview}"));
         }
     }
 
@@ -2843,7 +2881,7 @@ pub(crate) fn structural_fingerprint_inner(raw: &str) -> String {
         if let (Some(vendor), Some(product)) = (parts.next(), parts.next()) {
             let sig = format!("cef|{vendor}|{product}");
             let hash = xxh3_64(sig.as_bytes());
-            return format!("cef:{hash:016x}:{vendor}_{product}");
+            return bound_fingerprint(format!("cef:{hash:016x}:{vendor}_{product}"));
         }
     }
 
@@ -2855,7 +2893,7 @@ pub(crate) fn structural_fingerprint_inner(raw: &str) -> String {
         if let (Some(vendor), Some(product)) = (parts.next(), parts.next()) {
             let sig = format!("leef|{vendor}|{product}");
             let hash = xxh3_64(sig.as_bytes());
-            return format!("leef:{hash:016x}:{vendor}_{product}");
+            return bound_fingerprint(format!("leef:{hash:016x}:{vendor}_{product}"));
         }
     }
 
@@ -2866,7 +2904,7 @@ pub(crate) fn structural_fingerprint_inner(raw: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
             .collect();
         let hash = xxh3_64(tag.as_bytes());
-        return format!("xml:{hash:016x}:{tag}");
+        return bound_fingerprint(format!("xml:{hash:016x}:{tag}"));
     }
 
     // Key=value text: hash sorted key names when >= 2 `k=v` pairs exist.
@@ -4147,7 +4185,7 @@ impl UnknownQuarantine {
         let clean_hint = source_hint
             .map(str::trim)
             .filter(|h| !h.is_empty())
-            .map(str::to_owned);
+            .map(|h| bound_quarantine_hint(h).into_owned());
         let normalized_hint = clean_hint
             .as_deref()
             .map(|h| h.to_ascii_lowercase())
@@ -5698,5 +5736,66 @@ mod tests {
         assert!(esc_flags.may_be_transport_envelope);
         assert!(esc_flags.may_have_idempotency_key);
         assert!(esc_flags.needs_dom_parse(false));
+    }
+
+    /// f009: hostile input for the old code: every exception line searched the whole merged event.
+    #[test]
+    fn f009_coalescing_one_long_event_is_linear() {
+        // The marker stands at the far end of the first line, so searching the event again for
+        // each of the 60,000 lines reads 1.9 TB; searching each byte once reads 33 MB.
+        let text = format!(
+            "{} Traceback (most recent call last):\n{}",
+            "x".repeat(32 << 20),
+            "ValueError: b\n".repeat(60_000)
+        );
+        let started = std::time::Instant::now();
+        let events = coalesce_multiline_text_events(&text);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn f009_traceback_marker_is_still_found_wherever_it_was_added() {
+        let tb = "Traceback (most recent call last):";
+        for (text, want) in [
+            (format!("{tb}\n  File \"a.py\", line 1\n    x()\nValueError: bad"), 1),
+            (format!("job failed\n{tb}\n  File \"a.py\", line 1\nValueError: bad"), 1),
+            // The marker of an earlier event does not count for the next one.
+            (format!("{tb}\n  File \"a.py\", line 1\n\nnext event\nValueError: bad"), 3),
+        ] {
+            let events = coalesce_multiline_text_events(&text);
+            assert_eq!(events.len(), want, "{text}\n{events:?}");
+        }
+    }
+
+    #[test]
+    fn f167_fingerprints_and_hints_are_bounded_and_stay_distinct() {
+        let big = "k".repeat(200_000);
+        for raw in [
+            format!(r#"{{"{big}1":1,"{big}2":2}}"#),
+            format!("CEF:0|{big}|prod|1|x|y|5|a=b"),
+            format!("LEEF:1.0|{big}|prod|1|x|a=b"),
+            format!("<{big}><a/></{big}>"),
+        ] {
+            let fp = structural_fingerprint(&raw);
+            assert!(fp.len() <= MAX_STRUCTURAL_FINGERPRINT_BYTES, "{}", fp.len());
+        }
+        let a = structural_fingerprint(&format!(r#"{{"{big}1":1}}"#));
+        let b = structural_fingerprint(&format!(r#"{{"{big}2":1}}"#));
+        assert_ne!(a, b);
+
+        let q = UnknownQuarantine::default();
+        let (h1, h2) = (format!("{big}é1"), format!("{big}é2"));
+        for h in [&h1, &h2] {
+            q.record_scoped_with_hint("t", 0, Some(h), r#"{"a":1}"#, 1);
+        }
+        let entries = q.list();
+        assert_eq!(entries.len(), 2, "two long hints stay two feeds");
+        for e in &entries {
+            assert!(e.source_hint.as_ref().unwrap().len() <= MAX_QUARANTINE_SOURCE_HINT_BYTES);
+        }
+        // Lookups with the original hint still find the bucket.
+        assert!(entries.iter().any(|e| normalize_quarantine_source_hint(Some(&h1))
+            == normalize_quarantine_source_hint(e.source_hint.as_deref())));
     }
 }

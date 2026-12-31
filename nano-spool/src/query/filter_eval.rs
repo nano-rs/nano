@@ -27,7 +27,7 @@ use crate::storage::writer::{
 };
 use crate::storage::{PresenceBitmap, MAX_PROMOTED_NON_UNMAPPED_COLS};
 use crate::types::{CmpOp, FilterExpr, OcsfVersion};
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use anyhow::{anyhow, Result};
 use regex_automata::meta::Regex as MetaRegex;
 use regex_automata::util::syntax::Config as SyntaxConfig;
@@ -38,6 +38,25 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
+
+/// Largest set of literals (total bytes) for which `aho_corasick` may pick a full DFA. A DFA needs
+/// up to 1 KiB per literal byte, so one 256 KiB keyword would cost hundreds of MiB per stripe
+/// (f114). 8 KiB is far above real keyword lists: 100 keywords of 80 characters.
+const MAX_DFA_LITERAL_BYTES: usize = 8 * 1024;
+
+/// Build the literal matcher for a query filter. Every filter is accepted; a very large literal
+/// set gets an automaton whose memory grows linearly with the input.
+pub(crate) fn build_literal_matcher<P: AsRef<[u8]>>(
+    ascii_case_insensitive: bool,
+    literals: &[P],
+) -> std::result::Result<AhoCorasick, aho_corasick::BuildError> {
+    let total: usize = literals.iter().map(|p| p.as_ref().len()).sum();
+    let kind = (total > MAX_DFA_LITERAL_BYTES).then_some(AhoCorasickKind::ContiguousNFA);
+    AhoCorasick::builder()
+        .ascii_case_insensitive(ascii_case_insensitive)
+        .kind(kind)
+        .build(literals)
+}
 
 /// Maximum `InSet` / `Or` branch cardinality eligible for per-value `BinaryFuse8` stripe pruning.
 /// Above 64 elements, `BinaryFuse8`'s ~0.39% FP rate causes `1 - (1 - 1/256)^N` to approach 100%
@@ -335,9 +354,7 @@ impl CompiledRegex {
         // patterns never cause false negatives; `MetaRegex` enforces exact case sensitivity afterwards.
         let prefilter = choose_best_prefilter_group(&mandatory_literal_groups)
             .and_then(|lits| {
-                AhoCorasick::builder()
-                    .ascii_case_insensitive(true)
-                    .build(lits)
+                build_literal_matcher(true, lits)
                     .ok()
             });
 
@@ -1042,7 +1059,7 @@ impl CompiledOp {
                 let ac = if value.is_empty() {
                     None
                 } else {
-                    Some(AhoCorasick::new([value])?)
+                    Some(build_literal_matcher(false, &[value])?)
                 };
                 Self::Contains {
                     needle: value.to_string(),
@@ -1056,9 +1073,7 @@ impl CompiledOp {
                     None
                 } else {
                     Some(
-                        AhoCorasick::builder()
-                            .ascii_case_insensitive(true)
-                            .build([&needle_lower])?,
+                        build_literal_matcher(true, &[&needle_lower])?,
                     )
                 };
                 Self::ContainsIgnoreCase {
@@ -2224,9 +2239,7 @@ fn compile_node_memo(
                 None
             } else {
                 Some(
-                    AhoCorasick::builder()
-                        .ascii_case_insensitive(true)
-                        .build([&needle_lower])?,
+                    build_literal_matcher(true, &[&needle_lower])?,
                 )
             };
             CompiledFilterNode::Keyword {
@@ -2565,7 +2578,7 @@ fn stripe_near_promoted_cap(s_dir: &StripeDirectory) -> bool {
         .filter(|c| is_promoted_non_unmapped_col_name(c.as_str()))
         .count();
     let floor = MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
-    non_unmapped_scalars.saturating_add(s_dir.arrays.len()) >= floor
+    non_unmapped_scalars.saturating_add(s_dir.arrays.len()) >= floor || s_dir.has_arrays_as_json()
 }
 
 /// Segment-wide conservative check across `&[StripeDirectory]`: returns `true` when the union of
@@ -7208,5 +7221,23 @@ mod tests {
             has_raw_tokens(&dotted_plan),
             "packfile plan for dotted path `resource.name` must preserve AllRawTokens: {dotted_plan:?}"
         );
+    }
+
+    /// f114: any keyword length is accepted, in memory proportional to its size.
+    #[test]
+    fn f114_literal_matcher_memory_is_linear_and_matching_is_unchanged() {
+        let long = "Ab1-".repeat(64 * 1024);
+        let ac = build_literal_matcher(true, &[&long]).unwrap();
+        assert!(ac.memory_usage() < 64 * long.len(), "{} bytes", ac.memory_usage());
+        assert!(ac.is_match(&format!("xx{}yy", long.to_uppercase())));
+        assert!(!ac.is_match(&long[1..]));
+
+        // A rule with 500 keywords of up to 60 characters.
+        let many: Vec<String> = (0..500).map(|i| format!("keyword-{i:04}-{}", "z".repeat(i % 48))).collect();
+        let ac = build_literal_matcher(true, &many).unwrap();
+        for kw in &many {
+            assert!(ac.is_match(&format!("cmd.exe /c {} end", kw.to_uppercase())), "{kw}");
+        }
+        assert!(!ac.is_match("cmd.exe /c keyword-end"));
     }
 }

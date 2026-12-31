@@ -1,0 +1,197 @@
+{
+  "about": "Text after an embedded `;`, tab, CR or LF in an exported CSV cell. Read by the tests of nanosiem-core/src/csv_safe.rs and nanosiem-web/src/lib/csv-safe.ts, so both sides stay the same (NAN-6321).",
+  "cases": [
+    {
+      "value": "x;=1+1",
+      "csv": "x;'=1+1"
+    },
+    {
+      "value": "\t=1+1",
+      "csv": "'\t'=1+1"
+    },
+    {
+      "value": "\r=1+1",
+      "csv": "'\r'=1+1"
+    },
+    {
+      "value": "\n=1+1",
+      "csv": "'\n'=1+1"
+    },
+    {
+      "value": "x;=cmd|'/c calc'!A0",
+      "csv": "x;'=cmd|'/c calc'!A0"
+    },
+    {
+      "value": "x;-cmd|' /C calc'!A0",
+      "csv": "x;'-cmd|' /C calc'!A0"
+    },
+    {
+      "value": "x;+cmd|' /C calc'!A0",
+      "csv": "x;'+cmd|' /C calc'!A0"
+    },
+    {
+      "value": "x;@SUM(A1)",
+      "csv": "x;'@SUM(A1)"
+    },
+    {
+      "value": "x; \"@SUM(A1)\";y",
+      "csv": "x;' \"@SUM(A1)\";y"
+    },
+    {
+      "value": "x\t+HYPERLINK(A1)",
+      "csv": "x\t'+HYPERLINK(A1)"
+    },
+    {
+      "value": "a\r\n-Sheet1!A1",
+      "csv": "a\r\n'-Sheet1!A1"
+    },
+    {
+      "value": "a\n  =1+1",
+      "csv": "a\n'  =1+1"
+    },
+    {
+      "value": "=a;=b+c",
+      "csv": "'=a;'=b+c"
+    },
+    {
+      "value": "x;'=y",
+      "csv": "x;''=y"
+    },
+    {
+      "value": "x;'-a(b)",
+      "csv": "x;''-a(b)"
+    },
+    {
+      "value": "a;b;=c",
+      "csv": "a;b;'=c"
+    },
+    {
+      "value": "=a;+b+c",
+      "csv": "'=a;+b+c"
+    },
+    {
+      "value": "\t- step 1",
+      "csv": "'\t- step 1"
+    },
+    {
+      "value": "-1+1;ok",
+      "csv": "'-1+1;ok"
+    },
+    {
+      "value": "powershell -NoP; -Exec Bypass",
+      "csv": "powershell -NoP; -Exec Bypass"
+    },
+    {
+      "value": "todo:\n- step 1\n- step 2",
+      "csv": "todo:\n- step 1\n- step 2"
+    },
+    {
+      "value": "diff\n+added\n-removed",
+      "csv": "diff\n+added\n-removed"
+    },
+    {
+      "value": "hi; @bob",
+      "csv": "hi; @bob"
+    },
+    {
+      "value": "call;+1-555-0100",
+      "csv": "call;+1-555-0100"
+    },
+    {
+      "value": "a\r\n-cmd",
+      "csv": "a\r\n-cmd"
+    },
+    {
+      "value": "1;-5;3",
+      "csv": "1;-5;3"
+    },
+    {
+      "value": "a;b",
+      "csv": "a;b"
+    },
+    {
+      "value": "a;b=c",
+      "csv": "a;b=c"
+    },
+    {
+      "value": "x\ty",
+      "csv": "x\ty"
+    },
+    {
+      "value": "a;'b",
+      "csv": "a;'b"
+    },
+    {
+      "value": "a;'-b",
+      "csv": "a;'-b"
+    },
+    {
+      "value": "a;'- b",
+      "csv": "a;'- b"
+    },
+    {
+      "value": "x;+1+\tcmd|'/C calc'!A0",
+      "csv": "x;'+1+\tcmd|'/C calc'!A0"
+    },
+    {
+      "value": "x\t-1\t-cmd|'/C calc'!A0",
+      "csv": "x\t'-1\t'-cmd|'/C calc'!A0"
+    },
+    {
+      "value": "x;+'file:///etc/passwd'#$a.A1",
+      "csv": "x;'+'file:///etc/passwd'#$a.A1"
+    },
+    {
+      "value": "x;-1+\t'file:///a'#$b.A1",
+      "csv": "x;'-1+\t'file:///a'#$b.A1"
+    },
+    {
+      "value": "x;@a\tb\t(c)",
+      "csv": "x;'@a\tb\t(c)"
+    },
+    {
+      "value": "x; -Exec Bypass",
+      "csv": "x; -Exec Bypass"
+    },
+    {
+      "value": "x\n- step 1",
+      "csv": "x\n- step 1"
+    },
+    {
+      "value": "x\n+added",
+      "csv": "x\n+added"
+    },
+    {
+      "value": "x; @bob",
+      "csv": "x; @bob"
+    },
+    {
+      "value": "x;+1-555-0100",
+      "csv": "x;+1-555-0100"
+    },
+    {
+      "value": "name\t-Exec\t@bob\t+added",
+      "csv": "name\t-Exec\t@bob\t+added"
+    },
+    {
+      "value": "f(x)\t-a\t@bob",
+      "csv": "f(x)\t-a\t@bob"
+    },
+    {
+      "value": "x;-a;f(x)|y!",
+      "csv": "x;-a;f(x)|y!"
+    },
+    {
+      "value": "x\t-a\nf(x)|y!",
+      "csv": "x\t-a\nf(x)|y!"
+    },
+    {
+      "value": "x;-a #1 $5",
+      "csv": "x;-a #1 $5"
+    },
+    {
+      "value": "a#$b\t-c",
+      "csv": "a#$b\t-c"
+    }
+  ]
+}

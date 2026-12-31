@@ -169,7 +169,7 @@ export function RepoSidebar({
         </div>
       </div>
 
-      {/* 4 open borderless typographic stats (visual sibling of RulesStatsStrip) */}
+      {/* 4 open borderless typographic stats */}
       <div className="mt-4 flex flex-wrap gap-x-8 gap-y-4">
         <div className="flex-1 basis-[180px] min-w-[160px]">
           <div className="flex items-baseline gap-1.5">

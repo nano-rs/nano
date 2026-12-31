@@ -134,6 +134,14 @@ impl IpNetwork {
         }
     }
 
+    /// Whether every address in this network is a loopback address.
+    fn is_loopback(&self) -> bool {
+        match *self {
+            IpNetwork::V4 { addr, prefix_len } => prefix_len >= 8 && addr >> 24 == 127,
+            IpNetwork::V6 { addr, prefix_len } => prefix_len == 128 && addr == 1,
+        }
+    }
+
     fn contains(&self, ip: &IpAddr) -> bool {
         match (self, ip) {
             (IpNetwork::V4 { addr, prefix_len }, IpAddr::V4(v4)) => {
@@ -162,6 +170,73 @@ impl IpNetwork {
 struct RuleSet {
     entries: Vec<CachedCidr>,
     has_any_rules: bool,
+    /// Entries that only name loopback do not switch the allowlist on
+    /// (see [`IpAllowlistService::ignore_loopback_only`]).
+    ignore_loopback_only: bool,
+}
+
+impl RuleSet {
+    fn new(entries: Vec<IpAllowlistEntry>, ignore_loopback_only: bool) -> Self {
+        let has_any_rules = entries.iter().any(|e| e.enabled);
+        let entries = entries
+            .into_iter()
+            .filter(|e| e.enabled)
+            .filter_map(|e| match IpNetwork::parse(&e.cidr) {
+                Ok(network) => Some(CachedCidr {
+                    id: e.id,
+                    scope: e.scope,
+                    cidr_str: e.cidr,
+                    description: e.description,
+                    network,
+                }),
+                Err(err) => {
+                    tracing::warn!(cidr = %e.cidr, error = %err, "Skipping invalid CIDR in allowlist");
+                    None
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            has_any_rules,
+            ignore_loopback_only,
+        }
+    }
+
+    /// Whether `entry` switches the allowlist on for its scope.
+    fn activates(&self, entry: &CachedCidr) -> bool {
+        !(self.ignore_loopback_only && entry.network.is_loopback())
+    }
+
+    /// Whether `scope` (or, without one, any scope) has rules, but none that switch the
+    /// allowlist on.
+    fn is_ignored(&self, scope: Option<IpAllowlistScope>) -> bool {
+        let mut rules = self
+            .entries
+            .iter()
+            .filter(|e| scope.is_none_or(|s| e.scope == IpAllowlistScope::Global || e.scope == s))
+            .peekable();
+        rules.peek().is_some() && !rules.any(|e| self.activates(e))
+    }
+
+    /// Why some scopes let everyone in although they have rules.
+    fn ignored_warning(&self) -> Option<String> {
+        let scopes: Vec<&str> = [
+            IpAllowlistScope::Api,
+            IpAllowlistScope::Search,
+            IpAllowlistScope::Frontend,
+        ]
+        .into_iter()
+        .filter(|scope| self.is_ignored(Some(*scope)))
+        .map(|scope| scope.as_str())
+        .collect();
+        (!scopes.is_empty()).then(|| {
+            format!(
+                "The IP allowlist is not enforced for: {}. It lists only loopback addresses, which \
+                 no user connects from. Add the addresses your users connect from to turn it on.",
+                scopes.join(", ")
+            )
+        })
+    }
 }
 
 /// Cached allowlist state.
@@ -227,6 +302,10 @@ pub struct IpAllowlistService {
     cache: Arc<RwLock<CacheSlot>>,
     /// Emergency bypass via NANO_IP_ALLOWLIST_DISABLED env var
     disabled: bool,
+    /// Set by the hosted enclave image (`NANO_IP_ALLOWLIST_IGNORE_LOOPBACK_ONLY`, NAN-6322).
+    /// Hosted enclaves used to see every user as 127.0.0.1 and refused a list without it, so a
+    /// list with nothing else must not lock everyone out now that real addresses are seen.
+    ignore_loopback_only: bool,
     /// Which service enforces this allowlist (`nanosiem-api`,
     /// `nanosiem-search`); names the system-health condition.
     component: &'static str,
@@ -236,9 +315,10 @@ pub struct IpAllowlistService {
 
 impl IpAllowlistService {
     pub fn new(pool: PgPool) -> Self {
-        let disabled = std::env::var("NANO_IP_ALLOWLIST_DISABLED")
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(false);
+        let is_set = |name: &str| {
+            std::env::var(name).is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        };
+        let disabled = is_set("NANO_IP_ALLOWLIST_DISABLED");
 
         if disabled {
             tracing::warn!("IP allowlist is DISABLED via NANO_IP_ALLOWLIST_DISABLED env var");
@@ -248,9 +328,16 @@ impl IpAllowlistService {
             pool,
             cache: Arc::new(RwLock::new(CacheSlot::default())),
             disabled,
+            ignore_loopback_only: is_set("NANO_IP_ALLOWLIST_IGNORE_LOOPBACK_ONLY"),
             component: "nanosiem",
             instance: instance_identity(),
         }
+    }
+
+    /// Override `NANO_IP_ALLOWLIST_IGNORE_LOOPBACK_ONLY`.
+    pub fn with_ignore_loopback_only(mut self, ignore: bool) -> Self {
+        self.ignore_loopback_only = ignore;
+        self
     }
 
     /// Name the enforcing service in the system-health condition raised when
@@ -353,32 +440,7 @@ impl IpAllowlistService {
     /// Load and parse the enabled rules straight from the database.
     async fn load_rules(&self) -> Result<RuleSet, IpAllowlistRepositoryError> {
         let entries = self.repository().list(None).await?;
-        let has_any_rules = entries.iter().any(|e| e.enabled);
-
-        let cached: Vec<CachedCidr> = entries
-            .into_iter()
-            .filter(|e| e.enabled)
-            .filter_map(|e| {
-                match IpNetwork::parse(&e.cidr) {
-                    Ok(network) => Some(CachedCidr {
-                        id: e.id,
-                        scope: e.scope,
-                        cidr_str: e.cidr,
-                        description: e.description,
-                        network,
-                    }),
-                    Err(err) => {
-                        tracing::warn!(cidr = %e.cidr, error = %err, "Skipping invalid CIDR in allowlist");
-                        None
-                    }
-                }
-            })
-            .collect();
-
-        Ok(RuleSet {
-            entries: cached,
-            has_any_rules,
-        })
+        Ok(RuleSet::new(entries, self.ignore_loopback_only))
     }
 
     /// The current rule set: cached, freshly loaded, or — when a reload
@@ -403,6 +465,12 @@ impl IpAllowlistService {
             Ok(rules) => {
                 let rules = Arc::new(rules);
                 let mut cache = self.cache.write().await;
+                let warning = rules.ignored_warning();
+                if warning != cache.rules.as_ref().and_then(|old| old.ignored_warning()) {
+                    if let Some(warning) = warning {
+                        tracing::warn!("{warning}");
+                    }
+                }
                 cache.rules = Some(rules.clone());
                 cache.fresh_until = Some(
                     std::time::Instant::now() + std::time::Duration::from_secs(CACHE_TTL_SECS),
@@ -671,10 +739,11 @@ impl IpAllowlistService {
             .parse()
             .map_err(|_| IpAllowlistServiceError::InvalidIp(ip_str.to_string()))?;
 
-        let cache = self
-            .get_or_refresh_cache()
-            .await
-            .ok_or(IpAllowlistServiceError::RulesUnavailable)?;
+        let cache = match self.get_or_refresh_cache().await {
+            Some(cache) => cache,
+            None if self.disabled => Arc::new(RuleSet::new(Vec::new(), false)),
+            None => return Err(IpAllowlistServiceError::RulesUnavailable),
+        };
 
         if !cache.has_any_rules {
             return Ok(TestIpResponse {
@@ -705,13 +774,13 @@ impl IpAllowlistService {
             }
         }
 
-        let allowed = !matched_rules.is_empty();
+        let ignored = self.disabled || cache.is_ignored(scope);
 
         Ok(TestIpResponse {
             ip: ip_str.to_string(),
-            allowed,
+            allowed: ignored || !matched_rules.is_empty(),
             matched_rules,
-            allowlist_active: true,
+            allowlist_active: !ignored,
         })
     }
 
@@ -729,11 +798,20 @@ impl IpAllowlistService {
             }
         }
 
+        let total_rules = entries.len();
+        let rules = RuleSet::new(entries, self.ignore_loopback_only);
+        let warning = if self.disabled {
+            Some("The IP allowlist is turned off by NANO_IP_ALLOWLIST_DISABLED.".to_string())
+        } else {
+            rules.ignored_warning()
+        };
+
         Ok(IpAllowlistStatus {
-            active: enabled_rules > 0,
-            total_rules: entries.len(),
+            active: !self.disabled && rules.has_any_rules && !rules.is_ignored(None),
+            total_rules,
             enabled_rules,
             rules_by_scope,
+            warning,
         })
     }
 }
@@ -751,16 +829,16 @@ fn instance_identity() -> String {
 fn rules_match(rules: &RuleSet, ip: &IpAddr, scope: IpAllowlistScope) -> bool {
     // Carbon-21 P1-7: evaluate allowlist activation PER SCOPE so creating a `search` or
     // `frontend` rule never locks out `api` (and vice versa) when no Global/Api rules exist.
-    let mut has_scope_rules = false;
+    let mut is_active = false;
     for entry in &rules.entries {
         if entry.scope == IpAllowlistScope::Global || entry.scope == scope {
-            has_scope_rules = true;
             if entry.network.contains(ip) {
                 return true;
             }
+            is_active |= rules.activates(entry);
         }
     }
-    !has_scope_rules
+    !is_active
 }
 
 /// Loopback literal as the allowlist has always recognised it.
@@ -792,6 +870,7 @@ impl IpAllowlistService {
                 rules: Some(Arc::new(RuleSet {
                     entries,
                     has_any_rules: true,
+                    ignore_loopback_only: false,
                 })),
                 fresh_until: Some(
                     std::time::Instant::now() + std::time::Duration::from_secs(CACHE_TTL_SECS),
@@ -800,6 +879,7 @@ impl IpAllowlistService {
                 loaded_once: true,
             })),
             disabled: false,
+            ignore_loopback_only: false,
             component: "test",
             instance: "test-0".into(),
         }
@@ -816,6 +896,7 @@ impl IpAllowlistService {
             pool,
             cache: Arc::new(RwLock::new(CacheSlot::default())),
             disabled: false,
+            ignore_loopback_only: false,
             component: "test",
             instance: "test-0".into(),
         }

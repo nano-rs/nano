@@ -169,7 +169,9 @@ impl SessionService {
             return Err(SessionError::PermissionDenied);
         }
 
-        // Delete the session (this invalidates the refresh token)
+        // Deleting the row ends the refresh token AND, on the next request to
+        // any api or search replica, the access tokens minted for this session
+        // (`UserStatusResolver::admit_token`). Other sessions are untouched.
         self.session_repo.delete_session(session_id).await?;
 
         Ok(())
@@ -217,8 +219,9 @@ impl SessionService {
         limit: i64,
         offset: i64,
         current_session_id: Option<Uuid>,
+        among: Option<&[Uuid]>,
     ) -> Result<Vec<SessionResponse>, SessionError> {
-        let sessions = self.session_repo.get_all_sessions(limit, offset).await?;
+        let sessions = self.session_repo.get_all_sessions(limit, offset, among).await?;
 
         let session_responses: Vec<SessionResponse> = sessions
             .into_iter()
@@ -263,9 +266,10 @@ impl SessionService {
         }
 
         // Signing ANOTHER user out (an admin action, typically on a suspected
-        // compromise) must kill their access tokens too, not just refresh
-        // tokens (NAN-5014). Signing yourself out of every device deletes the
-        // sessions only, so the tab that asked keeps working.
+        // compromise) also moves their revocation watermark (NAN-5014), which
+        // stops automation started under those sessions. Signing yourself out
+        // of every device ends every session, including the one that asked,
+        // but leaves that automation running.
         let count = if user_id != requesting_user_id {
             self.session_repo.revoke_user_credentials(user_id).await?
         } else {
@@ -323,9 +327,9 @@ impl SessionService {
     }
 
     /// Count total active sessions in the system
-    pub async fn count_all_sessions(&self) -> Result<i64, SessionError> {
+    pub async fn count_all_sessions(&self, among: Option<&[Uuid]>) -> Result<i64, SessionError> {
         self.session_repo
-            .count_all_sessions()
+            .count_all_sessions(among)
             .await
             .map_err(|e| e.into())
     }

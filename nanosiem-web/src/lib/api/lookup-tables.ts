@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import { authenticatedFetch } from '../authenticated-fetch';
 import type {
   LookupTable,
@@ -32,7 +33,7 @@ export class LookupTablesApi {
   }
 
   async getLookupTable(id: string): Promise<LookupTable> {
-    return this.request(`/api/lookup-tables/${id}`);
+    return this.request(`/api/lookup-tables/${pathSegment(id)}`);
   }
 
   async createLookupTable(config: CreateLookupTableConfig, file: File): Promise<CreateLookupTableResponse> {
@@ -63,7 +64,7 @@ export class LookupTablesApi {
   }
 
   async deleteLookupTable(id: string): Promise<{ success: boolean }> {
-    return this.request(`/api/lookup-tables/${id}`, {
+    return this.request(`/api/lookup-tables/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }

@@ -13,6 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addSearchFilter,
   appendBaseSearchFilter,
   buildGroupByQuery,
   endsWithLineComment,
@@ -22,6 +23,9 @@ import {
   hasTopLevelOr,
   nplFieldRef,
   nplFilterFieldRef,
+  nplSearchFieldRef,
+  removeStage,
+  setCloudArgs,
   GROUP_BY_ROW_LIMIT,
 } from './npl-pipeline.ts';
 
@@ -263,4 +267,52 @@ test('does not split on pipes inside [...] subsearches', () => {
   const regexClass = 'msg=/[a-z|0-9]+/ | stats count';
   assert.equal(getBaseSearch(regexClass), 'msg=/[a-z|0-9]+/');
   assert.equal(getPipeCommands(regexClass), '| stats count');
+});
+
+// NAN-6321: principals come from log data, and a `|` inside a quoted argument is
+// not a stage boundary.
+const HOSTILE_PRINCIPAL = 'a | delete x" | head 1';
+
+test('setCloudArgs replaces a quoted principal whole, even when it holds a pipe', () => {
+  const first = setCloudArgs('* | cloud by=service | head 5', { principal: HOSTILE_PRINCIPAL })!;
+  assert.equal(first, `* | cloud by=service principal='${HOSTILE_PRINCIPAL}' | head 5`);
+  assert.equal(setCloudArgs(first, { principal: 'bob' }), '* | cloud by=service principal=bob | head 5');
+  assert.equal(
+    setCloudArgs(first, { account: '1$&2' }),
+    `* | cloud by=service principal='${HOSTILE_PRINCIPAL}' account="1$&2" | head 5`,
+  );
+  // A backslash does not escape the closing quote.
+  assert.equal(
+    setCloudArgs('* | cloud principal="C:\\" by=region', { principal: 'bob' }),
+    '* | cloud principal=bob by=region',
+  );
+  assert.equal(setCloudArgs('user="x | cloud" | head 1', { principal: 'bob' }), null);
+  assert.equal(setCloudArgs(undefined, { principal: 'bob' }), null);
+});
+
+test('removeStage drops the whole stage and nothing else', () => {
+  assert.equal(removeStage(`a=1 | cloud principal='${HOSTILE_PRINCIPAL}'`, 'cloud'), 'a=1');
+  assert.equal(removeStage('a=1 | cloud principal="x | y" | head 5', 'cloud'), 'a=1 | head 5');
+  assert.equal(removeStage('a="p | cloud q" | head 5', 'cloud'), 'a="p | cloud q" | head 5');
+  assert.equal(removeStage('| cloud', 'cloud'), '');
+});
+
+test('a stage after a line comment is removed without hiding what follows (NAN-6321)', () => {
+  assert.equal(removeStage('a=1 // note\n| cloud | head 5', 'cloud'), 'a=1 // note\n| head 5');
+  assert.equal(removeStage('a=1 // note\n| cloud', 'cloud'), 'a=1 // note');
+  assert.equal(setCloudArgs('* | cloud by=service // n\n| head 5', { principal: 'bob' }), '* | cloud by=service principal=bob | head 5');
+});
+
+test('nplSearchFieldRef refuses a name that a search reads as fixed text (NAN-6321)', () => {
+  assert.equal(nplSearchFieldRef('user.name'), 'user.name');
+  assert.equal(nplSearchFieldRef('unmapped.User Agent'), 'unmapped."User Agent"');
+  for (const field of ['p95 latency', 'count(*)', 'a=1 | head 1', 'NOT', '']) assert.equal(nplSearchFieldRef(field), null, field);
+});
+
+test('addSearchFilter puts the clause before the first real pipe', () => {
+  assert.equal(addSearchFilter('a="x|y" | head 5', 'b=1'), 'a="x|y" b=1 | head 5');
+  assert.equal(addSearchFilter('a=1 OR b=2 | head 5', 'c=3'), '(a=1 OR b=2) c=3 | head 5');
+  assert.equal(addSearchFilter('* | head 5', 'c=3'), 'c=3 | head 5');
+  assert.equal(addSearchFilter('', 'c=3'), 'c=3');
+  assert.equal(addSearchFilter('a=1 // note\n| head 5', 'c=3 // n'), 'a=1 // note\nc=3 // n\n| head 5');
 });

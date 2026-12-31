@@ -310,3 +310,19 @@ describe('selectDiverseSamples (polymorphic Day-1 stratified sampling)', () => {
     expect(cpPicked.some((s) => s.includes('product:"URL Filtering"'))).toBe(true);
   });
 });
+
+describe('hostile XML samples (NAN-6321)', () => {
+  test('tag counting keeps its meaning', () => {
+    expect(parseSampleLines('<Event a="1">\n<Event/>\n<Events>\n</Event >\n<Event>x</Event>')).toEqual([
+      '<Event a="1">\n<Event/>\n<Events>\n</Event >',
+      '<Event>x</Event>',
+    ]);
+  });
+
+  test('many unclosed tags are scanned in linear time', () => {
+    const started = performance.now();
+    parseSampleLines(`<Event ${'<Event '.repeat(60_000)}`);
+    selectDiverseSamples([`<Event>${'<EventID '.repeat(40_000)}`, 'LEEF:'.repeat(60_000), `<E><EventID>1</EventID><Channel>${' '.repeat(100_000)}`], 2);
+    expect(performance.now() - started).toBeLessThan(1_500);
+  });
+});

@@ -74,19 +74,11 @@ fn normalize_source_type(raw: &str) -> String {
 /// holds", so the hold-to-grant subset check alone let a delegated admin with
 /// `groups:edit` / `users:edit` add or drop tenant claims freely.
 ///
-/// Returns the tenant id the role name claims (trimmed, case-insensitive
-/// prefix — the SAME parse as `explicit_tenant_id` and the role-name
-/// reservation in `roles.rs`), or `None` for an ordinary role.
+/// Returns the tenant id the role name claims, by the SAME parse as
+/// `explicit_tenant_id` (so `tenant:Acme` and `tenant:acme` are one tenant and a
+/// malformed name is a claim no caller matches), or `None` for an ordinary role.
 pub fn tenant_claim_of(role_name: &str) -> Option<String> {
-    let trimmed = role_name.trim();
-    if trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
-    {
-        Some(trimmed[7..].trim().to_string())
-    } else {
-        None
-    }
+    nanosiem_core::auth::explicit_tenant_from_roles([&role_name.to_string()])
 }
 
 /// Whether a tenant-claim mutation adds or removes the claim from bearers.
@@ -122,9 +114,8 @@ fn ensure_may_mutate_tenant_roles(
         return Ok(());
     }
     let allowed = match op {
-        TenantRoleOp::Grant => {
-            caller_tenants.len() == 1 && touched.iter().all(|t| caller_tenants.contains(t))
-        }
+        TenantRoleOp::Grant => single_tenant(caller_tenants)
+            .is_some_and(|own| touched.iter().all(|tenant| tenant == own)),
         TenantRoleOp::Revoke => false,
     };
     if allowed {
@@ -132,6 +123,28 @@ fn ensure_may_mutate_tenant_roles(
     } else {
         Err(GrantErr::tenant_claim_denied())
     }
+}
+
+/// NAN-6308: whether an account carrying the tenant claims `account_tenants`
+/// is inside the caller's own scope.
+///
+/// An unscoped caller is not limited here. A tenant-scoped caller reaches only
+/// accounts with exactly its own single claim: an account with no claim has the
+/// wider unscoped view, so it is outside too.
+fn account_in_caller_tenant(
+    caller_tenants: &BTreeSet<String>,
+    account_tenants: &BTreeSet<String>,
+) -> bool {
+    caller_tenants.is_empty()
+        || (single_tenant(caller_tenants).is_some() && caller_tenants == account_tenants)
+}
+
+/// The one tenant a caller's claims name; `None` when they conflict or are
+/// malformed. Two malformed claims parse alike but are not the same tenant.
+fn single_tenant(claims: &BTreeSet<String>) -> Option<&String> {
+    claims
+        .first()
+        .filter(|tenant| claims.len() == 1 && *tenant != nanosiem_core::auth::INVALID_TENANT_SENTINEL)
 }
 
 /// Upper bound on the number of distinct role/group ids validated in one grant
@@ -220,6 +233,27 @@ impl GrantErr {
             status: StatusCode::FORBIDDEN,
             code: "target_privilege_exceeds_caller",
             message: "You cannot manage a user whose source-visibility scope exceeds your own."
+                .to_string(),
+        }
+    }
+
+    /// NAN-6308: the target account is not in the caller's own tenant. Generic:
+    /// it does not say which tenant, if any, the target belongs to.
+    fn target_outside_tenant() -> Self {
+        GrantErr {
+            status: StatusCode::FORBIDDEN,
+            code: "target_outside_tenant",
+            message: "You can only manage users in your own tenant.".to_string(),
+        }
+    }
+
+    /// NAN-6308: a tenant-scoped caller tried to create an account that would
+    /// not carry the caller's tenant claim.
+    fn account_needs_tenant() -> Self {
+        GrantErr {
+            status: StatusCode::FORBIDDEN,
+            code: "tenant_group_required",
+            message: "New users must be placed in a group that belongs to your own tenant."
                 .to_string(),
         }
     }
@@ -618,6 +652,32 @@ pub async fn ensure_can_grant_groups(
     ensure_can_grant_groups_exact(auth, pool, required_permission, &explicit).await
 }
 
+/// Authority to create an account in `group_ids` (direct create and invite).
+///
+/// Everything [`ensure_can_grant_groups`] checks, plus (NAN-6308) the tenant
+/// scope of the result: an account with no `tenant:<id>` role sees every
+/// tenant, so a tenant-scoped caller must place the new account in a group that
+/// carries the caller's own claim.
+pub async fn ensure_can_create_account(
+    auth: &AuthContext,
+    pool: &PgPool,
+    required_permission: &str,
+    group_ids: &[Uuid],
+) -> Result<GrantAuthorityStamp, GrantErr> {
+    let mut snapshot = authority_snapshot(pool, auth).await?;
+    ensure_holds_current(
+        &snapshot.permissions,
+        &BTreeSet::from([required_permission.to_string()]),
+    )?;
+    let explicit = strip_implicit_everyone(group_ids);
+    let account_tenants =
+        check_group_grants_in(&mut snapshot, &explicit, TenantRoleOp::Grant).await?;
+    if !account_in_caller_tenant(&snapshot.caller_tenants, &account_tenants) {
+        return Err(GrantErr::account_needs_tenant());
+    }
+    snapshot.commit().await
+}
+
 /// Drop the built-in `Everyone` group from a USER-MEMBERSHIP grant before it is
 /// validated (NAN-2223).
 ///
@@ -695,12 +755,13 @@ pub async fn ensure_can_grant_groups_exact(
 
 /// The group-grant half of [`ensure_can_grant_groups_exact`], on an open
 /// authority snapshot so it can share one repeatable-read view (and one
-/// [`GrantAuthorityStamp`]) with [`ensure_can_manage_principal`].
+/// [`GrantAuthorityStamp`]) with [`ensure_can_manage_principal`]. Returns the
+/// tenant claims the groups confer.
 async fn check_group_grants_in(
     snapshot: &mut AuthoritySnapshot<'_>,
     group_ids: &[Uuid],
     tenant_op: TenantRoleOp,
-) -> Result<(), GrantErr> {
+) -> Result<BTreeSet<String>, GrantErr> {
     let group_ids = dedup_capped(group_ids)?;
     // First pass: resolve the group→role edges into a set of DISTINCT roles (by
     // id) and the union of source grants. Deduplicating roles globally means a
@@ -773,7 +834,7 @@ async fn check_group_grants_in(
         .filter_map(|name| tenant_claim_of(name))
         .collect();
     snapshot.check_tenant_roles(&tenant_claims, tenant_op).await?;
-    Ok(())
+    Ok(tenant_claims)
 }
 
 /// NAN-5027: authority over ANOTHER principal.
@@ -789,6 +850,8 @@ async fn check_group_grants_in(
 ///
 /// - A SESSION acting on itself is always allowed (it already holds itself).
 ///   An API key is never "self": a key acting on its owner must cover the owner.
+/// - A tenant-scoped caller can only act on accounts in its own tenant
+///   (NAN-6308).
 /// - `system` service accounts are not manageable through the user API.
 /// - `group_ids`, when given, are validated in the SAME snapshot (an update that
 ///   also replaces memberships needs both checks under one stamp).
@@ -842,6 +905,13 @@ pub async fn ensure_can_manage_principal(
             if let Some(permission) = permission {
                 entry.push(permission);
             }
+        }
+        // NAN-6308: taking over an account also takes over its tenant scope, so
+        // equal permissions are not enough.
+        let target_tenants: BTreeSet<String> =
+            by_role.keys().filter_map(|name| tenant_claim_of(name)).collect();
+        if !account_in_caller_tenant(&snapshot.caller_tenants, &target_tenants) {
+            return Err(GrantErr::target_outside_tenant());
         }
         let mut target_perms = BTreeSet::new();
         for (role_name, stored) in by_role {
@@ -1328,8 +1398,27 @@ mod tests {
     fn f035_tenant_claim_parse_matches_explicit_tenant_id() {
         assert_eq!(tenant_claim_of("tenant:acme"), Some("acme".into()));
         assert_eq!(tenant_claim_of("  TENANT: acme "), Some("acme".into()));
+        assert_eq!(tenant_claim_of("tenant:Acme"), Some("acme".into()));
         assert_eq!(tenant_claim_of("Analyst"), None);
         assert_eq!(tenant_claim_of("tenants"), None);
+    }
+
+    /// NAN-6308 review round 1, P2 11.
+    #[test]
+    fn a_tenant_is_matched_by_value_and_a_malformed_claim_matches_nothing() {
+        let claims = |roles: &[&str]| -> BTreeSet<String> {
+            roles.iter().filter_map(|role| tenant_claim_of(role)).collect()
+        };
+        let acme = claims(&["tenant:acme"]);
+        assert!(account_in_caller_tenant(&acme, &claims(&["tenant:Acme", "tenant:acme"])));
+        assert!(!account_in_caller_tenant(&acme, &claims(&["tenant:globex"])));
+        assert!(!account_in_caller_tenant(&acme, &claims(&["Analyst"])));
+        let malformed = claims(&["tenant:"]);
+        assert_eq!(malformed.len(), 1);
+        assert!(!account_in_caller_tenant(&malformed, &malformed));
+        let both = claims(&["tenant:acme", "tenant:globex"]);
+        assert!(!account_in_caller_tenant(&both, &both));
+        assert!(account_in_caller_tenant(&claims(&["Analyst"]), &both));
     }
 
     #[test]

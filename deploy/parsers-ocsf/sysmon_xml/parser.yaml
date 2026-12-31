@@ -1,6 +1,6 @@
 name: sysmon_xml_ocsf
 display_name: Microsoft Sysmon (XML, OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses raw Windows Sysmon EVTX **XML** records into complete OCSF 1.10.0
   events, routed by Sysmon EventID:
@@ -122,12 +122,12 @@ parser_vrl: |
       } else if is_object(data_items) {
           items = [data_items]
       }
-      kv = {}
-      for_each(items) -> |_i, item| {
+      kv_pairs = map_values(items) -> |item| {
           iname = to_string(item."@Name") ?? ""
           ivalue = to_string(item.text) ?? ""
-          if iname != "" { kv = set!(kv, [iname], ivalue) }
+          if iname != "" { [iname, ivalue] } else { [null, null] }
       }
+      kv = object_from_array(kv_pairs)
 
       # ---- shared extraction -------------------------------------------
       # Sysmon writes "-" for "not available"; normalise it to empty.
@@ -157,7 +157,8 @@ parser_vrl: |
       hashes = []
       hs = to_string(get(kv, ["Hashes"]) ?? null) ?? ""
       if hs != "" && hs != "-" {
-          for_each(split(hs, ",")) -> |_hi, htok| {
+          rows = map_values(split(hs, ",")) -> |htok| {
+              row = null
               htrim = strip_whitespace(htok)
               if contains(htrim, "=") {
                   hp = split(htrim, "=", limit: 2)
@@ -165,19 +166,21 @@ parser_vrl: |
                   hval = downcase(strip_whitespace(string(hp[1]) ?? ""))
                   if hval != "" && hval != "-" {
                       if halg == "MD5" {
-                          hashes = push(hashes, { "algorithm_id": 1, "algorithm": "MD5", "value": hval })
+                          row = { "algorithm_id": 1, "algorithm": "MD5", "value": hval }
                       } else if halg == "SHA1" || halg == "SHA-1" {
-                          hashes = push(hashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval })
+                          row = { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval }
                       } else if halg == "SHA256" || halg == "SHA-256" {
-                          hashes = push(hashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval })
+                          row = { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval }
                       } else if halg == "SHA512" || halg == "SHA-512" {
-                          hashes = push(hashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval })
+                          row = { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval }
                       } else if halg == "IMPHASH" {
-                          hashes = push(hashes, { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval })
+                          row = { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval }
                       }
                   }
               }
+              row
           }
+          hashes = filter(rows) -> |_ri, row| { row != null }
       }
 
       # The Image-based process. For the 1007 process-family events this is the
@@ -483,8 +486,8 @@ parser_vrl: |
           ocsf.query = query
           qr = to_string(get(kv, ["QueryResults"]) ?? null) ?? ""
           if qr != "" && qr != "-" {
-              ans_list = []
-              for_each(split(qr, ";")) -> |_ai, raw_a| {
+              rows = map_values(split(qr, ";")) -> |raw_a| {
+                  row = null
                   at = strip_whitespace(raw_a)
                   if at != "" && at != "-" {
                       ans = {}
@@ -505,9 +508,11 @@ parser_vrl: |
                       } else {
                           ans.rdata = replace(downcase(at), "::ffff:", "")
                       }
-                      if ans.rdata != "" { ans_list = push(ans_list, ans) }
+                      if ans.rdata != "" { row = ans }
                   }
+                  row
               }
+              ans_list = filter(rows) -> |_ri, row| { row != null }
               if length(ans_list) > 0 { ocsf.answers = ans_list }
           }
           # QueryStatus 0 is success; anything else is a resolver failure.

@@ -260,7 +260,7 @@ export function DetailSheet({
             </div>
 
             {footer != null && (
-              <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-6 py-3">
+              <footer className="flex flex-wrap shrink-0 items-center justify-end gap-2 border-t border-border px-6 py-3">
                 {footer}
               </footer>
             )}

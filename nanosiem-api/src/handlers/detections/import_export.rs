@@ -49,6 +49,13 @@ pub async fn import_detections(
 
     for rule in &mut rules {
         rule.tags = super::crud::reconcile_rule_tags_for_create_caller(&auth, rule.tags.take())?;
+        super::crud::ensure_case_groups_in_reach(
+            &state,
+            &auth,
+            &rule.case_group_ids,
+            rule.case_assigned_group,
+        )
+        .await?;
     }
 
     let mut imported = 0;
@@ -111,7 +118,7 @@ pub async fn import_detections(
     tag = "detections",
     params(ExportRulesQuery),
     responses(
-        (status = 200, description = "All detection rules as a JSON array, or the same list as YAML with `format=yaml`; sent as an attachment",
+        (status = 200, description = "The detection rules the caller can see, as a JSON array, or the same list as YAML with `format=yaml`; sent as an attachment",
             content((Vec<DetectionRule> = "application/json"), (String = "application/yaml"))),
         (status = 403, description = "Missing permission: detections:export", body = ErrorResponse),
     ),
@@ -126,7 +133,9 @@ pub async fn export_detections(
     // M8: Require separate export permission (not just view)
     ensure_permission(&auth, permissions::DETECTIONS_EXPORT)?;
 
-    let rules = state.detection_service.list_rules().await?;
+    let mut rules = state.detection_service.list_rules().await?;
+    let read_scope = auth.rule_read_scope();
+    rules.retain(|r| read_scope.allows(&r.tags));
 
     // Bulk export of the detection corpus is a defender-relevant exfil surface,
     // so emit an audit event recording who pulled how much (NAN-1365).
@@ -142,6 +151,7 @@ pub async fn export_detections(
     );
 
     let format = query.format.unwrap_or_default();
+    let rules: Vec<_> = rules.into_iter().map(|rule| RuleForCaller::new(&auth, rule)).collect();
     let body = render_rules_export(&rules, format)
         .map_err(|e| ApiError::InternalError(format!("rule export failed: {e}")))?;
     Ok((

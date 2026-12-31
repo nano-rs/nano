@@ -19,6 +19,7 @@ use uuid::Uuid;
 const MIGRATION: &str = concat!(
     include_str!("../../migrations/postgres/290_ingest_tokens.sql"),
     include_str!("../../migrations/postgres/416_ingest_token_direct_ocsf.sql"),
+    include_str!("../../migrations/postgres/455_install_token_upgrade_grace.sql"),
 );
 const APACHE: Uuid = Uuid::from_u128(0xa1);
 const FIREWALL: Uuid = Uuid::from_u128(0xf1);
@@ -73,7 +74,10 @@ async fn pool(url: &str) -> PgPool {
              id UUID PRIMARY KEY, name TEXT NOT NULL, source_type TEXT NOT NULL,
              match_values TEXT[], enabled BOOLEAN NOT NULL DEFAULT TRUE,
              deployed BOOLEAN NOT NULL DEFAULT FALSE,
+             deployed_at TIMESTAMPTZ, first_deployed_at TIMESTAMPTZ,
              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+         CREATE TABLE {schema}.log_source_deployments (
+             log_source_id UUID NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL);
          INSERT INTO {schema}.log_sources (id, name, source_type, match_values) VALUES
              ('{APACHE}', 'Apache', 'routed', ARRAY['apache_access']),
              ('{FIREWALL}', 'Palo Alto', 'splunk_hec', ARRAY['pan_traffic']);"

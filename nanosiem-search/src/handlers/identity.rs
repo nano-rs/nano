@@ -140,10 +140,8 @@ fn redact_identity_response_with_tombstones(
     if tombstones.is_empty() {
         return;
     }
-    let matches_tombstone = |val: &str| -> bool {
-        !val.is_empty()
-            && nanosiem_core::search::external_executor::redact_string(val, tombstones, salt) != val
-    };
+    let redactor = nanosiem_core::search::external_executor::GdprRedactor::new(tombstones, salt);
+    let matches_tombstone = |val: &str| redactor.names_subject(val);
     // Fable R1 P2-10a: If ANY identity attribute (`ip`, `hostname`, `user`, `fqdn`,
     // `display_name`, `email`, `department`, `title`) OR ANY candidate (`hostname`, `user`)
     // matches an active GDPR Art. 17 tombstone, drop the ENTIRE profile, candidates, and
@@ -163,11 +161,6 @@ fn redact_identity_response_with_tombstones(
         });
 
     if any_erased {
-        let scrubbed_ip =
-            nanosiem_core::search::external_executor::redact_string(&resp.ip, tombstones, salt);
-        if scrubbed_ip != resp.ip {
-            resp.ip = scrubbed_ip;
-        }
         resp.hostname = None;
         resp.user = None;
         resp.confidence = "none".to_string();
@@ -183,6 +176,28 @@ fn redact_identity_response_with_tombstones(
         resp.department = None;
         resp.email = None;
         resp.title = None;
+    }
+    // A longer name with an erased one in it keeps its profile, but the name is masked.
+    let mask = |val: &mut String| {
+        if let Some(masked) = redactor.mask(val) {
+            *val = masked;
+        }
+    };
+    mask(&mut resp.ip);
+    for val in [
+        &mut resp.hostname,
+        &mut resp.user,
+        &mut resp.fqdn,
+        &mut resp.display_name,
+        &mut resp.email,
+        &mut resp.department,
+        &mut resp.title,
+    ] {
+        val.iter_mut().for_each(mask);
+    }
+    for candidate in &mut resp.identity_candidates {
+        candidate.hostname.iter_mut().for_each(mask);
+        candidate.user.iter_mut().for_each(mask);
     }
 }
 
@@ -614,6 +629,15 @@ mod tests {
             subject_type: "hostname".to_string(),
             request_id: uuid::Uuid::nil(),
         }];
+        // NAN-6331: a longer name with an erased one in it keeps its profile, with the name masked.
+        let mut other = vec![tombstones[0].clone()];
+        other[0].subject_identifier = "clean".to_string();
+        resp.display_name = None;
+        redact_identity_response_with_tombstones(&mut resp, &other, None);
+        assert_eq!(resp.title.as_deref(), Some("Engineer"));
+        assert_eq!(resp.user.as_deref(), Some("[REDACTED:GDPR].user"));
+        assert_eq!(resp.identity_candidates.len(), 1);
+
         redact_identity_response_with_tombstones(&mut resp, &tombstones, None);
         assert_eq!(resp.confidence, "none");
         assert!(resp.hostname.is_none());

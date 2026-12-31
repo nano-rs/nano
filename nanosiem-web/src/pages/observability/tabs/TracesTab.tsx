@@ -38,6 +38,7 @@ import { LatencyScatter, type ScatterTrace } from '@/components/observability/ch
 import { TraceWaterfall } from '@/components/observability/TraceWaterfall';
 import type { ObservabilityTabProps } from '../types';
 import type { RecentTrace } from '@/lib/api/types';
+import { nplExactEquals } from '@/lib/npl-quote';
 import { Term } from '@/components/ui/term';
 
 const NS_PER_MS = 1_000_000;
@@ -72,10 +73,6 @@ export function normalizeCursorRFC3339(cursor: string): string {
   }
   const d = parseUTCTimestamp(trimmed);
   return Number.isNaN(d.getTime()) ? trimmed : d.toISOString();
-}
-
-function escapeNplString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
 export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
@@ -204,7 +201,7 @@ export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
   // "Explore in search" → the spans dataset, carrying the active filters + time range as real nPL.
   const exploreTo = useMemo(() => {
     const q = [
-      svc ? `service_name="${escapeNplString(svc)}"` : '',
+      svc ? nplExactEquals('service_name', svc) : '',
       errOnly ? `status_code="ERROR"` : '',
       minDurMs ? `duration_ns>${Number(minDurMs) * NS_PER_MS}` : '',
     ]

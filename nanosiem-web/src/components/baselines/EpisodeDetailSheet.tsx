@@ -26,6 +26,7 @@ import type {
 } from '@/lib/api/baselines';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import { Button } from '@/components/ui/button';
+import { DecisionAiBadge } from '@/components/ui/decision-ai-badge';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { useAuth } from '@/contexts/AuthContext';
@@ -478,6 +479,10 @@ export function EpisodeDetailSheet({
                 </span>
               ))}
             <StatusBadge status={activeEpisode.status} />
+            <DecisionAiBadge
+              provenance={activeEpisode.decisionAiProvenance}
+              testId="baseline-episode-decision-ai-badge"
+            />
             <CoverageBadge coverage={activeEpisode.coverage} activeDays={activeEpisode.activeDays} />
             {activeEpisode.privileged && <PrivilegedBadge />}
             {activeEpisode.shadow && <ShadowBadge />}

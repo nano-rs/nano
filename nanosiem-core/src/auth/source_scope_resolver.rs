@@ -36,8 +36,25 @@ impl Drop for ScopeEvictionGuard<'_> {
 }
 
 use dashmap::DashMap;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+/// Canonical SQL for loading the global restricted-source-type registry.
+/// Shared by [`SourceScopeResolver::restricted_set`] and
+/// [`SourceScopeResolver::resolve_on_conn`] so pooled and single-connection
+/// resolution cannot drift.
+const RESTRICTED_SOURCES_SQL: &str = "SELECT source_type FROM restricted_source_types";
+
+/// Canonical SQL for loading a user's granted source types via group membership.
+/// Shared by [`SourceScopeResolver::resolve_with_generation`] and
+/// [`SourceScopeResolver::resolve_on_conn`] so pooled and single-connection
+/// resolution cannot drift.
+const USER_SOURCE_GRANTS_SQL: &str = r#"
+SELECT g.source_type
+FROM source_type_grants g
+JOIN user_groups ug ON ug.group_id = g.group_id
+WHERE ug.user_id = $1
+"#;
 
 use super::permissions::SOURCE_SCOPES_VIEW_ALL;
 use super::scope::ScopeSet;
@@ -297,24 +314,17 @@ impl SourceScopeResolver {
         }
 
         // Load the user's granted set via group membership.
-        let granted: BTreeSet<String> = match sqlx::query_scalar::<_, String>(
-            r#"
-            SELECT g.source_type
-            FROM source_type_grants g
-            JOIN user_groups ug ON ug.group_id = g.group_id
-            WHERE ug.user_id = $1
-            "#,
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await
+        let granted: BTreeSet<String> = match sqlx::query_scalar::<_, String>(USER_SOURCE_GRANTS_SQL)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
         {
             Ok(rows) => rows.into_iter().map(normalize_source_type).collect(),
             Err(e) => {
                 // FAIL-CLOSED: deny everything restricted; do NOT cache.
                 tracing::warn!(
                     user_id = %user_id,
-                    error = %e,
+                    error = ?e,
                     "failed to load source-type grants — failing closed to deny-all-restricted"
                 );
                 return Ok(ScopeSet::from_denied(restricted));
@@ -335,6 +345,83 @@ impl SourceScopeResolver {
         );
 
         Ok(ScopeSet::from_denied(denied))
+    }
+
+    /// Resolve the live [`ScopeSet`] for a user strictly on an existing
+    /// PostgreSQL connection or open transaction (`&mut PgConnection`), with
+    /// **zero** [`PgPool::acquire`] calls (`NAN-6448`).
+    ///
+    /// Callers that already hold a `sqlx::Transaction` (e.g., SOAR claim /
+    /// visibility / admission transactions) MUST call this instead of
+    /// constructing `SourceScopeResolver::new(pool.clone()).resolve(...)`:
+    /// acquiring a second connection from the same `PgPool` while holding an
+    /// open transaction self-deadlocks the pool whenever concurrent workers
+    /// reach `pool.max_connections`.
+    ///
+    /// Preserves 100% of [`Self::resolve_with_generation`]'s authorization
+    /// semantics (positive `source_scopes:view_all` bypass before any SQL,
+    /// `normalize_source_type` normalization, `demo_analyst` deny-all, empty
+    /// restricted set short-circuit, and `restricted − granted` difference).
+    ///
+    /// **Fail-closed & PostgreSQL `25P02` safety:** if either query fails on
+    /// `conn`, this always returns `Err(SourceScopeError::Unavailable)` instead
+    /// of swallowing the SQL error, so callers never proceed on an aborted
+    /// transaction (`25P02`) and always fail closed.
+    pub async fn resolve_on_conn(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        roles: &[String],
+        permissions: &[String],
+    ) -> Result<ScopeSet, SourceScopeError> {
+        // ADMIN / full-visibility bypass — POSITIVE permission check, evaluated
+        // FIRST and WITHOUT any PostgreSQL access.
+        if grants_unrestricted_source_visibility(permissions) {
+            return Ok(ScopeSet::unrestricted());
+        }
+
+        let restricted: BTreeSet<String> = sqlx::query_scalar::<_, String>(RESTRICTED_SOURCES_SQL)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    user_id = %user_id,
+                    error = ?e,
+                    "source-scope registry query failed on connection — failing closed"
+                );
+                SourceScopeError::Unavailable
+            })?
+            .into_iter()
+            .map(normalize_source_type)
+            .collect();
+
+        // Demo users have no group assignments and therefore no grants:
+        // always deny-all-restricted, never unrestricted.
+        if roles.iter().any(|r| r == "demo_analyst") {
+            return Ok(ScopeSet::from_denied(restricted));
+        }
+
+        // Nothing restricted => nothing to deny for anyone.
+        if restricted.is_empty() {
+            return Ok(ScopeSet::unrestricted());
+        }
+
+        let granted: BTreeSet<String> = sqlx::query_scalar::<_, String>(USER_SOURCE_GRANTS_SQL)
+            .bind(user_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    user_id = %user_id,
+                    error = ?e,
+                    "failed to load source-type grants on connection — failing closed"
+                );
+                SourceScopeError::Unavailable
+            })?
+            .into_iter()
+            .map(normalize_source_type)
+            .collect();
+
+        Ok(resolve_scope_from_live_sets(roles, &restricted, &granted))
     }
 
     /// Drop all cached state so the next `resolve` re-reads PostgreSQL.
@@ -515,11 +602,9 @@ impl SourceScopeResolver {
         }
 
         // Refresh from PG (outside the lock).
-        match sqlx::query_scalar::<_, String>(
-            "SELECT source_type FROM restricted_source_types",
-        )
-        .fetch_all(&self.pool)
-        .await
+        match sqlx::query_scalar::<_, String>(RESTRICTED_SOURCES_SQL)
+            .fetch_all(&self.pool)
+            .await
         {
             Ok(rows) => {
                 let set: BTreeSet<String> =
@@ -578,6 +663,22 @@ fn compute_denied(
     granted: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     restricted.difference(granted).cloned().collect()
+}
+
+/// Pure scope derivation from normalized live `restricted` and `granted` sets
+/// (shared by [`SourceScopeResolver::resolve_on_conn`] and unit tests).
+fn resolve_scope_from_live_sets(
+    roles: &[String],
+    restricted: &BTreeSet<String>,
+    granted: &BTreeSet<String>,
+) -> ScopeSet {
+    if roles.iter().any(|r| r == "demo_analyst") {
+        return ScopeSet::from_denied(restricted.clone());
+    }
+    if restricted.is_empty() {
+        return ScopeSet::unrestricted();
+    }
+    ScopeSet::from_denied(compute_denied(restricted, granted))
 }
 
 /// True if any of `source_types` (after normalization) is in `restricted`.
@@ -941,5 +1042,74 @@ mod tests {
             .await
             .expect_err("stale fallback must fail closed for fresh-only callers");
         assert!(matches!(err, SourceScopeError::Unavailable), "{err:?}");
+    }
+
+    #[test]
+    fn resolve_on_conn_pure_parity_covers_demo_empty_granted_and_denied() {
+        let restricted: BTreeSet<String> = ["  HR_Feed ", "Insider_Threat"]
+            .into_iter()
+            .map(|s| normalize_source_type(s.to_string()))
+            .collect();
+        let granted: BTreeSet<String> = ["hr_feed ".to_string()]
+            .into_iter()
+            .map(normalize_source_type)
+            .collect();
+
+        // Demo analyst is ALWAYS deny-all-restricted even if grants were passed.
+        let demo = resolve_scope_from_live_sets(&strs(&["demo_analyst"]), &restricted, &granted);
+        assert_eq!(demo.deny_set(), &set(&["hr_feed", "insider_threat"]));
+
+        // Empty restricted set is unrestricted (nothing to deny).
+        let empty = resolve_scope_from_live_sets(&[], &BTreeSet::new(), &granted);
+        assert!(!empty.is_restricted());
+        assert!(empty.deny_set().is_empty());
+
+        // Non-demo user sees granted restricted sources and is denied ungranted ones.
+        let scoped = resolve_scope_from_live_sets(&strs(&["analyst"]), &restricted, &granted);
+        assert_eq!(scoped.deny_set(), &set(&["insider_threat"]));
+
+        // User with no grants is denied every restricted source.
+        let none = resolve_scope_from_live_sets(&[], &restricted, &BTreeSet::new());
+        assert_eq!(none.deny_set(), &set(&["hr_feed", "insider_threat"]));
+
+        // Admin bypass stays positive and short-circuits before any DB access.
+        assert!(grants_unrestricted_source_visibility(&strs(&[
+            SOURCE_SCOPES_VIEW_ALL
+        ])));
+    }
+
+    #[test]
+    fn resolve_on_conn_never_acquires_pool_and_fails_closed_on_db_error() {
+        let src = include_str!("source_scope_resolver.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production code precedes tests");
+        let fn_start = prod
+            .find("pub async fn resolve_on_conn(")
+            .expect("resolve_on_conn must exist");
+        let after = &prod[fn_start..];
+        let fn_end = after
+            .find("\n    /// Drop all cached state")
+            .expect("end of resolve_on_conn");
+        let body = &after[..fn_end];
+
+        // Strictly takes `&mut PgConnection`, never `&self` / `PgPool` / `.acquire()`.
+        assert!(body.contains("conn: &mut PgConnection"));
+        assert!(!body.contains("&self"));
+        assert!(!body.contains("PgPool"));
+        assert!(!body.contains(".acquire("));
+        // Shares canonical SQL constants with pooled resolution.
+        assert!(body.contains("RESTRICTED_SOURCES_SQL"));
+        assert!(body.contains("USER_SOURCE_GRANTS_SQL"));
+        assert!(body.contains("grants_unrestricted_source_visibility"));
+        assert!(body.contains("normalize_source_type"));
+        assert!(body.contains("\"demo_analyst\""));
+        // Both queries propagate SourceScopeError::Unavailable (fail-closed + 25P02-safe).
+        assert_eq!(
+            body.matches("SourceScopeError::Unavailable").count(),
+            2,
+            "both restricted and grants queries in resolve_on_conn must map DB errors to SourceScopeError::Unavailable"
+        );
     }
 }

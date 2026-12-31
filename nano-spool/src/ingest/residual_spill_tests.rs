@@ -1663,6 +1663,405 @@ fn hot_swap_compiled_vrl_program_fingerprint_reflects_transforms_and_source() {
     );
 }
 
+/// Upgrade a v2 `# NAN-2421 residual spill` VRL source to the exact v3 bounded template
+/// (`NAN-6299` / `FRO-992` / Mythos `f024`: `__next_suffix = {}` + `__taken` early-stop loops).
+fn upgrade_v2_to_v3_bounded_vrl(v2_vrl: &str) -> String {
+    let old_init = "__residual = {}\n";
+    let new_init = "__residual = {}\n__next_suffix = {}\n";
+    assert!(v2_vrl.contains(old_init), "v2 init hunk missing");
+    let step1 = v2_vrl.replacen(old_init, new_init, 1);
+
+    let old_main_loop = r#"            __key = __base
+            __suffix = 2
+            if includes(keys(__residual), __key) {
+                for_each(__flat) -> |_other_key, _other_value| {
+                    if includes(keys(__residual), __key) {
+                        __key = __base + "_" + to_string(__suffix)
+                        __suffix = __suffix + 1
+                    }
+                }
+            }"#;
+    let new_main_loop = r#"            __key = __base
+            if includes(keys(__residual), __key) {
+                # FRO-992: the log's sender picks its keys. Start at the first suffix this
+                # name has not tried and stop looking once one is free; scanning from _2 for
+                # every key, and to the end every time, was cubic in the number of keys.
+                __suffix = int(get!(__next_suffix, [__base])) ?? 2
+                __key = __base + "_" + to_string(__suffix)
+                __taken = includes(keys(__residual), __key)
+                if __taken {
+                    for_each(__flat) -> |_other_key, _other_value| {
+                        if __taken {
+                            __suffix = __suffix + 1
+                            __key = __base + "_" + to_string(__suffix)
+                            __taken = includes(keys(__residual), __key)
+                        }
+                    }
+                }
+                __next_suffix = set!(__next_suffix, [__base], __suffix + 1)
+            }"#;
+    assert!(step1.contains(old_main_loop), "v2 main collision loop missing");
+    let step2 = step1.replacen(old_main_loop, new_main_loop, 1);
+
+    let old_reserved_loop = r#"            __rk = "source_" + key
+            __rn = 2
+            if includes(keys(__residual), __rk) {
+                for_each(__residual) -> |_other_key, _other_value| {
+                    if includes(keys(__residual), __rk) {
+                        __rk = "source_" + key + "_" + to_string(__rn)
+                        __rn = __rn + 1
+                    }
+                }
+            }"#;
+    let new_reserved_loop = r#"            __rk = "source_" + key
+            __rn = 2
+            __taken = includes(keys(__residual), __rk)
+            if __taken {
+                for_each(__residual) -> |_other_key, _other_value| {
+                    if __taken {
+                        __rk = "source_" + key + "_" + to_string(__rn)
+                        __rn = __rn + 1
+                        __taken = includes(keys(__residual), __rk)
+                    }
+                }
+            }"#;
+    assert!(
+        step2.contains(old_reserved_loop),
+        "v2 reserved collision loop missing"
+    );
+    let step3 = step2.replacen(old_reserved_loop, new_reserved_loop, 1);
+    assert!(step3.contains("__next_suffix = {}"));
+    assert!(step3.contains("__taken = includes(keys(__residual), __key)"));
+    assert!(step3.contains("__taken = includes(keys(__residual), __rk)"));
+    step3
+}
+
+/// Build a complete `gcp_audit` parser using the v3 `__next_suffix` bounded residual-spill footer.
+fn gcp_audit_parser_v3_bounded_vrl() -> String {
+    upgrade_v2_to_v3_bounded_vrl(&gcp_audit_parser_vrl())
+}
+
+#[test]
+fn v2_and_v3_bounded_templates_both_lower_and_match_vrl_byte_for_byte() {
+    let v2_vrl = gcp_audit_parser_vrl();
+    let v3_vrl = gcp_audit_parser_v3_bounded_vrl();
+    assert!(!v2_vrl.contains("__next_suffix"));
+    assert!(v3_vrl.contains("__next_suffix = {}"));
+
+    // 1. Both v2 (backward compatibility) and v3 bounded (`NAN-6299` / `NAN-6300`) lower cleanly.
+    assert!(
+        lower_residual_spill(&v2_vrl).is_some(),
+        "v2 residual spill template must continue lowering"
+    );
+    assert!(
+        lower_residual_spill(&v3_vrl).is_some(),
+        "v3 __next_suffix bounded residual spill template must lower"
+    );
+
+    // 2. Exact `NAN-6299` `few` (pre-existing `_3` suffix), `reserved` (`nano_operational` +
+    //    `source_nano_operational*`), and `512+` colliding keys test cases.
+    let few_sample = json!({
+        "k a b": "v0",
+        "k a b_3": "v1",
+        "k-a-b": "v2",
+        "kA_b": "v3",
+        "k_a_b": "v4"
+    })
+    .to_string();
+
+    let reserved_sample = json!({
+        "nano_operational": "v0",
+        "source_nano_operational": "v1",
+        "source_nano_operational_2": "v2",
+        "nano": { "a": "na1", "a_2": "na2" },
+        "nano.a": "ndot1",
+        "source_nano.a": "sna1",
+        "source_nano.a_2": "sna2",
+        "nano_time_assumed_tz": "forged_tz",
+        "source_nano_time_assumed_tz": "vendor_tz"
+    })
+    .to_string();
+
+    // 512 (`2^9`) distinct spellings of one snake-cased name (`k_x_x_x_x_x_x_x_x_x`), matching
+    // `scripts/test_residual_spill.py`'s Mythos f024 generator, PLUS:
+    // - pre-existing `_3` and `_7` with leading space (`' '` < `'-'`) so they are visited FIRST
+    //   and force the 512 colliding keys to skip `_3` and `_7`, and
+    // - a late-sorting `_9` (`'_'` > `'-'`) that arrives AFTER `_9` is already claimed and gets
+    //   disambiguated to `_9_2`.
+    let mut many_512 = serde_json::Map::new();
+    many_512.insert("k x-x-x-x-x-x-x-x-x_3".to_string(), json!("preexisting_3"));
+    many_512.insert("k x-x-x-x-x-x-x-x-x_7".to_string(), json!("preexisting_7"));
+    many_512.insert("k_x_x_x_x_x_x_x_x_x_9".to_string(), json!("late_9"));
+    for n in 0..512usize {
+        let mut key = String::from("k");
+        for bit in 0..9 {
+            key.push(if (n >> bit) & 1 == 1 { '_' } else { '-' });
+            key.push('x');
+        }
+        many_512.insert(key, json!(format!("v{n}")));
+    }
+    let many_512_sample = JsonValue::Object(many_512).to_string();
+
+    let v3_samples = vec![
+        ("v3_few_preexisting_suffix_3", few_sample.clone()),
+        ("v3_reserved_source_nano_collisions", reserved_sample.clone()),
+        ("v3_512_colliding_keys_with_preexisting", many_512_sample.clone()),
+    ];
+
+    let t0 = Instant::now();
+    assert_byte_for_byte_parity(&v3_vrl, &v3_samples);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 15.0,
+        "v3 raw + native parity on 512+ colliding keys exceeded bounded budget: {elapsed:?}"
+    );
+
+    // 3. Verify exact expected output keys on `few` and `reserved`, and cross-check v2 == v3.
+    let v2_prog = compile_vrl_program(&v2_vrl).expect("v2 compiles");
+    let v3_prog = compile_vrl_program(&v3_vrl).expect("v3 compiles");
+    assert!(v2_prog.has_native_residual_spill());
+    assert!(v3_prog.has_native_residual_spill());
+
+    let out_few = execute_vrl_program_on_sample(&v3_prog, &few_sample).expect("v3 few");
+    let out_few_v2 = execute_vrl_program_on_sample(&v2_prog, &few_sample).expect("v2 few");
+    assert_eq!(
+        serde_json::to_string(&out_few).unwrap(),
+        serde_json::to_string(&out_few_v2).unwrap()
+    );
+    assert_eq!(
+        out_few["unmapped"],
+        json!({
+            "k_a_b": "v0",
+            "k_a_b_3": "v1",
+            "k_a_b_2": "v2",
+            "k_a_b_4": "v3",
+            "k_a_b_5": "v4"
+        })
+    );
+
+    let out_res = execute_vrl_program_on_sample(&v3_prog, &reserved_sample).expect("v3 reserved");
+    let out_res_v2 =
+        execute_vrl_program_on_sample(&v2_prog, &reserved_sample).expect("v2 reserved");
+    assert_eq!(
+        serde_json::to_string(&out_res).unwrap(),
+        serde_json::to_string(&out_res_v2).unwrap()
+    );
+    let unm_res = out_res["unmapped"].as_object().expect("unmapped object");
+    assert_eq!(unm_res.get("source_nano_operational"), Some(&json!("v1")));
+    assert_eq!(unm_res.get("source_nano_operational_2"), Some(&json!("v2")));
+    assert_eq!(unm_res.get("source_nano_operational_3"), Some(&json!("v0")));
+    assert!(unm_res.get("nano_operational").is_none());
+    assert!(unm_res.get("nano_time_assumed_tz").is_none());
+    assert_eq!(
+        unm_res.get("source_nano_time_assumed_tz"),
+        Some(&json!("vendor_tz"))
+    );
+    assert_eq!(
+        unm_res.get("source_nano_time_assumed_tz_2"),
+        Some(&json!("forged_tz"))
+    );
+
+    let out_512 = execute_vrl_program_on_sample(&v3_prog, &many_512_sample).expect("v3 512");
+    let out_512_v2 = execute_vrl_program_on_sample(&v2_prog, &many_512_sample).expect("v2 512");
+    assert_eq!(
+        serde_json::to_string(&out_512).unwrap(),
+        serde_json::to_string(&out_512_v2).unwrap()
+    );
+    let unm_512 = out_512["unmapped"].as_object().expect("unmapped 512");
+    assert_eq!(unm_512.len(), 515);
+    assert_eq!(
+        unm_512.get("k_x_x_x_x_x_x_x_x_x_3"),
+        Some(&json!("preexisting_3"))
+    );
+    assert_eq!(
+        unm_512.get("k_x_x_x_x_x_x_x_x_x_7"),
+        Some(&json!("preexisting_7"))
+    );
+    assert_eq!(
+        unm_512.get("k_x_x_x_x_x_x_x_x_x_9_2"),
+        Some(&json!("late_9"))
+    );
+    assert!(unm_512.contains_key("k_x_x_x_x_x_x_x_x_x"));
+    assert!(unm_512.contains_key("k_x_x_x_x_x_x_x_x_x_514"));
+
+    // 4. Native Rust handles `2^11 = 2,048` colliding keys (exact `NAN-6299` `many` size) in
+    //    milliseconds, far below any DoS budget.
+    let mut many_2048 = serde_json::Map::new();
+    for n in 0..2_048usize {
+        let mut key = String::from("k");
+        for bit in 0..11 {
+            key.push(if (n >> bit) & 1 == 1 { '_' } else { '-' });
+            key.push('x');
+        }
+        many_2048.insert(key, json!(format!("v{n}")));
+    }
+    let many_2048_sample = JsonValue::Object(many_2048).to_string();
+    let t_native = Instant::now();
+    let out_2048 =
+        execute_vrl_program_on_sample(&v3_prog, &many_2048_sample).expect("v3 native 2048");
+    let native_dur = t_native.elapsed();
+    assert!(
+        native_dur.as_secs_f64() < 2.0,
+        "native v3 residual spill on 2,048 colliding keys took too long: {native_dur:?}"
+    );
+    let unm_2048 = out_2048["unmapped"].as_object().expect("unmapped 2048");
+    let base_2048 = "k_x_x_x_x_x_x_x_x_x_x_x";
+    assert_eq!(unm_2048.len(), 2_048);
+    assert!(unm_2048.contains_key(base_2048));
+    assert!(unm_2048.contains_key(&format!("{base_2048}_2")));
+    assert!(unm_2048.contains_key(&format!("{base_2048}_2048")));
+}
+
+#[test]
+fn v3_bounded_template_fail_safe_rejects_tampered_lines_and_partial_hybrids() {
+    let v2 = gcp_audit_parser_vrl();
+    let v3 = gcp_audit_parser_v3_bounded_vrl();
+    assert!(lower_residual_spill(&v2).is_some());
+    assert!(lower_residual_spill(&v3).is_some());
+
+    let tampered_cases: Vec<(&str, String)> = vec![
+        (
+            "tampered_next_suffix_init",
+            v3.replacen("__next_suffix = {}", r#"__next_suffix = {"a": 2}"#, 1),
+        ),
+        (
+            "missing_next_suffix_init_in_v3",
+            v3.replacen("__next_suffix = {}\n", "", 1),
+        ),
+        (
+            "stray_next_suffix_init_in_v2",
+            v2.replacen("__residual = {}\n", "__residual = {}\n__next_suffix = {}\n", 1),
+        ),
+        (
+            "tampered_main_suffix_step",
+            v3.replacen("__suffix = __suffix + 1", "__suffix = __suffix + 2", 1),
+        ),
+        (
+            "tampered_next_suffix_update",
+            v3.replacen(
+                "__next_suffix = set!(__next_suffix, [__base], __suffix + 1)",
+                "__next_suffix = set!(__next_suffix, [__base], __suffix)",
+                1,
+            ),
+        ),
+        (
+            "tampered_reserved_taken_guard",
+            v3.replacen(
+                "__taken = includes(keys(__residual), __rk)",
+                "__taken = includes(keys(__residual), __rk) || false",
+                1,
+            ),
+        ),
+        (
+            "extra_statement_outside_transforms_in_v3",
+            v3.replacen(
+                "if !is_empty(__residual) { .unmapped = __residual }",
+                "if !is_empty(__residual) { .unmapped = __residual; .tampered = true }",
+                1,
+            ),
+        ),
+        (
+            "hybrid_v3_main_with_v2_reserved",
+            v3.replacen(
+                r#"            __taken = includes(keys(__residual), __rk)
+            if __taken {
+                for_each(__residual) -> |_other_key, _other_value| {
+                    if __taken {
+                        __rk = "source_" + key + "_" + to_string(__rn)
+                        __rn = __rn + 1
+                        __taken = includes(keys(__residual), __rk)
+                    }
+                }
+            }"#,
+                r#"            if includes(keys(__residual), __rk) {
+                for_each(__residual) -> |_other_key, _other_value| {
+                    if includes(keys(__residual), __rk) {
+                        __rk = "source_" + key + "_" + to_string(__rn)
+                        __rn = __rn + 1
+                    }
+                }
+            }"#,
+                1,
+            ),
+        ),
+    ];
+
+    for (label, tampered) in tampered_cases {
+        assert_ne!(tampered, v2, "test case `{label}` must differ from v2");
+        assert_ne!(tampered, v3, "test case `{label}` must differ from v3");
+        assert!(
+            lower_residual_spill(&tampered).is_none(),
+            "tampered v3 case `{label}` MUST fail-safe to None"
+        );
+        // Valid tampered VRL still compiles cleanly via raw VRL fallback.
+        if label != "missing_next_suffix_init_in_v3" {
+            let compiled = compile_vrl_program(&tampered)
+                .unwrap_or_else(|e| panic!("raw fallback must compile for `{label}`: {e}"));
+            assert!(
+                !compiled.has_native_residual_spill(),
+                "tampered case `{label}` must stay on raw VRL fallback"
+            );
+        }
+    }
+}
+
+#[test]
+fn adversarial_reserved_nano_key_collisions_complete_in_linear_time() {
+    let lowered =
+        lower_residual_spill(&gcp_audit_parser_v3_bounded_vrl()).expect("v3 canonical lowers");
+    let spill = lowered.spill;
+
+    // 1,000 reserved `nano.a`, `nano.a_2`, ..., `nano.a_1000` PLUS 1,000 pre-existing
+    // `source_nano.a`, `source_nano.a_2`, ..., `source_nano.a_1000` keys colliding with every rename.
+    let mut source_obj = ObjectMap::new();
+    let mut nano_obj = ObjectMap::new();
+    nano_obj.insert(KeyString::from("a"), VrlValue::Integer(0));
+    source_obj.insert(KeyString::from("source_nano.a"), VrlValue::Integer(10_000));
+    for i in 2..=1_000usize {
+        nano_obj.insert(KeyString::from(format!("a_{i}")), VrlValue::Integer(i as i64));
+        source_obj.insert(
+            KeyString::from(format!("source_nano.a_{i}")),
+            VrlValue::Integer((10_000 + i) as i64),
+        );
+    }
+    source_obj.insert(KeyString::from("nano"), VrlValue::Object(nano_obj));
+
+    let mut out_obj = ObjectMap::new();
+    out_obj.insert(KeyString::from("class_uid"), VrlValue::Integer(6003));
+    let mut target = make_bridge_target(out_obj, source_obj, VrlValue::Bytes("".into()));
+
+    let t0 = Instant::now();
+    let applied = spill
+        .apply(&mut target)
+        .expect("adversarial reserved nano keys apply");
+    let elapsed = t0.elapsed();
+    assert!(applied);
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "2,000 colliding reserved nano.* keys took too long ({elapsed:?}), O(N^2) regression?"
+    );
+
+    let VrlValue::Object(out_map) = target.value else {
+        panic!("expected object");
+    };
+    let VrlValue::Object(unmapped) = out_map.get("unmapped").expect("unmapped present") else {
+        panic!("expected unmapped object");
+    };
+    assert_eq!(unmapped.len(), 2_000);
+    // Original `nano.a` skipped pre-existing `source_nano.a`..`source_nano.a_1000` -> `source_nano.a_1001`.
+    assert_eq!(unmapped.get("source_nano.a_1001"), Some(&VrlValue::Integer(0)));
+    // Each `nano.a_{i}` skipped pre-existing `source_nano.a_{i}` -> `source_nano.a_{i}_2`.
+    assert_eq!(unmapped.get("source_nano.a_2_2"), Some(&VrlValue::Integer(2)));
+    assert_eq!(
+        unmapped.get("source_nano.a_1000_2"),
+        Some(&VrlValue::Integer(1_000))
+    );
+    assert!(
+        !unmapped.keys().any(|k| is_reserved_nano_key(k.as_str())),
+        "no reserved nano key may remain unrenamed"
+    );
+}
+
 /// Optional 120-parser production corpus parity gate.
 /// Run with:
 /// `NANO_PARSERS_CORPUS_DIR=/path/to/parsers-ocsf cargo test -p nano-spool --lib ingest::residual_spill::parity_tests::verify_external_parsers_corpus_parity -- --nocapture`

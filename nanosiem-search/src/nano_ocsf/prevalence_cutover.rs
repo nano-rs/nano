@@ -38,9 +38,10 @@ use serde_json::Value;
 
 use super::adapter::{filter_2004_segments_with_masks, prevalence_snapshot_direct_read_allowed};
 use super::backend::NanoOcsfBackend;
+use super::scoped_prevalence::{ScopedPrevalence, SourceCoverage};
 use super::prevalence_extract::{
     artifact_type_to_kind, extract_first_public_xff_value, extract_row_child_process,
-    extract_row_prevalence_artifacts, extract_src_ip_from_row, extract_web_src_ip_from_row,
+    extract_src_ip_from_row, extract_web_src_ip_from_row,
     is_web_flat_row, normalize_prevalence_artifact, resolve_artifact_type,
     OCSF_PARENT_PROCESS_COLUMNS as PARENT_PROCESS_COLUMNS,
     OCSF_PROCESS_COLUMNS as CHILD_PROCESS_COLUMNS, PREVALENCE_DOMAIN_COLUMNS as DOMAIN_COLUMNS,
@@ -77,7 +78,7 @@ fn configured_inline_context_scan_cap() -> usize {
     )
 }
 
-fn configured_rbac_artifact_scan_cap() -> usize {
+pub(crate) fn configured_rbac_artifact_scan_cap() -> usize {
     RBAC_ARTIFACT_SCAN_CAP.saturating_mul(
         nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier(),
     )
@@ -227,10 +228,12 @@ struct UnrestrictedPrevalenceKey {
     tenant_id: String,
 }
 
-/// Key for an RBAC-restricted prevalence index (`Opus H3`): stores ONLY a compact `Vec<u32>`
-/// index into the shared unrestricted base `Arc<Vec<...>>` (4 bytes/entry, zero cloned records!).
+/// Key for an RBAC-restricted prevalence view ([`RestrictedPrevalenceView`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RestrictedPrevalenceKey {
+    /// The caller's hard tenant boundary. `None` (no boundary) and `Some("default")` read the
+    /// same snapshot entries but scan different segments, so they must never share a result.
+    tenant_boundary: Option<String>,
     base_key: UnrestrictedPrevalenceKey,
     snapshot_generation: u64,
     total_rows: u64,
@@ -243,50 +246,57 @@ struct RestrictedPrevalenceKey {
 type PrevalenceEntryTuple = (PrevalenceEntityKind, String, PrevalenceRecord);
 type UnrestrictedPrevalenceBase = Arc<Vec<PrevalenceEntryTuple>>;
 
-/// Compact index view over the shared unrestricted sorted tenant snapshot (`Opus H3`):
-/// unrestricted scopes borrow the base `Arc` directly, while restricted scopes hold ONLY a
-/// lightweight `Arc<Vec<u32>>` index mask into that same base (zero duplicated strings/records!).
+/// What one restricted scope sees, in the base's sort order. Entries whose sources are all
+/// allowed point into the shared base (4 bytes each, zero duplicated strings/records); entries
+/// with a source this scope cannot read carry their own record, computed from readable events.
+#[derive(Debug, Default)]
+struct RestrictedPrevalenceView {
+    /// `Ok(i)` is `base[i]`, `Err(i)` is `computed[i]`.
+    order: Vec<Result<u32, u32>>,
+    computed: Vec<PrevalenceEntryTuple>,
+    /// Some readable events were not counted, so partially readable artifacts are left out.
+    truncated: bool,
+}
+
+/// Sorted prevalence entries for one scope: the shared base for unrestricted scopes, a
+/// [`RestrictedPrevalenceView`] over it for restricted ones.
 #[derive(Clone)]
 enum ScopedPrevalenceEntries {
     Unrestricted(UnrestrictedPrevalenceBase),
     Restricted {
         base: UnrestrictedPrevalenceBase,
-        indices: Arc<Vec<u32>>,
+        view: Arc<RestrictedPrevalenceView>,
     },
 }
 
-struct ScopedPrevalenceIter<'a> {
-    entries: &'a ScopedPrevalenceEntries,
-    pos: usize,
-}
-
-impl<'a> Iterator for ScopedPrevalenceIter<'a> {
-    type Item = &'a PrevalenceEntryTuple;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.entries {
-            ScopedPrevalenceEntries::Unrestricted(base) => {
-                let item = base.get(self.pos)?;
-                self.pos += 1;
-                Some(item)
-            }
-            ScopedPrevalenceEntries::Restricted { base, indices } => {
-                let &idx = indices.get(self.pos)?;
-                self.pos += 1;
-                base.get(idx as usize)
-            }
-        }
-    }
-}
-
 impl ScopedPrevalenceEntries {
-    fn iter(&self) -> ScopedPrevalenceIter<'_> {
-        ScopedPrevalenceIter {
-            entries: self,
-            pos: 0,
+    fn iter(&self) -> Box<dyn Iterator<Item = &PrevalenceEntryTuple> + '_> {
+        match self {
+            Self::Unrestricted(base) => Box::new(base.iter()),
+            Self::Restricted { base, view } => {
+                Box::new(view.order.iter().filter_map(|slot| match *slot {
+                    Ok(i) => base.get(i as usize),
+                    Err(i) => view.computed.get(i as usize),
+                }))
+            }
         }
     }
+
+    fn truncated(&self) -> bool {
+        match self {
+            Self::Unrestricted(_) => false,
+            Self::Restricted { view, .. } => view.truncated,
+        }
+    }
+}
+
+/// Canonical explorer order: `last_seen DESC, host_count ASC, event_count DESC, value ASC`.
+fn cmp_prevalence_entries(a: &PrevalenceEntryTuple, b: &PrevalenceEntryTuple) -> std::cmp::Ordering {
+    b.2.last_seen_ms
+        .cmp(&a.2.last_seen_ms)
+        .then_with(|| a.2.host_count.cmp(&b.2.host_count))
+        .then_with(|| b.2.event_count.cmp(&a.2.event_count))
+        .then_with(|| a.1.cmp(&b.1))
 }
 
 fn estimate_prevalence_base_bytes(entries: &[PrevalenceEntryTuple]) -> usize {
@@ -305,6 +315,8 @@ fn estimate_explorer_page_bytes(resp: &ArtifactExplorerResponse) -> usize {
 /// Cache key for complete [`ArtifactExplorerResponse`] pages (`CP-11` / `Opus H3`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExplorerPageCacheKey {
+    /// See [`RestrictedPrevalenceKey::tenant_boundary`]: heatmaps and context are scanned too.
+    tenant_boundary: Option<String>,
     store_data_dir: PathBuf,
     snapshot_generation: u64,
     total_rows: u64,
@@ -331,7 +343,7 @@ static UNRESTRICTED_PREVALENCE_CACHE: OnceLock<
     Mutex<ByteBoundedLruCache<UnrestrictedPrevalenceKey, UnrestrictedPrevalenceBase>>,
 > = OnceLock::new();
 static RESTRICTED_PREVALENCE_CACHE: OnceLock<
-    Mutex<ByteBoundedLruCache<RestrictedPrevalenceKey, Arc<Vec<u32>>>>,
+    Mutex<ByteBoundedLruCache<RestrictedPrevalenceKey, Arc<RestrictedPrevalenceView>>>,
 > = OnceLock::new();
 static EXPLORER_PAGE_CACHE: OnceLock<
     Mutex<ByteBoundedLruCache<ExplorerPageCacheKey, Arc<ArtifactExplorerResponse>>>,
@@ -352,7 +364,7 @@ fn unrestricted_prevalence_cache(
 }
 
 fn restricted_prevalence_cache(
-) -> &'static Mutex<ByteBoundedLruCache<RestrictedPrevalenceKey, Arc<Vec<u32>>>> {
+) -> &'static Mutex<ByteBoundedLruCache<RestrictedPrevalenceKey, Arc<RestrictedPrevalenceView>>> {
     RESTRICTED_PREVALENCE_CACHE.get_or_init(|| {
         Mutex::new(ByteBoundedLruCache::new(
             RESTRICTED_PREVALENCE_CACHE_MAX_ENTRIES,
@@ -576,6 +588,7 @@ impl NanoOcsfBackend {
                 tenant_id: tenant_id.to_string(),
             };
             let restricted_key = artifact_scope_restricted.then(|| RestrictedPrevalenceKey {
+                tenant_boundary: rbac.tenant_id.clone(),
                 base_key: base_key.clone(),
                 snapshot_generation: snap.generation,
                 total_rows: snap.total_rows,
@@ -585,6 +598,7 @@ impl NanoOcsfBackend {
                 now_bucket_60s,
             });
             let page_key = ExplorerPageCacheKey {
+                tenant_boundary: rbac.tenant_id.clone(),
                 store_data_dir: store_data_dir.clone(),
                 snapshot_generation: snap.generation,
                 total_rows: snap.total_rows,
@@ -761,12 +775,13 @@ impl NanoOcsfBackend {
                 rare_count,
                 new_count,
                 high_risk_asset_count,
-                counts_approximate: hot_tier_only,
+                counts_approximate: hot_tier_only || scoped_entries.truncated(),
                 product_state: Some(product_state),
             };
             let page_bytes = estimate_explorer_page_bytes(&response);
             let page_dir = page_key.store_data_dir.clone();
             let page_tenant = page_key.tenant_id.clone();
+            let page_boundary = page_key.tenant_boundary.clone();
             let page_scope = page_key.scope_key.clone();
             let page_gen = page_key.snapshot_generation;
             let page_sha = page_key.prevalence_sha256.clone();
@@ -775,6 +790,7 @@ impl NanoOcsfBackend {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert_with_supersede(page_key, Arc::new(response.clone()), page_bytes, |existing| {
                     existing.store_data_dir == page_dir
+                        && existing.tenant_boundary == page_boundary
                         && existing.tenant_id == page_tenant
                         && existing.scope_key == page_scope
                         && (existing.snapshot_generation != page_gen
@@ -1202,6 +1218,7 @@ impl NanoOcsfBackend {
                 tenant_id: tenant_id.to_string(),
             };
             let restricted_key = artifact_scope_restricted.then(|| RestrictedPrevalenceKey {
+                tenant_boundary: rbac.tenant_id.clone(),
                 base_key: base_key.clone(),
                 snapshot_generation: snap.generation,
                 total_rows: snap.total_rows,
@@ -1860,6 +1877,7 @@ impl NanoOcsfBackend {
     /// decompression for homogeneous authorized segments; fail-closed row sampling on mixed
     /// segments so columns unique to denied sources never leak!).
     pub fn discover_live_fields(&self, scope: &ScopeSet) -> Vec<LiveOcsfFieldInfo> {
+        let scope = &nanosiem_core::search::tenant_findings::without_findings(scope);
         let snap = self.refresh_snapshot();
         // Carbon-15 P0-1/P0-2: preserve `self.tenant_filter` and Multi-VM/cold RBAC scope.
         let rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
@@ -2138,9 +2156,8 @@ impl NanoOcsfBackend {
     /// Build or fetch the byte-bounded sorted prevalence index (`CP-11`, `Opus H3`):
     /// - Unrestricted base index is keyed ONLY by immutable prevalence digest + tenant (zero churn
     ///   across segment flushes, immediately evicts superseded snapshot digests, <= 64 MiB cap).
-    /// - Restricted scopes store ONLY a compact `Vec<u32>` index mask referencing that shared base
-    ///   `Arc` (zero duplicated strings/records, separate <= 16 MiB / 8-entry cap, immediate
-    ///   superseded-generation eviction).
+    /// - Restricted scopes store a [`RestrictedPrevalenceView`] over that shared base (separate
+    ///   <= 16 MiB / 8-entry cap, immediate superseded-generation eviction).
     #[allow(clippy::too_many_arguments)]
     fn get_or_build_scoped_prevalence_entries(
         &self,
@@ -2175,13 +2192,7 @@ impl NanoOcsfBackend {
                     .map(|(kind, val, rec)| (kind, val, rec.clone()))
                     .collect();
 
-            entries.sort_by(|a, b| {
-                b.2.last_seen_ms
-                    .cmp(&a.2.last_seen_ms)
-                    .then_with(|| a.2.host_count.cmp(&b.2.host_count))
-                    .then_with(|| b.2.event_count.cmp(&a.2.event_count))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
+            entries.sort_by(cmp_prevalence_entries);
 
             let bytes = estimate_prevalence_base_bytes(&entries);
             let arc = Arc::new(entries);
@@ -2200,116 +2211,80 @@ impl NanoOcsfBackend {
         };
 
         let rkey = restricted_key.expect("restricted_key checked above");
-        if let Some(cached_indices) = restricted_prevalence_cache()
+        if let Some(view) = restricted_prevalence_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&rkey)
         {
             SCOPED_PREVALENCE_HITS.fetch_add(1, Ordering::Relaxed);
-            return Ok(ScopedPrevalenceEntries::Restricted {
-                base,
-                indices: cached_indices,
-            });
+            return Ok(ScopedPrevalenceEntries::Restricted { base, view });
         }
         SCOPED_PREVALENCE_MISSES.fetch_add(1, Ordering::Relaxed);
 
-        let pruned_segs = self.resolve_segments_for_query(
-            snap,
-            rbac,
-            None,
-            Some(scan_start_ms),
-            Some(now_ms),
-        );
-        let allowed_artifacts = self.scan_authorized_artifacts(
-            &pruned_segs,
-            rbac,
-            scope,
-            Some(scan_start_ms),
-            Some(now_ms),
-        )?;
+        let mut scoped =
+            ScopedPrevalence::new(self, snap, prev_snap, rbac, scope, tenant_id, now_ms);
+        let index = scoped.index().cloned();
+        let mut whole: Vec<u32> = Vec::new();
+        let mut partial: Vec<(PrevalenceEntityKind, String)> = Vec::new();
+        for (i, entry) in base.iter().enumerate() {
+            // The base is sorted by all-source `last_seen`, an upper bound for any scope.
+            if entry.2.last_seen_ms < scan_start_ms {
+                break;
+            }
+            let coverage = index
+                .as_ref()
+                .and_then(|idx| idx.lookup(tenant_id, entry.0, &entry.1))
+                .map_or(SourceCoverage::Partial, |e| scoped.coverage(e));
+            match coverage {
+                SourceCoverage::All => whole.extend(u32::try_from(i).ok()),
+                SourceCoverage::Partial => partial.push((entry.0, entry.1.clone())),
+                SourceCoverage::None => {}
+            }
+        }
+        scoped.prepare(partial)?;
+        let truncated = scoped.truncated();
+        let mut computed = scoped.computed_for_listing();
+        computed.sort_by(cmp_prevalence_entries);
 
-        let indices: Vec<u32> = base
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, (kind, val, _))| {
-                if allowed_artifacts.contains(&(*kind, val.clone())) {
-                    u32::try_from(idx).ok()
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let idx_bytes = indices
-            .len()
-            .saturating_mul(std::mem::size_of::<u32>())
-            .max(64);
-        let arc_indices = Arc::new(indices);
+        let mut order = Vec::with_capacity(whole.len() + computed.len());
+        let mut next_computed = 0usize;
+        for i in whole {
+            while computed
+                .get(next_computed)
+                .is_some_and(|c| cmp_prevalence_entries(c, &base[i as usize]).is_lt())
+            {
+                order.push(Err(next_computed as u32));
+                next_computed += 1;
+            }
+            order.push(Ok(i));
+        }
+        order.extend((next_computed..computed.len()).map(|i| Err(i as u32)));
+
+        let view = Arc::new(RestrictedPrevalenceView {
+            order,
+            computed,
+            truncated,
+        });
+        let view_bytes = estimate_prevalence_base_bytes(&view.computed).saturating_add(
+            view.order
+                .len()
+                .saturating_mul(std::mem::size_of::<Result<u32, u32>>()),
+        );
         let r_dir = rkey.base_key.store_data_dir.clone();
         let r_tid = rkey.base_key.tenant_id.clone();
+        let r_boundary = rkey.tenant_boundary.clone();
         let r_scope = rkey.scope_key.clone();
         restricted_prevalence_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert_with_supersede(rkey, Arc::clone(&arc_indices), idx_bytes, |existing| {
+            .insert_with_supersede(rkey, Arc::clone(&view), view_bytes, |existing| {
                 existing.base_key.store_data_dir == r_dir
                     && existing.base_key.tenant_id == r_tid
+                    && existing.tenant_boundary == r_boundary
                     && existing.scope_key == r_scope
             });
 
-        Ok(ScopedPrevalenceEntries::Restricted {
-            base,
-            indices: arc_indices,
-        })
-    }
-
-    fn scan_authorized_artifacts(
-        &self,
-        segments: &[Arc<SegmentReader>],
-        rbac: &RbacScope,
-        scope: &ScopeSet,
-        start_ms: Option<i64>,
-        end_ms: Option<i64>,
-    ) -> Result<BTreeSet<(PrevalenceEntityKind, String)>, SearchError> {
-        let mut masked_rbac = rbac.clone();
-        let scope_filtered = filter_2004_segments_with_masks(
-            segments,
-            &mut masked_rbac,
-            scope,
-            true,
-            self.default_cancel_token(),
-            true,
-        )?;
-        let active_segs = filter_segments(&scope_filtered, &masked_rbac, start_ms, end_ms);
-        if active_segs.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        let all_cols: Vec<String> = HASH_COLUMNS
-            .iter()
-            .chain(DOMAIN_COLUMNS.iter())
-            .chain(DST_IP_COLUMNS.iter())
-            .chain(SRC_IP_COLUMNS.iter())
-            .chain(WEB_SRC_IP_COLUMNS.iter())
-            .chain(WEB_CLASSIFIER_COLUMNS.iter())
-            .chain(PROCESS_COLUMNS.iter())
-            .map(|c| (*c).to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let search = with_time_bounds(FilterExpr::True, start_ms, end_ms);
-        let plan = optimize_plan(NplPlan {
-            search,
-            stages: vec![PipeStage::Table(all_cols), PipeStage::Head(configured_rbac_artifact_scan_cap())],
-        });
-        let (qres, _) = self
-            .engine()
-            .execute_plan(&plan, &active_segs, &masked_rbac)
-            .map_err(|e| SearchError::QueryError(e.to_string()))?;
-
-        let mut seen = BTreeSet::new();
-        for row in &qres.rows {
-            extract_row_prevalence_artifacts(row, &mut seen);
-        }
-        Ok(seen)
+        Ok(ScopedPrevalenceEntries::Restricted { base, view })
     }
 
     /// Build 30-day packed daily counts and inline subtitle context for one paginated page
@@ -2801,7 +2776,7 @@ fn kind_matches_filter(
     }
 }
 
-fn columns_for_kind(kind: PrevalenceEntityKind) -> &'static [&'static str] {
+pub(crate) fn columns_for_kind(kind: PrevalenceEntityKind) -> &'static [&'static str] {
     match kind {
         PrevalenceEntityKind::FileHash => HASH_COLUMNS,
         PrevalenceEntityKind::Domain | PrevalenceEntityKind::RegisteredDomain => DOMAIN_COLUMNS,
@@ -3593,6 +3568,7 @@ fn infer_entity_type(name: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::live_store::save_prevalence_snapshot_with_sources;
     use nano_spool::storage::{
         save_prevalence_snapshot, write_segment_atomic_with_sidecar, ManifestCoordinator,
         ManifestSegmentEntry, WriterConfig, TIER_L0, TIER_L1, TIER_L2,
@@ -3881,13 +3857,286 @@ mod tests {
             tenant_entries,
             ..Default::default()
         };
-        save_prevalence_snapshot(dir, &snap).expect("save prevalence snap");
+        // Attribute each artifact to the source it was built from, as ingest does.
+        let sources: HashMap<_, Vec<u32>> = snap
+            .tenant_entries
+            .keys()
+            .map(|key| {
+                let source = match key.2.as_str() {
+                    SHA_RARE | SHA_COMMON => "windows_sysmon",
+                    SHA_SECRET => "secret_edr",
+                    _ => "zeek_dns",
+                };
+                (key.clone(), vec![u32::from(deterministic_source_type_id(source))])
+            })
+            .collect();
+        save_prevalence_snapshot_with_sources(dir, &snap, &sources).expect("save prevalence snap");
         coord
             .commit_prevalence_file("prevalence.snap".to_string())
             .expect("commit prev file");
 
         let backend = Arc::new(NanoOcsfBackend::open(dir).expect("open backend"));
         (tmp, backend, now)
+    }
+
+    const MIXED: &str = "mixed.example.net";
+
+    /// `MIXED` was seen by one host in a readable source and by 40 hosts in a denied one.
+    /// `attributed: false` writes the snapshot of an older release, without source information.
+    fn mixed_source_backend(attributed: bool) -> (TestTempDir, Arc<NanoOcsfBackend>, DateTime<Utc>) {
+        mixed_source_backend_with(
+            attributed,
+            PrevalenceEntityKind::Domain,
+            MIXED,
+            json!({ "class_uid": 4003, "query": { "hostname": MIXED } }),
+        )
+    }
+
+    /// The same for any artifact: `event` holds it as it was sent, `value` is its index form.
+    fn mixed_source_backend_with(
+        attributed: bool,
+        kind: PrevalenceEntityKind,
+        value: &str,
+        event: serde_json::Value,
+    ) -> (TestTempDir, Arc<NanoOcsfBackend>, DateTime<Utc>) {
+        let tmp = TestTempDir::new("mixed");
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let coord = ManifestCoordinator::open(tmp.path()).expect("manifest");
+        let row = |seq: u64, source: &str, host: String, age_ms: i64| {
+            let mut event = event.clone();
+            event["device"] = json!({ "hostname": host });
+            let class_uid = event["class_uid"].as_u64().unwrap() as u32;
+            make_record(now_ms - age_ms, class_uid, source, seq, event)
+        };
+        let mut rows = vec![row(1, "windows_sysmon", "ws-1".into(), 60_000)];
+        rows.extend((0..40).map(|i| {
+            row(100 + i, "secret_edr", format!("vault-{i}"), 6 * 3_600_000 + i as i64)
+        }));
+        let name = "mixed.seg".to_string();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            tmp.path().join(&name),
+            rows,
+            WriterConfig {
+                segment_id: "seg-mixed".to_string(),
+                ..WriterConfig::default()
+            },
+        )
+        .expect("write mixed");
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, name, TIER_L0), None)
+            .expect("commit mixed");
+        let key = ("default".to_string(), kind, value.to_string());
+        let snap = PrevalenceSnapshot {
+            snapshot_sha256: format!("mixed-{attributed}"),
+            revision: "rev-mixed".to_string(),
+            built_at_ms: now_ms,
+            window_days: 30,
+            entries: HashMap::new(),
+            tenant_entries: HashMap::from([(
+                key.clone(),
+                PrevalenceRecord {
+                    host_count: 41,
+                    is_exact: true,
+                    first_seen_ms: now_ms - 6 * 3_600_000 - 40,
+                    last_seen_ms: now_ms - 60_000,
+                    event_count: 41,
+                },
+            )]),
+            ..Default::default()
+        };
+        let sources = ["windows_sysmon", "secret_edr"]
+            .map(|s| u32::from(deterministic_source_type_id(s)))
+            .to_vec();
+        let attribution = HashMap::from([(key, sources)]);
+        save_prevalence_snapshot_with_sources(
+            tmp.path(),
+            &snap,
+            &if attributed { attribution } else { HashMap::new() },
+        )
+        .expect("save snapshot");
+        coord
+            .commit_prevalence_file("prevalence.snap".to_string())
+            .expect("commit prevalence");
+        let backend = Arc::new(NanoOcsfBackend::open(tmp.path()).expect("open"));
+        (tmp, backend, now)
+    }
+
+    /// f088/f089 allow/deny matrix: for an artifact seen in a readable AND a denied source, every
+    /// prevalence endpoint shows a restricted caller the numbers of the readable source only.
+    #[tokio::test]
+    async fn f088_mixed_source_artifact_shows_only_the_callers_numbers_on_every_endpoint() {
+        let deny = |sources: &[&str]| {
+            ScopeSet::from_denied(sources.iter().map(|s| s.to_string()).collect())
+        };
+        for attributed in [true, false] {
+            let (_tmp, backend, now) = mixed_source_backend(attributed);
+            for (who, scope, hosts) in [
+                ("admin", ScopeSet::unrestricted(), Some(41u64)),
+                ("restricted", deny(&["secret_edr"]), Some(1)),
+                ("denied everything", deny(&["secret_edr", "windows_sysmon"]), None),
+            ] {
+                let ctx = format!("{who}, attributed: {attributed}");
+                let window = TimeWindow::SevenDays;
+
+                let (bulk, _) = backend
+                    .prevalence_lookup_bulk(vec![MIXED.to_string()], window, 5, &scope)
+                    .await
+                    .unwrap();
+                assert_eq!(bulk[0].host_count, Some(hosts.unwrap_or(0)), "lookup: {ctx}");
+                if who == "restricted" {
+                    assert_eq!(bulk[0].total_occurrences, 1, "{ctx}");
+                    let first = bulk[0].first_seen;
+                    assert!(first > now - Duration::hours(1), "first seen of a denied row: {ctx}");
+                }
+
+                let scatter = backend
+                    .prevalence_scatter_for_artifacts(
+                        vec![], vec![MIXED.to_string()], vec![], vec![], vec![], vec![], vec![],
+                        vec![], window, 5, &scope,
+                    )
+                    .await
+                    .unwrap();
+                let from_query = backend
+                    .prevalence_query_artifacts(
+                        "class_uid=4003".to_string(),
+                        now - Duration::hours(24),
+                        now + Duration::minutes(1),
+                        5,
+                        &scope,
+                    )
+                    .await
+                    .unwrap();
+                for (endpoint, data) in [("scatter", scatter), ("query artifacts", from_query)] {
+                    let point = data.domain_points.iter().find(|p| p.artifact == MIXED);
+                    assert_eq!(
+                        point.and_then(|p| p.host_count),
+                        hosts,
+                        "{endpoint}: {ctx}"
+                    );
+                }
+
+                let (new, _, _) = backend
+                    .prevalence_list(
+                        Some(ArtifactType::Domain), window, 5, false,
+                        Some(now - Duration::hours(24)), 50, 0, &scope,
+                    )
+                    .await
+                    .unwrap();
+                let listed = new.iter().find(|p| p.artifact == MIXED);
+                assert_eq!(listed.and_then(|p| p.host_count), hosts, "new list: {ctx}");
+
+                let cfg = PrevalenceConfig::default();
+                let internal = InternalDomains::builtin();
+                let explorer = backend
+                    .prevalence_explorer(
+                        None, window, None, None, 50, 0, &cfg, &internal, &scope,
+                    )
+                    .await
+                    .unwrap();
+                let shown = explorer.artifacts.iter().find(|a| a.artifact == MIXED);
+                assert_eq!(shown.map(|a| a.host_count), hosts, "explorer: {ctx}");
+
+                let export = backend
+                    .prevalence_export_rows(None, window, 5, Some(100), 100, &cfg, &internal, &scope)
+                    .await
+                    .unwrap();
+                let row = export.iter().find(|a| a.artifact == MIXED);
+                assert_eq!(row.and_then(|a| a.host_count), hosts, "export: {ctx}");
+            }
+        }
+    }
+
+    /// An event keeps an address the way it was sent, the index keeps the short form. A caller
+    /// with a denied source must still find it.
+    #[tokio::test]
+    async fn f088_restricted_lookup_finds_every_spelling_of_an_address() {
+        let restricted = ScopeSet::from_denied(std::iter::once("secret_edr".to_string()).collect());
+        for (sent, indexed) in [
+            ("2606:4700:0000:0000:0000:0000:0000:1111", "2606:4700::1111"),
+            ("2606:4700:0:0::1111", "2606:4700::1111"),
+            ("2606:4700::1111", "2606:4700::1111"),
+            ("::ffff:808:404", "8.8.4.4"),
+            ("8.8.4.4", "8.8.4.4"),
+        ] {
+            let (_tmp, backend, _now) = mixed_source_backend_with(
+                true,
+                PrevalenceEntityKind::DestIp,
+                indexed,
+                json!({ "class_uid": 4001, "dst_endpoint": { "ip": sent } }),
+            );
+            for asked in [sent, indexed] {
+                let (found, _) = backend
+                    .prevalence_lookup_bulk(
+                        vec![asked.to_string()],
+                        TimeWindow::SevenDays,
+                        5,
+                        &restricted,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(found[0].host_count, Some(1), "sent {sent}, asked {asked}");
+            }
+        }
+    }
+
+    /// The rare and new lists walk the whole index only for a caller with denied sources.
+    #[test]
+    fn unrestricted_listing_does_not_walk_the_index() {
+        use super::super::scoped_prevalence::ScopedPrevalence;
+        let (_tmp, backend, now) = mixed_source_backend(true);
+        let snap = backend.refresh_metadata_snapshot();
+        for (scope, visits) in [
+            (ScopeSet::unrestricted(), 0),
+            (ScopeSet::from_denied(std::iter::once("secret_edr".to_string()).collect()), 1),
+        ] {
+            let rbac = backend.scope_set_to_rbac_for_snapshot(&scope, &snap);
+            let mut scoped = ScopedPrevalence::new(
+                &backend,
+                &snap,
+                snap.prevalence.as_ref().unwrap(),
+                &rbac,
+                &scope,
+                "default",
+                now.timestamp_millis(),
+            );
+            let seen = std::cell::Cell::new(0);
+            scoped
+                .prepare_listing(|_| {
+                    seen.set(seen.get() + 1);
+                    true
+                })
+                .unwrap();
+            assert_eq!(seen.get(), visits);
+        }
+    }
+
+    /// f263: "may read every tenant" and "bound to the default tenant" are different callers.
+    #[tokio::test]
+    async fn f263_tenant_bound_and_unbound_callers_do_not_share_cached_pages() {
+        let (_tmp, backend, _now) = build_test_backend();
+        let bound = backend.for_tenant(Some("default".to_string()));
+        let cfg = PrevalenceConfig::default();
+        let internal = InternalDomains::builtin();
+        let scope = ScopeSet::from_denied(std::iter::once("secret_edr".to_string()).collect());
+        for caller in [&backend, &bound] {
+            caller
+                .prevalence_explorer(
+                    None, TimeWindow::SevenDays, None, None, 50, 0, &cfg, &internal, &scope,
+                )
+                .await
+                .unwrap();
+        }
+        let dir = backend.store().data_dir().to_path_buf();
+        let pages = explorer_page_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut boundaries: Vec<Option<String>> = pages
+            .entries
+            .keys()
+            .filter(|key| key.store_data_dir == dir)
+            .map(|key| key.tenant_boundary.clone())
+            .collect();
+        boundaries.sort();
+        assert_eq!(boundaries, vec![None, Some("default".to_string())]);
     }
 
     #[tokio::test]

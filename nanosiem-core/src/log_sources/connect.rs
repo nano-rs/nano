@@ -454,7 +454,12 @@ pub fn connect_statuses_enriched_with_post_publish(
 
             LogSourceConnectStatus {
                 source_id: source.id,
-                state: connect_state(source.enabled, source.deployed, events_24h),
+                // An undeployed source is switched off, not waiting for data.
+                state: connect_state(
+                    source.enabled,
+                    source.deployed || (!source.enabled && source.first_deployed_at.is_some()),
+                    events_24h,
+                ),
                 deployed: source.deployed,
                 enabled: source.enabled,
                 lifecycle_status: source.lifecycle_status.clone(),

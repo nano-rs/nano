@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type {
   Notification,
   NotificationListResponse,
@@ -25,7 +26,7 @@ export class NotificationsApi {
   }
 
   async markNotificationRead(id: string): Promise<Notification> {
-    const response = await this.request<{ notification: Notification }>(`/api/notifications/${id}/read`, {
+    const response = await this.request<{ notification: Notification }>(`/api/notifications/${pathSegment(id)}/read`, {
       method: 'POST',
     });
     return response.notification;

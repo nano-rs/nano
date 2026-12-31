@@ -31,6 +31,14 @@ import {
 } from '@/components/ui/select';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import { PageHeader } from '@/components/ui/page-header';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { SqlAsNpl } from '@/components/search/SqlAsNpl';
 import {
   Popover,
@@ -549,62 +557,56 @@ export function AuditLogContent() {
       )}
 
       {/* Table */}
-      <div className="overflow-x-auto">
-        <table className="w-full">
-          <thead>
-            <tr className="border-b border-border">
+      <div>
+        <Table density="compact" bleed>
+          <TableHeader>
+            <TableRow>
               {/* NAN-5329: one-line rows — timestamp never wraps, actor gets the width. */}
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-48 whitespace-nowrap">Timestamp</th>
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-56">Actor</th>
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-24">Source</th>
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Action</th>
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground">Resource</th>
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-28">IP Address</th>
-              <th className="text-left px-3 py-2 text-[11.5px] font-medium text-muted-foreground w-12"></th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border/60">
+              <TableHead className="w-48">Timestamp</TableHead>
+              <TableHead className="w-56">Actor</TableHead>
+              <TableHead className="w-24">Source</TableHead>
+              <TableHead>Action</TableHead>
+              <TableHead>Resource</TableHead>
+              <TableHead className="w-28">IP Address</TableHead>
+              <TableHead className="w-12" aria-label="Result" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
             {logs.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="text-center text-[12px] text-muted-foreground py-10">
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={7} wrap className="text-center text-[12px] text-muted-foreground py-10">
                   No audit logs found
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             ) : (
               logs.map((log) => (
-                <tr
+                <TableRow
                   key={log.id}
-                  className="hover:bg-card/50 cursor-pointer transition-colors"
+                  interactive
                   onClick={() => handleViewDetails(log)}
                 >
-                  <td className="px-3 py-1 whitespace-nowrap">
-                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {formatUTC(log.timestamp)}
-                    </span>
-                  </td>
-                  <td className="px-3 py-1">
+                  <TableCell mono className="text-[11px] text-muted-foreground">
+                    {formatUTC(log.timestamp)}
+                  </TableCell>
+                  <TableCell>
                     <div className="flex items-center gap-1.5 min-w-0">
                       <User className="w-3 h-3 text-muted-foreground shrink-0" />
                       <span className="font-mono text-[11px] text-foreground truncate max-w-[200px]" title={auditActorLabel(log)}>
                         {auditActorLabel(log)}
                       </span>
                     </div>
-                  </td>
-                  <td className="px-3 py-1 whitespace-nowrap">
-                    {log.source && (
-                      <span className="font-mono text-[11.5px] text-muted-foreground">
-                        {log.source}
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-1 whitespace-nowrap">
+                  </TableCell>
+                  <TableCell mono className="text-[11.5px] text-muted-foreground">
+                    {log.source || null}
+                  </TableCell>
+                  <TableCell>
                     {log.action && (
                       <span className={cn('text-[11.5px] font-medium', getActionTone(log.action))}>
                         {formatAction(log.action)}
                       </span>
                     )}
-                  </td>
-                  <td className="px-3 py-1 max-w-[320px] truncate whitespace-nowrap" title={[log.resource_type, log.resource_name ?? log.resource_id].filter(Boolean).join(' ')}>
+                  </TableCell>
+                  <TableCell className="max-w-[320px] truncate" title={[log.resource_type, log.resource_name ?? log.resource_id].filter(Boolean).join(' ')}>
                     {log.resource_type && (
                       <span className="text-[11px] text-muted-foreground">
                         {log.resource_type}
@@ -617,27 +619,27 @@ export function AuditLogContent() {
                         ) : null}
                       </span>
                     )}
-                  </td>
-                  <td className="px-3 py-1 whitespace-nowrap">
+                  </TableCell>
+                  <TableCell>
                     {log.ip_address && (
                       <div className="flex items-center gap-1">
                         <Globe className="w-3 h-3 text-muted-foreground shrink-0" />
                         <span className="font-mono text-[11px] text-muted-foreground">{log.ip_address}</span>
                       </div>
                     )}
-                  </td>
-                  <td className="px-3 py-1 whitespace-nowrap">
+                  </TableCell>
+                  <TableCell>
                     {log.success ? (
                       <CircleCheck className="w-3.5 h-3.5 text-success" />
                     ) : (
                       <XCircle className="w-3.5 h-3.5 text-destructive" />
                     )}
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))
             )}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
 
         {/* Pagination */}
         {total > limit && (
@@ -692,7 +694,7 @@ export function AuditLogContent() {
       >
         {selectedLog && (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <p className="text-[11px] text-muted-foreground mb-0.5">Timestamp</p>
                 <p className="font-mono text-[11px] text-foreground">{formatUTC(selectedLog.timestamp)}</p>
@@ -797,7 +799,7 @@ export function AuditLogContent() {
 // Standalone page wrapper for backward compatibility
 export function AuditLogPage() {
   return (
-    <div className="w-full px-6 pt-5 pb-6">
+    <div className="w-full px-3 sm:px-6 pt-5 pb-6">
       <PageHeader
         className="mb-5"
         title={<Term id="audit-log">Audit Log</Term>}

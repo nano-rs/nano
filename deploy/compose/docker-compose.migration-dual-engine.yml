@@ -207,6 +207,9 @@ services:
     environment:
       <<: [*dual-engine-clickhouse-env, *dual-engine-nanostore-env]
       SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://nanosiem-search:3002}
+      NANO_TIER0_LATE_EVENTS: ${NANO_TIER0_LATE_EVENTS:-}
+      NANO_TIER0_LATE_ALERT_LIMIT: ${NANO_TIER0_LATE_ALERT_LIMIT:-}
+      NANO_OCSF_DETECTION_LATE_HOURS: ${NANO_OCSF_DETECTION_LATE_HOURS:-}
     volumes:
       - nanosiem-nvme-data:/var/lib/nanostore:ro
     depends_on:

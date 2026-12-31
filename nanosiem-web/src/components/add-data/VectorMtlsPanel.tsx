@@ -35,6 +35,14 @@ import { DetailSheet } from '@/components/ui/detail-sheet';
 import { MetaRow } from '@/components/ui/page-header';
 import { Notice } from '@/components/ui/notice';
 import { StatusText } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import {
   Dialog,
@@ -921,105 +929,104 @@ export function VectorMtlsPanel() {
           )}
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left">
-            <thead>
-              <tr className="h-8 border-b border-border text-[11.5px] text-muted-foreground">
-                <th className="py-1.5 pl-0 pr-3 font-medium">Sender</th>
-                <th className="py-1.5 px-3 font-medium">Status</th>
-                <th className="py-1.5 px-3 font-medium">Mode</th>
-                <th className="py-1.5 px-3 font-medium">Serial</th>
-                <th className="py-1.5 px-3 font-medium">Expires</th>
-                <th className="py-1.5 px-3 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60 text-[12px]">
-              {filtered.map((cert) => (
-                <tr key={cert.id} className="transition-colors hover:bg-card/50" data-testid={`vector-mtls-row-${cert.name}`}>
-                  <td className="py-1.5 pl-0 pr-3">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[12px] font-medium text-foreground">{cert.name}</span>
-                      {cert.source_slug && (
-                        <span className="font-mono text-[11px] text-muted-foreground">
-                          {cert.source_slug}
-                        </span>
-                      )}
+        <Table density="compact" bleed tableClassName="text-left">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Sender</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead>Mode</TableHead>
+              <TableHead>Serial</TableHead>
+              <TableHead>Expires</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {filtered.map((cert) => (
+              <TableRow key={cert.id} data-testid={`vector-mtls-row-${cert.name}`}>
+                <TableCell wrap>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[12px] font-medium text-foreground">{cert.name}</span>
+                    {cert.source_slug && (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {cert.source_slug}
+                      </span>
+                    )}
+                  </div>
+                  {cert.description && (
+                    <div className="text-[11px] text-muted-foreground truncate max-w-[420px]">
+                      {cert.description}
                     </div>
-                    {cert.description && (
-                      <div className="text-[11px] text-muted-foreground truncate max-w-[420px]">
-                        {cert.description}
-                      </div>
+                  )}
+                </TableCell>
+                <TableCell>
+                  <CertStatus cert={cert} />
+                </TableCell>
+                <TableCell className="text-[11.5px] text-muted-foreground">
+                  {cert.mode === 'csr' ? 'CSR' : 'Generated'}
+                  {cert.renewed_count > 0 && (
+                    <span className="ml-1.5 text-muted-foreground/80">({cert.renewed_count}× renewed)</span>
+                  )}
+                </TableCell>
+                <TableCell
+                  mono
+                  className="text-[11px] text-muted-foreground"
+                  title={`Serial: ${cert.serial_hex}\nSHA-256: ${cert.fingerprint_sha256}`}
+                >
+                  {cert.serial_hex.slice(0, 16)}…
+                </TableCell>
+                <TableCell>
+                  <div className="font-mono text-[11px] text-foreground">
+                    {formatShortDate(cert.expires_at)}
+                  </div>
+                  <div
+                    className={cn(
+                      'text-[11px]',
+                      cert.status === 'revoked'
+                        ? 'text-muted-foreground'
+                        : cert.expired
+                          ? 'text-destructive'
+                          : cert.expiring_soon
+                            ? 'text-warning'
+                            : 'text-muted-foreground',
                     )}
-                  </td>
-                  <td className="py-1.5 px-3 whitespace-nowrap">
-                    <CertStatus cert={cert} />
-                  </td>
-                  <td className="py-1.5 px-3 whitespace-nowrap text-[11.5px] text-muted-foreground">
-                    {cert.mode === 'csr' ? 'CSR' : 'Generated'}
-                    {cert.renewed_count > 0 && (
-                      <span className="ml-1.5 text-muted-foreground/80">({cert.renewed_count}× renewed)</span>
-                    )}
-                  </td>
-                  <td
-                    className="py-1.5 px-3 whitespace-nowrap font-mono text-[11px] text-muted-foreground"
-                    title={`Serial: ${cert.serial_hex}\nSHA-256: ${cert.fingerprint_sha256}`}
                   >
-                    {cert.serial_hex.slice(0, 16)}…
-                  </td>
-                  <td className="py-1.5 px-3 whitespace-nowrap">
-                    <div className="font-mono text-[11px] text-foreground">
-                      {formatShortDate(cert.expires_at)}
+                    {formatExpiryCountdown(cert)}
+                  </div>
+                </TableCell>
+                <TableCell className="text-right">
+                  {canManage && cert.status === 'active' ? (
+                    <div className="inline-flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 gap-1 text-[11.5px]"
+                        onClick={() => setRenewTarget(cert)}
+                        data-testid={`vector-mtls-renew-${cert.name}`}
+                      >
+                        <RotateCw className="w-3 h-3" strokeWidth={1.5} />
+                        Renew
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 gap-1 text-[11.5px] text-destructive hover:text-destructive"
+                        onClick={() => setRevokeTarget(cert)}
+                        data-testid={`vector-mtls-revoke-${cert.name}`}
+                      >
+                        <ShieldOff className="w-3 h-3" strokeWidth={1.5} />
+                        Revoke
+                      </Button>
                     </div>
-                    <div
-                      className={cn(
-                        'text-[11px]',
-                        cert.status === 'revoked'
-                          ? 'text-muted-foreground'
-                          : cert.expired
-                            ? 'text-destructive'
-                            : cert.expiring_soon
-                              ? 'text-warning'
-                              : 'text-muted-foreground',
-                      )}
-                    >
-                      {formatExpiryCountdown(cert)}
-                    </div>
-                  </td>
-                  <td className="py-1.5 px-3 whitespace-nowrap text-right">
-                    {canManage && cert.status === 'active' ? (
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-7 px-2 gap-1 text-[11.5px]"
-                          onClick={() => setRenewTarget(cert)}
-                          data-testid={`vector-mtls-renew-${cert.name}`}
-                        >
-                          <RotateCw className="w-3 h-3" strokeWidth={1.5} />
-                          Renew
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 gap-1 text-[11.5px] text-destructive hover:text-destructive"
-                          onClick={() => setRevokeTarget(cert)}
-                          data-testid={`vector-mtls-revoke-${cert.name}`}
-                        >
-                          <ShieldOff className="w-3 h-3" strokeWidth={1.5} />
-                          Revoke
-                        </Button>
-                      </div>
-                    ) : (
-                      <span className="font-mono text-[10px] text-muted-foreground">-</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                  ) : (
+                    <span className="font-mono text-[10px] text-muted-foreground">-</span>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       )}
 
       <GenerateCertSheet open={generateOpen} onOpenChange={setGenerateOpen} />

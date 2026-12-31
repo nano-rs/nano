@@ -1461,6 +1461,7 @@ where
         used_lower.insert(folded.clone());
     }
 
+    let mut next_suffix: HashMap<&str, usize> = HashMap::new();
     let mut out = Vec::with_capacity(names.len());
     for (idx, (raw, folded)) in names.iter().zip(&folded_names).enumerate() {
         let raw_s = raw.as_ref();
@@ -1468,14 +1469,15 @@ where
             out.push(raw_s.to_string());
             continue;
         }
-        let mut suffix = 2usize;
+        // Continue where the last sibling stopped: every lower suffix stays taken (NAN-6314).
+        let suffix = next_suffix.entry(folded.as_str()).or_insert(2usize);
         loop {
             let candidate = format!("{raw_s}_{suffix}");
+            *suffix += 1;
             if used_lower.insert(candidate.to_ascii_lowercase()) {
                 out.push(candidate);
                 break;
             }
-            suffix += 1;
         }
     }
     out
@@ -7067,6 +7069,7 @@ fn compile_spillable_stats_sql(
                 proj.push(format!("{prep_expr} AS {q}"));
             }
         }
+        let mut agg_bytes = 0usize;
         for a in aggs {
             let agg_sql = agg_func_to_duckdb_sql_with_opts(
                 &a.func,
@@ -7075,6 +7078,8 @@ fn compile_spillable_stats_sql(
                 grouped,
                 list_ord_col_q.as_deref(),
             )?;
+            agg_bytes += agg_sql.len();
+            check_stage_agg_sql_len(agg_bytes)?;
             proj.push(format!("{agg_sql} AS {}", quote_ident(&a.alias)));
         }
         return Ok(if unique_by_group_exprs.is_empty() {
@@ -7142,6 +7147,7 @@ fn compile_spillable_stats_sql(
                 .find(|(n, _)| *n == f)
                 .map(|(_, e)| *e)
         };
+        let mut agg_bytes = 0usize;
         for a in aggs {
             match &a.func {
                 AggFunc::DistinctCount(f) | AggFunc::EstDistinctCount(f) => {
@@ -7169,6 +7175,8 @@ fn compile_spillable_stats_sql(
                 other => {
                     let agg_sql =
                         agg_func_to_duckdb_sql_with_opts(other, cur_types, None, true, None)?;
+                    agg_bytes += agg_sql.len();
+                    check_stage_agg_sql_len(agg_bytes)?;
                     proj.push(format!("{agg_sql} AS {}", quote_ident(&a.alias)));
                 }
             }
@@ -9186,25 +9194,26 @@ fn infer_eval_output_type(expr: &EvalExpr, col_types: &HashMap<String, DataType>
             UnaryOp::Neg => DataType::Float64,
         },
         EvalExpr::FuncCall { name, args } => match name.to_ascii_lowercase().as_str() {
-            "len" | "length" | "tolong" | "toint" | "to_int" | "ip_version" | "mvcount"
-            | "mvfind" => DataType::Int64,
+            "len" | "length" | "tolong" | "toint" | "to_int" | "tointorzero"
+            | "to_int_or_zero" | "toint64orzero" | "toint32orzero" | "to_int32_or_zero"
+            | "ip_version" | "mvcount" | "mvfind" => DataType::Int64,
             "isnull" | "is_null" | "isnotnull" | "is_not_null" | "not" | "true" | "false"
             | "in" | "contains" | "icontains" | "startswith" | "starts_with" | "endswith"
             | "ends_with" | "like" | "match" | "regex_match" | "is_rfc1918" | "is_private_ip"
             | "isprivateip" | "is_public_ip" | "ispublicip" | "is_loopback" | "isloopback"
             | "cidrmatch" | "cidr_match" => DataType::Boolean,
-            "abs" | "round" | "floor" | "ceil" | "ceiling" | "tonumber" | "to_number" | "min"
-            | "least" | "max" | "greatest" | "sqrt" | "pow" | "power" | "log" | "ln" | "log10"
-            | "entropy" | "shannon_entropy" | "now" | "date_part" | "datepart" | "strptime" => {
-                DataType::Float64
-            }
+            "abs" | "round" | "floor" | "ceil" | "ceiling" | "tonumber" | "to_number"
+            | "tofloat" | "to_float" | "tofloatorzero" | "tofloat64orzero"
+            | "to_float_or_zero" | "min" | "least" | "max" | "greatest" | "sqrt" | "pow"
+            | "power" | "log" | "ln" | "log10" | "entropy" | "shannon_entropy" | "now"
+            | "date_part" | "datepart" | "strptime" => DataType::Float64,
             "split" => DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
             "concat" | "reverse" | "sha256" | "md5" | "regexp_extract" | "mvindex" | "mvjoin"
             | "base64_encode" | "base64encode" | "base64_decode"
             | "base64decode" | "hex_decode" | "hexdecode" | "fromhex" | "extract_domain"
             | "extractdomain" | "extract_tld" | "extracttld" | "defang" | "refang"
             | "urlencode" | "url_encode" | "urldecode" | "url_decode" | "date_trunc"
-            | "datetrunc" | "strftime" | "typeof" | "type" => DataType::Utf8,
+            | "datetrunc" | "strftime" | "to_char" | "typeof" | "type" => DataType::Utf8,
             "if" | "iif" => {
                 let mut branch_types = Vec::new();
                 if let Some(t) = args.get(1) {
@@ -9701,12 +9710,67 @@ impl Drop for EvalSqlDepthGuard {
     }
 }
 
-fn check_eval_sql_budget(sql: String) -> Result<String> {
-    if sql.len() > MAX_EVAL_SQL_BYTES {
+fn check_eval_sql_len(len: usize) -> Result<()> {
+    if len > MAX_EVAL_SQL_BYTES {
         bail!(
             "eval expression compiles to more than {MAX_EVAL_SQL_BYTES} bytes of Gear-2 SQL; \
              simplify the nested functions or split them across eval stages"
         );
+    }
+    Ok(())
+}
+
+/// Byte budget for the SQL of all aggregations of one `stats` stage. Each may carry its own eval
+/// expression, and their number is not limited (f092). A plain aggregation takes well under 1 KiB.
+const MAX_STAGE_AGG_SQL_BYTES: usize = 16 * MAX_EVAL_SQL_BYTES;
+
+fn check_stage_agg_sql_len(len: usize) -> Result<()> {
+    if len > MAX_STAGE_AGG_SQL_BYTES {
+        bail!(
+            "the aggregations of one stage compile to more than {MAX_STAGE_AGG_SQL_BYTES} bytes of \
+             Gear-2 SQL; use fewer aggregations or simpler expressions in them"
+        );
+    }
+    Ok(())
+}
+
+fn check_eval_sql_budget(sql: String) -> Result<String> {
+    check_eval_sql_len(sql.len())?;
+    Ok(sql)
+}
+
+/// Expand an IP SQL template that repeats its argument many times (an IPv6 CIDR test over 100
+/// times), checking the size against `already_used` BEFORE building the string. The argument may
+/// itself be close to the limit, and one call can carry thousands of CIDRs (f092).
+fn expand_ip_sql(
+    ip_sql: &str,
+    already_used: usize,
+    template: impl Fn(&str) -> String,
+) -> Result<String> {
+    let fixed = template("").len();
+    let repeats = template("x").len() - fixed;
+    check_eval_sql_len(
+        already_used
+            .saturating_add(fixed)
+            .saturating_add(repeats.saturating_mul(ip_sql.len())),
+    )?;
+    Ok(template(ip_sql))
+}
+
+/// Compile the arguments of a function that takes any number of them, joined with `, `. The size is
+/// checked after each one: thousands of arguments, each close to the limit, must not all be
+/// compiled first (f092).
+fn compile_eval_args(
+    args: &[EvalExpr],
+    compile: impl Fn(&EvalExpr) -> Result<String>,
+) -> Result<String> {
+    let mut sql = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&compile(arg)?);
+        check_eval_sql_len(sql.len())?;
     }
     Ok(sql)
 }
@@ -9762,10 +9826,13 @@ fn compile_cidrmatch_eval_sql(
     };
     if let Some((ip_expr, cidrs)) = literal_fast {
         let ip_sql = eval_expr_as_varchar_sql(ip_expr, col_types)?;
-        let checks: Vec<String> = cidrs
-            .into_iter()
-            .map(|c| duckdb_ip_cidr_sql(&ip_sql, c))
-            .collect();
+        let mut checks = Vec::with_capacity(cidrs.len());
+        let mut used = 0usize;
+        for c in cidrs {
+            let sql = expand_ip_sql(&ip_sql, used, |ip| duckdb_ip_cidr_sql(ip, c))?;
+            used += sql.len();
+            checks.push(sql);
+        }
         Ok(format!("({})", checks.join(" OR ")))
     } else if args.len() == 2 {
         let a0 = eval_expr_as_varchar_sql(&args[0], col_types)?;
@@ -9774,15 +9841,20 @@ fn compile_cidrmatch_eval_sql(
     } else {
         let ip_sql = eval_expr_as_varchar_sql(&args[0], col_types)?;
         let mut checks = Vec::with_capacity(args.len() - 1);
+        let mut used = 0usize;
         for a in &args[1..] {
-            if let EvalExpr::StrLit(s) = a {
-                if let Some(c) = parse_ip_cidr(s) {
-                    checks.push(duckdb_ip_cidr_sql(&ip_sql, c));
-                    continue;
-                }
-            }
-            let c_sql = eval_expr_as_varchar_sql(a, col_types)?;
-            checks.push(format!("nano_cidr_match({ip_sql}, {c_sql}, false)"));
+            let literal = match a {
+                EvalExpr::StrLit(s) => parse_ip_cidr(s),
+                _ => None,
+            };
+            let sql = if let Some(c) = literal {
+                expand_ip_sql(&ip_sql, used, |ip| duckdb_ip_cidr_sql(ip, c))?
+            } else {
+                let c_sql = eval_expr_as_varchar_sql(a, col_types)?;
+                expand_ip_sql(&ip_sql, used, |ip| format!("nano_cidr_match({ip}, {c_sql}, false)"))?
+            };
+            used += sql.len();
+            checks.push(sql);
         }
         Ok(format!("({})", checks.join(" OR ")))
     }
@@ -9862,6 +9934,7 @@ fn compile_eval_funccall_control_sql(
                 let cond_sql = eval_expr_as_bool_sql(&args[i], col_types)?;
                 let val_sql = coerce_branch_sql(&args[i + 1], &out_ty, col_types)?;
                 sql.push_str(&format!(" WHEN {cond_sql} THEN {val_sql}"));
+                check_eval_sql_len(sql.len())?;
                 i += 2;
             }
             if i < args.len() {
@@ -9904,21 +9977,15 @@ fn compile_eval_funccall_control_sql(
             }
             let out_ty = infer_eval_output_type(expr, col_types);
             if is_numeric_dtype(&out_ty) || matches!(out_ty, DataType::Boolean) {
-                let compiled: Result<Vec<String>> = args
-                    .iter()
-                    .map(|a| coerce_branch_sql(a, &out_ty, col_types))
-                    .collect();
-                format!("COALESCE({})", compiled?.join(", "))
+                let items = compile_eval_args(args, |a| coerce_branch_sql(a, &out_ty, col_types))?;
+                format!("COALESCE({items})")
             } else {
                 // In OCSF/nano-ocsf, missing strings are `""`, so skip empty strings just
                 // like SQL NULL before falling back to the final argument / `''`.
-                let mut parts = Vec::with_capacity(args.len() + 1);
-                for a in args {
-                    let s = eval_expr_as_varchar_sql(a, col_types)?;
-                    parts.push(format!("NULLIF({s}, '')"));
-                }
-                parts.push("''".to_string());
-                format!("COALESCE({})", parts.join(", "))
+                let items = compile_eval_args(args, |a| {
+                    Ok(format!("NULLIF({}, '')", eval_expr_as_varchar_sql(a, col_types)?))
+                })?;
+                format!("COALESCE({items}, '')")
             }
         }
         "nullif" => {
@@ -9946,11 +10013,10 @@ fn compile_eval_funccall_control_sql(
                 bail!("in() requires at least 2 arguments");
             }
             let needle = eval_expr_as_varchar_sql(&args[0], col_types)?;
-            let items: Result<Vec<String>> = args[1..]
-                .iter()
-                .map(|a| Ok(format!("nano_lower({})", eval_expr_as_varchar_sql(a, col_types)?)))
-                .collect();
-            format!("(nano_lower({needle}) IN ({}))", items?.join(", "))
+            let items = compile_eval_args(&args[1..], |a| {
+                Ok(format!("nano_lower({})", eval_expr_as_varchar_sql(a, col_types)?))
+            })?;
+            format!("(nano_lower({needle}) IN ({items}))")
         }
         "null" => "NULL".to_string(),
         "true" => "TRUE".to_string(),
@@ -9999,11 +10065,13 @@ fn compile_eval_funccall_math_cast_sql(
                 .ok_or_else(|| anyhow!("tostring() requires 1 argument"))?;
             eval_expr_as_varchar_sql(arg, col_types)?
         }
-        "tonumber" | "to_number" => {
+        "tonumber" | "to_number" | "tofloat" | "to_float" | "tofloatorzero"
+        | "tofloat64orzero" | "to_float_or_zero" => {
             let arg = args
                 .first()
                 .ok_or_else(|| anyhow!("tonumber() requires 1 argument"))?;
-            eval_expr_as_double_sql(arg, col_types)?
+            let d = eval_expr_as_double_sql(arg, col_types)?;
+            format!("(CASE WHEN isfinite({d}) THEN ({d}) ELSE 0.0 END)")
         }
         "tolong" | "toint" | "to_int" => {
             let arg = args
@@ -10013,6 +10081,42 @@ fn compile_eval_funccall_math_cast_sql(
                 "TRY_CAST(trunc(TRY_CAST(({}) AS DOUBLE)) AS BIGINT)",
                 eval_expr_as_varchar_sql(arg, col_types)?
             )
+        }
+        "tointorzero" | "to_int_or_zero" | "toint64orzero" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| anyhow!("toIntOrZero() requires 1 argument"))?;
+            let dt = infer_eval_output_type(arg, col_types);
+            let s = eval_expr_to_duckdb_sql(arg, col_types)?;
+            if matches!(dt, DataType::Boolean) {
+                format!("(CASE WHEN ({s}) THEN 1::BIGINT ELSE 0::BIGINT END)")
+            } else if is_numeric_dtype(&dt) {
+                format!(
+                    "COALESCE((CASE WHEN isfinite(CAST(({s}) AS DOUBLE)) THEN TRY_CAST(trunc(CAST(({s}) AS DOUBLE)) AS BIGINT) ELSE NULL END), 0::BIGINT)"
+                )
+            } else {
+                format!(
+                    "COALESCE(TRY_CAST(trim(COALESCE(CAST(({s}) AS VARCHAR), '')) AS BIGINT), 0::BIGINT)"
+                )
+            }
+        }
+        "toint32orzero" | "to_int32_or_zero" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| anyhow!("toInt32OrZero() requires 1 argument"))?;
+            let dt = infer_eval_output_type(arg, col_types);
+            let s = eval_expr_to_duckdb_sql(arg, col_types)?;
+            if matches!(dt, DataType::Boolean) {
+                format!("(CASE WHEN ({s}) THEN 1::BIGINT ELSE 0::BIGINT END)")
+            } else if is_numeric_dtype(&dt) {
+                format!(
+                    "CAST(COALESCE((CASE WHEN isfinite(CAST(({s}) AS DOUBLE)) THEN TRY_CAST(trunc(CAST(({s}) AS DOUBLE)) AS INTEGER) ELSE NULL END), 0::INTEGER) AS BIGINT)"
+                )
+            } else {
+                format!(
+                    "CAST(COALESCE(TRY_CAST(trim(COALESCE(CAST(({s}) AS VARCHAR), '')) AS INTEGER), 0::INTEGER) AS BIGINT)"
+                )
+            }
         }
         "typeof" | "type" => {
             let arg = args
@@ -10055,11 +10159,8 @@ fn compile_eval_funccall_math_cast_sql(
             }
             // Round 3 #8: non-numeric / missing arguments are skipped (NULL, which
             // least() ignores), as in Gear-1; all of them missing gives NULL.
-            let items: Result<Vec<String>> = args
-                .iter()
-                .map(|a| eval_expr_as_opt_double_sql(a, col_types))
-                .collect();
-            format!("least({})", items?.join(", "))
+            let items = compile_eval_args(args, |a| eval_expr_as_opt_double_sql(a, col_types))?;
+            format!("least({items})")
         }
         "max" | "greatest" => {
             if args.is_empty() {
@@ -10067,11 +10168,8 @@ fn compile_eval_funccall_math_cast_sql(
             }
             // Round 3 #8: non-numeric / missing arguments are skipped (NULL, which
             // greatest() ignores), as in Gear-1; all of them missing gives NULL.
-            let items: Result<Vec<String>> = args
-                .iter()
-                .map(|a| eval_expr_as_opt_double_sql(a, col_types))
-                .collect();
-            format!("greatest({})", items?.join(", "))
+            let items = compile_eval_args(args, |a| eval_expr_as_opt_double_sql(a, col_types))?;
+            format!("greatest({items})")
         }
         _ => return Ok(None),
     }))
@@ -10172,14 +10270,14 @@ fn compile_eval_funccall_string_net_time_sql(
             let arg = args
                 .first()
                 .ok_or_else(|| anyhow!("is_rfc1918() requires 1 argument"))?;
-            duckdb_is_rfc1918_sql(&eval_expr_as_varchar_sql(arg, col_types)?)
+            expand_ip_sql(&eval_expr_as_varchar_sql(arg, col_types)?, 0, duckdb_is_rfc1918_sql)?
         }
         "is_public_ip" | "ispublicip" => {
             let arg = args
                 .first()
                 .ok_or_else(|| anyhow!("is_public_ip() requires 1 argument"))?;
             let ip = eval_expr_as_varchar_sql(arg, col_types)?;
-            duckdb_is_public_ip_sql(&ip)
+            expand_ip_sql(&ip, 0, duckdb_is_public_ip_sql)?
         }
         "is_loopback" | "isloopback" => {
             let arg = args
@@ -10192,7 +10290,7 @@ fn compile_eval_funccall_string_net_time_sql(
             let arg = args
                 .first()
                 .ok_or_else(|| anyhow!("ip_version() requires 1 argument"))?;
-            duckdb_ip_version_sql(&eval_expr_as_varchar_sql(arg, col_types)?)
+            expand_ip_sql(&eval_expr_as_varchar_sql(arg, col_types)?, 0, duckdb_ip_version_sql)?
         }
         "cidrmatch" | "cidr_match" => compile_cidrmatch_eval_sql(args, col_types)?,
         "defang" => {
@@ -10269,7 +10367,7 @@ fn compile_eval_funccall_string_net_time_sql(
             let ts_utc = duckdb_ts_utc_sql(&ts_v);
             format!("CAST(date_part('{part}', {ts_utc}) AS DOUBLE)")
         }
-        "strftime" => {
+        "strftime" | "to_char" => {
             if args.len() != 2 {
                 bail!("strftime() requires 2 arguments (timestamp, format)");
             }
@@ -10339,11 +10437,8 @@ fn compile_eval_funccall_string_net_time_sql(
             if args.is_empty() {
                 "''".to_string()
             } else {
-                let items: Result<Vec<String>> = args
-                    .iter()
-                    .map(|a| eval_expr_as_varchar_sql(a, col_types))
-                    .collect();
-                format!("concat({})", items?.join(", "))
+                let items = compile_eval_args(args, |a| eval_expr_as_varchar_sql(a, col_types))?;
+                format!("concat({items})")
             }
         }
         "contains" => {
@@ -10732,7 +10827,7 @@ pub fn record_batches_to_rows_with_array_leaves_capped(
                 if is_arr_col[c_idx] {
                     if let Value::String(ref s) = v {
                         if s.starts_with('[') && s.ends_with(']') {
-                            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(s) {
+                            if let Ok(Value::Array(items)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                                 if items.len() >= 2 || items.iter().any(Value::is_object) {
                                     v = Value::Array(items);
                                 }
@@ -15386,7 +15481,7 @@ where
                     }
                     cold_stats.cold_rows_scanned =
                         cold_stats.cold_rows_scanned.saturating_add(1);
-                    let payload: Value = serde_json::from_str(&crow.ocsf_json)
+                    let payload: Value = crate::storage::json_depth::from_stored_str(&crow.ocsf_json)
                         .unwrap_or_else(|_| Value::Object(Default::default()));
                     let eval_doc = build_cold_eval_doc(&crow, &payload);
                     if !eval_cold_filter_node_json(
@@ -16356,7 +16451,7 @@ fn execute_federated_plan_core(
                     }
                     cold_stats.cold_rows_scanned =
                         cold_stats.cold_rows_scanned.saturating_add(1);
-                    let payload: Value = serde_json::from_str(&crow.ocsf_json)
+                    let payload: Value = crate::storage::json_depth::from_stored_str(&crow.ocsf_json)
                         .unwrap_or_else(|_| Value::Object(Default::default()));
                     let eval_doc = build_cold_eval_doc(&crow, &payload);
                     // Pass full OCSF version/class/source_type compat + multi-element JSON array
@@ -16643,11 +16738,16 @@ fn execute_federated_plan_core(
     if let Some(prev_idx) = split_prev_idx {
         let tenant = rbac.tenant_id.as_deref().unwrap_or("default");
         let prev_snap = engine.and_then(QueryEngine::prevalence_snapshot);
+        let prev_settings = engine
+            .map(QueryEngine::prevalence_settings)
+            .unwrap_or_default();
         apply_post_duckdb_prevalence_tail_pub(
             &mut res,
             &plan.stages[prev_idx..],
             tenant,
             prev_snap.as_deref(),
+            prev_settings,
+            plan.prevalence_reference_ms,
             result_limit,
         )?;
     }
@@ -20260,25 +20360,35 @@ mod tests {
 
     #[test]
     fn f019_max_expanded_stages_execute_in_gear2_without_overflow() {
-        // The largest pipeline the parser now admits (every stage a nested SQL layer) must run.
-        let exec = DuckDbExecutor::open(DuckDbConfig::default()).unwrap();
-        let batch = build_arrow_batch(vec![
-            ("event_time_ms".into(), ColumnBuffer::Int64(vec![1, 2])),
-            ("x".into(), ColumnBuffer::Utf8(vec!["a".into(), "b".into()])),
-        ])
-        .unwrap();
-        let schema = batch.schema();
-        let per_stage = crate::query::npl::MAX_EVAL_ASSIGNMENTS_PER_STAGE;
-        let stages = crate::query::npl::MAX_NPL_EXPANDED_STAGES / per_stage;
-        let mut q = String::from("*");
-        for s in 0..stages {
-            let assigns: Vec<String> = (0..per_stage).map(|i| format!("v{s}_{i}=x")).collect();
-            q.push_str(&format!(" | eval {}", assigns.join(", ")));
-        }
-        let plan = parse_and_optimize(&q).unwrap();
-        let res = exec.execute_plan_over_batches(&plan, &schema, [batch], 10).unwrap();
-        assert_eq!(res.rows.len(), 2);
-        assert_eq!(res.rows[0][&format!("v{}_0", stages - 1)], json!("a"));
+        // Queries run on 8 MiB threads in every service (`thread_stack_size` in nano-spool's
+        // main.rs, `RUNTIME_THREAD_STACK_SIZE` elsewhere). A test thread has only 2 MiB.
+        let run = || {
+            // The largest pipeline the parser now admits (every stage a nested SQL layer) must run.
+            let exec = DuckDbExecutor::open(DuckDbConfig::default()).unwrap();
+            let batch = build_arrow_batch(vec![
+                ("event_time_ms".into(), ColumnBuffer::Int64(vec![1, 2])),
+                ("x".into(), ColumnBuffer::Utf8(vec!["a".into(), "b".into()])),
+            ])
+            .unwrap();
+            let schema = batch.schema();
+            let per_stage = crate::query::npl::MAX_EVAL_ASSIGNMENTS_PER_STAGE;
+            let stages = crate::query::npl::MAX_NPL_EXPANDED_STAGES / per_stage;
+            let mut q = String::from("*");
+            for s in 0..stages {
+                let assigns: Vec<String> = (0..per_stage).map(|i| format!("v{s}_{i}=x")).collect();
+                q.push_str(&format!(" | eval {}", assigns.join(", ")));
+            }
+            let plan = parse_and_optimize(&q).unwrap();
+            let res = exec.execute_plan_over_batches(&plan, &schema, [batch], 10).unwrap();
+            assert_eq!(res.rows.len(), 2);
+            assert_eq!(res.rows[0][&format!("v{}_0", stages - 1)], json!("a"));
+        };
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -23074,6 +23184,225 @@ mod tests {
     }
 
     #[test]
+    fn nan_6428_federated_hot_and_cold_prevalence_honors_reference_ms_and_upper_bound() {
+        use crate::query::npl::{
+            optimize_plan, NplPlan, PipeStage, PrevalenceStageCondition, PrevalenceStageField,
+            PrevalenceStageOp, PrevalenceStageThreshold,
+        };
+        use crate::storage::object_store::{ColdTierProvider, InMemoryObjectStore};
+        use crate::storage::{MemoryByteReader, SegmentReader, SegmentWriter, WriterConfig};
+        use crate::types::{
+            mint_uuidv8, CmpOp, FilterExpr, PrevalenceEntityKind, PrevalenceRecord,
+            PrevalenceSnapshot,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        let cold_cache = dir.path().join("cold_cache");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&cold_cache).unwrap();
+
+        let wall_now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let t0 = wall_now_ms - 3 * 86_400_000i64; // 3 days ago
+        let sixty_five_min_ms = 65 * 60 * 1_000i64;
+
+        let make_dns = |ts: i64, host: &str, qhost: &str, seq: u64| OcsfRecord {
+            id: mint_uuidv8(ts, 4003, 1, seq),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 5,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "dns".to_string(),
+            wire_bytes: 160,
+            payload: json!({
+                "class_uid": 4003,
+                "device": { "hostname": host },
+                "query": { "hostname": qhost },
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+
+        // Hot segment holds one sighting of `fed-novel.example` and one old domain.
+        let (hot_bytes, _) = SegmentWriter::write_to_vec(
+            vec![
+                make_dns(t0 + 5_000, "hot-wkstn", "a.fed-novel.example", 1),
+                make_dns(t0 + 6_000, "hot-old", "www.fed-old.example", 2),
+            ],
+            WriterConfig {
+                segment_id: "seg_fed_prev_hot".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hot_seg =
+            Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(hot_bytes))).unwrap());
+
+        // Cold Parquet segment holds a second sighting of `fed-novel.example` + one old domain.
+        let cold_recs = vec![
+            make_dns(t0 + 10_000, "cold-wkstn", "b.fed-novel.example", 3),
+            make_dns(t0 + 11_000, "cold-old", "www.fed-old.example", 4),
+        ];
+        let pq_bytes = export_records_to_parquet_bytes(
+            &cold_recs,
+            "default",
+            &["device.hostname".into(), "query.hostname".into()],
+            &scratch,
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let key = "cold/nan_6428_prev_4003.parquet";
+        store.put(key, &pq_bytes).unwrap();
+        let store_dyn: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let cold_ref = ColdSegmentRef {
+            segment_id: "cold_nan_6428_prev".into(),
+            object_key: key.to_string(),
+            object_uri: format!("rustfs://local/{key}"),
+            provider: ColdTierProvider::RustFs,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: t0 + 10_000,
+            max_event_time_ms: t0 + 11_000,
+            row_count: 2,
+            raw_wire_bytes: 320,
+            bytes: pq_bytes.len() as u64,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::from([(1, "dns".to_string())]),
+            source_type_counts: BTreeMap::from([(1, 2)]),
+            tenant_ids: vec!["default".to_string()],
+            sha256: hex_encode(&sha256(&pq_bytes)),
+            tiered_at_ms: t0 + 12_000,
+            trailer_sha256: None,
+        };
+
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                "default".into(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "fed-novel.example".into(),
+            ),
+            PrevalenceRecord {
+                host_count: 2,
+                is_exact: true,
+                first_seen_ms: t0,
+                last_seen_ms: t0 + 10_000,
+                event_count: 2,
+            },
+        );
+        tenant_entries.insert(
+            (
+                "default".into(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "fed-old.example".into(),
+            ),
+            PrevalenceRecord {
+                host_count: 50,
+                is_exact: true,
+                first_seen_ms: t0 - 10 * 86_400_000,
+                last_seen_ms: wall_now_ms,
+                event_count: 5_000,
+            },
+        );
+        let snap = Arc::new(PrevalenceSnapshot {
+            snapshot_sha256: "nan-6428-fed-prev".into(),
+            revision: "v1".into(),
+            built_at_ms: wall_now_ms,
+            window_days: 30,
+            tenant_entries,
+            ..Default::default()
+        });
+        let engine = QueryEngine::new(DuckDbConfig::default()).with_prevalence_snapshot(snap);
+        let rbac = RbacScope::unrestricted();
+
+        let base_plan = optimize_plan(NplPlan {
+            search: FilterExpr::Compare {
+                field: "class_uid".into(),
+                op: CmpOp::Eq,
+                value: "4003".into(),
+            },
+            stages: vec![PipeStage::Prevalence {
+                field: None,
+                conditions: vec![PrevalenceStageCondition {
+                    field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                    op: PrevalenceStageOp::Gt,
+                    threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min_ms),
+                }],
+            }],
+        });
+
+        // 1. Anchored to `t0 + 30m`: matches BOTH hot and cold sightings of `fed-novel.example`.
+        let (hist_res, _, _) = execute_federated_plan(
+            &engine,
+            &base_plan
+                .clone()
+                .with_prevalence_reference_ms(Some(t0 + 30 * 60 * 1_000)),
+            &[Arc::clone(&hot_seg)],
+            std::slice::from_ref(&cold_ref),
+            Some(&store_dyn),
+            &cold_cache,
+            &rbac,
+        )
+        .unwrap();
+        let mut hosts: Vec<String> = hist_res
+            .rows
+            .iter()
+            .filter_map(|r| r.get("device.hostname").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        hosts.sort();
+        assert_eq!(hosts, vec!["cold-wkstn".to_string(), "hot-wkstn".to_string()]);
+
+        // 2. Anchored to `t0 - 2d` (BEFORE record `first_seen_ms`): upper-bound check rejects both!
+        let (pre_hist_res, _, _) = execute_federated_plan(
+            &engine,
+            &base_plan
+                .clone()
+                .with_prevalence_reference_ms(Some(t0 - 2 * 86_400_000)),
+            &[Arc::clone(&hot_seg)],
+            std::slice::from_ref(&cold_ref),
+            Some(&store_dyn),
+            &cold_cache,
+            &rbac,
+        )
+        .unwrap();
+        assert!(
+            pre_hist_res.rows.is_empty(),
+            "federated anchored ref_ms before first_seen_ms must return 0 rows"
+        );
+
+        // 3. Anchored to `t0 + 2h` (past 65m threshold) and unanchored `None` (wall-clock): 0 rows!
+        let (stale_res, _, _) = execute_federated_plan(
+            &engine,
+            &base_plan
+                .clone()
+                .with_prevalence_reference_ms(Some(t0 + 120 * 60 * 1_000)),
+            &[Arc::clone(&hot_seg)],
+            std::slice::from_ref(&cold_ref),
+            Some(&store_dyn),
+            &cold_cache,
+            &rbac,
+        )
+        .unwrap();
+        assert!(stale_res.rows.is_empty());
+
+        let (wall_res, _, _) = execute_federated_plan(
+            &engine,
+            &base_plan,
+            &[Arc::clone(&hot_seg)],
+            std::slice::from_ref(&cold_ref),
+            Some(&store_dyn),
+            &cold_cache,
+            &rbac,
+        )
+        .unwrap();
+        assert!(wall_res.rows.is_empty());
+    }
+
+    #[test]
     fn astra_p1_02_r2_class_4001_with_dns_query_activity_name_hot_and_cold_parity() {
         use crate::storage::object_store::{ColdTierProvider, InMemoryObjectStore};
         use crate::storage::{MemoryByteReader, SegmentReader, SegmentWriter, WriterConfig};
@@ -25415,5 +25744,157 @@ mod tests {
         assert_eq!(qr_pipe.rows[0]["unmapped.auid"], json!("1000"));
         assert_eq!(qr_pipe.rows[0]["actor_name"], json!("opsadmin"));
         assert_eq!(qr_pipe.rows[0]["actor_label"], json!("opsadmin"));
+    }
+
+    /// f092: the size is checked before the SQL is built, and real rules still compile.
+    #[test]
+    fn f092_cidrmatch_size_is_checked_before_expansion() {
+        let types = HashMap::new();
+        let call = |name: &str, args: Vec<EvalExpr>| EvalExpr::FuncCall { name: name.into(), args };
+        let big = || EvalExpr::StrLit("a".repeat(250 * 1024));
+        let many = |n: usize| {
+            std::iter::once(big())
+                .chain((0..n).map(|i| EvalExpr::StrLit(format!("2001:db8:{i:x}::/48"))))
+                .collect::<Vec<_>>()
+        };
+        let mut dynamic = many(500);
+        dynamic.push(EvalExpr::Field("unmapped.net".into()));
+        for e in [
+            call("cidrmatch", many(1)),
+            call("cidrmatch", many(500)),
+            call("cidrmatch", dynamic),
+            call("is_private_ip", vec![big()]),
+            call("is_public_ip", vec![big()]),
+            call("ip_version", vec![big()]),
+        ] {
+            let t = std::time::Instant::now();
+            let err = eval_expr_to_duckdb_sql(&e, &types).unwrap_err().to_string();
+            assert!(err.contains("bytes of Gear-2 SQL"), "{err}");
+            assert!(t.elapsed() < std::time::Duration::from_millis(250), "{:?}", t.elapsed());
+        }
+        // An allow list of 100 IPv4 networks in one call.
+        let nets = std::iter::once(EvalExpr::Field("src_endpoint.ip".into()))
+            .chain((0..100).map(|i| EvalExpr::StrLit(format!("10.{i}.0.0/16"))));
+        eval_expr_to_duckdb_sql(&call("cidrmatch", nets.collect()), &types).unwrap();
+    }
+
+    /// f092: functions with any number of arguments stop compiling once the limit is passed.
+    #[test]
+    fn f092_argument_lists_stop_at_the_size_limit() {
+        let types = HashMap::from([("n".to_string(), DataType::Float64)]);
+        let call = |name: &str, args: Vec<EvalExpr>| EvalExpr::FuncCall { name: name.into(), args };
+        // Counts how many of 5,000 arguments of about 100 KiB are compiled.
+        let compiled = std::cell::Cell::new(0usize);
+        let args = vec![EvalExpr::BoolLit(true); 5_000];
+        let err = compile_eval_args(&args, |_| {
+            compiled.set(compiled.get() + 1);
+            Ok("x".repeat(100 * 1024))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("bytes of Gear-2 SQL"), "{err}");
+        assert_eq!(compiled.get(), 3);
+
+        // Every such function uses it: 2,000 x 130 KiB would be 260 MB.
+        let nested = |field: &str| {
+            let ip = call("is_public_ip", vec![EvalExpr::Field(field.into())]);
+            (0..2).fold(ip, |e, _| call("isnull", vec![e]))
+        };
+        let one = eval_expr_to_duckdb_sql(&nested("a"), &types).unwrap().len();
+        assert!((100 * 1024..MAX_EVAL_SQL_BYTES).contains(&one), "{one}");
+        for name in ["concat", "case", "coalesce", "nvl", "in", "min", "least", "max", "greatest"] {
+            let e = call(name, vec![nested("a"); 2_000]);
+            let t = std::time::Instant::now();
+            let err = eval_expr_to_duckdb_sql(&e, &types).unwrap_err().to_string();
+            assert!(err.contains("bytes of Gear-2 SQL"), "{name}: {err}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{name}: {:?}", t.elapsed());
+        }
+        // Many aggregations with one such expression each.
+        let aggs: Vec<AggSpec> = (0..2_000)
+            .map(|i| AggSpec {
+                func: AggFunc::EvalArg { kind: EvalAggKind::Max, expr: Box::new(nested("a")) },
+                alias: format!("m{i}"),
+            })
+            .collect();
+        let err = compile_spillable_stats_sql("t", &aggs, &[], &["a".to_string()], &types).unwrap_err();
+        assert!(err.to_string().contains("aggregations of one stage"), "{err}");
+
+        // Ordinary calls keep their SQL.
+        let f = |n: &str| EvalExpr::Field(n.into());
+        let sql = |name: &str, args| eval_expr_to_duckdb_sql(&call(name, args), &types).unwrap();
+        assert_eq!(sql("max", vec![f("n"), f("n")]), format!("greatest({0}, {0})", col_as_double_sql("n", &types)));
+        assert!(sql("coalesce", vec![f("a"), f("b")]).ends_with(", '')"));
+        for name in ["concat", "coalesce", "in", "case"] {
+            sql(name, (0..300).map(|i| EvalExpr::StrLit(format!("value-{i}"))).collect());
+        }
+    }
+
+    #[test]
+    fn nan6432_gear2_duckdb_or_zero_conversions_and_to_char_parity() {
+        let types = HashMap::from([
+            ("s".to_string(), DataType::Utf8),
+            ("n".to_string(), DataType::Float64),
+            ("ts".to_string(), DataType::Int64),
+        ]);
+        let call = |name: &str, args: Vec<EvalExpr>| EvalExpr::FuncCall {
+            name: name.into(),
+            args,
+        };
+        let eval_sql = |name: &str, arg: EvalExpr| {
+            eval_expr_to_duckdb_sql(&call(name, vec![arg]), &types).unwrap()
+        };
+
+        for fn_name in ["toIntOrZero", "toInt64OrZero", "to_int_or_zero"] {
+            let expr = call(fn_name, vec![EvalExpr::Field("s".into())]);
+            assert_eq!(infer_eval_output_type(&expr, &types), DataType::Int64);
+            let sql = eval_sql(fn_name, EvalExpr::Field("s".into()));
+            assert!(sql.contains("AS BIGINT") && sql.contains("0::BIGINT"), "{fn_name}: {sql}");
+        }
+        for fn_name in ["toInt32OrZero", "to_int32_or_zero"] {
+            let expr = call(fn_name, vec![EvalExpr::Field("s".into())]);
+            assert_eq!(infer_eval_output_type(&expr, &types), DataType::Int64);
+            let sql = eval_sql(fn_name, EvalExpr::Field("s".into()));
+            assert!(sql.contains("AS INTEGER") && sql.contains("0::INTEGER"), "{fn_name}: {sql}");
+        }
+        for fn_name in ["toFloat", "to_float", "toFloatOrZero", "toFloat64OrZero", "to_float_or_zero"] {
+            let expr = call(fn_name, vec![EvalExpr::Field("s".into())]);
+            assert_eq!(infer_eval_output_type(&expr, &types), DataType::Float64);
+            let sql = eval_sql(fn_name, EvalExpr::Field("s".into()));
+            assert!(sql.contains("isfinite(") && sql.contains("ELSE 0.0"), "{fn_name}: {sql}");
+        }
+        let tc = call("to_char", vec![EvalExpr::Field("ts".into()), EvalExpr::StrLit("%Y-%m-%d".into())]);
+        assert_eq!(infer_eval_output_type(&tc, &types), DataType::Utf8);
+        let tc_sql = eval_expr_to_duckdb_sql(&tc, &types).unwrap();
+        assert!(tc_sql.starts_with("strftime("), "to_char: {tc_sql}");
+
+        // Execute live DuckDB SQL to prove NaN/Inf/i32 overflow/null semantics end-to-end!
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let i_big = eval_sql("toInt64OrZero", EvalExpr::StrLit("9999999999".into()));
+        let i32_over = eval_sql("toInt32OrZero", EvalExpr::StrLit("9999999999".into()));
+        let i32_ok = eval_sql("toInt32OrZero", EvalExpr::StrLit("42".into()));
+        let f_nan = eval_sql("toFloatOrZero", EvalExpr::StrLit("NaN".into()));
+        let f_inf = eval_sql("toFloat64OrZero", EvalExpr::StrLit("inf".into()));
+        let f_ok = eval_sql("to_float_or_zero", EvalExpr::StrLit("3.25".into()));
+        let (r_big, r_i32_over, r_i32_ok, r_nan, r_inf, r_ok): (i64, i64, i64, f64, f64, f64) = conn
+            .query_row(
+                &format!("SELECT {i_big}, {i32_over}, {i32_ok}, {f_nan}, {f_inf}, {f_ok}"),
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(r_big, 9_999_999_999);
+        assert_eq!(r_i32_over, 0);
+        assert_eq!(r_i32_ok, 42);
+        assert_eq!(r_nan, 0.0);
+        assert_eq!(r_inf, 0.0);
+        assert_eq!(r_ok, 3.25);
     }
 }

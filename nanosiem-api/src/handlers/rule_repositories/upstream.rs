@@ -36,8 +36,10 @@ pub async fn get_upstream_updates(
     ensure_permission(&auth, permissions::RULE_REPOSITORIES_VIEW)?;
 
     let service = get_rule_repo_service(&state)?;
-    let updates = service.check_for_updates(*repo_id).await?;
-    let total_count = service.count_upstream_changes().await?;
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
+    let mut updates = service.check_for_updates(*repo_id).await?;
+    updates.retain(|u| visible.as_ref().is_none_or(|v| v.contains(&u.detection_rule_id)));
+    let total_count = service.count_upstream_changes(visible.as_deref()).await?;
 
     Ok(Json(UpstreamUpdatesResponse {
         updates,
@@ -71,6 +73,8 @@ pub async fn get_upstream_diff(
     // the upstream/catalog half only — reading the private live object is what
     // `GET /api/rules/{id}` gates behind `detections:view`.
     ensure_target_effects(&auth, &[TargetEffect::DetectionView])?;
+    crate::handlers::detections::crud::ensure_rule_visible(&state.pool, &auth, *detection_rule_id)
+        .await?;
 
     let service = get_rule_repo_service(&state)?;
     let diff = service.get_upstream_diff(*detection_rule_id).await?;
@@ -99,6 +103,10 @@ pub async fn dismiss_upstream_changes(
     Path(detection_rule_id): Path<TypeIdParam>,
 ) -> Result<StatusCode, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_EDIT)?;
+    crate::handlers::detections::crud::ensure_rule_visible(&state.pool, &auth, *detection_rule_id)
+        .await?;
+    let rule = state.detection_service.get_rule(*detection_rule_id).await?;
+    crate::handlers::detections::crud::ensure_caller_can_mutate_rule_scope(&auth, &rule.tags)?;
 
     let service = get_rule_repo_service(&state)?;
     service.dismiss_upstream_changes(*detection_rule_id).await?;

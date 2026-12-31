@@ -16,7 +16,6 @@
 // + `playbook_id` follow the YAML `playbook:` shorthand (NAN-452/NAN-453), and
 // save posts the same full field set the legacy editor did.
 
-import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
 import { AlertTriangle, ShieldPlus } from 'lucide-react';
@@ -42,6 +41,7 @@ import {
   useMelodStatus,
   useTestDetection,
   useTestQuery,
+  useRuleVersions,
 } from '@/hooks/use-api';
 import { useMitreData, tacticsToOptions, techniquesToOptions } from '@/hooks/useMitreData';
 import { useAuth } from '@/contexts/AuthContext';
@@ -52,6 +52,7 @@ import {
   isDeviationsRule,
   parseDetectionMetadata,
   serializeDetectionMetadata,
+  findFrontmatterBounds,
   parseLookbackToMinutes,
   formatMinutesToDuration,
   createDetectionTemplate,
@@ -61,6 +62,7 @@ import {
   decodePlaybookField,
   type DetectionMetadata,
 } from '@/lib/detection-metadata';
+import { buildDraftDiffSnapshot } from '@/lib/npl-condition-diff';
 import { Button } from '@/components/ui/button';
 import { resetValidationCache, type CodeMirrorEditorRef } from '@/components/editor';
 import type { ValidationState } from '@/components/editor/detection-linter';
@@ -79,11 +81,14 @@ import {
   FlowLens,
   BottomTray,
   InspectorDrawer,
+  RuleVersionDiffPane,
   TestDrawer,
   ValidationDetailsDialog,
   ArchivedRuleBanner,
   ruleEditorActionAccess,
 
+  type CompareTarget,
+  type DiffLayout,
   type RuleVersionSummary,
   type ViewMode,
 } from '@/components/rule-editor';
@@ -250,13 +255,38 @@ export function RuleEditorRedesign() {
   // it would re-trigger on back-nav).
   const [upstreamMergeOpen, setUpstreamMergeOpen] = useState(false);
 
-  // Version history — loaded lazily when a rule is focused for the BottomTray
-  // version count header (full version history lives in the Inspector Versions tab).
-  const [versions, setVersions] = useState<RuleVersionSummary[]>([]);
-  // NAN-5315: bumped after a successful save so the version panel refetches
-  // (the save writes a new version; keying the fetch on `id` alone left the
-  // panel stale until a reload).
-  const [versionsNonce, setVersionsNonce] = useState(0);
+  // Version history — shared across Inspector Versions tab, main-pane diff,
+  // and BottomTray count header (NAN-6288).
+  const {
+    data: apiRuleVersions,
+    loading: versionsLoading,
+    error: versionsError,
+    refetch: refetchVersions,
+  } = useRuleVersions(id);
+  const sortedRuleVersions = useMemo(
+    () => [...(apiRuleVersions ?? [])].sort((a, b) => b.version_number - a.version_number),
+    [apiRuleVersions],
+  );
+  const versions = useMemo<RuleVersionSummary[]>(
+    () =>
+      sortedRuleVersions.map((v) => ({
+        id: v.id,
+        label: v.version_number != null ? `v${v.version_number}` : `#${v.id}`,
+        versionNumber: v.version_number ?? undefined,
+        when: v.created_at ? relativeTime(v.created_at) : undefined,
+        by: v.created_by_name || v.created_by || undefined,
+        msg: v.change_reason,
+      })),
+    [sortedRuleVersions],
+  );
+  // NAN-6288 — Read-only version comparison state in the main editor pane.
+  // Stays open across right-rail tab switches (pivt/Cases/Versions); resets
+  // when switching rules in RuleRail.
+  const [comparingVersionId, setComparingVersionId] = useState<number | null>(null);
+  const [compareTarget, setCompareTarget] = useState<CompareTarget>('current');
+  const [diffLayout, setDiffLayout] = useState<DiffLayout>('split');
+  const currentVersionRowRef = useRef<HTMLButtonElement | null>(null);
+  const pendingRestoreCloseRef = useRef(false);
   // NAN-622 — when a `?version=` deep link is opened we hand the id to
   // InspectorDrawer; the Versions tab consumes it and clears it via
   // `onPendingVersionConsumed` so the next click re-fires the effect even
@@ -264,53 +294,12 @@ export function RuleEditorRedesign() {
   const [pendingVersionFocusId, setPendingVersionFocusId] = useState<
     number | string | null
   >(null);
+
   useEffect(() => {
-    if (!id) {
-      setVersions([]);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const base = import.meta.env.VITE_API_URL ?? '';
-        const resp = await authenticatedFetch(`/api/rules/${id}/versions`, `${base}/api/rules/${id}/versions`);
-        if (cancelled) return;
-        if (!resp.ok) {
-          setVersions([]);
-          return;
-        }
-        // The API's RuleVersionResponse: the author is `created_by_name`
-        // (display) / `created_by` (id); there is no `modified_by`.
-        type ApiVersion = Pick<
-          RuleVersionResponse,
-          'id' | 'version_number' | 'created_at' | 'created_by' | 'created_by_name' | 'change_reason'
-        >;
-        const raw = (await resp.json()) as ApiVersion[];
-        if (cancelled) return;
-        if (!Array.isArray(raw)) {
-          setVersions([]);
-          return;
-        }
-        setVersions(
-          raw.map((v) => ({
-            id: v.id,
-            label: v.version_number != null ? `v${v.version_number}` : `#${v.id}`,
-            versionNumber: v.version_number ?? undefined,
-            when: v.created_at ? relativeTime(v.created_at) : undefined,
-            by: v.created_by_name || v.created_by || undefined,
-            msg: v.change_reason,
-          })),
-        );
-      } catch {
-        if (!cancelled) {
-          setVersions([]);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [id, versionsNonce]);
+    pendingRestoreCloseRef.current = false;
+    setComparingVersionId(null);
+    setCompareTarget('current');
+  }, [id]);
 
   // `?version=<id>` (the Matches Rule logic tab links version rows here):
   // once the rule loads, open the inspector on that version. Once per id.
@@ -477,8 +466,24 @@ export function RuleEditorRedesign() {
         setTriageHints({ ignore_when: [], suspicious_when: [] });
       }
       setTriageHintsChanged(false);
+      if (pendingRestoreCloseRef.current) {
+        pendingRestoreCloseRef.current = false;
+        setComparingVersionId(null);
+        requestAnimationFrame(() => {
+          currentVersionRowRef.current?.focus();
+        });
+      }
     }
   }, [apiRule, user?.name]);
+
+  // Keep comparison open if a post-restore rule refetch hits a transient error
+  // so stale unsaved edits never flash into the editor.
+  useEffect(() => {
+    if (pendingRestoreCloseRef.current && !ruleLoading && ruleError) {
+      pendingRestoreCloseRef.current = false;
+      toast.error('Restored version, but could not refresh the rule. Retry or reload the page.');
+    }
+  }, [ruleLoading, ruleError]);
 
 
   // Clear stale buffer when landing on bare `/rules/editor` with no rule selected.
@@ -550,6 +555,7 @@ export function RuleEditorRedesign() {
   // scheduled-only, mirroring FormLens's lockout.
   const switchToRealtime = useCallback(() => {
     if (!canWrite) return;
+    setComparingVersionId(null);
     setEditorContent(serializeDetectionMetadata({ ...metadata, detection_mode: 'realtime' }, actualQuery));
   }, [canWrite, metadata, actualQuery]);
 
@@ -728,14 +734,14 @@ export function RuleEditorRedesign() {
       setTriageHintsChanged(false);
       setCaseChanged(false);
       setShowSaveConfirm(false);
-      setVersionsNonce((n) => n + 1);
+      refetchVersions();
       refetchRules();
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Failed to update rule.';
       setShowSaveConfirm(false);
       toast.error('Save failed', { description: msg, duration: 10000 });
     }
-  }, [id, validateSaveReady, buildPayload, updateDetection, editorContent, refetchRules]);
+  }, [id, validateSaveReady, buildPayload, updateDetection, editorContent, refetchRules, refetchVersions]);
 
   const handleConfirmCreate = useCallback(async () => {
     const err = validateSaveReady();
@@ -763,18 +769,21 @@ export function RuleEditorRedesign() {
   }, [validateSaveReady, buildPayload, createDetection, editorContent, navigate, refetchRules]);
 
   const handleSave = useCallback(() => {
+    if (comparingVersionId !== null) return;
     if (isNewMode) {
       handleConfirmCreate();
     } else {
       setShowSaveConfirm(true);
     }
-  }, [isNewMode, handleConfirmCreate]);
+  }, [comparingVersionId, isNewMode, handleConfirmCreate]);
 
   const handleDiscard = useCallback(() => {
+    if (comparingVersionId !== null) return;
     if (apiRule) setEditorContent(savedContent);
-  }, [apiRule, savedContent]);
+  }, [comparingVersionId, apiRule, savedContent]);
 
   const handleFormat = useCallback(async () => {
+    if (comparingVersionId !== null) return;
     if (!actualQuery.trim()) {
       toast.error('Nothing to format', { description: 'Query is empty' });
       return;
@@ -787,7 +796,7 @@ export function RuleEditorRedesign() {
     } catch (e: unknown) {
       toast.error('Format failed', { description: e instanceof Error ? e.message : 'Unknown error' });
     }
-  }, [actualQuery, metadata, formatQuery]);
+  }, [comparingVersionId, actualQuery, metadata, formatQuery]);
 
   // NAN-729: meta-row folder picker round-trips through the YAML body — the
   // edit becomes part of the editor's dirty state and ships with the next
@@ -1026,16 +1035,101 @@ export function RuleEditorRedesign() {
   ]);
 
   const handleOpenTest = useCallback(() => {
+    if (comparingVersionId !== null) return;
     if (!actualQuery.trim()) {
       toast.error('Nothing to test', { description: 'Query is empty. Write one in Code first.' });
       return;
     }
     setTestDrawerOpen(true);
-  }, [actualQuery]);
+  }, [comparingVersionId, actualQuery]);
 
   const handleViewMode = useCallback((m: ViewMode) => {
+    setComparingVersionId(null);
     setViewMode(m);
   }, []);
+
+  const activeRuleVersion = useMemo(
+    () => sortedRuleVersions.find((v) => v.is_active) ?? sortedRuleVersions[0] ?? null,
+    [sortedRuleVersions],
+  );
+  const selectedCompareIndex = useMemo(
+    () =>
+      comparingVersionId != null
+        ? sortedRuleVersions.findIndex((v) => v.id === comparingVersionId)
+        : -1,
+    [sortedRuleVersions, comparingVersionId],
+  );
+  const selectedCompareVersion =
+    selectedCompareIndex >= 0 ? sortedRuleVersions[selectedCompareIndex] : null;
+  const previousCompareVersion =
+    selectedCompareIndex >= 0 ? (sortedRuleVersions[selectedCompareIndex + 1] ?? null) : null;
+  const isComparingVersion = selectedCompareVersion !== null;
+
+  const handleSelectVersion = useCallback(
+    (version: RuleVersionResponse | null) => {
+      if (!version) {
+        setComparingVersionId(null);
+        return;
+      }
+      const versionIsCurrent = version.id === activeRuleVersion?.id;
+      setComparingVersionId(version.id);
+      setCompareTarget(versionIsCurrent && hasChanges ? 'draft' : 'current');
+    },
+    [activeRuleVersion, hasChanges],
+  );
+
+  const handleCloseComparison = useCallback(() => {
+    setComparingVersionId(null);
+    requestAnimationFrame(() => {
+      currentVersionRowRef.current?.focus();
+    });
+  }, []);
+
+  // Pressing Esc closes read-only version comparison when no modal/menu owns it.
+  useEffect(() => {
+    if (!isComparingVersion) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (
+        document.querySelector(
+          '[role="alertdialog"][data-state="open"], [role="dialog"][data-state="open"], [role="listbox"][data-state="open"], [role="menu"][data-state="open"]',
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleCloseComparison();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isComparingVersion, handleCloseComparison]);
+
+  const draftDiffSnapshot = useMemo(
+    () =>
+      hasChanges
+        ? buildDraftDiffSnapshot({ query: actualQuery, metadata, triageHints })
+        : null,
+    [hasChanges, actualQuery, metadata, triageHints],
+  );
+
+  const yamlLineInfo = useMemo(() => {
+    const source =
+      compareTarget === 'draft' && hasChanges
+        ? editorContent
+        : savedContent || editorContent;
+    const doc = source.replace(/\r\n?/g, '\n');
+    const bounds = findFrontmatterBounds(doc);
+    if (!bounds) return { queryStartLine: undefined, settingsLineRange: undefined };
+    const closeLine = doc.slice(0, bounds.closeEnd).split('\n').length;
+    const afterFrontmatter = doc.slice(bounds.queryStart);
+    const leadingBlanks = afterFrontmatter.match(/^(?:[ \t]*\n)*/)?.[0] ?? '';
+    const leadingNewlines = (leadingBlanks.match(/\n/g) ?? []).length;
+    const queryStartLine = closeLine + 1 + leadingNewlines;
+    return {
+      queryStartLine,
+      settingsLineRange: [1, closeLine] as [number, number],
+    };
+  }, [compareTarget, hasChanges, savedContent, editorContent]);
 
   const handleHintsChange = useCallback((next: AiTriageHints) => {
     // NAN-5683: hints are part of the rule; a read-only rule takes no edit.
@@ -1051,6 +1145,7 @@ export function RuleEditorRedesign() {
   const applyPivtEdit = useCallback((edit: PivtRuleEdit) => {
     // NAN-5683: the bridge already refuses a read-only rule; never write past it.
     if (!canWriteRef.current) return;
+    setComparingVersionId(null);
     if (edit.kind === 'query') {
       setEditorContent((prev) => serializeDetectionMetadata(parseDetectionMetadata(prev).metadata, edit.query));
     } else if (edit.kind === 'content') {
@@ -1243,6 +1338,7 @@ export function RuleEditorRedesign() {
                     // we just updated. Other unsaved edits ride through via
                     // the metadata + actualQuery spread.
                     if (ruleId === id) {
+                      setComparingVersionId(null);
                       setEditorContent(
                         serializeDetectionMetadata(
                           { ...metadata, folder: folder || '' },
@@ -1306,6 +1402,7 @@ export function RuleEditorRedesign() {
               isNewMode={isNewMode}
               apiMode={apiRule?.mode}
               archived={apiRule?.archived}
+              comparingVersion={isComparingVersion}
               dirty={hasChanges}
               saving={saving}
               valid={!validation || validation.valid}
@@ -1353,24 +1450,55 @@ export function RuleEditorRedesign() {
             )}
 
             <div className="flex-1 min-h-0 flex">
-              {viewMode === 'code' && (
-                <CodeLens
-                  ref={editorRef}
-                  value={editorContent}
-                  onChange={setEditorContentIfWritable}
-                  onValidationChange={setValidation}
-                  readOnly={!canWrite}
-                  archived={ruleArchived}
-                  detectionMode={detectionModeLens}
-                  continuousBaselines={Boolean(capabilities.continuousBaselines)}
-                  onFormat={ruleActions.format ? handleFormat : undefined}
+              {isComparingVersion && id && selectedCompareVersion ? (
+                <RuleVersionDiffPane
+                  ruleId={id}
+                  selectedVersion={selectedCompareVersion}
+                  isCurrent={selectedCompareVersion.id === activeRuleVersion?.id}
+                  currentVersion={activeRuleVersion}
+                  previousVersion={previousCompareVersion}
+                  draftSnapshot={draftDiffSnapshot}
+                  dirty={hasChanges}
+                  compareTarget={compareTarget}
+                  onCompareTargetChange={setCompareTarget}
+                  layout={diffLayout}
+                  onLayoutChange={setDiffLayout}
+                  canRestore={canWrite && canPromote && !ruleArchived}
+                  ruleMode={apiRule?.mode}
+                  queryStartLine={yamlLineInfo.queryStartLine}
+                  settingsLineRange={yamlLineInfo.settingsLineRange}
+                  onClose={handleCloseComparison}
+                  onRestored={async () => {
+                    pendingRestoreCloseRef.current = true;
+                    await Promise.all([refetchRule(), refetchVersions()]);
+                    refetchRules();
+                    // Close comparison inside the apiRule load effect once React
+                    // commits the fresh rule (or keep open on transient refetch error).
+                    return false;
+                  }}
                 />
-              )}
-              {viewMode === 'flow' && (
-                <FlowLens query={actualQuery} schedule={metadata.schedule} lookback={metadata.lookback} />
-              )}
-              {viewMode === 'form' && (
-                <FormLens value={editorContent} onChange={setEditorContentIfWritable} readOnly={!canWrite} />
+              ) : (
+                <>
+                  {viewMode === 'code' && (
+                    <CodeLens
+                      ref={editorRef}
+                      value={editorContent}
+                      onChange={setEditorContentIfWritable}
+                      onValidationChange={setValidation}
+                      readOnly={!canWrite}
+                      archived={ruleArchived}
+                      detectionMode={detectionModeLens}
+                      continuousBaselines={Boolean(capabilities.continuousBaselines)}
+                      onFormat={ruleActions.format ? handleFormat : undefined}
+                    />
+                  )}
+                  {viewMode === 'flow' && (
+                    <FlowLens query={actualQuery} schedule={metadata.schedule} lookback={metadata.lookback} />
+                  )}
+                  {viewMode === 'form' && (
+                    <FormLens value={editorContent} onChange={setEditorContentIfWritable} readOnly={!canWrite} />
+                  )}
+                </>
               )}
             </div>
 
@@ -1423,11 +1551,14 @@ export function RuleEditorRedesign() {
               setCaseAssignedGroupId(gid);
               setCaseChanged(true);
             }}
-            currentQuery={actualQuery}
-            onVersionReverted={() => {
-              refetchRule();
-              refetchRules();
-            }}
+            versions={sortedRuleVersions}
+            versionsLoading={versionsLoading}
+            versionsError={versionsError}
+            onRetryVersions={refetchVersions}
+            selectedVersionId={comparingVersionId}
+            onSelectVersion={handleSelectVersion}
+            dirty={hasChanges}
+            currentVersionRowRef={currentVersionRowRef}
             pendingVersionFocusId={pendingVersionFocusId}
             onPendingVersionConsumed={() => setPendingVersionFocusId(null)}
           />
@@ -1456,6 +1587,7 @@ export function RuleEditorRedesign() {
                     // new body. The YAML frontmatter carries over unchanged so
                     // metadata the analyst set (severity, mode, MITRE, playbook)
                     // keeps its edits. UNSAVED pill lights up on next render.
+                    setComparingVersionId(null);
                     setEditorContent(serializeDetectionMetadata(metadata, nextQuery));
                     toast.success('Applied to editor', {
                       description: 'Switch to CODE or save to persist.',

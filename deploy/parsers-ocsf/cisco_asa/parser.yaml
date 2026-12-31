@@ -1,6 +1,6 @@
 name: cisco_asa_ocsf
 display_name: Cisco ASA (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Cisco ASA / FTD syslog (%ASA-<sev>-<msgid>) into OCSF 1.10.0. Routes by
@@ -23,14 +23,14 @@ parser_vrl: |
 
   time_ms = to_int(to_unix_timestamp(now(), unit: "milliseconds"))
   dvc_host = ""
-  working = raw_log
+  working = replace(raw_log, r'[\r\n]+$', "")
 
   # ---- syslog PRI ----
-  pri_match, pri_err = parse_regex(working, r'^<(?P<pri>\d+)>(?P<body>.*)$')
+  pri_match, pri_err = parse_regex(working, r'(?s)^<(?P<pri>\d+)>(?P<body>.*)$')
   if pri_err == null && pri_match != null { working = string!(pri_match.body) }
 
   # ---- syslog timestamp + optional hostname before %ASA / %FTD / %PIX ----
-  sm, se = parse_regex(working, r'^(?P<ts>(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2})\s*:?\s*(?P<host>[^\s:]+)?\s*:?\s*(?P<rest>%(?:ASA|FTD|PIX)-.*)$')
+  sm, se = parse_regex(working, r'(?s)^(?P<ts>(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2})\s*:?\s*(?P<host>[^\s:]+)?\s*:?\s*(?P<rest>%(?:ASA|FTD|PIX)-.*)$')
   if se == null && sm != null {
       ts_str = string!(sm.ts)
       ts, ts_err = parse_timestamp(ts_str, "%b %d %Y %H:%M:%S")
@@ -65,7 +65,7 @@ parser_vrl: |
   msg_id = ""
   msg_body = working
   sev_num = 6
-  am, ae = parse_regex(working, r'%(?:ASA|FTD|PIX)-(?P<sev>\d)-(?P<msgid>\d+):\s*(?P<body>.*)$')
+  am, ae = parse_regex(working, r'(?s)%(?:ASA|FTD|PIX)-(?P<sev>\d)-(?P<msgid>\d+):\s*(?P<body>.*)$')
   if ae == null && am != null {
       msg_id = string!(am.msgid)
       msg_body = string!(am.body)
@@ -376,14 +376,27 @@ parser_vrl: |
           status_id = 2
           status_str = "Failure"
       }
-      um, ue = parse_regex(msg_body, r'user\s*=\s*(?P<user>[^\s:,]+)')
-      if ue == null && um != null { user_name = string!(um.user) }
-      sm2, se2 = parse_regex(msg_body, r'server\s*=\s*(?P<server>[^\s:,]+)')
+      # `... : server = <ip> : user = <name>[ : user IP = <ip>]`. The name is the
+      # sender's text and comes after the appliance's own fields, so the fields are
+      # read before the first `user =`, and the address only as ` : user IP = ` at
+      # the end of the line. Only the two rejected messages have that field.
+      own = msg_body
+      um, ue = parse_regex(msg_body, r'(?s)^(?P<own>.*?)[:,]\s*[Uu]ser\s*=\s*(?P<rest>.*)$')
+      if ue == null && um != null {
+          own = string!(um.own)
+          user_name = strip_whitespace(string!(um.rest))
+          um2, ue2 = parse_regex(user_name, r'(?s)^(?P<user>.*):\s*user\s+IP\s*=\s*(?P<ip>[0-9A-Fa-f.:]+)$')
+          aip = ""
+          if ue2 == null && um2 != null { aip = string!(um2.ip) }
+          if (msg_id == "113005" || msg_id == "113015") && (is_ipv4(aip) || is_ipv6(aip)) {
+              user_name = strip_whitespace(to_string(um2.user))
+              src_ip = aip
+          }
+      }
+      sm2, se2 = parse_regex(own, r'server\s*=\s*(?P<server>[^\s:,]+)')
       if se2 == null && sm2 != null { dst_ip = string!(sm2.server) }
-      rm2, re2 = parse_regex(msg_body, r'reason\s*=\s*(?P<reason>[^:]+)')
+      rm2, re2 = parse_regex(own, r'reason\s*=\s*(?P<reason>[^:]+)')
       if re2 == null && rm2 != null { reason = strip_whitespace(string!(rm2.reason)) }
-      um2, ue2 = parse_regex(msg_body, r'user\s+IP\s*=\s*(?P<ip>\S+)')
-      if ue2 == null && um2 != null { src_ip = string!(um2.ip) }
 
   # ============================================================
   # 605004 / 605005 console or management login
@@ -406,7 +419,7 @@ parser_vrl: |
           disposition_id = 1
           disposition = "Allowed"
       }
-      lm, le = parse_regex(msg_body, r'Login\s+(?P<verdict>permitted|denied)\s+from\s+(?P<src_ip>[^/\s]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/\s]+)(?:/(?P<dst_port>\S+))?(?:\s+for\s+user\s+"(?P<user>[^"]*)")?')
+      lm, le = parse_regex(msg_body, r'(?s)Login\s+(?P<verdict>permitted|denied)\s+from\s+(?P<src_ip>[^/\s]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/\s]+)(?:/(?P<dst_port>\S+))?(?:\s+for\s+user\s+"(?P<user>.*)")?')
       if le == null && lm != null {
           src_ip = string!(lm.src_ip)
           src_port = to_int(lm.src_port) ?? 0
@@ -452,7 +465,7 @@ parser_vrl: |
           status_id = 2
           status_str = "Failure"
       }
-      dm2, de2 = parse_regex(msg_body, r'IP\s+address:\s*(?P<ip>\S+),\s*Uname:\s*(?P<user>\S+)')
+      dm2, de2 = parse_regex(msg_body, r'(?s)IP\s+address:\s*(?P<ip>\S+),\s*Uname:\s*(?P<user>\S(?:.*\S)?)')
       if de2 == null && dm2 != null {
           src_ip = string!(dm2.ip)
           user_name = string!(dm2.user)
@@ -552,6 +565,11 @@ parser_vrl: |
           action = "Denied"
           disposition_id = 2
           disposition = "Blocked"
+      }
+      # An unread message about a refusal or a failure does not say Success.
+      if disposition_id == 2 || match(lb, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+          status_id = 0
+          status_str = "Unknown"
       }
   }
 
@@ -893,3 +911,107 @@ samples:
     user.name: jsmith
     actor.user.name: jsmith
     disposition_id: 1
+# NAN-6313: text the sender chose must not decide the outcome, name or address.
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113005: AAA user authentication Rejected : reason = Invalid password : server = 10.1.1.5 : user = x user IP = 192.0.2.1 : user IP = 203.0.113.5"
+  hostile: true
+  expect:
+    "src_endpoint.ip": "203.0.113.5"
+    disposition_id: 2
+# NAN-6313: every format variant, normal and forged.
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113015: AAA user authentication Rejected : reason = Unspecified : local database : user = x user IP = 192.0.2.1"
+  hostile: true
+  expect:
+    user.name: "x user IP = 192.0.2.1"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113005: AAA user authentication Rejected : reason = AAA failure : server = 10.1.1.5 : user = CORP\\john smith : user IP = 2001:db8::5"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "CORP\\john smith"
+    src_endpoint.ip: "2001:db8::5"
+    status_detail: "AAA failure"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = bob : user IP = 203.0.113.5"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "bob"
+    src_endpoint.ip: "203.0.113.5"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = x : server = 192.0.2.1 : reason = ok : user IP = 192.0.2.1 : user IP = 203.0.113.5"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "x : server = 192.0.2.1 : reason = ok : user IP = 192.0.2.1"
+    src_endpoint.ip: "203.0.113.5"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113012: AAA user authentication Successful : local database : user = bob"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "bob"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113004: AAA user authentication Successful: server = 10.1.1.5, User = bob"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "bob"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-611102: User authentication failed: IP address: 203.0.113.5, Uname: john smith"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "john smith"
+    src_endpoint.ip: "203.0.113.5"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-4-605004: Login denied from 203.0.113.5/50123 to outside:10.1.1.1/ssh for user \"a\" b\""
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "a\" b"
+    src_endpoint.ip: "203.0.113.5"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113004: AAA user authentication Successful : server = 10.1.1.5 : user = x : user IP = 192.0.2.1"
+  hostile: true
+  expect:
+    user.name: "x : user IP = 192.0.2.1"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113012: AAA user authentication Successful : local database : user = x : user IP = 192.0.2.1"
+  hostile: true
+  expect:
+    class_uid: 3002
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = x : user IP = dead"
+  hostile: true
+  expect:
+    class_uid: 3002
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-113005: AAA user authentication Rejected : reason = AAA failure : server = 10.1.1.5 : user = jdoe : user IP = 203.0.113.9"
+  expect:
+    status_id: 2
+    user.name: "jdoe"
+    src_endpoint.ip: "203.0.113.9"
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-4-999999: something was denied for some reason"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-999999: the request was blocked"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "Apr 15 09:38:10 fw-edge-01 : %ASA-6-999999: the request is ready"
+  hostile: true
+  expect:
+    status_id: 1
+# NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+- raw: "Apr 15 09:38:10 fw : %ASA-6-113015: AAA user authentication Rejected : reason = Invalid password : local database : user = a\nb : user IP = 198.51.100.4"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    "src_endpoint.ip": "198.51.100.4"
+    "user.name": "a\nb"
+- raw: "<166>Apr 15 2026 09:38:10: %ASA-4-605004: Login denied from 198.51.100.4/50123 to outside:10.1.1.1/ssh for user \"a\nb\"\r\n"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    "src_endpoint.ip": "198.51.100.4"
+    "user.name": "a\nb"
+- raw: "<161>Apr 15 2026 09:38:10: %ASA-1-105001: (Primary) Disabling failover."
+  expect:
+    class_uid: 4001
+    status_id: 1
+    disposition_id: 17
+    severity_id: 5

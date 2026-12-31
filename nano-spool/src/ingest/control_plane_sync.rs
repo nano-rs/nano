@@ -29,6 +29,9 @@ use crate::ingest::server::{
     DynamicIngestToken, DynamicIngestTokenStore, IngestMode, IngestPauseGate,
 };
 use crate::ingest::vector_v2::VectorNativeLiveHandle;
+use crate::storage::catalog::{
+    is_operator_retention_source, CatalogRetentionPolicy, PgSegmentCatalog, SegmentCatalog,
+};
 use crate::storage::live_store::{GdprErasureMode, GdprErasureRule, GdprMemoryScrubber};
 use crate::storage::multivm::{BootGdprGeneration, BootGdprRuleFence, MultiVmIngestFlusher};
 use crate::storage::otel_store::OtelStore;
@@ -427,6 +430,15 @@ pub fn resolve_ingest_advertise_url(bound_base_url: &str) -> String {
     }
 }
 
+/// The value an admin set, else the one of this node's deployment (`0` = keep forever). The policy
+/// row also exists without an admin: then it holds what the compactor was deployed with, which is
+/// out of date during a rollout (NAN-6368).
+fn effective_otel_retention_days(policy: Option<&CatalogRetentionPolicy>, deployed: u32) -> u32 {
+    policy
+        .filter(|p| is_operator_retention_source(&p.source))
+        .map_or(deployed, |p| p.retention_days)
+}
+
 /// Dependencies for [`IngestControlPlaneSyncer`].
 pub struct IngestControlPlaneSyncConfig {
     pub node_id: String,
@@ -444,6 +456,8 @@ pub struct IngestControlPlaneSyncConfig {
     pub pipeline_control: Arc<PipelineControlStore>,
     pub vector_native_live: Option<Arc<VectorNativeLiveHandle>>,
     pub otel_store: Option<Arc<OtelStore>>,
+    /// Retention from this node's own configuration, used while no admin has set one.
+    pub deployed_retention_days: u32,
     pub flusher: Arc<MultiVmIngestFlusher>,
     pub control_plane_hydrated: Arc<AtomicBool>,
     pub draining: Arc<AtomicBool>,
@@ -838,13 +852,21 @@ pub struct IngestControlPlaneSyncer {
     backlog_cap_marker_emitted: bool,
     boot_gap_emitted: bool,
     last_ca_gen: Option<i64>,
-    last_retention_days: Option<u32>,
     saw_pg_dynamic_tokens_snapshot: bool,
     shared_control_version: Arc<AtomicI64>,
 }
 
 impl IngestControlPlaneSyncer {
+    /// From here on the OTel store expires nothing until the retention policy was read once: the
+    /// configured value may be shorter than what an admin set while this node was down (NAN-6368).
     pub fn new(cfg: IngestControlPlaneSyncConfig) -> Self {
+        if let Some(otel) = &cfg.otel_store {
+            otel.set_retention_days(0);
+            tracing::info!(
+                node_id = %cfg.node_id,
+                "OTel data is not expired until the retention policy has been read from PostgreSQL"
+            );
+        }
         Self {
             cfg,
             domain_versions: HashMap::new(),
@@ -861,7 +883,6 @@ impl IngestControlPlaneSyncer {
             backlog_cap_marker_emitted: false,
             boot_gap_emitted: false,
             last_ca_gen: None,
-            last_retention_days: None,
             saw_pg_dynamic_tokens_snapshot: false,
             shared_control_version: Arc::new(AtomicI64::new(0)),
         }
@@ -1555,64 +1576,8 @@ impl IngestControlPlaneSyncer {
                     let registry = Arc::clone(&self.cfg.registry);
                     let pipeline_control = Arc::clone(&self.cfg.pipeline_control);
                     let auto_dir = self.cfg.auto_parsers_dir.clone();
-                    tokio::task::spawn_blocking(move || -> Result<()> {
-                        let mut desired_keys: HashSet<(String, String)> = HashSet::new();
-                        let mut promote_failures: Vec<String> = Vec::new();
-                        for mut req in parsed.pipelines {
-                            req.force = true;
-                            let tenant_norm = req.tenant_id.trim().to_string();
-                            let name_norm = req.name.trim().to_ascii_lowercase();
-                            // Always reserve `(tenant, name)` BEFORE promoting so a transient
-                            // compile/apply error NEVER causes the prune loop below to strip the
-                            // existing working redaction/filter pipeline!
-                            desired_keys.insert((tenant_norm.clone(), name_norm.clone()));
-                            match pipeline_control.promote_pipeline(
-                                &registry,
-                                auto_dir.as_deref(),
-                                req,
-                            ) {
-                                Ok(resp) => {
-                                    desired_keys.insert((
-                                        resp.tenant_id,
-                                        resp.name.to_ascii_lowercase(),
-                                    ));
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        tenant_id = %tenant_norm,
-                                        pipeline = %name_norm,
-                                        error = ?err,
-                                        "Failed hydrating pipeline from PG control state; preserving existing pipeline"
-                                    );
-                                    promote_failures.push(format!("{tenant_norm}/{name_norm}: {err:?}"));
-                                }
-                            }
-                        }
-                        let existing = pipeline_control.status(&registry, None);
-                        for item in existing.pipelines {
-                            // Never prune locally managed pipelines without a `log_source_id`
-                            // (matching the HTTP reconciler's ownership guard).
-                            if item.log_source_id.is_none() {
-                                continue;
-                            }
-                            let key = (item.tenant_id.clone(), item.name.to_ascii_lowercase());
-                            if !desired_keys.contains(&key) {
-                                let _ = pipeline_control.delete_pipeline(
-                                    &registry,
-                                    auto_dir.as_deref(),
-                                    &item.tenant_id,
-                                    &item.name,
-                                );
-                            }
-                        }
-                        if !promote_failures.is_empty() {
-                            anyhow::bail!(
-                                "failed hydrating {} pipeline(s) from PG: {}",
-                                promote_failures.len(),
-                                promote_failures.join("; ")
-                            );
-                        }
-                        Ok(())
+                    ocsf_forge::vrl_sandbox::run_job(move || -> Result<()> {
+                        pipeline_control.apply_snapshot(&registry, auto_dir.as_deref(), parsed.pipelines)
                     })
                     .await
                     .context("join pipeline hydration worker")??;
@@ -1687,7 +1652,12 @@ impl IngestControlPlaneSyncer {
                FROM ingest_tokens t
                INNER JOIN log_sources ls ON ls.id = t.source_id
               WHERE t.revoked_at IS NULL
-                AND (ls.enabled = TRUE OR ls.deployed = FALSE)
+                AND (ls.enabled OR NOT (ls.deployed OR ls.deployed_at IS NOT NULL OR ls.first_deployed_at IS NOT NULL OR EXISTS (
+                         SELECT 1 FROM log_source_deployments d
+                         WHERE d.log_source_id = ls.id
+                           AND d.action IN ('deploy', 'undeploy')
+                           AND d.status = 'success'
+                    )))
               ORDER BY t.id ASC",
         )
         .fetch_all(&self.cfg.pg_pool)
@@ -1737,10 +1707,7 @@ impl IngestControlPlaneSyncer {
             if !routable_token_source(&route) {
                 continue;
             }
-            let ingest_mode = match mode_str.as_deref().map(str::trim) {
-                Some("direct_ocsf") => IngestMode::DirectOcsf,
-                _ => IngestMode::Standard,
-            };
+            let ingest_mode = IngestMode::from_wire(mode_str.as_deref());
             tokens.push(DynamicIngestToken {
                 id,
                 token_hash,
@@ -2228,7 +2195,7 @@ impl IngestControlPlaneSyncer {
         )> = Vec::new();
 
         let (mut applied_ok, removed_ok, mut had_failure, deferred_lkg) =
-            tokio::task::spawn_blocking(move || {
+            ocsf_forge::vrl_sandbox::run_job(move || {
                 let mut applied_ok: Vec<((String, String), (i64, String, String))> = Vec::new();
                 let mut deferred_lkg = Vec::new();
                 let mut had_failure = pre_history_err;
@@ -2501,7 +2468,7 @@ impl IngestControlPlaneSyncer {
             let auto_dir_lkg = self.cfg.auto_parsers_dir.clone();
             let tid_lkg = tenant_id.clone();
             let cname_lkg = canonical_name.clone();
-            let lkg_ok = tokio::task::spawn_blocking(move || -> Result<()> {
+            let lkg_ok = ocsf_forge::vrl_sandbox::run_job(move || -> Result<()> {
                 let mut restored_lkg = false;
                 for cand in hist_list {
                     if crate::ingest::forge_bridge::validate_cold_parser_yaml_schema(&cand.yaml_body)
@@ -2681,28 +2648,18 @@ impl IngestControlPlaneSyncer {
         Ok(())
     }
 
-    async fn hydrate_retention_policy(&mut self) -> Result<()> {
+    async fn hydrate_retention_policy(&self) -> Result<()> {
         let Some(otel) = self.cfg.otel_store.clone() else {
             return Ok(());
         };
-        let days_opt: Option<i32> = match sqlx::query_scalar(
-            "SELECT retention_days FROM nanostore_retention_policy WHERE id = 'default'",
-        )
-        .fetch_optional(&self.cfg.pg_pool)
-        .await
-        {
-            Ok(d) => d,
-            Err(err) if is_undefined_table(&err) => return Ok(()),
-            Err(err) => return Err(err).context("read nanostore_retention_policy"),
-        };
-        if let Some(days_i32) = days_opt {
-            if let Ok(days) = u32::try_from(days_i32) {
-                if days >= 1 && self.last_retention_days != Some(days) {
-                    otel.set_retention_days(days);
-                    self.last_retention_days = Some(days);
-                }
-            }
-        }
+        // The compactor's own read, so both sides always agree on which value applies.
+        let policy = PgSegmentCatalog::from_pool(self.cfg.pg_pool.clone())
+            .load_retention_policy()
+            .await?;
+        otel.set_retention_days(effective_otel_retention_days(
+            policy.as_ref(),
+            self.cfg.deployed_retention_days,
+        ));
         Ok(())
     }
 
@@ -3274,6 +3231,208 @@ fn compute_forged_parser_to_remove<V, S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which sources may receive is one rule (`may_receive_sql` in
+    /// nanosiem-core, which this crate cannot use): the fallback has to say
+    /// the same, or a switched-off source gets its token back after a restart.
+    #[test]
+    fn token_fallback_uses_the_shared_may_receive_rule() {
+        let squash = |s: &str| s.replace(['\\', '"'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        if !root.join("Cargo.toml").is_file() {
+            // The standalone nano-rs/spool mirror. In the workspace a moved
+            // status.rs must fail below, not skip.
+            eprintln!("skipped: outside the workspace, so without the shared rule");
+            return;
+        }
+        let path = root.join("nanosiem-core/src/log_sources/repository/status.rs");
+        let core = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let rule = core.split("macro_rules! ever_deployed_sql {").nth(1).unwrap();
+        let rule = rule.split("() => {").nth(1).unwrap().split("};").next().unwrap();
+        let rule = squash(rule.trim_end().trim_end_matches('}'));
+        assert!(rule.starts_with("(ls.deployed OR") && rule.ends_with("))"), "{rule}");
+        assert!(core.contains("\"(ls.enabled OR NOT \""));
+
+        let fallback = include_str!("control_plane_sync.rs")
+            .split("async fn hydrate_named_tokens_direct_fallback(")
+            .nth(1)
+            .unwrap();
+        let fallback = squash(fallback.split("ORDER BY").next().unwrap());
+        assert!(fallback.contains(&format!("AND (ls.enabled OR NOT {rule})")), "{fallback}\n{rule}");
+    }
+
+    /// NAN-6314: `run` opens a starting node once `hydrate_once` succeeds. Needs a migrated test
+    /// database (`ASTRA_R2_PG_URL`).
+    #[tokio::test]
+    async fn a_node_starts_from_a_snapshot_with_a_refused_program() {
+        let Ok(url) = std::env::var("ASTRA_R2_PG_URL") else { return };
+        // One connection, so that the temporary table hides the real one.
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE nanostore_control_state (domain TEXT PRIMARY KEY, version BIGINT NOT NULL,
+             payload_json JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let entry = |name: &str, vrl: &str| {
+            serde_json::json!({
+                "tenant_id": "default", "name": name, "match_values": [name], "vrl_source": vrl,
+                "revision": 1, "log_source_id": format!("lsrc_{name}"),
+            })
+        };
+        let good = ". = {\"class_uid\": 3002, \"category_uid\": 3, \"activity_id\": 1, \"time\": 1700000000000}";
+        let refused = ". = parse_groks!(string!(.message), patterns: [\"%{A}\"], alias_sources: [\"/etc/hosts\"])";
+        let pipelines = [entry("first", good), entry("broken", refused), entry("last", good)];
+        sqlx::query("INSERT INTO nanostore_control_state (domain, version, payload_json) VALUES ('pipelines', 1, $1)")
+            .bind(serde_json::json!({ "pipelines": pipelines }))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ParserRegistry::new());
+        let mut syncer = test_syncer(pool, Arc::clone(&registry), dir.path(), None, 0);
+        syncer.hydrate_once().await.expect("the node starts");
+        let class_of = |name| registry.parse_raw_for_tenant("default", Some(name), "x", 1_700_000_000_000, 1).class_uid;
+        assert_eq!((class_of("first"), class_of("broken"), class_of("last")), (3002, 0, 3002));
+    }
+
+    fn test_syncer(
+        pool: PgPool,
+        registry: Arc<ParserRegistry>,
+        dir: &std::path::Path,
+        otel_store: Option<Arc<OtelStore>>,
+        deployed_retention_days: u32,
+    ) -> IngestControlPlaneSyncer {
+        let flusher = MultiVmIngestFlusher::open(
+            crate::storage::MultiVmFlusherConfig::new("node", dir.join("wal")),
+            Arc::new(crate::storage::InMemoryObjectStore::new()),
+            Arc::new(crate::storage::InMemorySegmentCatalog::new()),
+        )
+        .unwrap();
+        IngestControlPlaneSyncer::new(IngestControlPlaneSyncConfig {
+            node_id: "node".to_string(),
+            base_url: "http://127.0.0.1:9999".to_string(),
+            boot_id: "boot".to_string(),
+            pg_pool: pool,
+            registry,
+            dynamic_tokens: Arc::new(DynamicIngestTokenStore::new()),
+            pause_gate: Arc::new(IngestPauseGate::new()),
+            tier0_engine: Arc::new(Tier0DetectionEngine::new()),
+            tier0_ring: Arc::new(Tier0SignalRingBuffer::with_capacity(64)),
+            tier0_breaker: Arc::new(Tier0RuleFloodBreaker::new(100, 64)),
+            forge: Arc::new(ForgeAutoSynthesizer::offline()),
+            forge_control: Arc::new(ForgeControlLedger::in_memory()),
+            pipeline_control: Arc::new(PipelineControlStore::new()),
+            vector_native_live: None,
+            otel_store,
+            deployed_retention_days,
+            flusher: Arc::new(flusher),
+            control_plane_hydrated: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(AtomicBool::new(false)),
+            auto_parsers_dir: None,
+        })
+    }
+
+    /// An OTel store that was deployed with 30 days and holds one span that is 40 days old.
+    fn otel_with_old_span(dir: &std::path::Path) -> Arc<OtelStore> {
+        let cfg = crate::storage::otel_store::OtelStoreConfig { retention_days: 30, ..Default::default() };
+        let otel = OtelStore::open_under_data_dir_with_config(dir, cfg).unwrap();
+        let ns = (Utc::now().timestamp_millis() - 40 * 86_400_000) * 1_000_000;
+        let span = serde_json::json!({
+            "trace_id": "0000000000000000000000000000dead", "span_id": "000000000000dead",
+            "service_name": "api", "span_name": "get", "start_time_ns": ns, "end_time_ns": ns + 5,
+            "duration_ns": 5
+        });
+        otel.append_spans(vec![serde_json::from_value(span).unwrap()]).unwrap();
+        Arc::new(otel)
+    }
+
+    /// NAN-6368: a node that starts does not expire OTel data by its own, maybe outdated, value.
+    #[tokio::test]
+    async fn nan_6368_otel_data_is_not_expired_before_the_policy_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let otel = otel_with_old_span(dir.path());
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let syncer =
+            test_syncer(unreachable, Arc::new(ParserRegistry::new()), dir.path(), Some(Arc::clone(&otel)), 30);
+        for _ in 0..2 {
+            let rep = otel.flush_and_maintain().unwrap();
+            assert_eq!(rep.ttl_eviction.span_segments_evicted, 0);
+            assert_eq!(otel.stats().span_segments, 1, "flushing goes on");
+            syncer.hydrate_retention_policy().await.unwrap_err();
+        }
+        // On a single server there is no syncer, and the configured value applies from the start.
+        let single = tempfile::tempdir().unwrap();
+        let rep = otel_with_old_span(single.path()).flush_and_maintain().unwrap();
+        assert_eq!(rep.ttl_eviction.span_segments_evicted, 1);
+    }
+
+    #[test]
+    fn nan_6368_otel_retention_is_the_admin_value_or_the_own_deployment_value() {
+        let policy = |retention_days, source: &str| CatalogRetentionPolicy {
+            retention_days,
+            cold_tier_retention_days: None,
+            source: source.to_string(),
+            cold_tier_source: "deployment".to_string(),
+            applied_by_holder_id: None,
+            applied_retention_days: None,
+            applied_cold_tier_retention_days: None,
+        };
+        for (row, deployed, want) in [
+            (None, 90, 90),
+            (Some(policy(30, "deployment")), 90, 90),
+            (Some(policy(90, "ui")), 30, 90),
+            (Some(policy(7, "api")), 30, 7),
+            (Some(policy(0, "ui")), 30, 0),
+        ] {
+            assert_eq!(effective_otel_retention_days(row.as_ref(), deployed), want, "{row:?}, {deployed}");
+        }
+    }
+
+    /// The same with the real table, with and without the columns of migration 425. Needs a test
+    /// database (`ASTRA_R2_PG_URL`).
+    #[tokio::test]
+    async fn nan_6368_otel_retention_is_read_from_postgres() {
+        let Ok(url) = std::env::var("ASTRA_R2_PG_URL") else { return };
+        // One connection, so that the temporary table hides the real one.
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let otel = otel_with_old_span(dir.path());
+        let registry = Arc::new(ParserRegistry::new());
+        let syncer = test_syncer(pool.clone(), registry, dir.path(), Some(Arc::clone(&otel)), 30);
+        let old = "CREATE TEMP TABLE nanostore_retention_policy (id TEXT, retention_days INT,
+             cold_tier_retention_days INT, source TEXT, applied_by_holder_id TEXT,
+             applied_retention_days INT, applied_cold_tier_retention_days INT)";
+        let new = "ALTER TABLE nanostore_retention_policy ADD hot_tier_forever BOOL NOT NULL DEFAULT FALSE,
+             ADD cold_tier_forever BOOL NOT NULL DEFAULT FALSE,
+             ADD applied_hot_tier_forever BOOL NOT NULL DEFAULT FALSE,
+             ADD applied_cold_tier_forever BOOL NOT NULL DEFAULT FALSE,
+             ADD hot_tier_source TEXT NOT NULL DEFAULT 'deployment',
+             ADD cold_tier_source TEXT NOT NULL DEFAULT 'deployment'";
+        let row = |days: i32, source: &str| {
+            format!("INSERT INTO nanostore_retention_policy (id, retention_days, source) VALUES ('default', {days}, '{source}')")
+        };
+        let set = |s: &str| format!("UPDATE nanostore_retention_policy SET {s}");
+        for (sql, want) in [
+            (old.to_string(), 30),
+            (row(90, "ui"), 90),
+            (set("source = 'deployment'"), 30),
+            (new.to_string(), 30),
+            (set("hot_tier_source = 'ui'"), 90),
+            (set("hot_tier_forever = TRUE, retention_days = 3650"), 0),
+            ("DELETE FROM nanostore_retention_policy".to_string(), 30),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql.clone())).execute(&pool).await.unwrap();
+            syncer.hydrate_retention_policy().await.unwrap();
+            assert_eq!(otel.retention_days(), want, "{sql}");
+        }
+        assert_eq!(otel.flush_and_maintain().unwrap().ttl_eviction.span_segments_evicted, 1);
+    }
 
     #[test]
     fn build_source_timezone_map_resolves_unique_and_skips_conflicts() {

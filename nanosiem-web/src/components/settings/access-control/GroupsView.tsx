@@ -192,7 +192,8 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
           <div className="flex items-center gap-2 mb-2">
             <h2 className="text-[12.5px] font-semibold text-foreground">Members</h2>
           </div>
-          <div>
+          <div className="overflow-x-auto">
+            <div className="min-w-[640px]">
             <div className="grid grid-cols-[24px_minmax(160px,1.5fr)_minmax(160px,1.5fr)_minmax(120px,1fr)_100px_24px] gap-3 px-3 py-1.5 border-b border-border text-[11.5px] text-muted-foreground font-medium">
               <span />
               <span>Name</span>
@@ -226,6 +227,7 @@ function GroupDetailView({ group, scim, members, membersLoading, membersUnavaila
                 </div>
               ))
             )}
+            </div>
           </div>
         </div>
 

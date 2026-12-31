@@ -29,6 +29,7 @@ const UNRESTRICTED_ALLOWED: &[(&str, usize, &str)] = &[
     ("nanosiem-query/src/query/sql_to_npl/canon.rs", 1, "a conversion probe compiled for comparison"),
     ("nanosiem-core/src/bin/ocsf_rule_check.rs", 1, "an offline rule-compile check"),
     ("nanosiem-core/fuzz/fuzz_targets/fuzz_npl_to_sql.rs", 1, "the fuzzer"),
+    ("nanosiem-search/examples/search_bench.rs", 1, "a benchmark that times SQL generation on its own test data"),
     (
         "nanosiem-melod/src/melod/query_response/mod.rs",
         1,

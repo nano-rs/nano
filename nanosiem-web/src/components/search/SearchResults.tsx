@@ -88,10 +88,11 @@ export { FieldValueMenu };
 type SearchResult = RawEvent;
 
 import type { DisplayType } from '@/lib/api/types';
+import { toast } from 'sonner';
 import { nplExactEquals } from '@/lib/npl-quote';
 // NAN-2209: the single regex-aware base-search extractor. SearchResults
 // previously carried a quote-only copy that split inside `field=/re|gex/`.
-import { appendBaseSearchFilter, getBaseSearch, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { appendBaseSearchFilter, getBaseSearch, nplSearchFieldRef, unsearchableFieldMessage } from '@/lib/npl-pipeline';
 import { csvCell } from '@/lib/csv-safe';
 import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
 
@@ -776,7 +777,12 @@ export function SearchResults({
               onFilter={(field, value) => {
                 // Tree clicks: keep base search, add exact filter, drop pipe commands
                 const queryField = vendorFieldQueryName(field, { knownSchemaFields, isOcsf });
-                const newFilter = nplExactEquals(nplFilterFieldRef(queryField), value);
+                const fieldRef = nplSearchFieldRef(queryField);
+                if (!fieldRef) {
+                  toast.warning(unsearchableFieldMessage(field));
+                  return;
+                }
+                const newFilter = nplExactEquals(fieldRef, value);
                 // Extract base search (before pipes) from current query
                 const baseSearch = query ? getBaseSearch(query) : '';
                 const newQuery = appendBaseSearchFilter(baseSearch, newFilter);

@@ -6,6 +6,7 @@
 //! syncing parsers from GitHub, and importing parsers as log sources.
 
 use sqlx::PgPool;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -112,7 +113,7 @@ pub struct ParserRepositoryService {
     log_source_repository: Option<LogSourceRepository>,
     config: ParserRepositoryServiceConfig,
     pg_pool: PgPool,
-    syncing_repos: Arc<RwLock<std::collections::HashSet<Uuid>>>,
+    syncing_repos: Arc<RwLock<HashSet<Uuid>>>,
 }
 
 impl ParserRepositoryService {
@@ -125,7 +126,7 @@ impl ParserRepositoryService {
             log_source_repository: Some(LogSourceRepository::new(pool.clone())),
             config: ParserRepositoryServiceConfig::default(),
             pg_pool: pool,
-            syncing_repos: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            syncing_repos: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -1124,7 +1125,7 @@ impl ParserRepositoryService {
         let import_validation: Result<(), String> = if is_enrichment {
             Ok(())
         } else {
-            Self::repository_vrl_verdict(&new_log_source.parser_vrl)
+            Self::repository_vrl_verdict(&new_log_source.parser_vrl).await
         };
         // NAN-5789: a fetch import with no source configuration yet (none of
         // its type exists to auto-bind) still lands, DISABLED (the column
@@ -1310,12 +1311,14 @@ impl ParserRepositoryService {
     /// env-interpolation refusal and parser-allowlist check a save through the
     /// log-source service applies (NAN-5057). Blank VRL is left as it was
     /// (valid) — a stub carries no code to check.
-    fn repository_vrl_verdict(vrl: &str) -> Result<(), String> {
+    async fn repository_vrl_verdict(vrl: &str) -> Result<(), String> {
         if vrl.trim().is_empty() {
             return Ok(());
         }
         nanosiem_core::vector_env::reject_vrl_interpolation("parser_vrl", vrl)?;
-        crate::parsers::vrl_safety::check_program("parser_vrl", vrl)
+        crate::parsers::vrl_safety::check_program_isolated("parser_vrl", vrl)
+            .await
+            .unwrap_or_else(|not_checked| Err(not_checked.to_string()))
     }
 
     /// Map a parser `ingestion_method` to the `source_configurations.config_type`
@@ -1379,10 +1382,14 @@ impl ParserRepositoryService {
     /// `DELETE /api/log-sources/{id}` requires `log_sources:delete`. The check
     /// runs before the imports are even loaded so a denied caller learns nothing
     /// about how many targets exist.
+    ///
+    /// `hidden` are the log sources per-source RBAC denies the caller: left alone,
+    /// and not counted (NAN-6316).
     pub async fn remove_all_imported(
         &self,
         repo_id: Uuid,
         grants: &TargetGrants,
+        hidden: &HashSet<Uuid>,
     ) -> Result<(i32, i32), ParserRepositoryError> {
         grants
             .ensure(TargetEffect::LogSourceDelete)
@@ -1401,7 +1408,7 @@ impl ParserRepositoryService {
         let mut removed = 0i32;
         let mut failed = 0i32;
 
-        for import in &imports {
+        for import in imports.iter().filter(|i| !hidden.contains(&i.log_source_id)) {
             match ls_repo.delete(import.log_source_id).await {
                 Ok(_) => removed += 1,
                 Err(e) => {
@@ -1647,7 +1654,7 @@ impl ParserRepositoryService {
         // NAN-5057: the upstream VRL replaces the parser without passing the
         // log-source service, so record its real verdict here.
         if let Some(ref vrl) = update.parser_vrl {
-            let verdict = Self::repository_vrl_verdict(vrl);
+            let verdict = Self::repository_vrl_verdict(vrl).await;
             ls_repo
                 .set_validation_status(log_source_id, verdict.is_ok(), verdict.err().as_deref())
                 .await
@@ -1688,10 +1695,14 @@ impl ParserRepositoryService {
     ///
     /// NAN-2120: same composite capability policy as the single-target variant,
     /// enforced up front so a denied caller never starts the loop.
+    ///
+    /// `hidden` are the log sources per-source RBAC denies the caller: left alone,
+    /// and not counted (NAN-6316).
     pub async fn apply_all_upstream_updates(
         &self,
         repo_id: Uuid,
         grants: &TargetGrants,
+        hidden: &HashSet<Uuid>,
     ) -> Result<BulkApplyUpstreamResult, ParserRepositoryError> {
         for effect in [TargetEffect::ParserEdit, TargetEffect::LogSourceEdit] {
             grants.ensure(effect).map_err(|effect| {
@@ -1705,7 +1716,7 @@ impl ParserRepositoryService {
         let mut updated = 0u32;
         let mut failed = 0u32;
 
-        for update in updates {
+        for update in updates.into_iter().filter(|u| !hidden.contains(&u.log_source_id)) {
             match self
                 .apply_upstream_update(update.log_source_id, grants)
                 .await
@@ -1773,10 +1784,14 @@ impl ParserRepositoryService {
     /// Returns the IDs of the log sources that were ACTUALLY rewritten, so the
     /// caller can emit one per-target audit record naming each changed object
     /// rather than a single opaque repository-level count.
+    ///
+    /// `hidden` are the log sources per-source RBAC denies the caller: left alone,
+    /// and not returned (NAN-6316).
     pub async fn fixup_imported_match_values(
         &self,
         repo_id: Uuid,
         grants: &TargetGrants,
+        hidden: &HashSet<Uuid>,
     ) -> Result<Vec<Uuid>, ParserRepositoryError> {
         for effect in [TargetEffect::ParserEdit, TargetEffect::LogSourceEdit] {
             grants.ensure(effect).map_err(|effect| {
@@ -1795,7 +1810,7 @@ impl ParserRepositoryService {
             .map_err(|e| ParserRepositoryError::Internal(e.to_string()))?;
 
         let mut updated: Vec<Uuid> = Vec::new();
-        for (log_source_id, raw_content) in &rows {
+        for (log_source_id, raw_content) in rows.iter().filter(|(id, _)| !hidden.contains(id)) {
             let parsed = match super::yaml_parser::parse_parser_yaml(raw_content) {
                 Ok(p) => p,
                 Err(_) => continue,
@@ -1895,7 +1910,7 @@ impl ParserRepositoryService {
         parser_name: Option<&str>,
     ) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
         // NAN-945: silently drop values that don't pass the source_type
         // allow-list. Match values flow into the `_unclaimed` router
         // substitution (router.rs:129+), the routing-rule orphan check,
@@ -1905,7 +1920,7 @@ impl ParserRepositoryService {
         // downstream surfaces in the first place. Mirrors
         // `validate_routing_rule_values` in source_configs/service.rs.
         let push = |out: &mut Vec<String>,
-                    seen: &mut std::collections::HashSet<String>,
+                    seen: &mut HashSet<String>,
                     value: &str,
                     source_label: &str| {
             let trimmed = value.trim();

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ocsf_forge::cegis::parse_parser_yaml;
-use ocsf_forge::verifier::{compile_vrl_safe, execute_vrl_on_sample};
+use ocsf_forge::verifier::{compile_vrl_checked, compile_vrl_safe, execute_vrl_on_sample, CompileError};
 use serde_json::Value;
 
 use super::types::{EtchClassChange, EtchFieldDiff, EtchMovedField, EtchTypeChange};
@@ -105,8 +105,10 @@ pub(crate) fn extract_vrl_and_samples(yaml: &str) -> (Option<String>, Vec<String
 }
 
 /// Compute the structured field diff and candidate VRL outputs asynchronously
-/// inside `tokio::task::spawn_blocking`.
+/// on a thread of its own: hand-written VRL runs in a worker process and may wait for one.
+/// `principal` is whose share of the parser workers this uses.
 pub async fn compute_parser_field_diff(
+    principal: &str,
     prior_yaml: Option<&str>,
     candidate_yaml: &str,
     extra_samples: &[String],
@@ -115,7 +117,7 @@ pub async fn compute_parser_field_diff(
     let candidate_owned = candidate_yaml.to_owned();
     let samples_owned = extra_samples.to_vec();
 
-    tokio::task::spawn_blocking(move || {
+    ocsf_forge::vrl_sandbox::run_job_for(principal, move || {
         compute_parser_field_diff_sync(prior_owned.as_deref(), &candidate_owned, &samples_owned)
     })
     .await
@@ -379,8 +381,13 @@ pub(crate) fn compute_parser_field_diff_sync(
     let cand_vrl = cand_vrl_opt.ok_or_else(|| {
         ApiError::BadRequest("candidate parser.yaml does not contain executable VRL".to_string())
     })?;
-    let cand_compiled = compile_vrl_safe(&cand_vrl).map_err(|e| {
-        ApiError::BadRequest(format!("candidate parser VRL failed to compile: {e}"))
+    let cand_compiled = compile_vrl_checked(&cand_vrl).map_err(|e| match e {
+        CompileError::Rejected(e) => {
+            ApiError::BadRequest(format!("candidate parser VRL failed to compile: {e}"))
+        }
+        CompileError::NotChecked(e) => {
+            ApiError::ServiceUnavailable(format!("candidate parser VRL could not be checked: {e}"))
+        }
     })?;
 
     let (mut emitted_class_uids, mut has_dynamic_class_uid) = extract_vrl_class_uids(&cand_vrl);
@@ -479,8 +486,8 @@ pub(crate) fn compute_parser_field_diff_sync(
     for sample in &samples {
         let prior_out = prior_compiled
             .as_ref()
-            .and_then(|p| execute_vrl_on_sample(&p.program, sample).ok());
-        let cand_out = execute_vrl_on_sample(&cand_compiled.program, sample).ok();
+            .and_then(|p| execute_vrl_on_sample(p, sample).ok());
+        let cand_out = execute_vrl_on_sample(&cand_compiled, sample).ok();
 
         if let Some(ref pval) = prior_out {
             prior_executed_ok += 1;
@@ -544,6 +551,14 @@ pub(crate) fn compute_parser_field_diff_sync(
         diff_incomplete_reason = Some(format!(
             "parser VRL execution produced insufficient comparable outputs (prior_ok={prior_executed_ok}, candidate_ok={cand_executed_ok})"
         ));
+    }
+
+    // A sample that a limit stopped has no output: fields the program would
+    // have written must not look removed, nor removed ones unnoticed (NAN-6314).
+    if diff_incomplete_reason.is_none() {
+        let stopped = prior_compiled.as_ref().and_then(|p| p.stopped()).or_else(|| cand_compiled.stopped());
+        diff_incomplete_reason =
+            stopped.map(|error| format!("parser VRL did not run on every sample ({error})"));
     }
 
     let prior_fields: BTreeSet<String> = prior_field_types.keys().cloned().collect();

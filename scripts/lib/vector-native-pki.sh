@@ -279,7 +279,8 @@ prepare_pki_dir() {
 prepare_tls_dir() {
     mkdir -p "$1"
     # Bind-mounted read-only into Vector (root there); the key itself is 0600.
-    chmod 755 "$1"
+    # A link can lead to somebody's private folder: leave that folder's mode alone.
+    [[ -L "$1" ]] || chmod 755 "$1"
     rm -rf "$1"/.issue.* "$1"/.locked.*   # left by an interrupted run
 }
 

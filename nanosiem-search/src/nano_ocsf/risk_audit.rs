@@ -28,7 +28,7 @@ use nano_spool::storage::dremel::{
     COL_SOURCE_TYPE_ID,
 };
 use nano_spool::storage::{ColdSegmentRef, LiveStoreSnapshot, SegmentReader};
-use nano_spool::types::{CmpOp, FilterExpr, RbacScope};
+use nano_spool::types::{is_reserved_finding_source_type, CmpOp, FilterExpr, RbacScope};
 use nanosiem_core::audit::query::normalize_audit_search;
 use nanosiem_core::audit::{ClickHouseAuditEntry, ClickHouseAuditQuery, ROUTINE_AUDIT_ACTIONS};
 use nanosiem_core::auth::{deny_bind_values, ScopeSet};
@@ -525,7 +525,7 @@ pub(crate) fn segment_is_exclusively_external_2004(
             .all(|id| source_type_names.contains_key(id))
         && source_type_names.values().all(|name| {
             let lc = name.trim().to_ascii_lowercase();
-            !lc.is_empty() && !super::adapter::is_detection_finding_source_name(&lc)
+            !lc.is_empty() && !is_reserved_finding_source_type(&lc)
         })
 }
 
@@ -533,14 +533,17 @@ pub(crate) fn segment_is_exclusively_external_2004(
 /// detection-finding pipeline rather than an external customer or Etch-forged `2004` source.
 ///
 /// Backward-compatible with legacy/minimal rows where neither `source_type` nor
-/// `metadata.log_source` is present; whenever either is present and non-empty, it MUST match
-/// [`super::adapter::is_detection_finding_source_name`].
+/// `metadata.log_source` is present; whenever either is present and non-empty, it MUST be a
+/// RESERVED name ([`is_reserved_finding_source_type`]). The wider
+/// [`super::adapter::is_detection_finding_source_name`] list is for hiding rows (RBAC): some of
+/// its names (`signal`, `detection_findings`, ...) can be used by any log sender, so trusting
+/// them here would let a sender write its own entity risk.
 pub(crate) fn is_internal_detection_finding_row(row: &BTreeMap<String, Value>) -> bool {
     if let Some(st) = row_str(row, "source_type") {
-        return super::adapter::is_detection_finding_source_name(&st.to_ascii_lowercase());
+        return is_reserved_finding_source_type(&st);
     }
     if let Some(ls) = row_str(row, "metadata.log_source") {
-        return super::adapter::is_detection_finding_source_name(&ls.to_ascii_lowercase());
+        return is_reserved_finding_source_type(&ls);
     }
     true
 }
@@ -550,7 +553,7 @@ pub(crate) fn is_internal_detection_finding_row(row: &BTreeMap<String, Value>) -
 /// verified against `metadata.log_source` row-by-row) so external vendor/Etch `2004` rows never
 /// crowd real findings out of `RISK_SCAN_CAP` or `SIGNALS_RISK_SCAN_CAP`.
 pub(crate) fn internal_detection_finding_source_filter() -> FilterExpr {
-    let mut allowed: Vec<String> = super::adapter::DETECTION_FINDING_SOURCE_NAMES
+    let mut allowed: Vec<String> = nano_spool::types::RESERVED_FINDING_SOURCE_TYPES
         .iter()
         .map(|s| (*s).to_string())
         .collect();
@@ -1093,6 +1096,166 @@ impl NanoOcsfBackend {
         .map_err(|e| {
             SearchError::InternalError(format!("risk_entity_activity worker failed: {e}"))
         })?
+    }
+
+    /// Log sources behind the findings a `dataset=risk` search ending at `end` reads (NAN-6320
+    /// f057). `entities` limits the read to those entities, in chunks; `None` reads all findings.
+    ///
+    /// The scan groups by entity and source, so the answer does not depend on how many findings
+    /// there are. Filters are built as values, never as query text, so `DOMAIN\user` is safe.
+    pub async fn risk_finding_origins_for_tenant(
+        self: &Arc<Self>,
+        entities: Option<Vec<String>>,
+        end: DateTime<Utc>,
+        tenant_id: &str,
+        lane: super::duckdb_pushdown::SearchLane,
+    ) -> Result<RiskFindingOrigins, SearchError> {
+        let this = Arc::clone(self);
+        let tenant = tenant_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let read = || {
+                this.risk_finding_origins_sync(
+                    entities.as_deref(),
+                    end.timestamp_millis(),
+                    &tenant,
+                    lane,
+                )
+            };
+            // A segment can be replaced by compaction between the snapshot and the read.
+            read().or_else(|_| read())
+        })
+        .await
+        .map_err(|e| SearchError::InternalError(format!("risk origin worker failed: {e}")))?
+    }
+
+    fn risk_finding_origins_sync(
+        &self,
+        entities: Option<&[String]>,
+        end_ms: i64,
+        tenant_id: &str,
+        lane: super::duckdb_pushdown::SearchLane,
+    ) -> Result<RiskFindingOrigins, SearchError> {
+        // The same start as the `dataset=risk` scan (`cutover.rs`).
+        let start_ms = super::risk_aggregate::hour_floor(end_ms.saturating_sub(7 * 86_400_000));
+        let snap = self.risk_audit_snapshot();
+        let scope = ScopeSet::unrestricted().with_signals_denied(false);
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&scope, &snap, Some(tenant_id));
+        let source_filter = CiCompiledFilter::compile(&internal_detection_finding_source_filter()).ok();
+        let opened = self.resolve_segments_for_query_with_filter_and_cancel(
+            &snap,
+            &rbac,
+            Some(OCSF_CLASS_DETECTION_FINDING),
+            None,
+            Some(start_ms),
+            Some(end_ms),
+            source_filter.as_ref(),
+            None,
+        )?;
+        let cold: Vec<ColdSegmentRef> = snap
+            .cold_segments
+            .iter()
+            .filter(|c| {
+                !segment_is_exclusively_external_2004(&c.source_type_ids, &c.source_type_names)
+            })
+            .cloned()
+            .collect();
+        let mut out = RiskFindingOrigins {
+            complete: opened.skipped_corrupt_segments == 0,
+            ..Default::default()
+        };
+        if opened.segments.is_empty() && cold.is_empty() {
+            return Ok(out);
+        }
+        let mut by: Vec<String> = [
+            "source_type",
+            "metadata.log_source",
+            "finding_info.data_sources",
+            "unmapped.origin_source_types",
+            "unmapped.origin_source_types_csv",
+        ]
+        .map(String::from)
+        .to_vec();
+        if entities.is_some() {
+            by.extend(FINDING_ENTITY_COLUMNS.map(String::from));
+        }
+        let chunks: Vec<(&[String], Option<FilterExpr>)> = match entities {
+            None => vec![(&[], None)],
+            Some(list) => list
+                .chunks(RISK_ORIGIN_ENTITY_CHUNK)
+                .map(|chunk| {
+                    let filter = build_finding_entity_filter(chunk).map(|stamped| {
+                        let values = Arc::new(chunk.to_vec());
+                        let fallback = FINDING_ENTITY_COLUMNS[STAMPED_ENTITY_COLUMNS..].iter().map(
+                            |col| FilterExpr::InSet {
+                                field: col.to_string(),
+                                values: Arc::clone(&values),
+                            },
+                        );
+                        FilterExpr::Or(std::iter::once(stamped).chain(fallback).collect())
+                    });
+                    (chunk, filter)
+                })
+                .collect(),
+        };
+        let _scan_permit = acquire_risk_audit_scan_permit();
+        for (chunk, entity_filter) in chunks {
+            let mut filters = vec![
+                FilterExpr::Compare {
+                    field: "class_uid".to_string(),
+                    op: CmpOp::Eq,
+                    value: OCSF_CLASS_DETECTION_FINDING.to_string(),
+                },
+                FilterExpr::Compare {
+                    field: "event_time_ms".to_string(),
+                    op: CmpOp::Gte,
+                    value: start_ms.to_string(),
+                },
+                FilterExpr::Compare {
+                    field: "event_time_ms".to_string(),
+                    op: CmpOp::Lte,
+                    value: end_ms.to_string(),
+                },
+                internal_detection_finding_source_filter(),
+                super::cutover::not_live_bakein_finding_filter(),
+            ];
+            filters.extend(entity_filter);
+            let plan = optimize_plan(NplPlan {
+                search: FilterExpr::And(filters),
+                stages: vec![PipeStage::Stats {
+                    aggs: vec![AggSpec { func: AggFunc::Count, alias: "count".to_string() }],
+                    by: by.clone(),
+                }],
+            });
+            let res = self.execute_plan_hot_and_cold_refs_with_lane_and_cancel(
+                &plan,
+                &opened.segments,
+                &cold,
+                &rbac,
+                lane,
+                None,
+            )?;
+            out.complete &= !res.truncated;
+            for row in &res.rows {
+                if !is_internal_detection_finding_row(row) {
+                    continue;
+                }
+                let origins = extract_row_origin_source_types(row);
+                let origins = if origins.is_empty() { vec![String::new()] } else { origins };
+                out.all.extend(origins.iter().cloned());
+                let stamped =
+                    first_non_empty_row_str(row, &FINDING_ENTITY_COLUMNS[..STAMPED_ENTITY_COLUMNS]);
+                // An old finding without a stamped entity can match any of the names it was
+                // selected by, so it counts for each of them.
+                let named: Vec<String> = match &stamped {
+                    Some(entity) => vec![risk_entity_key(entity)],
+                    None => chunk.iter().map(|e| risk_entity_key(e)).collect(),
+                };
+                for entity in named {
+                    out.by_entity.entry(entity).or_default().extend(origins.iter().cloned());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Compute 7-day decayed base + effective scores for a specific set of watchlist member
@@ -4914,6 +5077,34 @@ pub(crate) fn filter_cold_segments_by_source_hint(
         .collect()
 }
 
+/// Entities named in one origin scan. Longer lists are read in several scans.
+const RISK_ORIGIN_ENTITY_CHUNK: usize = 50;
+
+/// Where a finding names its entity, best first: the [`STAMPED_ENTITY_COLUMNS`] nano writes
+/// (`extract_finding_entity`), then the event columns old findings without a stamp rely on.
+const STAMPED_ENTITY_COLUMNS: usize = 4;
+const FINDING_ENTITY_COLUMNS: [&str; 8] = [
+    "resources.uid",
+    "resources.name",
+    "observables.value",
+    "unmapped.risk_entity",
+    "actor.user.name",
+    "user.name",
+    "device.hostname",
+    "src_endpoint.ip",
+];
+
+/// Result of [`NanoOcsfBackend::risk_finding_origins_for_tenant`]. An empty name in a set means
+/// that some finding has no recorded source.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RiskFindingOrigins {
+    /// Sources per entity, keyed by `nanosiem_core::risk::risk_entity_key`.
+    pub by_entity: BTreeMap<String, BTreeSet<String>>,
+    pub all: BTreeSet<String>,
+    /// `false` when part of the findings could not be read.
+    pub complete: bool,
+}
+
 /// Build a lossless case-insensitive entity pushdown predicate for `class_uid = 2004` findings
 /// (`resources.uid`, `resources.name`, `observables.value`, `unmapped.risk_entity`, and
 /// `unmapped_tail` legacy fallback) so `risk_entity_activity` and `risk_timeline_buckets` never
@@ -6153,6 +6344,34 @@ fn extract_row_i64(row: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// f137: only names ingest refuses from untrusted senders prove that a finding is nano's own.
+    #[test]
+    fn f137_risk_trusts_only_finding_source_names_ingest_reserves() {
+        let row = |st: &str| BTreeMap::from([("source_type".to_string(), serde_json::json!(st))]);
+        let by_log_source =
+            |st: &str| BTreeMap::from([("metadata.log_source".to_string(), serde_json::json!(st))]);
+        for own in ["detection_finding", "findings", "SIGNALS"] {
+            assert!(is_internal_detection_finding_row(&row(own)), "{own}");
+            assert!(is_internal_detection_finding_row(&by_log_source(own)), "{own}");
+            assert!(!segment_is_exclusively_external_2004(
+                &[5],
+                &BTreeMap::from([(5u16, own.to_string())])
+            ));
+        }
+        for forged in ["signal", "detection_findings", "detection_finding_ocsf", "nanosiem_detection"] {
+            assert!(!is_internal_detection_finding_row(&row(forged)), "{forged}");
+            assert!(!is_internal_detection_finding_row(&by_log_source(forged)), "{forged}");
+            assert!(segment_is_exclusively_external_2004(
+                &[5],
+                &BTreeMap::from([(5u16, forged.to_string())])
+            ));
+            let FilterExpr::InSet { values, .. } = internal_detection_finding_source_filter() else {
+                panic!("source filter shape changed");
+            };
+            assert!(!values.iter().any(|v| v == forged), "{forged}");
+        }
+    }
     use chrono::TimeZone;
     use nano_spool::ingest::registry::ParserRegistry;
     use nano_spool::storage::live_store::{

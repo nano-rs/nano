@@ -19,13 +19,16 @@ pub mod rule_repository;
 pub mod tuning;
 
 pub use detection::{
-    calculate_next_run_phased, DailyMatchCount, DetectionService, DistributedDetectionScheduler,
-    FindingRateBreaker, FindingRateBreakerConfig, HistoricalAnalysisResult, MaterializedViewError,
-    MaterializedViewGenerator, NanoDetectionAlert, NanoSignalDrainReport,
-    NanoSignalEndpointTransport, NanoSignalEngine, NanoSignalEvaluator, NanoSignalOutcome,
-    NanoSignalPlan, NanoSignalProcessorConfig, NanoTier1BatchReport, PendingTier0Gap, RiskResult,
-    RuleTestAdmission, RuleTestAdmissionError, RuleTestPermit, ScoreCalculator, SignalProcessor,
-    SignalProcessorConfig, SuppressedRuleFindings, Tier0SignalRecord, TimeBucket,
+    calculate_next_run_phased, prevalence_backtest_warning_for_ast,
+    prevalence_backtest_warning_for_query, DailyMatchCount, DetectionService,
+    DistributedDetectionScheduler, FindingRateBreaker, FindingRateBreakerConfig,
+    HistoricalAnalysisResult, MaterializedViewError, MaterializedViewGenerator, NanoDetectionAlert,
+    NanoSignalDrainReport, NanoSignalEndpointTransport, NanoSignalEngine, NanoSignalEvaluator,
+    NanoSignalOutcome, NanoSignalPlan, NanoSignalProcessorConfig, NanoTier1BatchReport,
+    PendingTier0Gap, RiskResult, RuleTestAdmission, RuleTestAdmissionError, RuleTestPermit,
+    ScoreCalculator, SignalProcessor, SignalProcessorConfig, SuppressedRuleFindings,
+    Tier0SignalRecord, TimeBucket, PREVALENCE_BACKTEST_WARNING_CLICKHOUSE,
+    PREVALENCE_BACKTEST_WARNING_NANO_SPOOL,
 };
 pub use rule_repository::{
     CoverageAnalysis, CoverageAnalyzer, CoverageFilter, CoverageResult, FolderInfo,

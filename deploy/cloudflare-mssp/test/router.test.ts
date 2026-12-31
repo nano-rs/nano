@@ -31,7 +31,11 @@ vi.mock("@cloudflare/containers", () => ({
       this.running = true;
     }
     async containerFetch(req: Request) {
-      return Response.json({ proxied: true, path: new URL(req.url).pathname });
+      return Response.json({
+        proxied: true,
+        path: new URL(req.url).pathname,
+        headers: Object.fromEntries(req.headers),
+      });
     }
     async stop() {
       this.running = false;
@@ -142,6 +146,7 @@ function makeFakeEnv(opts?: {
   failShredNamespace?: string;
   failConfigureNamespace?: string;
   onWalConfigure?: () => Promise<void>;
+  failWalConfigure?: boolean;
 }) {
   const walLogs = new Map<string, Array<{ body: Record<string, unknown>; headers: Record<string, string> }>>();
   const walShredCalls: string[] = [];
@@ -198,6 +203,7 @@ function makeFakeEnv(opts?: {
       const url = new URL(req.url);
       if (url.pathname === "/configure") {
         if (opts?.onWalConfigure) await opts.onWalConfigure();
+        if (opts?.failWalConfigure) return Response.json({ error: "mock WAL fail" }, { status: 500 });
         return Response.json({ ok: true });
       }
       if (url.pathname === "/append") {
@@ -557,6 +563,7 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
           eps_cap: 500,
           ai_credits_per_month: 2000,
           child_lease_jwt: "lease-v2",
+          ip_allowlist_disabled: true,
           sleep_policy: {
             scale_to_zero: true,
             sleep_after_secs: 900,
@@ -667,6 +674,34 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
       container_instance_type: "standard-3",
     });
 
+    // NAN-6322: the way back in for a customer locked out by their own IP allowlist. It was set in
+    // the first migration above, survives both, and only the operator can change it.
+    const allowlistOff = async () => {
+      const resp = await realContainers.get(`std3:enclave:${ACME_ID}`)!.fetch(
+        new Request("https://container.internal/__internal/status", {
+          headers: { [INTERNAL_DO_SECRET_HEADER]: DRIVER_SECRET },
+        }),
+      );
+      return ((await resp.json()) as { ip_allowlist_disabled: boolean }).ip_allowlist_disabled;
+    };
+    const setAllowlistOff = (value: unknown, token: string) =>
+      handleWorkerFetch(
+        new Request("https://cloud.nano.test/internal/cf-driver/enclaves/acme/policy", {
+          method: "PUT",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ ip_allowlist_disabled: value }),
+        }),
+        env,
+      );
+    expect(await allowlistOff()).toBe(true);
+    expect((await setAllowlistOff(false, "not-the-driver-token-0123456789abcdef")).status).toBe(401);
+    expect((await setAllowlistOff("no", DRIVER_SECRET)).status).toBe(400);
+    expect(await allowlistOff()).toBe(true);
+    expect((await setAllowlistOff(false, DRIVER_SECRET)).status).toBe(200);
+    expect(await allowlistOff()).toBe(false);
+    expect((await setAllowlistOff(undefined, DRIVER_SECRET)).status).toBe(200);
+    expect(await allowlistOff()).toBe(false);
+
     // If old DO config is missing, migrating via PUT /policy MUST fail 409 (never create broken container without DATABASE_URL)!
     await realContainers.get(`std3:enclave:${ACME_ID}`)!.fetch(
       new Request("https://container.internal/__internal/shred", {
@@ -687,6 +722,84 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
     );
     expect(brokenMigrate.status).toBe(409);
     expect(routes.get("acme")?.container_instance_type).toBe("standard-3");
+  });
+
+  it("NAN-6322: records every change of the IP allowlist switch that took effect, and no other", async () => {
+    const opts: NonNullable<Parameters<typeof makeFakeEnv>[0]> = {};
+    const { env } = makeFakeEnv(opts);
+    env.OPS_TELEMETRY_INGEST_BASE_URL = "https://ingest.ops.test";
+    env.OPS_TELEMETRY_TOKEN = "nit_synthetic_1234567890abcdef";
+    const events: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      events.push(...String(init.body).trim().split("\n").map((line) => JSON.parse(line)));
+      return new Response(null, { status: 202 });
+    });
+    const put = async (path: string, body: Record<string, unknown>) => {
+      events.length = 0;
+      const resp = await handleWorkerFetch(
+        new Request(`https://cloud.nano.test/internal/cf-driver/enclaves/acme${path}`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${DRIVER_SECRET}`, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+      return { status: resp.status, recorded: events.map((e) => [e.event_type, e.enclave_id, e.details]) };
+    };
+    const recorded = (disabled: boolean, complete = true) => [
+      ["ip_allowlist_switch_changed", ACME_ID, { ip_allowlist_disabled: disabled, policy_update_complete: complete }],
+    ];
+    try {
+      const registered = await put("", {
+        enclave_id: ACME_ID,
+        slug: "acme",
+        status: "active",
+        plan_tier: "startup",
+        ingest_paused: false,
+        eps_cap: 150,
+        bytes_per_sec_cap: 500_000,
+        r2_bucket: "nano-cf-mssp-prod-acme",
+        r2_endpoint: "https://acct.r2.cloudflarestorage.com",
+        r2_prefix: `enclaves/${ACME_ID}`,
+        r2_upload_mode: "direct",
+        r2_bridge_token_sha256: await sha256Hex("bridge-secret-acme"),
+        pg_database_url: "postgres://nano_role_acme:synthetic@ps.db:5432/acme?sslmode=require",
+        jwt_secret: "synthetic-jwt",
+        encryption_key: "synthetic-key",
+        internal_control_token: "synthetic-control",
+        parent_license_json: "{}",
+        child_lease_jwt: "lease",
+        wal_flush_port: 18080,
+        container_instance_type: "standard-1",
+        sleep_policy: { scale_to_zero: true, sleep_after_secs: 600, keep_alive: false },
+        active_credentials: [],
+      });
+      expect(registered).toEqual({ status: 200, recorded: [] });
+
+      // Same container size.
+      expect(await put("/policy", { ip_allowlist_disabled: true })).toEqual({ status: 200, recorded: recorded(true) });
+      expect(await put("/policy", { eps_cap: 200 })).toEqual({ status: 200, recorded: [] });
+      opts.failConfigureNamespace = "std1";
+      expect(await put("/policy", { ip_allowlist_disabled: false })).toEqual({ status: 502, recorded: [] });
+      // The container already holds the new value, although the rest of the update failed.
+      opts.failConfigureNamespace = undefined;
+      opts.failWalConfigure = true;
+      expect(await put("/policy", { ip_allowlist_disabled: false })).toEqual({
+        status: 502,
+        recorded: recorded(false, false),
+      });
+
+      // Another container size. A failure puts the old container back.
+      const grow = { ip_allowlist_disabled: true, container_instance_type: "standard-2" };
+      expect(await put("/policy", grow)).toEqual({ status: 502, recorded: [] });
+      opts.failWalConfigure = false;
+      opts.failConfigureNamespace = "std2";
+      expect(await put("/policy", grow)).toEqual({ status: 502, recorded: [] });
+      opts.failConfigureNamespace = undefined;
+      expect(await put("/policy", grow)).toEqual({ status: 200, recorded: recorded(true) });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("P0-2 rollback: keeps old route & old DO intact when target container DO configure fails during tier migration", async () => {
@@ -1280,14 +1393,42 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
     expect(okBare.status).toBe(308);
     expect(okBare.headers.get("location")).toBe("/t/acme/?foo=1");
 
-    // 4. Static SPA assets (/enclave-assets/*) proxy cleanly while awake and reject path traversal
+    // NAN-6322: the enclave gets the address Cloudflare measured, never one the client claims.
+    const seen = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/t/acme/api/rules", {
+        headers: {
+          "cf-connecting-ip": "198.51.100.10",
+          "x-nano-client-ip": "127.0.0.1",
+          "x-nano-client-ip-proof": "claimed",
+          "x-forwarded-for": "127.0.0.1",
+          "x-real-ip": "127.0.0.1",
+          "true-client-ip": "127.0.0.1",
+          forwarded: "for=127.0.0.1",
+        },
+      }),
+      env,
+    );
+    expect(seen.status).toBe(200);
+    const seenHeaders = ((await seen.json()) as { headers: Record<string, string> }).headers;
+    expect(seenHeaders["x-nano-client-ip"]).toBe("198.51.100.10");
+    expect(JSON.stringify(seenHeaders)).not.toContain("127.0.0.1");
+    // Proof for the container object, and never the shared secret itself.
+    expect(seenHeaders["x-nano-client-ip-proof"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(seenHeaders)).not.toContain(env.CF_EDGE_DRIVER_TOKEN);
+
+    // 4. Static SPA assets (/enclave-assets/*) proxy cleanly while awake (without leaking internal headers) and reject path traversal
     const assetOk = await handleWorkerFetch(
       new Request("https://cloud.nano.test/enclave-assets/assets/index-abc.js", {
-        headers: { referer: "https://cloud.nano.test/t/acme/setup" },
+        headers: {
+          "cf-connecting-ip": "198.51.100.10",
+          referer: "https://cloud.nano.test/t/acme/setup",
+        },
       }),
       env,
     );
     expect(assetOk.status).toBe(200);
+    expect(assetOk.headers.get("x-nano-enclave-state")).toBeNull();
+    expect(assetOk.headers.get("x-nano-wake-ms")).toBeNull();
     expect(await assetOk.json()).toMatchObject({
       proxied: true,
       path: "/enclave-assets/assets/index-abc.js",
@@ -1313,6 +1454,12 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
       env,
     );
     expect(assetWhileSleeping.status).toBe(503);
+    expect(assetWhileSleeping.headers.get("x-nano-enclave-state")).toBeNull();
+    expect(assetWhileSleeping.headers.get("cache-control")).toBe("no-store");
+    expect(await assetWhileSleeping.json()).toEqual({
+      code: "static_assets_unavailable",
+      message: "static assets temporarily unavailable",
+    });
     expect((ctr as unknown as { running: boolean }).running).toBe(false);
 
     // 6. First-boot vs waking HTML copy differs accurately
@@ -1326,7 +1473,7 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
   });
 
   it("supports subdomain ingest without X-Customer-Id, /t/<slug>/ingest, and zero-trust in-app token sync", async () => {
-    const { env } = makeFakeEnv();
+    const { env, walLogs } = makeFakeEnv();
     env.EDGE_PUBLIC_URL = "https://cloud.nano.test";
     const edgeToken = "nit_acme_edgesecret001";
     const appToken = "ns_ing_appsecret001";
@@ -1474,5 +1621,80 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
       env,
     );
     expect(rightEndpoint.status).toBe(202);
+
+    // 8. NAN-6309 (f064): a header cannot move a bound token's events to another source.
+    const walEntries = () => walLogs.get(`wal:${ACME_ID}`) ?? [];
+    const spoofed = await handleWorkerFetch(
+      new Request("https://acme.cloud.nano.test/ingest", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${appToken}`,
+          "content-type": "application/json",
+          "x-source-type": "aws:cloudtrail",
+        },
+        body: JSON.stringify({ eventType: "user.session.start" }),
+      }),
+      env,
+    );
+    expect(spoofed.status).toBe(202);
+    expect(walEntries().at(-1)!.body).toMatchObject({
+      source_type: "okta_system_log",
+      auth: {
+        credential: "app",
+        ingest_mode: "raw",
+        bound_source_type: "okta_system_log",
+        claimed_source_type: "aws:cloudtrail",
+      },
+    });
+
+    // 9. NAN-6309 (f090): only a direct_ocsf app token may post to /v1/direct-ocsf.
+    const before = walEntries().length;
+    for (const target of [
+      "https://acme.cloud.nano.test/v1/direct-ocsf",
+      "https://cloud.nano.test/t/acme/v1/direct-ocsf",
+    ]) {
+      const notDirect = await handleWorkerFetch(
+        new Request(target, {
+          method: "POST",
+          headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ class_uid: 3002 }),
+        }),
+        env,
+      );
+      expect(notDirect.status).toBe(403);
+      const refusal = await notDirect.text();
+      expect(JSON.parse(refusal)).toMatchObject({ code: "ingest_mode_mismatch" });
+      expect(refusal).toContain("create an ingest token with ingest_mode direct_ocsf");
+    }
+    expect(walEntries().length).toBe(before);
+
+    // 10. NAN-6309: a long bound name is not cut short, and a blank one never means "not bound".
+    const longName = `hr,${"x".repeat(200)}`;
+    const send = async (sourceType: string) => {
+      const sync = await handleWorkerFetch(
+        new Request(`https://cloud.nano.test/internal/enclave-sync/${ACME_ID}/ingest-tokens`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${syncControlToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            tokens: [{ token_hash: await sha256Hex(appToken), source_type: sourceType, ingest_mode: "standard" }],
+          }),
+        }),
+        env,
+      );
+      expect(sync.status).toBe(200);
+      return handleWorkerFetch(
+        new Request("https://acme.cloud.nano.test/ingest", {
+          method: "POST",
+          headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ n: sourceType.length }),
+        }),
+        env,
+      );
+    };
+    expect((await send(longName)).status).toBe(202);
+    expect(walEntries().at(-1)!.body).toMatchObject({ auth: { bound_source_type: longName } });
+    const afterLong = walEntries().length;
+    expect((await send("   ")).status).toBe(403);
+    expect(walEntries().length).toBe(afterLong);
   });
 });

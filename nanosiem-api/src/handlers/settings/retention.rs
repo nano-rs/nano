@@ -263,6 +263,7 @@ pub async fn update_retention_config(
     Json(request): Json<UpdateRetentionRequest>,
 ) -> Result<Json<RetentionConfigResponse>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_RETENTION)?;
+    super::ensure_not_tenant_limited(&auth)?;
 
     let settings = SystemSettings::new(state.pool.clone());
 
@@ -331,6 +332,7 @@ pub async fn run_retention_now(
     Extension(client): Extension<ClientContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_RETENTION)?;
+    super::ensure_not_tenant_limited(&auth)?;
 
     let settings = SystemSettings::new(state.pool.clone());
     let dropped = settings.run_retention_now().await?;
@@ -1379,6 +1381,7 @@ pub async fn update_clickhouse_retention(
     Json(request): Json<UpdateClickHouseRetentionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_RETENTION)?;
+    super::ensure_not_tenant_limited(&auth)?;
 
     nanosiem_core::settings::validate_clickhouse_retention_days(request.retention_days)?;
 
@@ -1672,6 +1675,7 @@ pub async fn run_clickhouse_retention_now(
     Extension(client): Extension<ClientContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_RETENTION)?;
+    super::ensure_not_tenant_limited(&auth)?;
 
     if let Some(ref nano) = state.nano_ocsf {
         let record = nanosiem_core::settings::read_clickhouse_retention_record(&state.pool)

@@ -4,6 +4,8 @@
 //!
 //! Requirements: 6.1, 6.2, 6.3, 6.6
 
+use std::collections::HashMap;
+
 use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
@@ -228,6 +230,39 @@ impl GroupRepository {
         Ok(())
     }
 
+    /// The roles of every group, by group id.
+    pub async fn roles_by_group(
+        &self,
+    ) -> Result<HashMap<Uuid, Vec<RoleSummary>>, GroupRepositoryError> {
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT gr.group_id, r.id, r.name FROM group_roles gr \
+             JOIN roles r ON r.id = gr.role_id ORDER BY r.name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut roles: HashMap<Uuid, Vec<RoleSummary>> = HashMap::new();
+        for (group, id, name) in rows {
+            roles.entry(group).or_default().push(RoleSummary { id, name });
+        }
+        Ok(roles)
+    }
+
+    /// How many members each group has, by group id; a group without any is
+    /// left out. `among` counts only those accounts.
+    pub async fn member_counts(
+        &self,
+        among: Option<&[Uuid]>,
+    ) -> Result<HashMap<Uuid, i64>, GroupRepositoryError> {
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT group_id, COUNT(*) FROM user_groups \
+              WHERE $1::uuid[] IS NULL OR user_id = ANY($1) GROUP BY group_id",
+        )
+        .bind(among)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Get roles assigned to a group
     /// Requirements: 6.2
     pub async fn get_group_roles(
@@ -312,6 +347,7 @@ impl GroupRepository {
             .await?;
         }
 
+        crate::auth::authz_generation::bump_group_members(&mut tx, group_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -350,6 +386,7 @@ impl GroupRepository {
             .execute(&mut *tx)
             .await?;
         }
+        crate::auth::authz_generation::bump_group_members(&mut tx, group_id).await?;
         tx.commit().await?;
         Ok(())
     }

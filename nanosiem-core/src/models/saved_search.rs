@@ -26,6 +26,12 @@ pub struct SavedSearch {
     #[serde(default, with = "typeid::user::opt")]
     #[schema(value_type = Option<String>)]
     pub user_id: Option<Uuid>,
+    /// API key that created this saved search, when created via API key (NAN-6425).
+    /// Internal ownership provenance — omitted from JSON/OpenAPI responses.
+    #[serde(skip)]
+    #[sqlx(default)]
+    #[schema(ignore)]
+    pub created_by_api_key_id: Option<Uuid>,
     pub visibility: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
 }

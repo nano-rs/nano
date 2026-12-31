@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import { DEPLOY_REQUEST_TIMEOUT_MS, type LongRequest } from './log-sources';
 import type {
   SourceConfiguration,
@@ -69,11 +70,11 @@ export class SourceConfigsApi {
   }
 
   async getSourceConfig(id: string): Promise<SourceConfiguration> {
-    return this.request<SourceConfiguration>(`/api/source-configurations/${id}`);
+    return this.request<SourceConfiguration>(`/api/source-configurations/${pathSegment(id)}`);
   }
 
   async getSourceConfigWithRules(id: string): Promise<SourceConfigurationWithRules> {
-    return this.request<SourceConfigurationWithRules>(`/api/source-configurations/${id}/full`);
+    return this.request<SourceConfigurationWithRules>(`/api/source-configurations/${pathSegment(id)}/full`);
   }
 
   async createSourceConfig(request: NewSourceConfiguration): Promise<SourceConfiguration> {
@@ -88,7 +89,7 @@ export class SourceConfigsApi {
     id: string,
     request: UpdateSourceConfiguration
   ): Promise<SourceConfiguration> {
-    return this.request<SourceConfiguration>(`/api/source-configurations/${id}`, {
+    return this.request<SourceConfiguration>(`/api/source-configurations/${pathSegment(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
@@ -96,7 +97,7 @@ export class SourceConfigsApi {
   }
 
   async deleteSourceConfig(id: string): Promise<{ deleted: boolean }> {
-    return this.request<{ deleted: boolean }>(`/api/source-configurations/${id}`, {
+    return this.request<{ deleted: boolean }>(`/api/source-configurations/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -105,7 +106,7 @@ export class SourceConfigsApi {
     id: string,
     enabled: boolean
   ): Promise<SourceConfiguration> {
-    return this.request<SourceConfiguration>(`/api/source-configurations/${id}/toggle`, {
+    return this.request<SourceConfiguration>(`/api/source-configurations/${pathSegment(id)}/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
@@ -118,14 +119,14 @@ export class SourceConfigsApi {
 
   async deploySourceConfig(id: string): Promise<SourceConfigDeploymentResult> {
     return this.deployRequest<SourceConfigDeploymentResult>(
-      `/api/source-configurations/${id}/deploy`,
+      `/api/source-configurations/${pathSegment(id)}/deploy`,
       { method: 'POST' }
     );
   }
 
   async undeploySourceConfig(id: string): Promise<SourceConfigDeploymentResult> {
     return this.deployRequest<SourceConfigDeploymentResult>(
-      `/api/source-configurations/${id}/undeploy`,
+      `/api/source-configurations/${pathSegment(id)}/undeploy`,
       { method: 'POST' }
     );
   }
@@ -139,7 +140,7 @@ export class SourceConfigsApi {
 
   async getSourceConfigDeployments(id: string): Promise<SourceConfigDeployment[]> {
     return this.request<SourceConfigDeployment[]>(
-      `/api/source-configurations/${id}/deployments`
+      `/api/source-configurations/${pathSegment(id)}/deployments`
     );
   }
 
@@ -149,7 +150,7 @@ export class SourceConfigsApi {
 
   async listRoutingRules(sourceConfigId: string): Promise<RoutingRule[]> {
     return this.request<RoutingRule[]>(
-      `/api/source-configurations/${sourceConfigId}/rules`
+      `/api/source-configurations/${pathSegment(sourceConfigId)}/rules`
     );
   }
 
@@ -158,7 +159,7 @@ export class SourceConfigsApi {
     request: NewRoutingRule
   ): Promise<RoutingRule> {
     return this.request<RoutingRule>(
-      `/api/source-configurations/${sourceConfigId}/rules`,
+      `/api/source-configurations/${pathSegment(sourceConfigId)}/rules`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -173,7 +174,7 @@ export class SourceConfigsApi {
     request: UpdateRoutingRule
   ): Promise<RoutingRule> {
     return this.request<RoutingRule>(
-      `/api/source-configurations/${sourceConfigId}/rules/${ruleId}`,
+      `/api/source-configurations/${pathSegment(sourceConfigId)}/rules/${pathSegment(ruleId)}`,
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -187,7 +188,7 @@ export class SourceConfigsApi {
     ruleId: string
   ): Promise<{ deleted: boolean }> {
     return this.request<{ deleted: boolean }>(
-      `/api/source-configurations/${sourceConfigId}/rules/${ruleId}`,
+      `/api/source-configurations/${pathSegment(sourceConfigId)}/rules/${pathSegment(ruleId)}`,
       { method: 'DELETE' }
     );
   }
@@ -197,7 +198,7 @@ export class SourceConfigsApi {
     ruleOrder: string[]
   ): Promise<RoutingRule[]> {
     return this.request<RoutingRule[]>(
-      `/api/source-configurations/${sourceConfigId}/rules/reorder`,
+      `/api/source-configurations/${pathSegment(sourceConfigId)}/rules/reorder`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -217,7 +218,7 @@ export class SourceConfigsApi {
     request: RoutingRuleReachabilityRequest
   ): Promise<RoutingRuleReachability> {
     return this.request<RoutingRuleReachability>(
-      `/api/source-configurations/${sourceConfigId}/rules/check-reachability`,
+      `/api/source-configurations/${pathSegment(sourceConfigId)}/rules/check-reachability`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

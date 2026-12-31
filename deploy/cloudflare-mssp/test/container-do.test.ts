@@ -109,7 +109,7 @@ vi.mock("@cloudflare/containers", () => {
   return { Container: MockContainer };
 });
 
-import { INTERNAL_DO_SECRET_HEADER } from "../src/auth.js";
+import { INTERNAL_DO_SECRET_HEADER, clientIpProof } from "../src/auth.js";
 import {
   CONSOLE_ACTIVITY_PERSIST_THROTTLE_MS,
   EnclaveContainerDO,
@@ -1149,5 +1149,69 @@ describe("EnclaveContainerDO internal auth, scale-to-zero WAL grace, keepAlive, 
       }),
     );
     expect(statusAfter.status).toBe(404);
+  });
+
+  it("NAN-6322: passes a client address on only when the current Worker proves it, and can turn the enclave's allowlist off", async () => {
+    mockControl.running = false;
+    mockControl.onStartHook = null;
+    const { ctx } = makeFakeState();
+    const doInst = new EnclaveContainerDO(ctx, { CF_EDGE_DRIVER_TOKEN: DRIVER_SECRET } as CloudflareWorkerEnv);
+    const enclaveId = "01945000-0000-7000-8000-000000000012";
+    const configure = (extra: Record<string, unknown>) =>
+      doInst.fetch(
+        new Request("https://container.internal/__internal/configure", {
+          method: "POST",
+          headers: { "content-type": "application/json", [INTERNAL_DO_SECRET_HEADER]: DRIVER_SECRET },
+          body: JSON.stringify({ enclave_id: enclaveId, slug: "acme", plan_tier: "hobby", ...extra }),
+        }),
+      );
+    // What the container's nginx receives for a request with these headers.
+    const seenByContainer = async (headers: Record<string, string>) => {
+      const req = () =>
+        new Request("https://enclave-container.internal/api/rules", {
+          headers: { ...headers, "x-nano-wait-for-wake": "true" },
+        });
+      expect((await doInst.fetch(req())).status).toBe(200);
+      const { ["x-nano-client-ip"]: ip, ["x-nano-client-ip-proof"]: proof } = mockControl.lastFetchHeaders;
+      return { ip, proof };
+    };
+    await configure({});
+
+    const ip = "198.51.100.7";
+    const fromWorker = (await clientIpProof(DRIVER_SECRET, enclaveId, ip))!;
+    const proven = await seenByContainer({ "x-nano-client-ip": ip, "x-nano-client-ip-proof": fromWorker });
+    const token = mockControl.lastStartEnv.NANO_CLIENT_IP_PROOF_TOKEN;
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    expect(proven).toEqual({ ip, proof: token });
+    expect(fromWorker).not.toBe(token);
+    expect(mockControl.lastStartEnv.NANO_IP_ALLOWLIST_DISABLED).toBeUndefined();
+
+    // The Worker could not measure an address: proven, but empty.
+    const unknown = (await clientIpProof(DRIVER_SECRET, enclaveId, ""))!;
+    expect(await seenByContainer({ "x-nano-client-ip-proof": unknown })).toEqual({ ip: undefined, proof: token });
+
+    // An older Worker passes on what the client claims: no proof, a guess, or proof for another
+    // address or enclave.
+    const otherEnclave = (await clientIpProof(DRIVER_SECRET, "01945000-0000-7000-8000-000000000013", ip))!;
+    const unproven: Record<string, string>[] = [
+      { "x-nano-client-ip": ip },
+      { "x-nano-client-ip": ip, "x-nano-client-ip-proof": "guess" },
+      { "x-nano-client-ip": "203.0.113.9", "x-nano-client-ip-proof": fromWorker },
+      { "x-nano-client-ip": ip, "x-nano-client-ip-proof": otherEnclave },
+    ];
+    for (const headers of unproven) {
+      expect(await seenByContainer(headers)).toEqual({ ip: undefined, proof: undefined });
+    }
+
+    // Break-glass: the container restarts without its allowlist, and with it again when cleared.
+    const starts = mockControl.startCalls;
+    await configure({ ip_allowlist_disabled: true });
+    await seenByContainer({});
+    expect(mockControl.lastStartEnv.NANO_IP_ALLOWLIST_DISABLED).toBe("true");
+    expect(mockControl.lastStartEnv.NANO_CLIENT_IP_PROOF_TOKEN).toBe(token);
+    await configure({ ip_allowlist_disabled: false });
+    await seenByContainer({});
+    expect(mockControl.lastStartEnv.NANO_IP_ALLOWLIST_DISABLED).toBeUndefined();
+    expect(mockControl.startCalls).toBe(starts + 2);
   });
 });

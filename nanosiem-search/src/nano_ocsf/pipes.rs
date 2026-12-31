@@ -1359,6 +1359,10 @@ pub struct PostPipeContext<'a> {
     pub subsearch_depth: usize,
     pub tenant_id: &'a str,
     pub prevalence: Option<&'a PrevalenceSnapshot>,
+    /// Optional reference timestamp (UTC epoch ms) used in place of `now_ms` when
+    /// evaluating `| prevalence *_first_seen` conditions (e.g., stepped historical
+    /// backtest windows anchored to `window.end`, NAN-6428).
+    pub prevalence_reference_ms: Option<i64>,
     /// Optional static lookup tables (`lowercase_table_name -> rows`) for `lookup` / `inputlookup`.
     pub lookups: Option<&'a HashMap<String, Vec<Value>>>,
     /// Optional dynamic [`LookupTableProvider`] (in-memory or PG-backed `LookupService`/`InputLookupService`).
@@ -1376,6 +1380,7 @@ impl<'a> PostPipeContext<'a> {
             subsearch_depth: 0,
             tenant_id: "default",
             prevalence: None,
+            prevalence_reference_ms: None,
             lookups: None,
             lookup_provider: None,
             subsearch_runner: None,
@@ -3160,17 +3165,6 @@ fn field_is_empty(obj: &Map<String, Value>, key: &str) -> bool {
     }
 }
 
-/// Return `true` when `val` matches any active GDPR Art. 17 tombstone.
-#[inline]
-pub(crate) fn value_matches_gdpr_tombstone(
-    val: &str,
-    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
-    salt: Option<&str>,
-) -> bool {
-    !val.is_empty()
-        && nanosiem_core::search::external_executor::redact_string(val, tombstones, salt) != val
-}
-
 /// Fail-closed GDPR Art. 17 scrubbing for a resolved identity record (Fable R1 P2-10):
 /// if ANY identity attribute (`lookup_key`, `ip`, `hostname`, `fqdn`, `user`, `display_name`,
 /// `email`, `department`, `title`) OR ANY candidate (`hostname`, `user`) matches a tombstone,
@@ -3179,65 +3173,76 @@ pub(crate) fn value_matches_gdpr_tombstone(
 pub(crate) fn scrub_resolved_identity_for_gdpr(
     lookup_key: Option<&str>,
     resolved: Option<ResolvedIdentity>,
-    gdpr_redaction: Option<(
-        &[nanosiem_core::search::external_executor::GdprTombstone],
-        Option<&str>,
-    )>,
+    redactor: Option<&nanosiem_core::search::external_executor::GdprRedactor>,
 ) -> Option<ResolvedIdentity> {
-    let id = resolved?;
-    let Some((tombstones, salt)) = gdpr_redaction else {
+    let mut id = resolved?;
+    let Some(redactor) = redactor else {
         return Some(id);
     };
-    if tombstones.is_empty() {
-        return Some(id);
-    }
+    // The whole profile goes, so only a certain match counts.
     let any_field_matches = lookup_key
-        .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        .is_some_and(|v| redactor.names_subject(v))
         || id
             .ip
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .hostname
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .fqdn
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .user
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .display_name
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .email
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .department
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id
             .title
             .as_deref()
-            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+            .is_some_and(|v| redactor.names_subject(v))
         || id.identity_candidates.iter().any(|c| {
             c.hostname
                 .as_deref()
-                .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+                .is_some_and(|v| redactor.names_subject(v))
                 || c.user
                     .as_deref()
-                    .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+                    .is_some_and(|v| redactor.names_subject(v))
         });
     if any_field_matches {
-        None
-    } else {
-        Some(id)
+        return None;
     }
+    // A longer name with an erased one in it is masked before a later pipe can encode it.
+    for value in [
+        &mut id.ip,
+        &mut id.hostname,
+        &mut id.fqdn,
+        &mut id.user,
+        &mut id.display_name,
+        &mut id.email,
+        &mut id.department,
+        &mut id.title,
+    ] {
+        value.iter_mut().for_each(|v| redactor.mask_in_place(v));
+    }
+    for candidate in &mut id.identity_candidates {
+        candidate.hostname.iter_mut().for_each(|v| redactor.mask_in_place(v));
+        candidate.user.iter_mut().for_each(|v| redactor.mask_in_place(v));
+    }
+    Some(id)
 }
 
 fn apply_resolve_identity_stage(
@@ -3260,6 +3265,10 @@ fn apply_resolve_identity_stage(
         return Ok(rows);
     }
 
+    let redactor = runtime
+        .gdpr_redaction
+        .filter(|(tombstones, _)| !tombstones.is_empty())
+        .map(|(tombstones, salt)| nanosiem_core::search::external_executor::GdprRedactor::new(tombstones, salt));
     let kind = resolve_identity_kind(field);
     let mapped = map_udm_to_ocsf_field(field);
     let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(86_400_000);
@@ -3436,7 +3445,7 @@ fn apply_resolve_identity_stage(
         let resolved = scrub_resolved_identity_for_gdpr(
             raw_val.as_deref(),
             resolved,
-            runtime.gdpr_redaction,
+            redactor.as_ref(),
         );
 
         let Some(obj) = row.as_object_mut() else {
@@ -7070,7 +7079,7 @@ fn apply_anomaly_stage(
         scored.push((score, row));
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     Ok(scored.into_iter().map(|(_, r)| r).collect())
 }
 
@@ -8321,7 +8330,7 @@ fn compute_rich_aggregation_with_budgets(
             if !nums.is_empty() && nums.len() == flat.len() {
                 Ok(nums
                     .into_iter()
-                    .min_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+                    .min_by(|a, b| a.total_cmp(b))
                     .map(f64_to_json)
                     .unwrap_or(Value::Null))
             } else {
@@ -8351,7 +8360,7 @@ fn compute_rich_aggregation_with_budgets(
             if !nums.is_empty() && nums.len() == flat.len() {
                 Ok(nums
                     .into_iter()
-                    .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+                    .max_by(|a, b| a.total_cmp(b))
                     .map(f64_to_json)
                     .unwrap_or(Value::Null))
             } else {
@@ -8579,13 +8588,13 @@ fn compute_numeric_agg(func: &CoreAggFunc, nums: &mut [f64]) -> Value {
         CoreAggFunc::Min => nums
             .iter()
             .copied()
-            .min_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+            .min_by(|a, b| a.total_cmp(b))
             .map(f64_to_json)
             .unwrap_or(Value::Null),
         CoreAggFunc::Max => nums
             .iter()
             .copied()
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+            .max_by(|a, b| a.total_cmp(b))
             .map(f64_to_json)
             .unwrap_or(Value::Null),
         CoreAggFunc::Median => compute_percentile(nums, 50.0)
@@ -8615,12 +8624,12 @@ fn compute_numeric_agg(func: &CoreAggFunc, nums: &mut [f64]) -> Value {
             let lo = nums
                 .iter()
                 .copied()
-                .min_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+                .min_by(|a, b| a.total_cmp(b))
                 .unwrap_or(0.0);
             let hi = nums
                 .iter()
                 .copied()
-                .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+                .max_by(|a, b| a.total_cmp(b))
                 .unwrap_or(0.0);
             f64_to_json(hi - lo)
         }
@@ -8633,7 +8642,7 @@ pub fn compute_percentile(values: &mut [f64], p: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    values.sort_by(|a, b| a.total_cmp(b));
     if values.len() == 1 {
         return Some(values[0]);
     }
@@ -9601,8 +9610,8 @@ fn insert_indexed_lookup_output(
     obj.insert(target.to_string(), value);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn is_external_lookup_url(target: &str) -> bool {
+/// `true` when a lookup target is an address to download, not the name of a stored table.
+pub(crate) fn is_external_lookup_url(target: &str) -> bool {
     let trimmed = target.trim();
     trimmed
         .get(..7)
@@ -10206,9 +10215,11 @@ fn apply_prevalence_stage(
             }
         }
 
+        let prevalence_now_ms = ctx.prevalence_reference_ms.unwrap_or(ctx.now_ms);
+        let anchored_ref_ms = ctx.prevalence_reference_ms;
         let passes = conditions.iter().all(|c| {
             // Novel artifact extracted on the row (`fs == None`) uses effective `first_seen_ms`
-            // of `ctx.now_ms` (matching Gear-1 parity), while rows lacking an artifact of the
+            // of `prevalence_now_ms` (matching Gear-1 parity), while rows lacking an artifact of the
             // condition's kind evaluate to `None` -> `false`.
             let lhs = match c.field {
                 PrevalenceField::HashPrevalence => per_kind
@@ -10216,62 +10227,76 @@ fn apply_prevalence_stage(
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::HashFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::FileHash)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::DomainPrevalence => per_kind
                     .get(&PrevalenceEntityKind::Domain)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::DomainFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::Domain)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::RegisteredDomainPrevalence => per_kind
                     .get(&PrevalenceEntityKind::RegisteredDomain)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::RegisteredDomainFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::RegisteredDomain)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::IpPrevalence => per_kind
                     .get(&PrevalenceEntityKind::DestIp)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::IpFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::DestIp)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::SrcIpPrevalence => per_kind
                     .get(&PrevalenceEntityKind::SrcIp)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::SrcIpFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::SrcIp)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::WebSrcIpPrevalence => per_kind
                     .get(&PrevalenceEntityKind::WebSrcIp)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::WebSrcIpFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::WebSrcIp)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::ProcessPrevalence => per_kind
                     .get(&PrevalenceEntityKind::ProcessName)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::ProcessFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::ProcessName)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
                 PrevalenceField::ParentChildPrevalence => per_kind
                     .get(&PrevalenceEntityKind::ParentChildProcess)
                     .map(|(hc, _, _)| *hc as i64),
                 PrevalenceField::ParentChildFirstSeen => per_kind
                     .get(&PrevalenceEntityKind::ParentChildProcess)
-                    .map(|(_, fs, _)| fs.unwrap_or(ctx.now_ms)),
+                    .map(|(_, fs, _)| fs.unwrap_or(prevalence_now_ms)),
             };
             let Some(l) = lhs else {
                 return false;
             };
             let r = match &c.threshold {
                 PrevalenceThreshold::Count(n) => *n as i64,
-                PrevalenceThreshold::Duration(d) => ctx.now_ms.saturating_sub(d.as_millis() as i64),
+                PrevalenceThreshold::Duration(d) => {
+                    // NAN-6428 (Fable P1-3): clamp `u128` ms to `i64::MAX` matching `adapter.rs`
+                    // so extreme durations cannot wrap negative and invert the filter.
+                    let dur_ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+                    prevalence_now_ms.saturating_sub(dur_ms)
+                }
             };
+            let is_first_seen = c.field.is_timestamp_field();
             match c.operator {
                 PrevalenceOperator::Lt => l < r,
                 PrevalenceOperator::Lte => l <= r,
-                PrevalenceOperator::Gt => l > r,
-                PrevalenceOperator::Gte => l >= r,
+                // NAN-6428 (Fable P1-1): symmetric with Gear-1 — when anchored to a historical
+                // backtest window end (`Some(ref_ms)`), reject `first_seen_ms > ref_ms` so records
+                // whose snapshot history starts after `ref_ms` never spuriously match earlier
+                // windows. Live mode (`None`) keeps tolerating slight positive host clock skew.
+                PrevalenceOperator::Gt => {
+                    l > r && (!is_first_seen || anchored_ref_ms.is_none_or(|ref_ms| l <= ref_ms))
+                }
+                PrevalenceOperator::Gte => {
+                    l >= r && (!is_first_seen || anchored_ref_ms.is_none_or(|ref_ms| l <= ref_ms))
+                }
                 PrevalenceOperator::Eq => l == r,
                 PrevalenceOperator::Ne => l != r,
             }
@@ -10561,11 +10586,40 @@ pub fn json_to_raw_string(v: &Value) -> String {
     }
 }
 
+/// Total order over JSON cells for `sort`, `top` and the min/max style commands.
+///
+/// Numbers (and numeric strings) compare as numbers, everything else as text. Comparing each
+/// PAIR by whichever rule fits it is not a total order: `"10" < "5a"` (text), `"5a" < "9"`
+/// (text) but `"9" < "10"` (number) is a cycle, and Rust's sort panics on it. So every value
+/// first gets one rank, and only values of the same rank are compared with each other:
+/// empty/null, text that sorts before the digits (`"-"`, `"(none)"`), numbers, other text.
 fn cmp_json_values(a: &Value, b: &Value) -> Ordering {
-    if let (Some(fa), Some(fb)) = (json_to_f64(a), json_to_f64(b)) {
-        return fa.partial_cmp(&fb).unwrap_or(Ordering::Equal);
+    enum Key {
+        Number(f64),
+        Text(u8, String),
     }
-    json_to_raw_string(a).cmp(&json_to_raw_string(b))
+    fn key(v: &Value) -> Key {
+        if let Some(f) = json_to_f64(v) {
+            return Key::Number(f);
+        }
+        let raw = json_to_raw_string(v);
+        let rank = if raw.is_empty() {
+            0
+        } else if raw.as_str() < "0" {
+            1
+        } else {
+            3
+        };
+        Key::Text(rank, raw)
+    }
+    const NUMBER_RANK: u8 = 2;
+    match (key(a), key(b)) {
+        // `json_to_f64` only returns finite numbers, so `partial_cmp` is total here.
+        (Key::Number(fa), Key::Number(fb)) => fa.partial_cmp(&fb).unwrap_or(Ordering::Equal),
+        (Key::Number(_), Key::Text(rank, _)) => NUMBER_RANK.cmp(&rank),
+        (Key::Text(rank, _), Key::Number(_)) => rank.cmp(&NUMBER_RANK),
+        (Key::Text(ra, sa), Key::Text(rb, sb)) => ra.cmp(&rb).then_with(|| sa.cmp(&sb)),
+    }
 }
 
 fn glob_matches(pattern: &str, text: &str) -> bool {
@@ -11747,6 +11801,45 @@ pub fn search_expr_has_computed_predicate(expr: &SearchExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// f286: `sort` must never see a cycle (`"10" < "5a" < "9" < "10"`), or the standard
+    /// library's sort panics and the search fails.
+    #[test]
+    fn f286_mixed_number_and_text_cells_have_a_total_order() {
+        let vals: Vec<Value> = vec![
+            json!("10"), json!("5a"), json!("9"), json!(10), json!(9.5), json!("-"), json!(""),
+            Value::Null, json!("NaN"), json!("inf"), json!(true), json!("abc"), json!("-3"),
+            json!("1e3"), json!(["x"]), json!({"k": 1}), json!(" 7 "), json!("(none)"),
+            json!(-0.0), json!(0),
+        ];
+        for a in &vals {
+            for b in &vals {
+                assert_eq!(cmp_json_values(a, b), cmp_json_values(b, a).reverse(), "{a} vs {b}");
+                for c in &vals {
+                    if cmp_json_values(a, b).is_le() && cmp_json_values(b, c).is_le() {
+                        assert!(cmp_json_values(a, c).is_le(), "cycle: {a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+        // Large mixed column: the shape that made `sort_by` panic.
+        let mut col: Vec<Value> = (0..2_000u32)
+            .map(|i| match i % 3 {
+                0 => json!((i * 7919 % 1000).to_string()),
+                1 => json!(format!("{}a", i * 104_729 % 1000)),
+                _ => json!(i * 31 % 1000),
+            })
+            .collect();
+        col.sort_by(cmp_json_values);
+
+        // The visible order of ordinary columns is unchanged.
+        let mut nums = vec![json!("10"), json!(9), json!(""), json!("2"), json!("-")];
+        nums.sort_by(cmp_json_values);
+        assert_eq!(nums, vec![json!(""), json!("-"), json!("2"), json!(9), json!("10")]);
+        let mut text = vec![json!("web"), Value::Null, json!("app"), json!("7zip.exe")];
+        text.sort_by(cmp_json_values);
+        assert_eq!(text, vec![Value::Null, json!("7zip.exe"), json!("app"), json!("web")]);
+    }
     use nanosiem_core::parse_query;
     use nanosiem_core::query::BinaryOperator;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -13050,6 +13143,118 @@ mod tests {
     }
 
     #[test]
+    fn prevalence_pipes_honors_prevalence_reference_ms_override() {
+        use nano_spool::types::PrevalenceRecord;
+
+        let wall_now_ms = 1_750_000_000_000_i64;
+        let t0 = wall_now_ms - 3 * 86_400_000;
+        let mut entries = HashMap::new();
+        entries.insert(
+            (
+                PrevalenceEntityKind::RegisteredDomain,
+                "hist-beacon.example".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 1,
+                is_exact: true,
+                first_seen_ms: t0,
+                last_seen_ms: t0 + 1_000,
+                event_count: 1,
+            },
+        );
+        let snap = PrevalenceSnapshot {
+            snapshot_sha256: "test-ref-ms".to_string(),
+            revision: "1".to_string(),
+            built_at_ms: wall_now_ms,
+            window_days: 30,
+            entries,
+            tenant_entries: HashMap::new(),
+            ..Default::default()
+        };
+        let rows = vec![json!({
+            "id": "hist-row",
+            "query.hostname": "c2.hist-beacon.example",
+        })];
+
+        let ctx_wall = PostPipeContext {
+            prevalence: Some(&snap),
+            ..PostPipeContext::standalone(wall_now_ms)
+        };
+        let wall_res = run_query_on_rows(
+            "* | prevalence registered_domain_first_seen > now() - 65m",
+            rows.clone(),
+            &ctx_wall,
+        )
+        .unwrap();
+        assert!(wall_res.rows.is_empty());
+
+        let ctx_hist = PostPipeContext {
+            prevalence: Some(&snap),
+            prevalence_reference_ms: Some(t0 + 30 * 60 * 1_000),
+            ..PostPipeContext::standalone(wall_now_ms)
+        };
+        let hist_res = run_query_on_rows(
+            "* | prevalence registered_domain_first_seen > now() - 65m",
+            rows.clone(),
+            &ctx_hist,
+        )
+        .unwrap();
+        assert_eq!(hist_res.rows.len(), 1);
+        assert_eq!(hist_res.rows[0]["id"], json!("hist-row"));
+
+        // Fable P1-1: anchored `ref_ms` BEFORE record's `first_seen_ms` MUST return 0 rows for Gt/Gte,
+        // while live mode (`prevalence_reference_ms: None`) tolerates slight positive host clock skew.
+        let ctx_pre_history = PostPipeContext {
+            prevalence: Some(&snap),
+            prevalence_reference_ms: Some(t0 - 2 * 86_400_000),
+            ..PostPipeContext::standalone(wall_now_ms)
+        };
+        for q in [
+            "* | prevalence registered_domain_first_seen > now() - 65m",
+            "* | prevalence registered_domain_first_seen >= now() - 65m",
+        ] {
+            let pre_res = run_query_on_rows(q, rows.clone(), &ctx_pre_history).unwrap();
+            assert!(
+                pre_res.rows.is_empty(),
+                "anchored ref_ms before first_seen_ms must reject `{q}`"
+            );
+        }
+        let ctx_live_skew = PostPipeContext {
+            prevalence: Some(&snap),
+            ..PostPipeContext::standalone(t0 - 5_000)
+        };
+        let live_skew_res = run_query_on_rows(
+            "* | prevalence registered_domain_first_seen > now() - 65m",
+            rows.clone(),
+            &ctx_live_skew,
+        )
+        .unwrap();
+        assert_eq!(live_skew_res.rows.len(), 1);
+
+        // Fable P1-3: extreme `Duration` must clamp to `i64::MAX` rather than wrapping negative.
+        let huge_cond = vec![PrevalenceCondition {
+            field: PrevalenceField::RegisteredDomainFirstSeen,
+            operator: PrevalenceOperator::Gt,
+            threshold: PrevalenceThreshold::Duration(std::time::Duration::from_secs(
+                10_000_000_000_000_000,
+            )),
+        }];
+        let huge_out = apply_prevalence_stage(
+            rows,
+            None,
+            &huge_cond,
+            &ctx_hist,
+            DEFAULT_PREVALENCE_RARITY_THRESHOLD,
+            PrevalenceTrackingFlags::ALL,
+        );
+        assert_eq!(
+            huge_out.len(),
+            1,
+            "extreme duration must saturate lower bound to i64::MIN, not wrap negative and invert filter"
+        );
+    }
+
+    #[test]
     fn wave_b_mvexpand_handles_json_arrays_and_comma_delimited_strings() {
         let rows = vec![
             json!({"id": 1, "tags": ["alpha", "beta"]}),
@@ -13209,6 +13414,25 @@ mod tests {
             !exfil.contains("ZXJhc2VkLmFsaWNl"),
             "downstream | eval base64_encode(user) must NEVER see erased user: {r0:?}"
         );
+    }
+
+    /// NAN-6331: only a certain match drops a resolved identity.
+    #[test]
+    fn a_longer_name_keeps_its_resolved_identity() {
+        let tombstones = [nanosiem_core::search::external_executor::GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: "bob".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: uuid::Uuid::nil(),
+        }];
+        let resolve = |user: &str| {
+            let identity = ResolvedIdentity { user: Some(user.to_string()), ..ResolvedIdentity::default() };
+            scrub_resolved_identity_for_gdpr(None, Some(identity), Some(&nanosiem_core::search::external_executor::GdprRedactor::new(&tombstones, None)))
+        };
+        assert!(resolve("BOB").is_none());
+        let kept = resolve("bob.smith").expect("bob.smith is someone else");
+        assert_eq!(kept.user.as_deref(), Some("[REDACTED:GDPR].smith"));
     }
 
     #[test]
@@ -13653,6 +13877,7 @@ mod tests {
             subsearch_depth: 0,
             tenant_id: "default",
             prevalence: None,
+            prevalence_reference_ms: None,
             lookups: None,
             lookup_provider: None,
             subsearch_runner: None,

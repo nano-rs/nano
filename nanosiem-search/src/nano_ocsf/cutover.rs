@@ -26,6 +26,8 @@ use nano_spool::types::{
     normalize_prevalence_domain, normalize_prevalence_hex_hash, normalize_process_basename, CmpOp,
     FilterExpr, PrevalenceEntityKind, RbacScope,
 };
+use nanosiem_core::search::external_executor::hidden_rules_for_scope;
+use nanosiem_core::search::tenant_findings::{rule_test_scope, without_findings};
 use nanosiem_core::auth::ScopeSet;
 use nanosiem_rules::detection::{DailyMatchCount, HistoricalAnalysisResult, TimeBucket};
 use nanosiem_core::log_sources::connect::SourceActivity;
@@ -682,6 +684,8 @@ impl NanoOcsfBackend {
         let worker_cancel = Arc::clone(&cancel);
         let res = tokio::task::spawn_blocking(move || {
             let _lane_permit = lane_permit;
+            #[cfg(test)]
+            crate::agent_permit_tests::hold_worker(&this, &worker_cancel);
             if worker_cancel.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -733,7 +737,7 @@ impl NanoOcsfBackend {
         let identifier_value = identifier_value.to_string();
         let identities = identities.to_vec();
         let time_range = time_range.clone();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -886,7 +890,7 @@ impl NanoOcsfBackend {
         let identities = identities.to_vec();
         let time_range = clamp_asset_time_range(time_range);
         let filters = filters.cloned();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1161,7 +1165,7 @@ impl NanoOcsfBackend {
         let identifier_field = identifier_field.to_string();
         let identifier_value = identifier_value.to_string();
         let identities = identities.to_vec();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1330,7 +1334,7 @@ impl NanoOcsfBackend {
         let identifier_value = identifier_value.to_string();
         let identities = identities.to_vec();
         let time_range = time_range.clone();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3122,7 +3126,7 @@ impl NanoOcsfBackend {
             .filter(|d| !d.is_empty())
             .map(str::to_string);
         let time_range = time_range.clone();
-        let scope = Arc::new(scope.clone());
+        let scope = Arc::new(rule_test_scope(&scope, dataset.as_deref(), &query)?);
 
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
@@ -3165,6 +3169,32 @@ impl NanoOcsfBackend {
             let has_unresolved_ioc = parsed_info
                 .as_ref()
                 .is_none_or(|(ast, _, _, _, _)| super::adapter::query_contains_unresolved_ioc(ast));
+            let prevalence_warning = parsed_info
+                .as_ref()
+                .and_then(|(ast, _, _, _, _)| {
+                    nanosiem_rules::detection::prevalence_backtest_warning_for_ast(ast, true)
+                })
+                .or_else(|| {
+                    let compiled_has_prev = compiled
+                        .plan
+                        .stages
+                        .iter()
+                        .any(|s| matches!(s, PipeStage::Prevalence { .. }))
+                        || compiled
+                            .post_stages
+                            .iter()
+                            .any(|s| matches!(s, super::pipes::PostPipeStage::Prevalence { .. }));
+                    compiled_has_prev.then(|| {
+                        nanosiem_rules::detection::PREVALENCE_BACKTEST_WARNING_NANO_SPOOL
+                            .to_string()
+                    })
+                });
+            let is_risk_dataset = is_risk_rollup_view
+                || compiled
+                    .dataset
+                    .as_deref()
+                    .or(dataset.as_deref())
+                    .is_some_and(|d| d.trim().eq_ignore_ascii_case("risk"));
 
             // The per-window "no overlapping segment" short-circuit and single-pass fast path
             // only apply to raw event datasets; derived datasets (risk / signals / spans /
@@ -3401,6 +3431,7 @@ impl NanoOcsfBackend {
                             started.elapsed().as_millis() as u64,
                             0,
                             None,
+                            prevalence_warning,
                         ));
                     }
 
@@ -3424,6 +3455,7 @@ impl NanoOcsfBackend {
                             started.elapsed().as_millis() as u64,
                             0,
                             None,
+                            prevalence_warning,
                         ));
                     }
                 }
@@ -3432,10 +3464,13 @@ impl NanoOcsfBackend {
             // Stepped per-window path (for stateful/aggregated rules, non-event datasets, or
             // single-pass fallback): header-pruned + bounded-parallel execution with deterministic
             // earliest-tick deduplication and sample ordering.
-            let mut acc = DetectionMatchAccumulator::new(max_samples);
+            let mut acc = DetectionMatchAccumulator::new_with_entity_dedup(
+                max_samples,
+                is_risk_dataset,
+            );
             let mut failed_windows: u32 = 0;
             let mut first_error: Option<(usize, String)> = None;
-            let mut active_windows: Vec<(usize, &TimeRangeInput)> = Vec::new();
+            let mut active_windows: Vec<(usize, &TimeRangeInput, Option<i64>)> = Vec::new();
 
             for (idx, window) in windows.iter().enumerate() {
                 let (w_start, w_end) = match resolve_time_range_ms(Some(window), now_ms) {
@@ -3451,11 +3486,14 @@ impl NanoOcsfBackend {
                 if !range_has_candidates(w_start, w_end) {
                     continue;
                 }
-                active_windows.push((idx, window));
+                // Anchor `| prevalence *_first_seen` to the stepped window's end timestamp
+                // (falling back to `window.end` if `resolve_time_range_ms` returned `None`).
+                let prev_ref_ms = w_end.or(Some(window.end.timestamp_millis()));
+                active_windows.push((idx, window, prev_ref_ms));
             }
 
             if active_windows.len() <= 1 {
-                for (idx, window) in active_windows {
+                for (idx, window, prev_ref_ms) in active_windows {
                     match this.execute_detection_window_with_pinned(
                         &query,
                         dataset.as_deref(),
@@ -3463,6 +3501,7 @@ impl NanoOcsfBackend {
                         &scope,
                         pinned_pair.clone(),
                         MAX_DETECTION_MATCHES_PER_WINDOW,
+                        prev_ref_ms,
                     ) {
                         Ok(resp) => {
                             for row in resp.results {
@@ -3494,7 +3533,7 @@ impl NanoOcsfBackend {
                         let shared_ref = &shared_acc;
                         s.spawn(move || loop {
                             let pos = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(orig_idx, window)) = active_ref.get(pos) else {
+                            let Some(&(orig_idx, window, prev_ref_ms)) = active_ref.get(pos) else {
                                 break;
                             };
                             let res = this_ref.execute_detection_window_with_pinned(
@@ -3504,6 +3543,7 @@ impl NanoOcsfBackend {
                                 scope_ref,
                                 pinned_ref.clone(),
                                 MAX_DETECTION_MATCHES_PER_WINDOW,
+                                prev_ref_ms,
                             );
                             if let Ok(mut guard) = shared_ref.lock() {
                                 match res {
@@ -3545,6 +3585,7 @@ impl NanoOcsfBackend {
                 started.elapsed().as_millis() as u64,
                 failed_windows,
                 first_error.map(|(_, msg)| msg),
+                prevalence_warning,
             ))
         })
         .await
@@ -3591,6 +3632,7 @@ impl NanoOcsfBackend {
                 scope,
                 pinned_pair.cloned(),
                 MAX_DETECTION_MATCHES_PER_WINDOW,
+                None,
             )
             .ok()?;
 
@@ -3676,6 +3718,7 @@ impl NanoOcsfBackend {
                             scope,
                             pinned_pair.cloned(),
                             MAX_DETECTION_MATCHES_PER_WINDOW,
+                            None,
                         ) else {
                             aborted_ref.store(true, Ordering::Relaxed);
                             break;
@@ -3727,6 +3770,7 @@ impl NanoOcsfBackend {
             Option<super::backend::PinnedMultiVmCatalogView>,
         )>,
         limit: usize,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<nanosiem_core::SearchResponse, SearchError> {
         let win_req = SearchRequest {
             query: query.to_string(),
@@ -3743,7 +3787,13 @@ impl NanoOcsfBackend {
             priority: None,
             dataset: dataset.map(str::to_string),
         };
-        self.execute_search_sync_with_depth_and_pinned(&win_req, scope, 0, pre_pinned)
+        self.execute_search_sync_with_depth_and_pinned(
+            &win_req,
+            scope,
+            0,
+            pre_pinned,
+            prevalence_reference_ms,
+        )
     }
 
     /// Execute an interactive `... | asset` query (e.g.
@@ -4033,6 +4083,9 @@ impl NanoOcsfBackend {
                     nano_spool::storage::entity_directory::configured_entity_dir_max_lease_age_ms();
                 let gdpr_ctx =
                     crate::load_gdpr_redaction_context(tenant_owned.as_deref()).await;
+                let redactor = gdpr_ctx
+                    .as_ref()
+                    .map(|(_, tombstones, salt)| nanosiem_core::search::external_executor::GdprRedactor::new(tombstones, salt.as_deref()));
 
                 // Deduplicate unique `(ip_lower, ref_minute_bucket)` pairs before touching
                 // `EntityDirectorySnapshot` so repeated IPs only resolve once.
@@ -4063,7 +4116,7 @@ impl NanoOcsfBackend {
                     lookup_cache.entry(cache_key).or_insert_with(|| {
                         match ed.lookup_ip_at(eff_tenant, ip, ref_ms, max_age_ms, Some(&rbac)) {
                             nano_spool::storage::entity_directory::EntityIpLookupResult::Hit(
-                                lease,
+                                mut lease,
                             ) => {
                                 if super::stragglers::scope_denies_source(
                                     scope,
@@ -4073,14 +4126,8 @@ impl NanoOcsfBackend {
                                 }
                                 // P2-10a: if ANY identity field or candidate matches a GDPR
                                 // tombstone, drop the entire directory binding.
-                                if let Some((_, ref tombstones, ref salt)) = gdpr_ctx {
-                                    let hits_tombstone = |v: &str| {
-                                        super::pipes::value_matches_gdpr_tombstone(
-                                            v,
-                                            tombstones,
-                                            salt.as_deref(),
-                                        )
-                                    };
+                                if let Some(redactor) = &redactor {
+                                    let hits_tombstone = |v: &str| redactor.names_subject(v);
                                     let tainted = hits_tombstone(ip)
                                         || lease.hostname.as_deref().is_some_and(hits_tombstone)
                                         || lease.user.as_deref().is_some_and(hits_tombstone)
@@ -4090,6 +4137,12 @@ impl NanoOcsfBackend {
                                         });
                                     if tainted {
                                         return None;
+                                    }
+                                    for candidate in &mut lease.identity_candidates {
+                                        let names = [&mut candidate.hostname, &mut candidate.user];
+                                        for name in names.into_iter().flatten() {
+                                            redactor.mask_in_place(name);
+                                        }
                                     }
                                 }
                                 Some(lease)
@@ -4447,6 +4500,7 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     },
+                    prevalence_reference_ms: None,
                     lookups: None,
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: None,
@@ -4499,6 +4553,7 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     },
+                    prevalence_reference_ms: None,
                     lookups: None,
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: None,
@@ -5138,6 +5193,7 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     },
+                    prevalence_reference_ms: None,
                     lookups: None,
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: None,
@@ -6329,6 +6385,30 @@ impl NanoOcsfBackend {
         tenant_id: Option<&str>,
         cancel: Option<&super::agentlane::AgentLaneCancelToken>,
     ) -> Result<nanosiem_core::SearchResponse, SearchError> {
+        self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel_and_prevalence_ref(
+            req,
+            parsed,
+            dataset_kind,
+            scope,
+            subsearch_depth,
+            tenant_id,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_signals_or_risk_dataset_sync_for_tenant_with_cancel_and_prevalence_ref(
+        &self,
+        req: &SearchRequest,
+        parsed: &nanosiem_core::Query,
+        dataset_kind: &str, // "signals" | "risk" | "risk_rollup"
+        scope: &ScopeSet,
+        subsearch_depth: usize,
+        tenant_id: Option<&str>,
+        cancel: Option<&super::agentlane::AgentLaneCancelToken>,
+        prevalence_reference_ms: Option<i64>,
+    ) -> Result<nanosiem_core::SearchResponse, SearchError> {
         use nanosiem_core::search::DisplayType;
 
         let cancel = cancel.or_else(|| self.default_cancel_token());
@@ -7240,6 +7320,7 @@ impl NanoOcsfBackend {
                     next_depth,
                     cancel,
                     Some(&sub_warnings),
+                    prevalence_reference_ms,
                 )
             };
             let lookup_provider = self.lookup_provider();
@@ -7254,6 +7335,7 @@ impl NanoOcsfBackend {
                 } else {
                     None
                 },
+                prevalence_reference_ms,
                 lookups: None,
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
@@ -9282,6 +9364,8 @@ impl NanoOcsfBackend {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let hidden = hidden_rules_for_scope(&scope).await?;
+
         self.run_gated_product_view_blocking("cloud_overview", move |this, cancel, vm_ctx| {
             let overview_scan_cap: usize = scaled_view_cap(25_000);
             let (rows, _) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
@@ -9531,6 +9615,9 @@ impl NanoOcsfBackend {
                                 if !finding_origin_visible_row(&frow, &scope) {
                                     continue;
                                 }
+                                let rule_hidden = hidden
+                                    .as_deref()
+                                    .is_some_and(|hidden| finding_rule_is_hidden(&frow, hidden));
                                 let sev = row_non_empty_str(&frow, &["severity", "unmapped.severity"])
                                     .unwrap_or("medium")
                                     .to_ascii_lowercase();
@@ -9552,17 +9639,20 @@ impl NanoOcsfBackend {
                                         &frow,
                                         &["finding_info.title", "finding_info.analytic.name", "message"],
                                     )
-                                    .unwrap_or("Cloud Detection")
-                                    .to_string();
+                                    .unwrap_or("Cloud Detection");
+                                    let detail = row_non_empty_str(&frow, &["message"]).unwrap_or("");
+                                    let (title, detail) = if rule_hidden {
+                                        (nanosiem_core::auth::PLATFORM_RULE_LABEL, "")
+                                    } else {
+                                        (title, detail)
+                                    };
                                     anomalies.push(CloudOverviewAnomaly {
                                         id,
                                         at: format_epoch_ms_rfc3339(ts),
                                         severity: sev,
                                         kind: "detection".to_string(),
-                                        title,
-                                        detail: row_non_empty_str(&frow, &["message"])
-                                            .unwrap_or("")
-                                            .to_string(),
+                                        title: title.to_string(),
+                                        detail: detail.to_string(),
                                         principal: row_non_empty_str(
                                             &frow,
                                             &["actor.user.name", "user.name"],
@@ -9802,7 +9892,7 @@ impl NanoOcsfBackend {
         let provider = provider.map(str::to_string);
         let facets = facets.clone();
         let tr = time_range.clone();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -10378,7 +10468,7 @@ impl NanoOcsfBackend {
         let query_str = query_str.to_string();
         let tr = time_range.clone();
         let filters = filters.cloned();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -10594,7 +10684,7 @@ impl NanoOcsfBackend {
         let query_str = query_str.to_string();
         let tr = time_range.clone();
         let user = user.trim().to_string();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -10708,7 +10798,7 @@ impl NanoOcsfBackend {
         let query_str = query_str.to_string();
         let tr = time_range.clone();
         let ev = entity_value.trim().to_string();
-        let scope = scope.clone();
+        let scope = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -11032,11 +11122,15 @@ impl NanoOcsfBackend {
             if out.is_empty() {
                 if let Some(provider) = self.lookup_provider() {
                     for cand in [farg, fname] {
-                        if !cand.is_empty() {
-                            if let Some(rows) = provider.get_table(cand) {
-                                for ind in extract_indicators_from_lookup_rows(&rows) {
-                                    out.insert(ind);
-                                }
+                        // The provider treats a URL as "download this table". A feed is named,
+                        // never fetched: `ioc in feed("https://…")` must not make nano connect
+                        // to an address the query author picked.
+                        if cand.is_empty() || super::pipes::is_external_lookup_url(cand) {
+                            continue;
+                        }
+                        if let Some(table) = provider.get_indexed_table(tenant_key, cand) {
+                            for ind in extract_indicators_from_lookup_rows(table.rows()) {
+                                out.insert(ind);
                             }
                         }
                     }
@@ -11243,8 +11337,22 @@ impl NanoOcsfBackend {
         tenant_id: Option<&str>,
     ) -> Result<RetroResponse, SearchError> {
         req.time_range.validate().map_err(SearchError::from)?;
+        // The handler applies the whole AI command policy. This holds for any other caller too:
+        // an AI search never makes the server fetch an outside URL.
+        if nanosiem_core::search::ai_command_policy::current_search_origin()
+            == nanosiem_core::search::ai_command_policy::SearchOrigin::Ai
+        {
+            let parsed = nanosiem_core::query::parse_query(&req.query)
+                .map_err(|e| SearchError::ParseError(e.to_string()))?;
+            let (.., lookup_table) = extract_retro_spec(&parsed);
+            if lookup_table.is_some_and(|t| super::pipes::is_external_lookup_url(&t)) {
+                return Err(SearchError::BadRequest(
+                    "Outside URLs are not available to AI searches".to_string(),
+                ));
+            }
+        }
         let req_clone = req.clone();
-        let scope_clone = scope.clone();
+        let scope_clone = without_findings(scope);
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -14119,6 +14227,21 @@ fn normalize_signal_row_from_ocsf_2004(row: &BTreeMap<String, Value>) -> Value {
         }
     }
     base
+}
+
+/// Whether `row` is a finding of nano whose rule the caller may not read.
+pub(super) fn finding_rule_is_hidden(
+    row: &BTreeMap<String, Value>,
+    hidden: &nanosiem_core::auth::HiddenRules,
+) -> bool {
+    if !super::risk_audit::is_internal_detection_finding_row(row) {
+        return false;
+    }
+    let ids = ["finding_info.analytic.uid", "unmapped.rule_id"];
+    match row_non_empty_str(row, &ids) {
+        Some(id) => hidden.hides(id, id),
+        None => true,
+    }
 }
 
 fn severity_default_risk_score(severity: &str) -> f64 {
@@ -17779,10 +17902,13 @@ fn scale_count(count: u64, ratio: f64) -> u64 {
     }
 }
 
-fn detection_row_digest(row: &Value) -> u64 {
+fn detection_row_digest(row: &Value, dedup_by_entity: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    if let Some(id) = row
-        .get("id")
+    let entity_id = dedup_by_entity
+        .then(|| row.get("entity"))
+        .flatten();
+    if let Some(id) = entity_id
+        .or_else(|| row.get("id"))
         .or_else(|| row.get("_id"))
         .or_else(|| row.get("metadata.uid"))
         .and_then(Value::as_str)
@@ -17802,6 +17928,7 @@ fn detection_row_digest(row: &Value) -> u64 {
 /// chunked single-pass, and parallel stepped execution converge to identical results.
 struct DetectionMatchAccumulator {
     max_samples: usize,
+    dedup_by_entity: bool,
     first_seen: HashMap<u64, DateTime<Utc>>,
     samples_by_order: BTreeMap<(DateTime<Utc>, u64), Value>,
     sample_tick_by_digest: HashMap<u64, DateTime<Utc>>,
@@ -17809,8 +17936,13 @@ struct DetectionMatchAccumulator {
 
 impl DetectionMatchAccumulator {
     fn new(max_samples: usize) -> Self {
+        Self::new_with_entity_dedup(max_samples, false)
+    }
+
+    fn new_with_entity_dedup(max_samples: usize, dedup_by_entity: bool) -> Self {
         Self {
             max_samples,
+            dedup_by_entity,
             first_seen: HashMap::new(),
             samples_by_order: BTreeMap::new(),
             sample_tick_by_digest: HashMap::new(),
@@ -17818,7 +17950,7 @@ impl DetectionMatchAccumulator {
     }
 
     fn record(&mut self, tick: DateTime<Utc>, row: Value) {
-        let digest = detection_row_digest(&row);
+        let digest = detection_row_digest(&row, self.dedup_by_entity);
         let earliest = match self.first_seen.entry(digest) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 if tick < *e.get() {
@@ -17877,6 +18009,7 @@ fn build_historical_analysis_result(
     execution_time_ms: u64,
     failed_windows: u32,
     error_sample: Option<String>,
+    warning: Option<String>,
 ) -> HistoricalAnalysisResult {
     let (total_matches, mut sample_events, first_seen) = acc.finish();
 
@@ -17919,6 +18052,7 @@ fn build_historical_analysis_result(
         execution_time_ms,
         failed_windows,
         error_sample,
+        warning,
     }
 }
 
@@ -18660,15 +18794,25 @@ mod tests {
         );
         assert_eq!(dossier.processes.unique, 2);
         assert_eq!(dossier.processes.from_office, 1);
-        assert!(dossier.processes.rare >= 1);
-        assert!(dossier
+        // Fleet prevalence counts events from sources this caller may not see, so a restricted
+        // caller gets no rarity verdict at all; an unrestricted caller does.
+        assert_eq!(dossier.processes.rare, 0);
+        assert!(dossier.processes.rare_list.is_empty());
+        let full_dossier = fx
+            .backend
+            .asset_dossier("device.hostname", "WIN-HR11", &[], &tr, &unrestricted)
+            .await
+            .unwrap();
+        assert!(full_dossier.processes.rare >= 1);
+        assert!(full_dossier
             .processes
             .rare_list
             .iter()
             .any(|p| p.name == "rundll32.exe" && p.flags.contains(&"lolbin".to_string())));
         assert_eq!(dossier.network.bytes_in, 1024);
         assert_eq!(dossier.network.bytes_out, 8192);
-        assert_eq!(dossier.network.new_domains, 1);
+        assert_eq!(dossier.network.new_domains, 0, "also from fleet prevalence");
+        assert_eq!(full_dossier.network.new_domains, 1);
         assert_eq!(dossier.network.rare_countries.len(), 1);
         assert_eq!(dossier.network.rare_countries[0].country, "RU");
         assert_eq!(dossier.auth.failure, 1);
@@ -18734,20 +18878,59 @@ mod tests {
             .asset_artifacts("src_host", "WIN-HR11", &[], &tr, 100, 5, &restricted)
             .await
             .unwrap();
-        // hash_prevalence has BOTH rare (host_count=2) and common (host_count=500) hashes,
-        // NOT the secret_hash from hr_payroll!
+        // Restricted callers never get fleet counts (Mythos f041): every count is this asset
+        // alone, so max_host_count=100 cannot leave out the common hash either. The secret hash
+        // and domain from hr_payroll stay hidden.
         assert_eq!(arts.hash_prevalence.len(), 2);
         assert!(arts
             .hash_prevalence
             .iter()
+            .chain(&arts.domain_prevalence)
+            .all(|a| a.host_count == 1));
+        assert!(arts
+            .hash_prevalence
+            .iter()
             .all(|h| !h.artifact.starts_with("cccc")));
-        // Filtered occurrences (max_host_count=100) only include the rare hash (2 occurrences: proc + file).
-        assert_eq!(arts.hashes.len(), 2);
-        assert!(arts.hashes.iter().all(|h| h.artifact.starts_with("aaaa")));
+        assert_eq!(arts.hashes.len(), 3);
+        assert!(arts.hashes.iter().all(|h| !h.artifact.starts_with("cccc")));
         assert_eq!(arts.domain_prevalence.len(), 1);
         assert_eq!(arts.domain_prevalence[0].artifact, "c2.rare-evil.xyz");
-        assert!(arts.domain_prevalence[0].is_rare);
         assert_eq!(arts.domains.len(), 2);
+
+        // An unrestricted caller gets the fleet counts, and max_host_count=100 leaves out only the
+        // common hash (host_count=500).
+        let arts = fx
+            .backend
+            .asset_artifacts(
+                "src_host",
+                "WIN-HR11",
+                &[],
+                &tr,
+                100,
+                5,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap();
+        let hash = |prefix: &str| {
+            arts.hash_prevalence
+                .iter()
+                .find(|h| h.artifact.starts_with(prefix))
+                .map(|h| (h.host_count, h.is_rare))
+        };
+        assert_eq!(hash("aaaa"), Some((2, true)));
+        assert_eq!(hash("bbbb"), Some((500, false)));
+        let shown = |prefix: &str| {
+            arts.hashes
+                .iter()
+                .filter(|h| h.artifact.starts_with(prefix))
+                .count()
+        };
+        assert_eq!((shown("aaaa"), shown("bbbb")), (2, 0));
+        assert!(arts
+            .domain_prevalence
+            .iter()
+            .any(|d| d.artifact == "c2.rare-evil.xyz" && d.is_rare));
     }
 
     #[tokio::test]
@@ -20785,6 +20968,67 @@ mod tests {
         }
         assert!(retro_sum.total_hosts >= sum_ind.distinct_hosts);
 
+        // An AI search never makes the server fetch an outside URL, whichever caller got here.
+        let refused = nanosiem_core::search::ai_command_policy::with_ai_origin(
+            None,
+            backend.retro_view_for_tenant(
+                &RetroRequest {
+                    query: r#"ioc in lookup("https://attacker.example/iocs.csv") | retro"#.to_string(),
+                    time_range: tr.clone(),
+                    axis: "indicator".to_string(),
+                    offset: None,
+                    limit: Some(50),
+                    sort: None,
+                },
+                &open,
+                Some("tenant_a"),
+            ),
+        )
+        .await;
+        assert!(matches!(refused, Err(SearchError::BadRequest(_))), "{refused:?}");
+
+        // f060: a feed is a name. An address must never reach the provider, which would fetch it.
+        struct RecordingProvider(std::sync::Mutex<Vec<String>>);
+        impl super::super::pipes::LookupTableProvider for RecordingProvider {
+            fn get_table(&self, name: &str) -> Option<Vec<Value>> {
+                self.0.lock().unwrap().push(name.to_string());
+                Some(vec![json!({ "ioc": "198.51.100.99" })])
+            }
+        }
+        let recorder = Arc::new(RecordingProvider(Default::default()));
+        let real_provider = backend.lookup_provider();
+        backend.set_lookup_provider(recorder.clone());
+        for (feed, asked) in [
+            ("https://attacker.example/iocs.csv", 0usize),
+            ("HTTP://169.254.169.254/latest", 0),
+            ("team_feed_f060", 1),
+        ] {
+            let resp = backend
+                .retro_view_for_tenant(
+                    &RetroRequest {
+                        query: format!(r#"ioc in feed("{feed}") | retro"#),
+                        time_range: tr.clone(),
+                        axis: "indicator".to_string(),
+                        offset: None,
+                        limit: Some(50),
+                        sort: None,
+                    },
+                    &open,
+                    Some("tenant_a"),
+                )
+                .await;
+            let seen = std::mem::take(&mut *recorder.0.lock().unwrap());
+            assert!(
+                seen.iter().all(|name| !name.contains("://")),
+                "asked the provider for {seen:?}"
+            );
+            assert!(seen.len() >= asked, "{feed}: {seen:?}");
+            assert!(resp.is_ok(), "{feed}");
+        }
+        if let Some(provider) = real_provider {
+            backend.set_lookup_provider(provider);
+        }
+
         let retro_lookup = backend
             .retro_view_for_tenant(
                 &RetroRequest {
@@ -21876,8 +22120,10 @@ mod tuning_rollup_and_truncation_tests {
         let dir = std::env::temp_dir().join(format!("nano_signals_warn_{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
+        // The middle of the last full hour. `risk` reads whole past hours from the hourly aggregate,
+        // without the cap, so around a full hour its result is complete and needs no warning.
+        let now_ms = Utc::now().timestamp_millis() / 3_600_000 * 3_600_000 - 1_800_000;
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap();
         let rule_id = Uuid::now_v7();
         let recs: Vec<OcsfRecord> = (0..14)
             .map(|i| {
@@ -21935,7 +22181,13 @@ mod tuning_rollup_and_truncation_tests {
             let warnings = resp
                 .warnings
                 .as_ref()
-                .expect("truncated scan must always emit SearchResponse.warnings");
+                .unwrap_or_else(|| {
+                    panic!(
+                        "truncated {dataset_kind} scan must always emit SearchResponse.warnings, got {} rows of {}",
+                        resp.results.len(),
+                        resp.total_count
+                    )
+                });
             let w = warnings
                 .iter()
                 .find(|w| w.code == expected_code)

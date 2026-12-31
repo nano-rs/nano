@@ -8,6 +8,8 @@
  * deployments never issue requests here.
  */
 
+import type { DecisionAiProvenance } from '@/components/ui/decision-ai-badge';
+
 export type BaselineCoverage = 'none' | 'thin' | 'warming' | 'established';
 export type BaselineTriageStatus =
   | 'open'
@@ -151,6 +153,7 @@ export interface BaselineEpisodeSummary {
   entityCohort?: string | null;
   fusedSignalCount?: number | null;
   autoSuppressedByAi?: boolean | null;
+  decisionAiProvenance?: DecisionAiProvenance | null;
 }
 
 export interface BaselineEpisodesListResponse {

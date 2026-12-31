@@ -627,6 +627,40 @@ fn cidr_membership_sql(ip: &str, cidrs: &[String]) -> String {
     format!("ifNull((isIPv4String(toString({ip})) OR isIPv6String(toString({ip}))) AND ({legs}), 0)")
 }
 
+/// `true`, `1`, `"true"` and `"1"` are true; the same for false.
+fn bool_literal(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) if *n == 1.0 => Some(true),
+        Value::Number(n) if *n == 0.0 => Some(false),
+        Value::String(s) => match s.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            t if t.eq_ignore_ascii_case("true") => Some(true),
+            t if t.eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `expr [NOT] IN (values)` for true/false values that are not a boolean column. A calculated
+/// value (`eval same=(a=b)`) is a UInt8, whose text is '1' or '0'; a JSON boolean or an eval
+/// string reads 'true' or 'false'. NULL matches neither form.
+fn bool_text_predicate(expr: &str, negated: bool, values: &[Value]) -> String {
+    let texts: Vec<String> = values
+        .iter()
+        .map(|v| match (bool_literal(v), v) {
+            (Some(true), _) => "'true', '1'".to_string(),
+            (Some(false), _) => "'false', '0'".to_string(),
+            (None, Value::String(s)) => format!("'{}'", escape_string(&ch_lower(s))),
+            (None, _) => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+        })
+        .collect();
+    let op = if negated { "NOT IN" } else { "IN" };
+    format!("lower(toString({expr})) {op} ({})", texts.join(", "))
+}
+
 impl ClickHouseSqlGenerator {
     /// NAN-4285: `ip IN (10.0.0.0/8, 8.8.8.8)` on an IP field. A CIDR in the
     /// list is network membership, as it is for `ip=10.0.0.0/8`; it used to
@@ -1660,29 +1694,7 @@ impl ClickHouseSqlGenerator {
                 }
             } else if self.field_is_boolean(field) {
                 // Unpromoted OCSF `boolean_t` JsonPath fields extract as `'true'`/`'false'` Strings.
-                let values_sql: Vec<String> = values
-                    .iter()
-                    .map(|v| match v {
-                        Value::Bool(true) => "'true'".to_string(),
-                        Value::Bool(false) => "'false'".to_string(),
-                        Value::Number(n) if *n == 1.0 => "'true'".to_string(),
-                        Value::Number(n) if *n == 0.0 => "'false'".to_string(),
-                        Value::String(s) if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" => {
-                            "'true'".to_string()
-                        }
-                        Value::String(s) if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" => {
-                            "'false'".to_string()
-                        }
-                        Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
-                        _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
-                    })
-                    .collect();
-                Ok(format!(
-                    "lower(toString({})) {} ({})",
-                    field_expr,
-                    op,
-                    values_sql.join(", ")
-                ))
+                Ok(bool_text_predicate(&field_expr, negated, values))
             } else if all_strings {
                 // Case-insensitive membership. NAN-1634: mirror the Eq arm's
                 // form selection — the literals are lowercased at emission, so
@@ -2475,37 +2487,11 @@ impl ClickHouseSqlGenerator {
                     }
                 } else if self.field_is_boolean(field) {
                     // Unpromoted OCSF `boolean_t` JsonPath fields extract as `'true'`/`'false'` Strings.
-                    match value {
-                        Value::Bool(b) => Ok(format!(
-                            "lower(toString({})) {} '{}'",
-                            field_expr,
-                            sql_op,
-                            if *b { "true" } else { "false" }
-                        )),
-                        Value::Number(n) if *n == 1.0 => {
-                            Ok(format!("lower(toString({})) {} 'true'", field_expr, sql_op))
-                        }
-                        Value::Number(n) if *n == 0.0 => {
-                            Ok(format!("lower(toString({})) {} 'false'", field_expr, sql_op))
-                        }
-                        Value::String(s) => {
-                            let trimmed = s.trim();
-                            let lit = if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-                                "true".to_string()
-                            } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
-                                "false".to_string()
-                            } else {
-                                escape_string(&ch_lower(s))
-                            };
-                            Ok(format!("lower(toString({})) {} '{}'", field_expr, sql_op, lit))
-                        }
-                        _ => Ok(format!(
-                            "lower(toString({})) {} '{}'",
-                            field_expr,
-                            sql_op,
-                            escape_string(&value.to_string().to_lowercase())
-                        )),
-                    }
+                    Ok(bool_text_predicate(
+                        &field_expr,
+                        *op == Comparator::Ne,
+                        std::slice::from_ref(value),
+                    ))
                 } else if self.profile.is_uuid_field(field) {
                     // UUID fields: compare via toString() — lower() doesn't work on UUID type
                     match value {
@@ -3789,6 +3775,18 @@ impl ClickHouseSqlGenerator {
                         let is_schema_bool = !self.is_computed_field(field)
                             && !self.is_upstream_computed_field(field)
                             && self.field_is_explicit_boolean(field);
+                        if !is_schema_bool
+                            && !self.is_computed_field(field)
+                            && !self.is_upstream_computed_field(field)
+                            && self.field_is_boolean(field)
+                        {
+                            // The extracted text of a JSON boolean; `= 1` is a type error on it.
+                            return Ok(bool_text_predicate(
+                                &column_ref,
+                                *op == Comparator::Ne,
+                                std::slice::from_ref(value),
+                            ));
+                        }
                         match value {
                             Value::String(s) => {
                                 // Boolean coercion: "true"/"false" → 1/0 for ExplicitColumn schema booleans
@@ -3879,6 +3877,12 @@ impl ClickHouseSqlGenerator {
                                         column_ref,
                                         sql_op,
                                         if *b { 1 } else { 0 }
+                                    ))
+                                } else if !self.reads_event_json_path(raw_field) {
+                                    Ok(bool_text_predicate(
+                                        &column_ref,
+                                        *op == Comparator::Ne,
+                                        std::slice::from_ref(value),
                                     ))
                                 } else {
                                     let bool_str = if *b { "true" } else { "false" };
@@ -4053,33 +4057,7 @@ impl ClickHouseSqlGenerator {
                     && !self.is_upstream_computed_field(field)
                     && self.field_is_boolean(field)
                 {
-                    let values_sql: Vec<String> = values
-                        .iter()
-                        .map(|v| match v {
-                            Value::Bool(true) => "'true'".to_string(),
-                            Value::Bool(false) => "'false'".to_string(),
-                            Value::Number(n) if *n == 1.0 => "'true'".to_string(),
-                            Value::Number(n) if *n == 0.0 => "'false'".to_string(),
-                            Value::String(s)
-                                if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" =>
-                            {
-                                "'true'".to_string()
-                            }
-                            Value::String(s)
-                                if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" =>
-                            {
-                                "'false'".to_string()
-                            }
-                            Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
-                            _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
-                        })
-                        .collect();
-                    return Ok(format!(
-                        "lower(toString({})) {} ({})",
-                        column_ref,
-                        op,
-                        values_sql.join(", ")
-                    ));
+                    return Ok(bool_text_predicate(&column_ref, *negated, values));
                 }
                 // Case-insensitive for string values
                 let all_strings = values.iter().all(|v| matches!(v, Value::String(_)));

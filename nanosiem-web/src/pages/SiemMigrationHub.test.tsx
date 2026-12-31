@@ -1057,6 +1057,36 @@ describe('SiemMigrationHub Wizard & Tracker', () => {
     );
   });
 
+  it('tells a user without settings:system that an admin has to pull from a private address', async () => {
+    const refusal =
+      'nano cannot pull from this address. The name does not resolve, or it is inside a private network. Check the spelling, or ask an admin with settings:system to start the migration.';
+    mockApi.getVendors.mockResolvedValue({ ...VENDORS_RESPONSE, privateNetworksPermitted: true });
+    mockApi.pull.mockRejectedValue(new Error(refusal));
+
+    renderHub('/ingestion/migration');
+    fireEvent.click(await screen.findByTestId('vendor-tile-splunk'));
+    fireEvent.click(await screen.findByTestId('more-options-toggle'));
+    const hint = /an admin with settings:system has to start the migration/;
+    expect(screen.getByText(hint)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Management URL'), {
+      target: { value: 'https://10.0.0.5:8089' },
+    });
+    fireEvent.change(screen.getByLabelText('Bearer token'), { target: { value: 'tok' } });
+    fireEvent.click(screen.getByTestId('wizard-next-btn'));
+    expect(await screen.findByText(refusal)).toBeTruthy();
+
+    // An admin reads the same hint as before.
+    cleanup();
+    sessionStorage.clear();
+    mockAuth.permissions.add('settings:system');
+    renderHub('/ingestion/migration');
+    fireEvent.click(await screen.findByTestId('vendor-tile-splunk'));
+    fireEvent.click(await screen.findByTestId('more-options-toggle'));
+    expect(screen.queryByText(hint)).toBeNull();
+    expect(screen.getByText(/RFC 1918 private networks permitted/)).toBeTruthy();
+  });
+
   it('rejects invalid Sigma paste input like csdddsd and allows sample paste submission', async () => {
     renderHub('/ingestion/migration');
 

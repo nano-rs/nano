@@ -18,6 +18,8 @@
 // endpoints only on the enterprise build.
 #[cfg(feature = "enterprise")]
 pub(crate) mod ai_providers;
+#[cfg(feature = "enterprise")]
+pub(crate) mod decision_ai;
 // NAN-3226: "Internal domains" (enterprise overlay migration 9000074).
 #[cfg(feature = "enterprise")]
 mod internal_domains;
@@ -36,6 +38,8 @@ mod webhooks;
 
 #[cfg(feature = "enterprise")]
 pub use ai_providers::*;
+#[cfg(feature = "enterprise")]
+pub use decision_ai::*;
 #[cfg(feature = "enterprise")]
 pub use internal_domains::*;
 pub use etch_auto_heal::*;
@@ -131,6 +135,9 @@ impl utoipa::OpenApi for SettingsApiDoc {
                 ai_providers::delete_available_model,
                 ai_providers::sync_model_catalog,
                 ai_providers::get_model_catalog_status,
+                decision_ai::get_decision_ai_settings,
+                decision_ai::update_decision_ai_settings,
+                decision_ai::test_decision_ai_connection,
                 operational::get_health_monitoring_settings,
                 operational::update_health_monitoring_settings,
                 operational::get_developer_settings,
@@ -202,6 +209,12 @@ impl utoipa::OpenApi for SettingsApiDoc {
                     ai_providers::ModelApiType,
                     ai_providers::ModelCatalogSyncResponse,
                     ai_providers::ModelCatalogStatusResponse,
+                    decision_ai::DecisionAiSettingsResponse,
+                    decision_ai::UpdateDecisionAiSettingsRequest,
+                    decision_ai::TestDecisionAiRequest,
+                    decision_ai::TestDecisionAiResponse,
+                    nanosiem_core::decision_ai::DecisionAiProviderKind,
+                    nanosiem_core::decision_ai::DecisionAiVerdict,
                     operational::HealthMonitoringSettingsResponse,
                     operational::UpdateHealthMonitoringSettingsRequest,
                     operational::DeveloperSettingsResponse,
@@ -378,4 +391,18 @@ impl utoipa::OpenApi for SettingsApiDoc {
 
         ApiDoc::openapi()
     }
+}
+
+/// 403 for a caller limited to one tenant. Retention, storage tiering and
+/// ingestion pauses act on every tenant's events at once (NAN-6308).
+pub(crate) fn ensure_not_tenant_limited(
+    auth: &crate::middleware::AuthContext,
+) -> Result<(), crate::error::ApiError> {
+    if auth.is_limited_to_one_tenant() {
+        return Err(crate::error::ApiError::Forbidden(
+            "This setting affects every tenant. Ask a platform administrator to change it."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }

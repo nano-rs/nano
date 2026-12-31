@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::detection::risk::{score_rule_match, RiskResult, ScoreCalculator};
+use crate::detection::risk::{
+    score_rule_match, without_event_supplied_risk_fields, RiskResult, RiskStageReader,
+    ScoreCalculator,
+};
 
 use super::finding_2004::{
     build_ocsf_detection_finding_2004, extract_origin_source_types,
@@ -154,13 +157,11 @@ pub(crate) const TIER0_EVENT_STAMPS: [&str; 4] =
 impl Tier0SignalRecord {
     /// Returns `true` when this signal is a synthetic Tier-0 flood-breaker throttle warning
     /// (`A4.6`), matching `nano_spool::detection::is_tier0_throttle_warning_signal`.
+    ///
+    /// Only the envelope's reserved `rule_uid` counts. `matched_event` is the sender's
+    /// event: a flag inside it must never turn a real match into a warning (NAN-6320 f213).
     pub fn is_throttle_warning(&self) -> bool {
         self.rule_uid == TIER0_THROTTLE_WARNING_RULE_UID
-            || self
-                .matched_event
-                .get("_nano_tier0_throttle_warning")
-                .and_then(Value::as_bool)
-                == Some(true)
     }
 }
 
@@ -317,6 +318,7 @@ pub struct NanoSignalEvaluator {
     score_calculator: ScoreCalculator,
     default_suppression_window_secs: u64,
     suppression_cache: BoundedSuppressionCache,
+    risk_stages: Option<RiskStageReader>,
 }
 
 impl std::fmt::Debug for NanoSignalEvaluator {
@@ -337,7 +339,18 @@ impl NanoSignalEvaluator {
             score_calculator: ScoreCalculator::new().with_profile(Arc::new(OcsfProfile::new())),
             default_suppression_window_secs: default_suppression_window_secs.max(1),
             suppression_cache: BoundedSuppressionCache::new(dedup_cache_capacity),
+            risk_stages: None,
         }
+    }
+
+    /// Read `| risk` stages with the parser of the engine that runs the rules.
+    pub fn with_risk_stage_reader(mut self, reader: RiskStageReader) -> Self {
+        self.set_risk_stage_reader(reader);
+        self
+    }
+
+    pub(super) fn set_risk_stage_reader(&mut self, reader: RiskStageReader) {
+        self.risk_stages = Some(reader);
     }
 
     pub fn suppression_cache_len(&self) -> usize {
@@ -475,6 +488,8 @@ impl NanoSignalEvaluator {
 
         let mut event = signal.matched_event.clone();
         sanitize_json_for_pg(&mut event);
+        // NAN-6320 f056: engine keys sent inside the event are not the engine's.
+        nanosiem_core::auth::strip_sender_engine_stamps(&mut event);
         if let Some(obj) = event.as_object_mut() {
             obj.insert("_nano_detected_at".to_string(), json!(now.to_rfc3339()));
             obj.insert("_nano_detection_engine".to_string(), json!("nanostore"));
@@ -489,8 +504,9 @@ impl NanoSignalEvaluator {
         }
         let events_vec = vec![event];
 
+        let risk_rows = without_event_supplied_risk_fields(rule, &events_vec, self.risk_stages);
         let (mut risk_result, risk_entity_type, query_risk_winning_idx) =
-            self.compute_risk_and_entity(rule, "", &events_vec, global_weight);
+            self.compute_risk_and_entity(rule, "", &risk_rows, global_weight);
         risk_result.entity = pg_safe_string(std::mem::take(&mut risk_result.entity));
 
         let mut origin_source_types = extract_origin_source_types(&events_vec);
@@ -627,7 +643,7 @@ impl NanoSignalEvaluator {
             dedup_hash: dedup_hash.as_deref().unwrap_or_default(),
             match_count: 1,
             event_time_ms: signal.event_time_ms,
-            matched_rows: &events_vec,
+            matched_rows: &risk_rows,
             origin_source_types: &origin_source_types,
             mitre_tactics: &rule.mitre_tactics,
             mitre_techniques: &rule.mitre_techniques,
@@ -701,8 +717,9 @@ impl NanoSignalEvaluator {
             other => vec![other],
         };
 
+        let risk_rows = without_event_supplied_risk_fields(rule, &events_vec, self.risk_stages);
         let (mut risk_result, risk_entity_type, query_risk_winning_idx) =
-            self.compute_risk_and_entity(rule, &alert.entity_key, &events_vec, global_weight);
+            self.compute_risk_and_entity(rule, &alert.entity_key, &risk_rows, global_weight);
         risk_result.entity = pg_safe_string(std::mem::take(&mut risk_result.entity));
 
         let origin_source_types = extract_origin_source_types(&events_vec);
@@ -884,7 +901,7 @@ impl NanoSignalEvaluator {
             dedup_hash: &effective_dedup_hash,
             match_count: alert.match_count.max(1),
             event_time_ms: alert.window_end_ms,
-            matched_rows: &events_vec,
+            matched_rows: &risk_rows,
             origin_source_types: &origin_source_types,
             mitre_tactics: &rule.mitre_tactics,
             mitre_techniques: &rule.mitre_techniques,

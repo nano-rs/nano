@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use super::limits::{check_csv_columns, Meter, LIMITS};
 use super::types::{ParseError, ParseResult, ParsedRecord, ParserConfig, RecordError};
 use super::FileParser;
 
@@ -17,6 +18,9 @@ impl FileParser {
         config: &ParserConfig,
     ) -> Result<ParseResult, ParseError> {
         let mut result = ParseResult::new();
+
+        check_csv_columns(text, config.csv_delimiter as u8, LIMITS)?;
+        let mut meter = Meter::new(LIMITS);
 
         let mut reader_builder = csv::ReaderBuilder::new();
         reader_builder
@@ -96,6 +100,7 @@ impl FileParser {
                             )));
                         }
                     } else {
+                        meter.charge_row(&headers)?;
                         let mut fields = HashMap::new();
                         for (i, value) in record.iter().enumerate() {
                             let key = headers
@@ -121,7 +126,7 @@ impl FileParser {
             line_number += 1;
         }
 
-        if result.records.is_empty() && result.errors.is_empty() {
+        if result.records.is_empty() && result.failed == 0 {
             return Err(ParseError::EmptyFile);
         }
 

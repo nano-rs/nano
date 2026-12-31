@@ -229,6 +229,7 @@ fn validate_optional_threshold(raw: Option<f64>) -> Result<Option<f64>, String> 
 /// - Malformed/conflicting rule tenant tags (`INVALID_TENANT_SENTINEL`) -> `404 NotFound` (fail closed).
 /// - Tenant-scoped caller (`Some(caller_tid)`): allowed ONLY when rule is pinned to
 ///   `Some(caller_tid)`. Rejects foreign-pinned AND unpinned rules with `404 NotFound`.
+///   The operator of a single-customer enclave also owns its unpinned rules.
 /// - Unscoped caller WITHOUT `settings:system`: allowed ONLY on unpinned rules (`None`).
 ///   Rejects any tenant-pinned rule with `404 NotFound`.
 /// - Unscoped `settings:system` admin: allowed on valid pinned (`Some(tid)`, returning `tid`)
@@ -250,7 +251,7 @@ fn authorize_rule_for_calibration(
 
     match caller_explicit {
         Some(caller_tid) => {
-            if rule_scope.as_deref() == Some(caller_tid.as_str()) {
+            if auth.rule_read_scope().allows(rule_tags) {
                 Ok(caller_tid)
             } else {
                 Err(ApiError::NotFound("Detection rule not found".to_string()))

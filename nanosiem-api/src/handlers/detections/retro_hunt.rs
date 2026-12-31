@@ -22,7 +22,7 @@ use nanosiem_core::models::retro_hunt::{
 use nanosiem_core::models::RuleMode;
 use nanosiem_core::typeid::TypeIdParam;
 
-use super::types::DetectionResponse;
+use super::types::{DetectionResponse, RuleForCaller};
 use super::AuditExt;
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{
@@ -144,7 +144,7 @@ pub async fn create_retro_hunt(
     );
 
     Ok(Json(DetectionResponse {
-        rule,
+        rule: RuleForCaller::new(&auth, rule),
         warning: None,
     }))
 }
@@ -168,6 +168,7 @@ pub async fn get_retro_hunt(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<RetroHuntRuleView>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
     let view = state
         .detection_service
         .get_retro_hunt_view(*id)
@@ -248,6 +249,7 @@ pub async fn list_retro_hunt_runs(
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<Vec<RetroHuntRun>>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
     let runs = state
         .detection_service
         .list_retro_hunt_runs(*id, 50)
@@ -499,6 +501,25 @@ pub(crate) struct NanoRetroCandidate {
     pub artifact_type: String,
     pub feed: String,
     pub observed_ms: i64,
+    /// The indicator was read from a stored log row, not from a configured feed file. A log
+    /// sender chose its value, type, feed name and time, so it never moves the feed cursor,
+    /// never takes a feed's place in the run, and is never remembered as "hunted" for the feed.
+    pub from_logs: bool,
+}
+
+/// Key prefix under which a log-reported indicator is remembered as hunted. The plain value
+/// stays free, so a feed that publishes the same indicator later still gets its own hunt.
+const RETRO_LOG_REPORTED_PREFIX: &str = "log-reported:";
+
+impl NanoRetroCandidate {
+    /// The value stored in `retro_hunt_hunted_indicators` for this candidate.
+    fn hunted_key(&self) -> String {
+        if self.from_logs {
+            format!("{RETRO_LOG_REPORTED_PREFIX}{}", self.value)
+        } else {
+            self.value.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -512,6 +533,8 @@ pub(crate) struct NanoRetroHit {
     pub last_seen_ms: i64,
     pub matched_field: String,
     pub origin_source_types: Vec<String>,
+    /// See [`NanoRetroCandidate::from_logs`].
+    pub from_logs: bool,
 }
 
 /// OCSF observable columns a retro-hunt matches indicators against. Every entry is a real
@@ -632,6 +655,61 @@ where
                 to_hunt.push(cand);
             }
         }
+    }
+    Ok((to_hunt, truncated, cursor_after))
+}
+
+/// Choose this run's indicators from the feed candidates first and, with the budget that is
+/// left, from the log-reported ones.
+///
+/// Only feed candidates move the keyset cursor, and log rows are then not paged by it: a value
+/// that found no room in this run is offered again in the next one. A deployment without any
+/// feed file has nothing else to page by, so there the log rows move it; their time is capped at
+/// `now_ms`, which keeps every feed fetched later in reach.
+fn select_feed_then_log_candidates<F>(
+    feed: Vec<NanoRetroCandidate>,
+    logs: Vec<NanoRetroCandidate>,
+    any_feed_file: bool,
+    cursor_before: Option<(i64, &str)>,
+    cap: usize,
+    now_ms: i64,
+    mut already_hunted: F,
+) -> anyhow::Result<(Vec<NanoRetroCandidate>, bool, Option<(i64, String)>)>
+where
+    F: FnMut(&[String]) -> anyhow::Result<std::collections::HashSet<String>>,
+{
+    let cap = cap.max(1);
+    let (mut to_hunt, mut truncated, mut cursor_after) =
+        select_retro_candidates(feed, cursor_before, cap, &mut already_hunted)?;
+    if logs.is_empty() {
+        return Ok((to_hunt, truncated, cursor_after));
+    }
+    let left = cap.saturating_sub(to_hunt.len());
+    if left == 0 {
+        return Ok((to_hunt, true, cursor_after));
+    }
+    let (log_hunt, log_truncated, log_cursor) =
+        select_retro_candidates(logs, cursor_before, left, |values| {
+            // Hunted under the log key, or under the plain value (by a feed, or by a release
+            // that stored both kinds the same way).
+            let keyed: Vec<String> = values
+                .iter()
+                .map(|v| format!("{RETRO_LOG_REPORTED_PREFIX}{v}"))
+                .chain(values.iter().cloned())
+                .collect();
+            let hunted = already_hunted(&keyed)?;
+            Ok(hunted
+                .into_iter()
+                .map(|k| match k.strip_prefix(RETRO_LOG_REPORTED_PREFIX) {
+                    Some(v) => v.to_string(),
+                    None => k,
+                })
+                .collect())
+        })?;
+    to_hunt.extend(log_hunt);
+    truncated |= log_truncated;
+    if !any_feed_file {
+        cursor_after = log_cursor.map(|(ms, v)| (ms.min(now_ms), v));
     }
     Ok((to_hunt, truncated, cursor_after))
 }
@@ -770,6 +848,9 @@ where
     let lookback_ms = i64::from(lookback_days.clamp(1, 365)) * 86_400_000;
     let now_ms = now.timestamp_millis();
     let cutoff_ms = now_ms.saturating_sub(lookback_ms);
+    // A cursor in the future can only come from an event time a log sender made up (earlier
+    // releases let log rows move it). Start over; the already-hunted lookup prevents repeats.
+    let cursor_before = cursor_before.filter(|(ms, _)| *ms <= now_ms);
     let mut rbac = RbacScope::unrestricted();
     // Carbon-15 P0-2: honor backend tenant isolation on retro-hunt scans.
     rbac.tenant_id = nano.tenant_filter().map(str::to_string);
@@ -872,7 +953,7 @@ where
     drop(cand_segs);
 
     // Deduplicate candidates by indicator value, retaining earliest observed timestamp in window.
-    let mut unique_cands: BTreeMap<String, NanoRetroCandidate> = BTreeMap::new();
+    let mut log_cands: BTreeMap<String, NanoRetroCandidate> = BTreeMap::new();
     for row in &cand_rows {
         let Some(value) = first_non_empty_row_str(row, RETRO_IOC_VALUE_COLS) else {
             continue;
@@ -909,13 +990,9 @@ where
         let observed_ms = row
             .get("event_time_ms")
             .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-            .unwrap_or(now_ms);
-        if let Some((cur_ms, cur_val)) = cursor_before {
-            if (observed_ms, norm_val.as_str()) <= (cur_ms, cur_val) {
-                continue;
-            }
-        }
-        unique_cands
+            .unwrap_or(now_ms)
+            .min(now_ms);
+        log_cands
             .entry(norm_val.clone())
             .and_modify(|e| {
                 if observed_ms < e.observed_ms {
@@ -927,6 +1004,7 @@ where
                 artifact_type,
                 feed,
                 observed_ms,
+                from_logs: true,
             });
     }
 
@@ -938,12 +1016,14 @@ where
     let feed_candidate_cap = caps.feed_candidate_cap.max(4_096);
     let mut feed_evicted = false;
     let mut feed_eviction_ceiling: Option<(i64, String)> = None;
+    let mut unique_cands: BTreeMap<String, NanoRetroCandidate> = BTreeMap::new();
+    let mut feed_file_providers = std::collections::HashSet::new();
     if let Some(feeds_dir) = nanosiem_core::enrichment::nano_feeds::resolve_enrichment_feeds_dir(
         Some(nano.store().data_dir()),
     )
     .filter(|d| d.is_dir())
     {
-        let (feed_cands, evicted) = load_feed_file_retro_candidates_bounded(
+        let (feed_cands, evicted, providers) = load_feed_file_retro_candidates_with_providers(
             &feeds_dir,
             &feed_filter,
             &type_filter,
@@ -952,6 +1032,7 @@ where
             feed_candidate_cap,
         );
         feed_evicted = evicted;
+        feed_file_providers = providers;
         if evicted {
             feed_eviction_ceiling = feed_cands
                 .last()
@@ -974,6 +1055,7 @@ where
         }
     }
 
+    let feed_values: std::collections::HashSet<String> = unique_cands.keys().cloned().collect();
     let mut ordered: Vec<NanoRetroCandidate> = unique_cands.into_values().collect();
     ordered.sort_by(|a, b| {
         a.observed_ms
@@ -985,8 +1067,32 @@ where
     // cursor so evicted feed IOCs can never be permanently skipped behind newer log IOCs.
     truncate_ordered_for_feed_eviction(&mut ordered, feed_eviction_ceiling.as_ref());
 
-    let (to_hunt, mut truncated, cursor_after) =
-        select_retro_candidates(ordered, cursor_before, max_indicators, already_hunted)?;
+    // A feed file is the authority on its own feed: a log row cannot add indicators to it by
+    // naming it. Feeds that only exist in the logs keep working.
+    // The cursor pages the feeds when there are any, so it says nothing about which log rows
+    // were looked at; those are then sorted out by the already-hunted lookup alone.
+    let log_cursor = cursor_before.filter(|_| feed_file_providers.is_empty());
+    let mut log_ordered: Vec<NanoRetroCandidate> = log_cands
+        .into_values()
+        .filter(|c| log_cursor.is_none_or(|cur| (c.observed_ms, c.value.as_str()) > cur))
+        .filter(|c| !feed_file_providers.contains(&c.feed.to_ascii_lowercase()))
+        .filter(|c| !feed_values.contains(&c.value))
+        .collect();
+    log_ordered.sort_by(|a, b| {
+        a.observed_ms
+            .cmp(&b.observed_ms)
+            .then_with(|| a.value.cmp(&b.value))
+    });
+
+    let (to_hunt, mut truncated, cursor_after) = select_feed_then_log_candidates(
+        ordered,
+        log_ordered,
+        !feed_file_providers.is_empty(),
+        cursor_before,
+        max_indicators,
+        now_ms,
+        already_hunted,
+    )?;
     truncated |= feed_evicted;
 
     if to_hunt.is_empty() {
@@ -1121,6 +1227,7 @@ where
                 indicator,
                 artifact_type: cand.artifact_type.clone(),
                 feed: cand.feed.clone(),
+                from_logs: cand.from_logs,
                 hits: acc.hits,
                 hosts: acc.hosts.len() as u64,
                 first_seen_ms: acc.first_seen_ms,
@@ -1173,6 +1280,8 @@ struct BoundedRetroCandidateCollector<'a> {
     ordered: std::collections::BTreeMap<(i64, String), NanoRetroCandidate>,
     best_ms_by_value: std::collections::HashMap<String, i64>,
     evicted_any: bool,
+    /// Lowercased names of every feed seen in the file, whatever the filters or the cap keep.
+    providers: std::collections::HashSet<String>,
 }
 
 impl<'a> BoundedRetroCandidateCollector<'a> {
@@ -1183,6 +1292,14 @@ impl<'a> BoundedRetroCandidateCollector<'a> {
             ordered: std::collections::BTreeMap::new(),
             best_ms_by_value: std::collections::HashMap::new(),
             evicted_any: false,
+            providers: std::collections::HashSet::new(),
+        }
+    }
+
+    fn note_provider(&mut self, provider: &str) {
+        let name = provider.to_ascii_lowercase();
+        if !self.providers.contains(&name) {
+            self.providers.insert(name);
         }
     }
 
@@ -1306,6 +1423,12 @@ fn push_slim_entry_into_collector(
 ) {
     use nanosiem_core::enrichment::nano_feeds::infer_ioc_type;
 
+    let provider = [entry.provider.trim(), doc_provider]
+        .into_iter()
+        .find(|p| !p.is_empty() && !matches!(*p, "platform_feeds" | "nanostore_ioc"))
+        .unwrap_or("nanostore_ioc")
+        .to_string();
+    collector.note_provider(&provider);
     if retro_timestamp_expired(entry.expires_at.as_deref(), now) {
         return;
     }
@@ -1313,11 +1436,6 @@ fn push_slim_entry_into_collector(
     if value.is_empty() {
         return;
     }
-    let provider = [entry.provider.trim(), doc_provider]
-        .into_iter()
-        .find(|p| !p.is_empty() && !matches!(*p, "platform_feeds" | "nanostore_ioc"))
-        .unwrap_or("nanostore_ioc")
-        .to_string();
     if !feed_filter.is_empty() && !feed_filter.contains(&provider.to_ascii_lowercase()) {
         return;
     }
@@ -1335,6 +1453,7 @@ fn push_slim_entry_into_collector(
         artifact_type: ioc_type,
         feed: provider,
         observed_ms,
+        from_logs: false,
     });
 }
 
@@ -1599,6 +1718,7 @@ fn load_feed_file_retro_candidates(
 /// Streaming bounded variant of [`load_feed_file_retro_candidates`] (`#480 #6`): reads each feed
 /// file via a 64 KiB `BufReader` and retains only the earliest `max_candidates` deduplicated
 /// `(observed_ms, value)` entries in RAM, returning `(sorted_candidates, evicted_any)`.
+#[cfg(test)]
 fn load_feed_file_retro_candidates_bounded(
     feeds_dir: &std::path::Path,
     feed_filter: &std::collections::BTreeSet<String>,
@@ -1607,6 +1727,27 @@ fn load_feed_file_retro_candidates_bounded(
     cursor_before: Option<(i64, &str)>,
     max_candidates: usize,
 ) -> (Vec<NanoRetroCandidate>, bool) {
+    let (candidates, evicted, _) = load_feed_file_retro_candidates_with_providers(
+        feeds_dir,
+        feed_filter,
+        type_filter,
+        now,
+        cursor_before,
+        max_candidates,
+    );
+    (candidates, evicted)
+}
+
+/// [`load_feed_file_retro_candidates_bounded`] plus the lowercased names of all feeds the files
+/// provide.
+fn load_feed_file_retro_candidates_with_providers(
+    feeds_dir: &std::path::Path,
+    feed_filter: &std::collections::BTreeSet<String>,
+    type_filter: &std::collections::BTreeSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+    cursor_before: Option<(i64, &str)>,
+    max_candidates: usize,
+) -> (Vec<NanoRetroCandidate>, bool, std::collections::HashSet<String>) {
     let mut files: Vec<std::path::PathBuf> = ["platform_ioc.json", "ioc_lists.json"]
         .iter()
         .map(|n| feeds_dir.join(n))
@@ -1666,6 +1807,10 @@ fn load_feed_file_retro_candidates_bounded(
             }
         };
         if pass1.discard_file {
+            // An expired feed still owns its name.
+            if pass1.doc_meta.is_ioc != Some(false) && !pass1.doc_meta.provider.is_empty() {
+                global_collector.note_provider(&pass1.doc_meta.provider);
+            }
             continue;
         }
         if pass1.meta_changed_after_entries {
@@ -1690,13 +1835,18 @@ fn load_feed_file_retro_candidates_bounded(
                 }
             }
         }
+        global_collector
+            .providers
+            .extend(std::mem::take(&mut file_collector.providers));
         let (file_cands, file_evicted) = file_collector.into_sorted();
         global_collector.evicted_any |= file_evicted;
         for cand in file_cands {
             global_collector.push(cand);
         }
     }
-    global_collector.into_sorted()
+    let providers = std::mem::take(&mut global_collector.providers);
+    let (candidates, evicted) = global_collector.into_sorted();
+    (candidates, evicted, providers)
 }
 
 fn first_non_empty_row_str<'a>(
@@ -1834,7 +1984,12 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
             &artifact_types,
             cursor_before.as_ref().map(|(ms, v)| (*ms, v.as_str())),
             |values| {
-                considered_in_scan.fetch_add(values.len(), std::sync::atomic::Ordering::Relaxed);
+                // A log-reported indicator is looked up under two keys but is one candidate.
+                let candidates = values
+                    .iter()
+                    .filter(|v| !v.starts_with(RETRO_LOG_REPORTED_PREFIX))
+                    .count();
+                considered_in_scan.fetch_add(candidates, std::sync::atomic::Ordering::Relaxed);
                 runtime
                     .block_on(antijoin_repo.already_hunted(rule_id, values))
                     .map_err(|e| anyhow::anyhow!("retro-hunt already-hunted lookup failed: {e}"))
@@ -1895,11 +2050,23 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
             } else {
                 "common"
             };
+            // Say so when the indicator was named by a log source and not by a configured feed.
+            let origin = if hit.from_logs {
+                "indicator reported by a log source"
+            } else {
+                "threat-intel indicator"
+            };
             let message = format!(
-                "Retro-hunt: threat-intel indicator {} ({}, feed {}) was seen in your logs {} time(s) across {} host(s) — first {}, last {} [{}]",
+                "Retro-hunt: {origin} {} ({}, feed {}) was seen in your logs {} time(s) across {} host(s) — first {}, last {} [{}]",
                 hit.indicator, hit.artifact_type, hit.feed, hit.hits, hit.hosts, first_seen, last_seen, verdict
             );
-            let retro_rule_key = format!("retro-hunt:{}", rule.id);
+            // Separate keys, so an alert on a log-reported indicator cannot swallow the later
+            // alert of a real feed on the same value.
+            let retro_rule_key = if hit.from_logs {
+                format!("retro-hunt-log-reported:{}", rule.id)
+            } else {
+                format!("retro-hunt:{}", rule.id)
+            };
             let dedup_hash = compute_alert_dedup_hash(
                 &retro_rule_key,
                 Some(&tenant_id),
@@ -1919,6 +2086,7 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
                 "retro_ioc": true,
                 "retro_feed": hit.feed,
                 "retro_source": hit.feed,
+                "retro_reported_by_logs": hit.from_logs,
                 "retro_verdict": verdict,
                 "retro_hits": hit.hits,
                 "retro_hosts": hit.hosts,
@@ -1954,7 +2122,7 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
     if !to_hunt.is_empty() {
         let pairs: Vec<(String, String)> = to_hunt
             .iter()
-            .map(|c| (c.value.clone(), c.artifact_type.clone()))
+            .map(|c| (c.hunted_key(), c.artifact_type.clone()))
             .collect();
         if let Err(e) = repo.record_hunted(rule.id, &pairs).await {
             tracing::warn!(rule_id = %rule.id, error = %e, "Failed to record nanostore hunted indicators");
@@ -2011,6 +2179,7 @@ mod nano_retro_hunt_tests {
             artifact_type: "ip".to_string(),
             feed: "f".to_string(),
             observed_ms: ms,
+            from_logs: false,
         }
     }
 
@@ -2250,6 +2419,147 @@ mod nano_retro_hunt_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One hot segment of `(event time, source, payload)` rows in a fresh data directory.
+    fn retro_backend(
+        rows: Vec<(i64, &str, serde_json::Value)>,
+    ) -> (tempfile::TempDir, nanosiem_search::NanoOcsfBackend) {
+        let dir = tempfile::tempdir().unwrap();
+        let recs = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ms, source, payload))| OcsfRecord {
+                id: mint_uuidv8(ms, 4001, 1, i as u64 + 1),
+                event_time_ms: ms,
+                ingest_time_ms: ms,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: deterministic_source_type_id(source),
+                source_type: source.to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            })
+            .collect();
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("retro_seg.seg"),
+            recs,
+            WriterConfig { segment_id: "retro_seg".to_string(), ..Default::default() },
+        )
+        .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "retro_seg.seg".to_string(), "l0"), None)
+            .unwrap();
+        let nano = nanosiem_search::NanoOcsfBackend::open(dir.path()).unwrap();
+        (dir, nano)
+    }
+
+    fn write_feed(dir: &std::path::Path, provider: &str, fetched: chrono::DateTime<chrono::Utc>, values: &[&str]) {
+        let feeds = dir.join("enrichment_feeds");
+        std::fs::create_dir_all(&feeds).unwrap();
+        let entries: Vec<_> = values.iter().map(|v| json!({"indicator": v, "ioc_type": "ip"})).collect();
+        std::fs::write(
+            feeds.join(format!("custom_{provider}.json")),
+            json!({"provider": provider, "fetched_at": fetched.to_rfc3339(), "entries": entries}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn reported(feed: &str, value: &str) -> serde_json::Value {
+        json!({
+            "class_uid": 4001,
+            "source_type": "vendor_edr",
+            "unmapped": {"ioc_value": value, "ioc_type": "ip", "ioc_feed": feed}
+        })
+    }
+
+    /// f035: a log sender writes rows that look like indicators. They must not enter a feed that
+    /// a feed file provides, move the cursor past it, or count as its hunt.
+    #[test]
+    fn a_log_sender_cannot_inject_into_or_suppress_a_configured_feed() {
+        let now = chrono::Utc::now();
+        let ago = |h: i64| (now - Duration::hours(h)).timestamp_millis();
+        let traffic = |ip: &str| json!({"class_uid": 4001, "source_type": "acme_firewall", "dst_endpoint": {"ip": ip}});
+        let (dir, nano) = retro_backend(vec![
+            (ago(20), "acme_firewall", traffic("198.51.100.7")),
+            (ago(19), "acme_firewall", traffic("203.0.113.9")),
+            // Names the configured feed; names a feed of its own, dated in the future.
+            (ago(2), "vendor_edr", reported("threatfox", "203.0.113.9")),
+            ((now + Duration::days(300)).timestamp_millis(), "vendor_edr", reported("own_feed", "198.51.100.7")),
+        ]);
+        write_feed(dir.path(), "threatfox", now - Duration::hours(1), &["198.51.100.7"]);
+        let scan = |feeds: &[String], cursor: Option<(i64, &str)>, hunted: &HashSet<String>| {
+            scan_nano_retro_hunt_candidates_and_hits(&nano, feeds, &[], cursor, hunted, 7, 100, now).unwrap()
+        };
+
+        for feeds in [vec!["threatfox".to_string()], vec![]] {
+            let (to_hunt, hits, _, cursor) = scan(&feeds, None, &HashSet::new());
+            let values: Vec<_> = to_hunt.iter().map(|c| (c.value.as_str(), c.from_logs)).collect();
+            assert_eq!(values, [("198.51.100.7", false)], "{feeds:?}");
+            assert_eq!(hits.len(), 1, "{feeds:?}");
+            assert_eq!(hits[0].feed, "threatfox");
+            assert!(cursor.unwrap().0 <= now.timestamp_millis(), "{feeds:?}");
+        }
+
+        // The value was hunted because a log named it: the feed still gets its own hunt.
+        let by_log: HashSet<String> = [format!("{RETRO_LOG_REPORTED_PREFIX}198.51.100.7")].into();
+        assert_eq!(scan(&[], None, &by_log).0.len(), 1);
+        // A cursor an earlier release let a sender push into the future does not hide the feed.
+        let poisoned = (now + Duration::days(300)).timestamp_millis();
+        assert_eq!(scan(&[], Some((poisoned, "x")), &HashSet::new()).0.len(), 1);
+        // Hunted by the feed, as stored by v2.7.6 too: not again.
+        let by_feed: HashSet<String> = ["198.51.100.7".to_string()].into();
+        assert!(scan(&[], None, &by_feed).0.is_empty());
+    }
+
+    /// Legitimate path: a vendor that reports its own indicators in its events, next to a
+    /// configured feed, is still hunted, and is marked as reported by a log.
+    #[test]
+    fn indicators_a_vendor_reports_in_its_logs_are_still_hunted_beside_a_feed() {
+        let now = chrono::Utc::now();
+        let ago = |h: i64| (now - Duration::hours(h)).timestamp_millis();
+        let (dir, nano) = retro_backend(vec![
+            (ago(20), "acme_firewall", json!({"class_uid": 4001, "source_type": "acme_firewall", "dst_endpoint": {"ip": "203.0.113.9"}})),
+            (ago(10), "vendor_edr", reported("vendor_intel", "203.0.113.9")),
+        ]);
+        write_feed(dir.path(), "threatfox", now - Duration::hours(1), &["198.51.100.7"]);
+        // The cursor is already past the vendor's row: it pages the feed, not the logs.
+        let cursor = (ago(5), "");
+        let (to_hunt, hits, _, _) =
+            scan_nano_retro_hunt_candidates_and_hits(&nano, &[], &[], Some(cursor), &HashSet::new(), 7, 100, now)
+                .unwrap();
+        assert_eq!(to_hunt.len(), 2);
+        assert!(!to_hunt[0].from_logs, "feeds first");
+        let hit = hits.iter().find(|h| h.indicator == "203.0.113.9").expect("vendor indicator hunted");
+        assert!(hit.from_logs);
+        assert_eq!(hit.feed, "vendor_intel");
+        // v2.7.6 stored both kinds under the plain value.
+        let old: HashSet<String> = ["203.0.113.9".to_string(), "198.51.100.7".to_string()].into();
+        let again = scan_nano_retro_hunt_candidates_and_hits(&nano, &[], &[], None, &old, 7, 100, now).unwrap();
+        assert!(again.0.is_empty());
+    }
+
+    #[test]
+    fn log_reported_indicators_only_get_the_budget_the_feeds_leave() {
+        let log = |ms, v: &str| NanoRetroCandidate { from_logs: true, ..cand(ms, v) };
+        let none = |_: &[String]| Ok(HashSet::new());
+        let logs: Vec<_> = (0..50).map(|i| log(i, &format!("log{i:02}"))).collect();
+        let feed = vec![cand(100, "a"), cand(101, "b")];
+        let (picked, truncated, cursor) =
+            select_feed_then_log_candidates(feed.clone(), logs.clone(), true, None, 2, 1_000, none).unwrap();
+        assert_eq!(picked.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(truncated);
+        assert_eq!(cursor, Some((101, "b".to_string())));
+        let (picked, _, cursor) =
+            select_feed_then_log_candidates(feed, logs, true, None, 10, 1_000, none).unwrap();
+        assert_eq!(picked.iter().filter(|c| c.from_logs).count(), 8);
+        assert_eq!(cursor, Some((101, "b".to_string())), "log rows never move the feeds' cursor");
+        // Without any feed file the log rows page themselves, never past now.
+        let (_, _, cursor) =
+            select_feed_then_log_candidates(vec![], vec![log(5_000, "x")], false, None, 10, 1_000, none).unwrap();
+        assert_eq!(cursor, Some((1_000, "x".to_string())));
+    }
+
     #[test]
     fn wave2_p1_11_resolve_nano_retro_hunt_tenant_fails_closed_and_honors_pin() {
         use nanosiem_core::models::detection_rule::{AlertMode, DetectionMode, RuleMode, Severity};
@@ -2478,6 +2788,7 @@ mod nano_retro_hunt_tests {
                         artifact_type: "ip".to_string(),
                         feed: "nanostore_ioc".to_string(),
                         observed_ms: newer_log_ms,
+                        from_logs: true,
                     },
                 );
             }

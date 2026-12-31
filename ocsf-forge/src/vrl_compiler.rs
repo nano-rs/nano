@@ -255,7 +255,7 @@ fn vrl_path_array(segments: &[String]) -> String {
 /// (NAN-6180). VRL copies the whole of `var` to pass it to `get!`, but reads a direct path in
 /// place. Both return `null` for a missing segment. Keys are quoted by [`vrl_quote_str`], so no
 /// key can end the path. A direct path keeps `var`'s static type, so `var` must hold fields of
-/// any type: see the `p` widening in [`compile_ir_to_vrl_inner`].
+/// any type: see the `p` widening in [`generate_vrl`].
 fn vrl_direct_path(var: &str, segments: &[VrlPathSeg]) -> String {
     let mut out = String::from(var);
     for segment in segments {
@@ -395,6 +395,8 @@ fn emit_email_extract(cg: &mut Codegen<'_>, str_expr: &str) {
     cg.line("if _em_err == null { _em_g = get!(_em_cap, [\"e\"]); if is_string(_em_g) { _em = string!(_em_g) } }");
     cg.pop_indent();
     cg.line("}");
+    // Exchange writes addresses as `smtp:user@host` (`SMTP:` for the primary one).
+    cg.line("if starts_with(_em, \"smtp:\", case_sensitive: false) { _em = slice!(_em, 5) }");
 }
 
 /// Hostname guard regex: RFC-safe hostname labels (length `<= 255` checked explicitly in VRL
@@ -6470,7 +6472,15 @@ pub fn compile_ir_to_vrl_with_contract(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
 ) -> Result<String> {
-    Ok(compile_ir_to_vrl_inner(ir, contract, false)?.vrl)
+    Ok(generate_vrl(ir, contract, false)?.vrl)
+}
+
+/// [`compile_ir_to_vrl_with_contract`] for an IR that this process synthesized: its program may be
+/// compiled and run outside a worker process (NAN-6314). Never call it with an IR from a request.
+pub(crate) fn compile_own_ir(ir: &OcsfParserIr, contract: &OcsfContract) -> Result<String> {
+    let vrl = generate_vrl(ir, contract, false)?.vrl;
+    crate::vrl_sandbox::remember_generated(&vrl);
+    Ok(vrl)
 }
 
 /// Compile a validated [`OcsfParserIr`] deterministically into strict VRL 0.38 source code and
@@ -6480,7 +6490,7 @@ pub fn compile_ir_to_vrl_with_metrics(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
 ) -> Result<CompiledVrlWithMetrics> {
-    compile_ir_to_vrl_inner(ir, contract, false)
+    generate_vrl(ir, contract, false)
 }
 
 /// Verification-only build (round 3 #5): the same program, but every branch also sets
@@ -6490,7 +6500,11 @@ pub fn compile_ir_to_vrl_with_branch_markers(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
 ) -> Result<String> {
-    Ok(compile_ir_to_vrl_inner(ir, contract, true)?.vrl)
+    let marked = generate_vrl(ir, contract, true)?.vrl;
+    if crate::vrl_sandbox::is_generated(&generate_vrl(ir, contract, false)?.vrl) {
+        crate::vrl_sandbox::remember_generated(&marked);
+    }
+    Ok(marked)
 }
 
 fn emit_native_ocsf_passthrough_vrl(
@@ -6853,7 +6867,7 @@ fn emit_native_ocsf_passthrough_vrl(
     }
 }
 
-fn compile_ir_to_vrl_inner(
+fn generate_vrl(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
     branch_markers: bool,
@@ -7403,10 +7417,32 @@ fn synthetic_mac(raw: &str) -> String {
     )
 }
 
+/// How many URLs nested inside one another (`https://a/https://b/...`) are scrubbed one by one.
+/// Whatever is nested deeper is replaced as a whole: every level used to recurse, so a single
+/// sample could overflow the stack (NAN-6314).
+const MAX_NESTED_URLS: usize = 8;
+
 fn sanitize_url_string(raw: &str) -> String {
+    sanitize_url_nested(raw, 0)
+}
+
+/// An authority written with a bracketed IPv6 address: `[<address>]` or `[<address>]:<port>`.
+fn split_bracketed_authority(host_port: &str) -> Option<(&str, &str)> {
+    let (ip6, port_part) = host_port.strip_prefix('[')?.split_once(']')?;
+    let valid_port = port_part.is_empty()
+        || port_part
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+    valid_port.then_some((ip6, port_part))
+}
+
+fn sanitize_url_nested(raw: &str, depth: usize) -> String {
     let Some(scheme_end) = raw.find("://") else {
-        return scrub_text_pii_inline(raw);
+        return scrub_text_pii_nested(raw, depth);
     };
+    if depth >= MAX_NESTED_URLS {
+        return synthetic_token(raw);
+    }
     let scheme = &raw[..scheme_end];
     let rest = &raw[scheme_end + 3..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -7418,9 +7454,7 @@ fn sanitize_url_string(raw: &str) -> String {
         .rsplit_once('@')
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
-    let new_authority = if let Some(bracket_end) = host_port.find(']') {
-        let ip6 = &host_port[1..bracket_end];
-        let port_part = &host_port[bracket_end + 1..];
+    let new_authority = if let Some((ip6, port_part)) = split_bracketed_authority(host_port) {
         format!("[{}]{}", synthetic_ipv6(ip6), port_part)
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
         if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
@@ -7441,25 +7475,30 @@ fn sanitize_url_string(raw: &str) -> String {
 
     // Preserve static path segments while redacting query values and inline PII in tail.
     let new_tail = if let Some((path, query)) = tail.split_once('?') {
-        let clean_path = scrub_text_pii_inline(path);
+        let clean_path = scrub_text_pii_nested(path, depth + 1);
         let clean_q: Vec<String> = query
             .split('&')
             .map(|pair| {
                 if let Some((k, v)) = pair.split_once('=') {
                     format!("{k}={}", synthetic_token(v))
                 } else {
-                    scrub_text_pii_inline(pair)
+                    scrub_text_pii_nested(pair, depth + 1)
                 }
             })
             .collect();
         format!("{clean_path}?{}", clean_q.join("&"))
     } else {
-        scrub_text_pii_inline(tail)
+        scrub_text_pii_nested(tail, depth + 1)
     };
     format!("{scheme}://{new_authority}{new_tail}")
 }
 
 fn scrub_text_pii_inline(raw: &str) -> String {
+    scrub_text_pii_nested(raw, 0)
+}
+
+/// `depth`: how many URLs `raw` is nested in.
+fn scrub_text_pii_nested(raw: &str, depth: usize) -> String {
     use regex::Regex;
     use std::sync::OnceLock;
 
@@ -7521,7 +7560,7 @@ fn scrub_text_pii_inline(raw: &str) -> String {
 
     let mut s = raw.to_string();
     s = re_url
-        .replace_all(&s, |caps: &regex::Captures<'_>| sanitize_url_string(&caps[0]))
+        .replace_all(&s, |caps: &regex::Captures<'_>| sanitize_url_nested(&caps[0], depth))
         .into_owned();
     s = re_email
         .replace_all(&s, |caps: &regex::Captures<'_>| synthetic_email(&caps[0]))
@@ -7968,7 +8007,7 @@ pub fn sanitize_and_revalidate_golden_samples(
             continue;
         }
         let Ok(parsed_out) =
-            crate::verifier::execute_vrl_on_sample(&compiled.program, &sanitized_raw)
+            crate::verifier::execute_vrl_on_sample(&compiled, &sanitized_raw)
         else {
             continue;
         };
@@ -8047,7 +8086,7 @@ pub fn sanitize_parser_yaml_goldens(
         let Some(ref compiled) = compiled_ref else {
             return true;
         };
-        if let Ok(out) = crate::verifier::execute_vrl_on_sample(&compiled.program, clean) {
+        if let Ok(out) = crate::verifier::execute_vrl_on_sample(&compiled, clean) {
             let validation = contract.validate_event(&out);
             validation.valid && validation.errors.is_empty()
         } else {
@@ -8204,7 +8243,7 @@ pub(crate) fn stratify_goldens_by_ir_branch(
     let mut buckets_vec: BTreeMap<usize, Vec<crate::ir::GoldenSample>> = BTreeMap::new();
     let mut unmarked_vec: Vec<crate::ir::GoldenSample> = Vec::new();
     for g in goldens {
-        let branch_idx = crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw)
+        let branch_idx = crate::verifier::execute_vrl_on_sample(&marker_compiled, &g.raw)
             .ok()
             .and_then(|out| out.get(BRANCH_MARKER_KEY).and_then(Value::as_u64))
             .and_then(|b| usize::try_from(b).ok());
@@ -8355,7 +8394,7 @@ pub fn embed_sanitized_golden_samples_in_yaml(
                 continue;
             }
             let Ok(parsed_out) =
-                crate::verifier::execute_vrl_on_sample(&compiled.program, &sanitized_raw)
+                crate::verifier::execute_vrl_on_sample(&compiled, &sanitized_raw)
             else {
                 continue;
             };
@@ -8405,7 +8444,7 @@ pub fn embed_sanitized_golden_samples_in_yaml(
             if !seen.insert(sanitized.clone()) {
                 continue;
             }
-            let Ok(out) = crate::verifier::execute_vrl_on_sample(&compiled.program, &sanitized)
+            let Ok(out) = crate::verifier::execute_vrl_on_sample(&compiled, &sanitized)
             else {
                 continue;
             };
@@ -8514,6 +8553,50 @@ pub fn embed_sanitized_golden_samples_in_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NAN-6314 (f211): `]` first, a non-ASCII first character, or no `[` used to panic.
+    #[test]
+    fn url_sanitizer_accepts_malformed_brackets() {
+        for host in ["]", "]:443", "é]", "é::1]:80", "a]b", "[", "[::1", "[::1]john.doe", "日本]", "u@]"] {
+            for url in [format!("https://{host}/x"), format!("see https://{host} now"), format!("http://{host}")] {
+                let clean = scrub_text_pii_inline(&url);
+                assert!(clean.contains("host-") && clean.contains(".example.invalid"), "{url} -> {clean}");
+                assert!(!clean.contains("john.doe"), "{url} -> {clean}");
+                assert_eq!(scrub_text_pii_inline(&clean), clean, "scrubbing twice changes nothing");
+            }
+        }
+        // Well-formed addresses keep their shape.
+        assert!(sanitize_url_string("https://[2001:4860::1]:8443/a").starts_with("https://[2001:db8:cafe::"));
+        assert!(sanitize_url_string("https://[2001:4860::1]:8443/a").ends_with("]:8443/a"));
+    }
+
+    /// NAN-6314 (f054): each nested URL was one more level of recursion.
+    #[test]
+    fn deeply_nested_urls_neither_overflow_the_stack_nor_leak() {
+        for link in ["http://a/", "http://a/?", "http://a/?x&", "http://a#"] {
+            let raw = format!("{}http://secret.corp/jane@corp.com", link.repeat(128 * 1024 / link.len()));
+            let started = std::time::Instant::now();
+            // A small stack: the old recursion died here, and in a request thread.
+            let clean = std::thread::Builder::new()
+                .stack_size(1024 * 1024)
+                .spawn(move || scrub_text_pii_inline(&raw))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(!clean.contains("secret.corp") && !clean.contains("jane@"), "{link}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        }
+    }
+
+    /// Nesting that real logs have (redirectors, proxies) is still scrubbed level by level.
+    #[test]
+    fn ordinary_nested_urls_keep_their_structure() {
+        let clean = sanitize_url_string("https://proxy.corp/fetch/https://site.corp/a/http://10.1.2.3/b?q=1&jane@corp.com");
+        assert_eq!(clean.matches("://").count(), 3, "{clean}");
+        assert!(clean.contains("/fetch/") && clean.contains("/a/") && clean.contains("/b?q=tok_"), "{clean}");
+        assert!(!clean.contains("corp"), "{clean}");
+    }
+
     use crate::ir::{FramingSpec, GoldenSample, NamedRegexRule, RouterSpec};
     use vrl::compiler::runtime::Runtime as VrlRuntime;
     use vrl::compiler::{TargetValue, TimeZone};
@@ -8595,7 +8678,7 @@ mod tests {
                 vrl_direct_path("d", path)
             );
             let compiled = crate::verifier::compile_vrl_safe(&vrl).unwrap_or_else(|e| panic!("{direct}: {e}"));
-            let out = crate::verifier::execute_vrl_on_sample(&compiled.program, &event.to_string()).unwrap();
+            let out = crate::verifier::execute_vrl_on_sample(&compiled, &event.to_string()).unwrap();
             assert_eq!(out["a"], out["b"], "read {direct}");
             assert_eq!(out["c"], out["d"], "remove {direct}");
             assert_eq!(out["p"], event, "{direct} changed the source object");
@@ -10014,6 +10097,22 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         assert_eq!(out_mid["time"].as_i64(), Some(expected_mid));
+    }
+
+    /// NAN-6314 (f083): only what this process synthesized may be compiled in it.
+    #[test]
+    fn only_an_ir_of_our_own_is_trusted() {
+        use crate::vrl_sandbox::is_generated;
+        let contract = OcsfContract::global();
+        let mut ir = crate::ir::tests::minimal_valid_ir();
+        ir.parser_name = "a_callers_parser".to_string();
+        let vrl = compile_ir_to_vrl_with_contract(&ir, contract).unwrap();
+        let _ = compile_ir_to_vrl_with_metrics(&ir, contract).unwrap();
+        let marked = compile_ir_to_vrl_with_branch_markers(&ir, contract).unwrap();
+        assert!(!is_generated(&vrl) && !is_generated(&marked));
+        assert_eq!(compile_own_ir(&ir, contract).unwrap(), vrl);
+        assert_eq!(compile_ir_to_vrl_with_branch_markers(&ir, contract).unwrap(), marked);
+        assert!(is_generated(&vrl) && is_generated(&marked));
     }
 
     #[test]
@@ -13135,7 +13234,7 @@ mod tests {
 
         // 1. Detection Finding (2004): `finding_info.types` populated from OptString WrapArray
         let det_sample = r#"{"kind":"detection","id":"f-1","ts":"2026-07-15T12:00:00Z","title":"Suspicious PowerShell","category":"Malware"}"#;
-        let out_det = crate::verifier::execute_vrl_on_sample(&safe.program, det_sample)
+        let out_det = crate::verifier::execute_vrl_on_sample(&safe, det_sample)
             .expect("execute wrap_array VRL on detection finding");
         assert_eq!(out_det["finding_info"]["types"], serde_json::json!(["malware"]));
         let val_det = contract.validate_event(&out_det);
@@ -13147,7 +13246,7 @@ mod tests {
 
         // 2. Security Finding (2001): `data_sources` (String literal WrapArray) & `finding.types` (ToString WrapArray)
         let sec_sample = r#"{"kind":"security","id":"f-2","ts":"2026-07-15T12:00:00Z","title":"Threat Intel Match","category":"C2"}"#;
-        let out_sec = crate::verifier::execute_vrl_on_sample(&safe.program, sec_sample)
+        let out_sec = crate::verifier::execute_vrl_on_sample(&safe, sec_sample)
             .expect("execute wrap_array VRL on security finding");
         assert_eq!(out_sec["data_sources"], serde_json::json!(["edr_telemetry"]));
         assert_eq!(out_sec["finding"]["types"], serde_json::json!(["C2"]));
@@ -13531,7 +13630,7 @@ mod tests {
         let mut hit_branches = BTreeSet::new();
         for g in &parsed_embedded.golden_samples {
             let out =
-                crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw).unwrap();
+                crate::verifier::execute_vrl_on_sample(&marker_compiled, &g.raw).unwrap();
             let b = out[BRANCH_MARKER_KEY].as_u64().expect("branch marker") as usize;
             hit_branches.insert(b);
         }
@@ -13553,7 +13652,7 @@ mod tests {
         let mut hit_ext = BTreeSet::new();
         for g in &parsed_ext.golden_samples {
             let out =
-                crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw).unwrap();
+                crate::verifier::execute_vrl_on_sample(&marker_compiled, &g.raw).unwrap();
             hit_ext.insert(out[BRANCH_MARKER_KEY].as_u64().unwrap() as usize);
         }
         assert_eq!(hit_ext.len(), 15);
@@ -13636,7 +13735,7 @@ mod tests {
             (r#"{"ts":"2026-12-27T19:00:00Z","id":"f5","title":"Positive int","risk_score":85}"#, Some(85)),
             (r#"{"ts":"2026-12-27T19:00:00Z","id":"f6","title":"Positive str","risk_score":"72"}"#, Some(72)),
         ] {
-            let out = crate::verifier::execute_vrl_on_sample(&compiled.program, raw).unwrap();
+            let out = crate::verifier::execute_vrl_on_sample(&compiled, raw).unwrap();
             assert_eq!(
                 out.get("risk_score").and_then(|v| v.as_i64()),
                 expected,
@@ -13668,19 +13767,19 @@ mod tests {
         let native_compiled =
             crate::verifier::compile_vrl_safe(&native_vrl).expect("native ocsf vrl compiles");
         let n_zero =
-            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[0])
+            crate::verifier::execute_vrl_on_sample(&native_compiled, &native_samples[0])
                 .unwrap();
         let n_pos =
-            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[1])
+            crate::verifier::execute_vrl_on_sample(&native_compiled, &native_samples[1])
                 .unwrap();
         let n_str_pos =
-            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[2])
+            crate::verifier::execute_vrl_on_sample(&native_compiled, &native_samples[2])
                 .unwrap();
         let n_str_zero =
-            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[3])
+            crate::verifier::execute_vrl_on_sample(&native_compiled, &native_samples[3])
                 .unwrap();
         let n_null =
-            crate::verifier::execute_vrl_on_sample(&native_compiled.program, &native_samples[4])
+            crate::verifier::execute_vrl_on_sample(&native_compiled, &native_samples[4])
                 .unwrap();
         assert!(
             n_zero.get("risk_score").is_none(),

@@ -18,7 +18,7 @@ use crate::{SearchState, error::SearchError, metrics::record_search_query};
 // ============================================================================
 
 /// Request for fetching paginated asset events
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct AssetEventsRequest {
     /// Identifier field (e.g., "src_host", "src_ip")
     pub identifier_field: String,
@@ -127,24 +127,23 @@ pub async fn get_asset_events(
         }
     }
 
-    let _agent_permit =
-        super::search::acquire_agent_companion_permit(&state, &auth, "agent-aevents").await?;
     if let Some(ref nano) = state.nano_ocsf {
         let nano = nano.with_identity_enrichment(allow_identity_enrichment);
-        let result = super::search::run_with_agent_class_if_needed(
-            &auth,
+        let (query, scope, tenant) = (request.clone(), scope.clone(), caller_tenant.clone());
+        let result = super::search::run_companion(&state, &auth, "agent-aevents", &nano, Default::default(), |nano| async move {
             nano.asset_events_paginated_for_tenant(
-                &request.identifier_field,
-                &request.identifier_value,
-                &request.identities,
-                &request.time_range,
-                request.offset,
-                request.limit,
-                request.filters.as_ref(),
+                &query.identifier_field,
+                &query.identifier_value,
+                &query.identities,
+                &query.time_range,
+                query.offset,
+                query.limit,
+                query.filters.as_ref(),
                 &scope,
-                caller_tenant.as_deref(),
-            ),
-        )
+                tenant.as_deref(),
+            )
+            .await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("asset_events_nano_ocsf", duration_ms, result.is_ok());
@@ -175,6 +174,8 @@ pub async fn get_asset_events(
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
+    let _agent_permit =
+        super::search::acquire_agent_companion_permit(&state, &auth, "agent-aevents").await?;
     // Convert TimeRangeInput to TimeRange (the internal type)
     let time_range =
         nanosiem_core::query::TimeRange::new(request.time_range.start, request.time_range.end);
@@ -229,7 +230,7 @@ pub async fn get_asset_events(
 // ============================================================================
 
 /// Request for fetching paginated cloud events
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct CloudEventsRequest {
     /// The original nPL query string (from _cloud_query in initial results)
     pub query: String,
@@ -297,6 +298,7 @@ pub async fn get_cloud_events(
 ) -> Result<(axum::http::HeaderMap, Json<CloudEventsResponse>), SearchError> {
     let start = Instant::now();
     require_search_execute(&auth)?;
+    super::search::enforce_ai_query_policy(&state, &request.query, "cloud_events").await?;
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
@@ -334,22 +336,21 @@ pub async fn get_cloud_events(
         }
     }
 
-    let _agent_permit =
-        super::search::acquire_agent_companion_permit(&state, &auth, "agent-cevents").await?;
     if let Some(ref nano) = state.nano_ocsf {
         let nano = nano.with_identity_enrichment(allow_identity_enrichment);
-        let result = super::search::run_with_agent_class_if_needed(
-            &auth,
+        let (query, scope, tenant) = (request.clone(), scope.clone(), caller_tenant.clone());
+        let result = super::search::run_companion(&state, &auth, "agent-cevents", &nano, Default::default(), |nano| async move {
             nano.cloud_events_paginated_for_tenant(
-                &request.query,
-                &request.time_range,
-                request.offset,
-                request.limit,
-                request.filters.as_ref(),
+                &query.query,
+                &query.time_range,
+                query.offset,
+                query.limit,
+                query.filters.as_ref(),
                 &scope,
-                caller_tenant.as_deref(),
-            ),
-        )
+                tenant.as_deref(),
+            )
+            .await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("cloud_events_nano_ocsf", duration_ms, result.is_ok());
@@ -382,6 +383,8 @@ pub async fn get_cloud_events(
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
+    let _agent_permit =
+        super::search::acquire_agent_companion_permit(&state, &auth, "agent-cevents").await?;
     let time_range =
         nanosiem_core::query::TimeRange::new(request.time_range.start, request.time_range.end);
 
@@ -478,6 +481,7 @@ pub async fn get_cloud_user_timeline(
 ) -> Result<(axum::http::HeaderMap, Json<CloudUserTimelineResponse>), SearchError> {
     let start = Instant::now();
     require_search_execute(&auth)?;
+    super::search::enforce_ai_query_policy(&state, &request.query, "cloud_user_timeline").await?;
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
@@ -625,6 +629,7 @@ pub async fn get_cloud_entity_pivot(
 ) -> Result<(axum::http::HeaderMap, Json<CloudEntityPivotResponse>), SearchError> {
     let start = Instant::now();
     require_search_execute(&auth)?;
+    super::search::enforce_ai_query_policy(&state, &request.query, "cloud_entity_pivot").await?;
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();

@@ -18,7 +18,7 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, ALERT_ACKNOWLEDGED, ALERT_ASSIGNED,
     ALERT_BULK_ACKNOWLEDGED, ALERT_BULK_ASSIGNED, ALERT_BULK_CLOSED, ALERT_CLOSED,
 };
-use nanosiem_core::auth::permissions;
+use nanosiem_core::auth::{permissions, NO_RULE};
 use nanosiem_core::typeid::TypeIdParam;
 use nanosiem_core::{Alert, AlertStatus, Disposition, Severity};
 use serde::{Deserialize, Serialize};
@@ -165,17 +165,60 @@ fn withhold_rule_query_without_detections_view(auth: &AuthContext, alerts: &mut 
     }
 }
 
-/// Demo isolation: the rule ids a `demo_analyst` must not see (other demo
-/// users' rules). Empty for every other caller.
-async fn demo_excluded_rule_ids(state: &AppState, auth: &AuthContext) -> Vec<Uuid> {
-    if !auth.claims.roles.iter().any(|r| r == "demo_analyst") {
-        return Vec::new();
+/// The rules whose alerts this caller must not see: other tenants' and shared
+/// rules for a tenant-scoped caller (NAN-6308), other demo users' rules for a
+/// `demo_analyst`. Empty for everyone else. Alerts without a rule carry no
+/// tenant, so a tenant-scoped caller gets `NO_RULE` in the list too.
+async fn hidden_rule_ids(state: &AppState, auth: &AuthContext) -> Result<Vec<Uuid>, ApiError> {
+    let mut hidden = auth.rule_read_scope().hidden_rule_ids(&state.pool).await?;
+    if auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        hidden.extend(
+            state
+                .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
+                .await,
+        );
     }
-    state
-        .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-        .await
-        .into_iter()
-        .collect()
+    Ok(hidden)
+}
+
+/// 400 for an account that no longer exists (NAN-5774) or, for a tenant-limited
+/// caller, one outside its tenant (NAN-6308).
+async fn ensure_can_assign_to(
+    state: &AppState,
+    auth: &AuthContext,
+    assigned_to: &str,
+) -> Result<(), ApiError> {
+    let Some(user) = assigned_user_id(assigned_to) else {
+        return Ok(());
+    };
+    let deleted = matches!(
+        state.user_repo.get_user_by_id(user).await,
+        Err(nanosiem_core::auth::UserRepositoryError::NotFound(_))
+    );
+    let accounts = auth.readable_accounts(&state.pool).await?;
+    if deleted || accounts.is_some_and(|accounts| !accounts.contains(&user)) {
+        return Err(ApiError::BadRequest("Cannot assign to a deleted or unknown user".into()));
+    }
+    Ok(())
+}
+
+/// 404 when alert `id` comes from a rule hidden from the caller
+/// ([`hidden_rule_ids`]). Mutations call it before they change anything.
+async fn ensure_alert_rule_visible(
+    state: &AppState,
+    auth: &AuthContext,
+    id: Uuid,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<(), ApiError> {
+    let hidden = hidden_rule_ids(state, auth).await?;
+    if hidden.is_empty() {
+        return Ok(());
+    }
+    let alert = state.detection_service.get_alert(id, scope.deny_set()).await?;
+    if hidden.contains(&alert.rule_id.unwrap_or(NO_RULE)) {
+        return Err(ApiError::NotFound("Alert not found".to_string()));
+    }
+    Ok(())
 }
 
 /// Maximum cumulative JSON payload budget for `list_alerts` and `stream_alerts`
@@ -508,7 +551,7 @@ pub async fn list_alerts(
     let scope = effective_viewer_scope(&auth);
     // Demo isolation (other demo users' rules) is part of the SQL WHERE, so
     // LIMIT / OFFSET paging never loses rows to a filter applied after it.
-    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let exclude_rule_ids = hidden_rule_ids(&state, &auth).await?;
     // A4 (NAN-1747): one unified filtered list — status / severity / rule /
     // kinds / time range / search all apply with paging.
     let filter = nanosiem_core::db::repository::AlertListFilter {
@@ -600,7 +643,7 @@ pub async fn stream_alerts(
     let scope = effective_viewer_scope(&auth);
     // Demo isolation runs in SQL so `has_more` / `next_cursor` describe the
     // rows the caller actually receives.
-    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let exclude_rule_ids = hidden_rule_ids(&state, &auth).await?;
     let mut alerts = state
         .detection_service
         .list_alerts_after(
@@ -674,14 +717,8 @@ pub async fn get_alert(
         .get_alert(*id, scope.deny_set())
         .await?;
 
-    // Demo isolation: block access to alerts from other demo users' rules
-    if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if alert.rule_id.map_or(false, |rid| exclude_rule_ids.contains(&rid)) {
-            return Err(ApiError::NotFound("Alert not found".to_string()));
-        }
+    if hidden_rule_ids(&state, &auth).await?.contains(&alert.rule_id.unwrap_or(NO_RULE)) {
+        return Err(ApiError::NotFound("Alert not found".to_string()));
     }
 
     let mut alert = alert;
@@ -720,19 +757,7 @@ pub async fn acknowledge_alert(
     // BEFORE any state change.
     let scope = effective_viewer_scope(&auth);
 
-    // Demo isolation: block access to alerts from other demo users' rules
-    if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let alert = state
-            .detection_service
-            .get_alert(*id, scope.deny_set())
-            .await?;
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if alert.rule_id.map_or(false, |rid| exclude_rule_ids.contains(&rid)) {
-            return Err(ApiError::NotFound("Alert not found".to_string()));
-        }
-    }
+    ensure_alert_rule_visible(&state, &auth, *id, &scope).await?;
 
     let actor = resolve_actor_display(&state, auth.user_id()).await;
     let mut alert = state
@@ -783,19 +808,7 @@ pub async fn close_alert(
     // NAN-1800: deny-scoped mutation (see acknowledge_alert).
     let scope = effective_viewer_scope(&auth);
 
-    // Demo isolation: block access to alerts from other demo users' rules
-    if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let alert = state
-            .detection_service
-            .get_alert(*id, scope.deny_set())
-            .await?;
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if alert.rule_id.map_or(false, |rid| exclude_rule_ids.contains(&rid)) {
-            return Err(ApiError::NotFound("Alert not found".to_string()));
-        }
-    }
+    ensure_alert_rule_visible(&state, &auth, *id, &scope).await?;
 
     let actor = resolve_actor_display(&state, auth.user_id()).await;
     let mut alert = state
@@ -851,28 +864,9 @@ pub async fn assign_alert(
     // NAN-1800: deny-scoped mutation (see acknowledge_alert).
     let scope = effective_viewer_scope(&auth);
 
-    // Demo isolation: block access to alerts from other demo users' rules
-    if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let alert = state
-            .detection_service
-            .get_alert(*id, scope.deny_set())
-            .await?;
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if alert.rule_id.map_or(false, |rid| exclude_rule_ids.contains(&rid)) {
-            return Err(ApiError::NotFound("Alert not found".to_string()));
-        }
-    }
+    ensure_alert_rule_visible(&state, &auth, *id, &scope).await?;
 
-    // NAN-5774: never (re)assign to a user account that no longer exists.
-    if let Some(uid) = assigned_user_id(&request.assigned_to) {
-        if let Err(nanosiem_core::auth::UserRepositoryError::NotFound(_)) =
-            state.user_repo.get_user_by_id(uid).await
-        {
-            return Err(ApiError::BadRequest("Cannot assign to a deleted or unknown user".into()));
-        }
-    }
+    ensure_can_assign_to(&state, &auth, &request.assigned_to).await?;
 
     // NAN-5314: record the assigner like acknowledge/close record their actor.
     let actor = resolve_actor_display(&state, auth.user_id()).await;
@@ -1001,16 +995,7 @@ pub async fn bulk_alerts(
                 .ok_or_else(|| {
                     ApiError::ValidationError("assigned_to required for assign action".to_string())
                 })?;
-            // NAN-5774: never assign to a user account that no longer exists.
-            if let Some(uid) = assigned_user_id(assigned_to) {
-                if let Err(nanosiem_core::auth::UserRepositoryError::NotFound(_)) =
-                    state.user_repo.get_user_by_id(uid).await
-                {
-                    return Err(ApiError::BadRequest(
-                        "Cannot assign to a deleted or unknown user".into(),
-                    ));
-                }
-            }
+            ensure_can_assign_to(&state, &auth, assigned_to).await?;
             Some(assigned_to.to_string())
         }
         _ => None,
@@ -1026,7 +1011,7 @@ pub async fn bulk_alerts(
     let scope = effective_viewer_scope(&auth);
 
     // Demo isolation: filter out alerts from other demo users' rules
-    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let exclude_rule_ids = hidden_rule_ids(&state, &auth).await?;
     let ids = if exclude_rule_ids.is_empty() {
         request.ids.clone()
     } else {
@@ -1038,7 +1023,7 @@ pub async fn bulk_alerts(
             // affected set with no signal to the caller.
             match state.detection_service.get_alert(*id, scope.deny_set()).await {
                 Ok(alert) => {
-                    if alert.rule_id.map_or(true, |rid| !exclude_rule_ids.contains(&rid)) {
+                    if !exclude_rule_ids.contains(&alert.rule_id.unwrap_or(NO_RULE)) {
                         allowed.push(*id);
                     }
                 }
@@ -1182,6 +1167,10 @@ pub async fn list_alert_assignees(
             .await
             .map_err(|e| ApiError::DatabaseError(e.to_string()))?
     };
+    let users = match auth.readable_accounts(&state.pool).await? {
+        Some(accounts) => users.into_iter().filter(|u| accounts.contains(&u.id)).collect(),
+        None => users,
+    };
     Ok(Json(to_assignees(users)))
 }
 
@@ -1243,7 +1232,7 @@ pub async fn alert_counts(
     // Demo isolation: other demo users' rules are excluded in the SQL
     // aggregate itself (A12, NAN-1747: no 10k-row list counted in Rust). NULL
     // rule_id rows (observability alerts) are kept.
-    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let exclude_rule_ids = hidden_rule_ids(&state, &auth).await?;
     let totals = state
         .detection_service
         .get_alert_totals(kinds.as_deref(), &exclude_rule_ids, scope.deny_set())
@@ -1375,6 +1364,14 @@ pub async fn alert_velocity(
         ""
     };
     let kinds_sql = nanosiem_core::db::repository::alerts::kinds_filter_sql("kind", 3);
+    // NAN-6308: a tenant-scoped caller's histogram counts only its own rules.
+    let hidden = auth.rule_read_scope().hidden_rule_ids(&state.pool).await?;
+    let hidden_sql = if hidden.is_empty() {
+        String::new()
+    } else {
+        let param = if deny_vec.is_some() { 5 } else { 4 };
+        format!(" AND {}", nanosiem_core::db::repository::alerts::rule_not_hidden_sql("rule_id", param))
+    };
     let sql = format!(
         r#"
         SELECT
@@ -1389,7 +1386,7 @@ pub async fn alert_velocity(
             SELECT date_trunc('hour', created_at) AS bucket_start, COUNT(*) AS count
             FROM alerts
             WHERE created_at >= $1 AND created_at < $2
-              AND {kinds_sql}{scope_sql}
+              AND {kinds_sql}{scope_sql}{hidden_sql}
             GROUP BY bucket_start
         ) c ON c.bucket_start = bucket
         ORDER BY bucket ASC
@@ -1399,6 +1396,9 @@ pub async fn alert_velocity(
     let mut velocity_query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(start).bind(now).bind(kinds);
     if let Some(denied) = &deny_vec {
         velocity_query = velocity_query.bind(denied);
+    }
+    if !hidden.is_empty() {
+        velocity_query = velocity_query.bind(&hidden);
     }
     let rows = velocity_query
         .fetch_all(&state.pool)

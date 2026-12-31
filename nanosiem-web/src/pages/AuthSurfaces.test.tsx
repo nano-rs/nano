@@ -18,6 +18,8 @@ const mock = vi.hoisted(() => ({
   auth: {} as Record<string, unknown>,
   setupMfa: vi.fn(),
   verifyMfaSetup: vi.fn(),
+  previewInvite: vi.fn(),
+  acceptInvite: vi.fn(),
 }));
 
 vi.mock('@/contexts/AuthContext', async (importOriginal) => ({
@@ -27,12 +29,22 @@ vi.mock('@/contexts/AuthContext', async (importOriginal) => ({
 }));
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
-  api: { auth: { setupMfa: mock.setupMfa, verifyMfaSetup: mock.verifyMfaSetup } },
+  api: {
+    previewInvite: mock.previewInvite,
+    acceptInvite: mock.acceptInvite,
+    auth: {
+      setupMfa: mock.setupMfa,
+      verifyMfaSetup: mock.verifyMfaSetup,
+      previewInvite: mock.previewInvite,
+      acceptInvite: mock.acceptInvite,
+    },
+  },
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 
 import { AuthSplitShell } from '@/components/auth/AuthSplitShell';
 import { expectKitClean, expectSplitShell, renderAt } from '@/components/auth/__tests__/auth-surface-test-utils';
+import { AcceptInvite } from './AcceptInvite';
 import { MfaSetup } from './MfaSetup';
 import { Setup } from './Setup';
 
@@ -43,6 +55,8 @@ beforeEach(() => {
   sessionStorage.clear();
   mock.setupMfa.mockReset();
   mock.verifyMfaSetup.mockReset();
+  mock.previewInvite.mockReset();
+  mock.acceptInvite.mockReset();
   mock.auth = { isAuthenticated: false, isLoading: false };
 });
 afterEach(() => {
@@ -313,5 +327,20 @@ describe('MfaSetup (/mfa-setup)', () => {
     await userEvent.click(screen.getByRole('checkbox'));
     await userEvent.click(screen.getByRole('button', { name: /Done/ }));
     expect((await screen.findByTestId('where')).textContent).toBe('/');
+  });
+});
+
+describe('AcceptInvite (/invite) split shell', () => {
+  it('renders inside AuthSplitShell with clean semantic tokens', async () => {
+    mock.previewInvite.mockResolvedValueOnce({
+      email: 'invited@example.com',
+      name: 'Invited User',
+      expires_at: '2026-12-30T12:00:00Z',
+    });
+    const { container } = renderAt('/invite#token=tok_shell_test', <AcceptInvite />, '/invite');
+    await screen.findByDisplayValue('invited@example.com');
+    expectSplitShell('invite-theme');
+    expect(screen.getByText('Join nano.')).toBeTruthy();
+    expectKitClean(container);
   });
 });

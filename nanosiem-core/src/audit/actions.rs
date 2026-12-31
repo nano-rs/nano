@@ -62,6 +62,12 @@ pub const RULES_BULK_UPDATED: &str = "rules_bulk_updated";
 
 /// User was created
 pub const USER_CREATED: &str = "user_created";
+/// User was invited with a single-use cryptographic onboarding link (NAN-6301)
+pub const USER_INVITED: &str = "user_invited";
+/// Pending user's single-use invite link was rotated / regenerated (NAN-6301)
+pub const USER_INVITE_REGENERATED: &str = "user_invite_regenerated";
+/// User accepted a single-use invite link and activated their account (NAN-6301)
+pub const USER_INVITE_ACCEPTED: &str = "user_invite_accepted";
 /// User was updated
 pub const USER_UPDATED: &str = "user_updated";
 /// User was deleted
@@ -1302,6 +1308,13 @@ pub const SECURITY_CRITICAL_ACTIONS: &[&str] = &[
     MFA_ENFORCED_GLOBALLY,
     // Account lockout — once per lock transition, inherently low-volume.
     USER_LOCKED,
+    // User onboarding invites (NAN-6301) — admin-gated (`users:create` +
+    // group grant authority) for invite/regenerate, and single-use 256-bit
+    // cryptographic token consumption for accept (only emitted on committed
+    // activation, never on invalid/unauthenticated probes).
+    USER_INVITED,
+    USER_INVITE_REGENERATED,
+    USER_INVITE_ACCEPTED,
     // Distributed sign-in failures for one email (NAN-5149) — once per
     // episode, when the account-wide counter reaches the alert threshold.
     LOGIN_ACCOUNT_THROTTLED,
@@ -1469,6 +1482,11 @@ mod durable_classifier_tests {
             "mfa_backup_codes_regenerated",
             "mfa_enforced_globally",
             "user_locked",
+            // NAN-6301: admin-gated user invite issuance/rotation and committed
+            // single-use invite acceptance.
+            "user_invited",
+            "user_invite_regenerated",
+            "user_invite_accepted",
             "login_account_throttled",
             "apikey_created",
             "apikey_deleted",
@@ -1601,6 +1619,9 @@ mod durable_classifier_tests {
         assert!(is_security_critical(APIKEY_RESET));
         assert!(is_security_critical(APIKEY_UPDATED));
         assert!(is_security_critical(USER_LOCKED));
+        assert!(is_security_critical(USER_INVITED));
+        assert!(is_security_critical(USER_INVITE_REGENERATED));
+        assert!(is_security_critical(USER_INVITE_ACCEPTED));
         assert!(is_security_critical(OIDC_USER_PROVISIONED));
         assert!(is_security_critical(USER_SESSIONS_TERMINATED));
         assert!(is_security_critical(PASSWORD_RESET_COMPLETE));

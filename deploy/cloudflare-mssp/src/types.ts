@@ -179,6 +179,8 @@ export interface PolicyUpdateRequest {
   included_ai_model?: string | null;
   included_ai_daily_limit?: number | null;
   included_ai_enabled?: boolean;
+  /** Break-glass: turns the enclave's own IP allowlist off (`NANO_IP_ALLOWLIST_DISABLED`). */
+  ip_allowlist_disabled?: boolean;
 }
 
 /** Full persisted per-enclave configuration stored exclusively inside EnclaveContainerDO. */
@@ -212,9 +214,24 @@ export interface PersistedContainerConfig {
   bytes_per_sec_cap?: number;
   ai_credits_per_month?: number;
   require_customer_mfa?: boolean;
+  ip_allowlist_disabled?: boolean;
   wal_flush_port?: number;
   sleep_policy: EnclaveSleepPolicy;
   edge_public_url?: string;
+}
+
+/**
+ * What the edge established about the sender when it accepted a batch. Stored with the batch, because
+ * the token may be revoked before the flush. nano-spool enforces it (`WalBatchAuth`).
+ */
+export interface WalBatchAuth {
+  /** `app`: in-app ingest token. `edge`: the enclave-level edge credential. */
+  credential: "app" | "edge";
+  ingest_mode?: string;
+  /** The source the token may write; wins over every sender-declared source. */
+  bound_source_type?: string;
+  /** What the sender declared in a header, when the token is bound to a source. */
+  claimed_source_type?: string;
 }
 
 export interface WalAppendRequest {
@@ -225,6 +242,7 @@ export interface WalAppendRequest {
   content_type: string;
   content_encoding: string;
   source_type?: string | null;
+  auth?: WalBatchAuth | null;
   event_count: number;
   payload_b64: string;
   payload_sha256: string;
@@ -248,6 +266,8 @@ export interface WalFlushBatchItem {
   content_type: string;
   content_encoding: string;
   source_type?: string;
+  /** Absent for batches queued before this field existed. */
+  auth?: WalBatchAuth;
   event_count: number;
   payload_b64: string;
   payload_sha256: string;
@@ -353,6 +373,7 @@ export interface ContainerStatusSnapshot {
   last_console_activity_ms: number | null;
   r2_bucket: string;
   r2_upload_mode: R2UploadMode;
+  ip_allowlist_disabled: boolean;
 }
 
 export type WatchdogStatus = "sleeping" | "healthy" | "degraded" | "recovered" | "unhealthy";

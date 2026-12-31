@@ -1163,6 +1163,10 @@ fn strip_injected_audit_gate_expr(expr: &SearchExpr, dataset: otel::Dataset) -> 
                 if let SearchExpr::Group(inner) = left.as_ref() {
                     return strip_injected_audit_gate_subsearches(inner, dataset);
                 }
+                // The parser reads the group around `(b - a) > 5` as part of it.
+                if let SearchExpr::EvalPredicate(_) = left.as_ref() {
+                    return (**left).clone();
+                }
             }
         }
     }
@@ -1570,7 +1574,16 @@ pub struct ClickHouseSqlGenerator {
 /// window-bound, scope-filtered detections source. Not valid SQL on its own,
 /// so a path that ever skipped the swap fails loudly instead of reading the
 /// wrong table.
-pub(crate) const SIGNALS_SOURCE_SENTINEL: &str = "__nano_signals_source__";
+///
+/// The swap replaces the placeholder wherever it appears in the generated SQL,
+/// string literals and quoted identifiers included, so it must be text no query
+/// can contain (NAN-6307). It used to be a fixed word: a field named after it
+/// had the whole detections subquery pasted inside its quotes, which closed
+/// them and turned the rest into SQL. It is random per process and never
+/// leaves the generator, so a query author cannot spell it.
+static SIGNALS_SOURCE_PLACEHOLDER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("__nano_signals_source_{}__", uuid::Uuid::new_v4().simple())
+});
 
 impl Clone for ClickHouseSqlGenerator {
     fn clone(&self) -> Self {
@@ -1962,7 +1975,7 @@ impl ClickHouseSqlGenerator {
             // detections union, which needs the generation window and the
             // caller's scope; it is swapped in for this placeholder at the end
             // of `generate_with_options`.
-            otel::Dataset::Signals => SIGNALS_SOURCE_SENTINEL.to_string(),
+            otel::Dataset::Signals => SIGNALS_SOURCE_PLACEHOLDER.clone(),
             // NAN-1728 (C5): route the spans/metrics storage table to its
             // `_distributed` wrapper when clustered so the search reads all
             // shards; single-shard (default) keeps the bare literal.
@@ -3098,10 +3111,10 @@ impl ClickHouseSqlGenerator {
         // by the caller's deny set, which is read from the gate
         // `enforce_source_scope` injected at every scan (plus any explicit
         // generator scope). Fail closed: the placeholder is not valid SQL.
-        let sql = if sql.contains(SIGNALS_SOURCE_SENTINEL) {
+        let sql = if sql.contains(SIGNALS_SOURCE_PLACEHOLDER.as_str()) {
             let mut deny = self.source_scope_deny.clone();
             collect_injected_gate_values(query, &mut deny);
-            sql.replace(SIGNALS_SOURCE_SENTINEL, &self.signals_base_source(time_range, &deny))
+            sql.replace(SIGNALS_SOURCE_PLACEHOLDER.as_str(), &self.signals_base_source(time_range, &deny))
         } else {
             sql
         };

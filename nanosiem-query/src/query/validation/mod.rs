@@ -39,13 +39,16 @@ mod query_checks;
 pub use cost_analysis::{analyze_query_cost, QueryCostAnalysis, QueryWarning, WarningSeverity};
 pub(crate) use derived_fields::collect_command_output_fields;
 pub use derived_fields::collect_derived_fields;
-pub(crate) use field_validation::{bare_field_rejected_by_validator, is_identity_provenance_field};
+pub(crate) use field_validation::{
+    bare_field_rejected_by_validator, is_identity_provenance_field, levenshtein_within,
+};
 pub use field_validation::{
     suggest_similar_fields, suggest_similar_fields_in, validate_field_name, validate_field_name_format,
     validate_query_fields,
     validate_query_fields_with_profile, FieldValidationError,
 };
 pub use query_checks::{
-    contains_aggregation, contains_join, contains_risk_command, is_aggregation_command,
-    is_stateless_single_event_query, pre_aggregation_subquery, preserves_event_timestamp,
+    contains_aggregation, contains_join, contains_prevalence_command, contains_risk_command,
+    is_aggregation_command, is_stateless_single_event_query, pre_aggregation_subquery,
+    preserves_event_timestamp,
 };

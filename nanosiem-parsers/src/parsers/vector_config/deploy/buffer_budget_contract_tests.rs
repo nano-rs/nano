@@ -203,13 +203,13 @@ fn rendered_graph_fits_aggregate_budget_across_host_classes() {
     }
 }
 
-#[test]
-fn generated_enrichment_cannot_exceed_manifest_inventory() {
+#[tokio::test]
+async fn generated_enrichment_cannot_exceed_manifest_inventory() {
     let lane = format!(
         "{}\n[sinks.future.buffer]\ntype = \"disk\"\nmax_size = 268435488\n",
         VectorConfigManager::static_enrichment_lane()
     );
-    let error = VectorConfigManager::guard_enrichment_lane(&[], &lane)
+    let error = VectorConfigManager::guard_enrichment_lane(&[], &lane).await
         .expect_err("a fourth enrichment disk buffer must exceed the inventory");
     assert!(
         error.to_string().contains("filesystem budget inventory"),

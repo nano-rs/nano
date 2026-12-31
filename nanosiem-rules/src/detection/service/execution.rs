@@ -972,8 +972,9 @@ impl DetectionService {
                 &companion,
                 time_range.clone(),
                 rule.dataset.clone(),
-                // Scheduled/real-time SYSTEM execution — unrestricted (NAN-2047).
-                &nanosiem_core::auth::ScopeSet::unrestricted(),
+                // Scheduled/real-time SYSTEM execution: unrestricted (NAN-2047), but a
+                // rule of one tenant does not load findings (NAN-6308).
+                &nanosiem_core::search::tenant_findings::rule_run_scope(&rule.tags),
             )
             .await
         {
@@ -1311,6 +1312,11 @@ impl DetectionService {
                     rule.name
                 ))
             })?;
+
+        // A rule of one tenant saved before NAN-6308 may still read findings. It
+        // shows this error instead of stopping silently.
+        Self::refuse_findings_in_tenant_rule(&rule.tags, rule.dataset.as_deref(), &rule.query)
+            .inspect_err(|error| warn!(rule_id = %rule.id, "Rule not run: {error}"))?;
 
         // NAN-1805: execution-side feedback-loop guard for dataset=risk rules
         // (belt-and-suspenders — save-time validation already rejects these,

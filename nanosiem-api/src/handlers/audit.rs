@@ -1068,7 +1068,7 @@ mod tests {
             let cell = cell.trim_start_matches('"');
             assert!(!cell.trim_start().starts_with(['=', '+', '-', '@', '\t']), "raw formula {cell:?} in {row}");
         }
-        assert!(row.contains("'=cmd|' /c calc'!A0") && row.contains("'\t=1+1"), "{row}");
+        assert!(row.contains("'=cmd|' /c calc'!A0") && row.contains("'\t'=1+1"), "{row}");
     }
 
     fn sample_ch_entry(event_id: &str, ts_secs: i64, message: &str) -> ClickHouseAuditEntry {

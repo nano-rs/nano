@@ -114,9 +114,10 @@ pub async fn batch_import_rules(
     // Planned with bounded concurrency: a 1000-item batch would otherwise add
     // ~4000 sequential round trips before the first import starts. `buffered`
     // preserves input order, which the collision rule below depends on.
+    let grants = held_target_grants(&auth);
     let plan_futures: Vec<_> = requests
         .iter()
-        .map(|(path, import_request)| service.plan_import(*id, path, import_request))
+        .map(|(path, import_request)| service.plan_import(*id, path, import_request, &grants))
         .collect();
     let plans: Vec<_> = futures::stream::iter(plan_futures)
         .buffered(PLAN_CONCURRENCY)
@@ -158,8 +159,7 @@ pub async fn batch_import_rules(
         }
     }
     ensure_target_effects(&auth, &required_effects)?;
-    // Re-checked inside the service at each item's create/update branch.
-    let grants = held_target_grants(&auth);
+    // `grants` is re-checked inside the service at each item's create/update branch.
 
     let mut imported = 0usize;
     let mut updated = 0usize;

@@ -64,14 +64,18 @@ vi.mock('@/hooks/useRecentlyViewedDashboards', () => ({
   useRecentlyViewedDashboards: () => ({ recentDashboardIds: [], addRecentDashboard: vi.fn(), removeRecentDashboard: vi.fn() }),
 }));
 vi.mock('@/hooks/useRecentActivity', () => ({ useRecordActivity: () => ({ recordView: vi.fn() }) }));
-vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({
+vi.mock('@/contexts/AuthContext', () => {
+  const getAuth = () => ({
     hasPermission: (p: string) => mock.perms.has(p),
     hasAnyPermission: (ps: string[]) => ps.some((p) => mock.perms.has(p)),
     hasAllPermissions: (ps: string[]) => ps.every((p) => mock.perms.has(p)),
     user: { id: 'me', name: 'Analyst' },
-  }),
-}));
+  });
+  return {
+    useAuth: getAuth,
+    useAuthOptional: getAuth,
+  };
+});
 
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext';
 import { DashboardView } from '@/pages/DashboardView';

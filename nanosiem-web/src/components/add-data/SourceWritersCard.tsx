@@ -21,6 +21,14 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { useToast } from '@/hooks/use-toast';
 import { api, ApiClientError } from '@/lib/api';
 import { INGEST_TOKENS_QUERY_KEY, type IngestToken } from '@/lib/api/ingest-tokens';
@@ -160,48 +168,46 @@ export function SourceWritersCard({
           {!canIssue && <span>Issuing needs <span className="font-mono">{ISSUE_TOKEN_PERMISSION}</span>.</span>}
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left min-w-[720px]" data-testid="source-writers-table">
-            <thead>
-              <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
-                <th className="pr-4 py-2 font-medium">Name</th>
-                <th className="pr-4 py-2 font-medium">Token</th>
-                <th className="pr-4 py-2 font-medium">State</th>
-                <th className="pr-4 py-2 font-medium">Last used</th>
-                <th className="pr-4 py-2 font-medium">Requests</th>
-                <th className="pr-4 py-2 font-medium text-right" />
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {writers.map((w) => (
-                <tr key={w.credential_id} className="text-[11.5px] hover:bg-card/50">
-                  <td className="pr-4 py-1.5 font-mono text-foreground truncate max-w-[260px]" title={w.name}>{w.name}</td>
-                  <td className="pr-4 py-1.5 font-mono text-[11px] text-muted-foreground">{w.token_prefix}…</td>
-                  <td className="pr-4 py-1.5">
-                    <StatusText tone={STATE_TONE[w.state]} dot={w.state !== 'active'}>
-                      {w.state}
-                    </StatusText>
-                  </td>
-                  <td className="pr-4 py-1.5 font-mono text-[11px] text-muted-foreground" title={w.last_used_at ? formatUTC(w.last_used_at) : undefined}>
-                    {w.last_used_at ? formatRelativeCompact(w.last_used_at) : 'never'}
-                  </td>
-                  <td className="pr-4 py-1.5 font-mono text-[11px] tabular-nums text-foreground/80">{(w.request_count ?? 0).toLocaleString()}</td>
-                  <td className="pr-4 py-1.5 text-right">
-                    {canRevoke && w.revocable && (
-                      <button
-                        type="button"
-                        onClick={() => setRevokeTarget(w)}
-                        className="inline-flex items-center gap-1.5 h-6 px-2 rounded-md border border-destructive/30 text-[11.5px] font-medium text-destructive hover:bg-destructive/10"
-                      >
-                        <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.5} /> Revoke
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <Table density="compact" bleed testId="source-writers-table" tableClassName="min-w-[720px] text-left">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Name</TableHead>
+              <TableHead>Token</TableHead>
+              <TableHead>State</TableHead>
+              <TableHead>Last used</TableHead>
+              <TableHead>Requests</TableHead>
+              <TableHead className="text-right" aria-label="Actions" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {writers.map((w) => (
+              <TableRow key={w.credential_id} className="text-[11.5px]">
+                <TableCell mono className="text-foreground truncate max-w-[260px]" title={w.name}>{w.name}</TableCell>
+                <TableCell mono className="text-[11px] text-muted-foreground">{w.token_prefix}…</TableCell>
+                <TableCell>
+                  <StatusText tone={STATE_TONE[w.state]} dot={w.state !== 'active'}>
+                    {w.state}
+                  </StatusText>
+                </TableCell>
+                <TableCell mono className="text-[11px] text-muted-foreground" title={w.last_used_at ? formatUTC(w.last_used_at) : undefined}>
+                  {w.last_used_at ? formatRelativeCompact(w.last_used_at) : 'never'}
+                </TableCell>
+                <TableCell mono className="text-[11px] text-foreground/80">{(w.request_count ?? 0).toLocaleString()}</TableCell>
+                <TableCell className="text-right">
+                  {canRevoke && w.revocable && (
+                    <button
+                      type="button"
+                      onClick={() => setRevokeTarget(w)}
+                      className="inline-flex items-center gap-1.5 h-6 px-2 rounded-md border border-destructive/30 text-[11.5px] font-medium text-destructive hover:bg-destructive/10"
+                    >
+                      <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.5} /> Revoke
+                    </button>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       )}
       <ConfirmDialog
         open={!!revokeTarget}

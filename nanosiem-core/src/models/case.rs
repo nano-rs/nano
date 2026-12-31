@@ -307,6 +307,10 @@ pub struct Case {
     pub ai_key_evidence: Option<serde_json::Value>,
     #[serde(default)]
     pub ai_triaged_at: Option<DateTime<Utc>>,
+    /// Tier-1 Decision AI triage provenance (NAN-6284).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(json(nullable), default)]
+    pub decision_ai_provenance: Option<crate::decision_ai::DecisionAiProvenance>,
 
     // Retroactive revision (NAN-1251 P3) — set when a later case escalated a
     // shared entity this case had closed as FP/benign.
@@ -420,6 +424,9 @@ pub struct CaseWithDetails {
     pub ai_key_evidence: Option<serde_json::Value>,
     #[serde(default)]
     pub ai_triaged_at: Option<DateTime<Utc>>,
+    /// Tier-1 Decision AI triage provenance (NAN-6284).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_ai_provenance: Option<crate::decision_ai::DecisionAiProvenance>,
     // Retroactive revision flag (NAN-1251 P3).
     #[serde(default)]
     pub needs_review: bool,
@@ -532,6 +539,8 @@ pub struct CaseWithDetailsRow {
     pub ai_recommended_severity: Option<String>,
     pub ai_key_evidence: Option<serde_json::Value>,
     pub ai_triaged_at: Option<DateTime<Utc>>,
+    #[sqlx(json(nullable), default)]
+    pub decision_ai_provenance: Option<crate::decision_ai::DecisionAiProvenance>,
     pub needs_review: bool,
     pub needs_review_reason: Option<String>,
     pub needs_review_at: Option<DateTime<Utc>>,

@@ -36,7 +36,7 @@ export function BulkActionBar({
     <div
       role="toolbar"
       aria-label={ariaLabel}
-      className="absolute bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-1 rounded-md border border-border bg-card shadow-[0_8px_24px_rgba(0,0,0,0.4)] px-2 py-1.5"
+      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex max-w-[calc(100vw-1.5rem)] flex-wrap items-center justify-center gap-1 rounded-md border border-border bg-card shadow-[0_8px_24px_rgba(0,0,0,0.4)] px-2 py-1.5"
       style={{ animation: 'slideIn 0.18s ease' }}
     >
       <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums px-2">

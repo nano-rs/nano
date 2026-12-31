@@ -12,6 +12,14 @@ import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 import { InputGroup } from '@/components/ui/input-group';
 import { Empty } from '@/components/ui/empty';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 
 type Filter = 'all' | 'drafts' | 'steps' | 'vrl';
 const FILTER_LABELS: Record<Filter, string> = { all: 'All', drafts: 'Unpublished drafts', steps: 'Step plans', vrl: 'Plain VRL' };
@@ -78,23 +86,24 @@ export function PipelineList({ pipelines, loading, error, canCreate, onCreate, o
           {canCreate && <Button onClick={onCreate}>Add source</Button>}
         </Empty>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[760px] table-fixed text-left text-[12px]">
-            <thead>
-              <tr className="h-8 border-b border-border text-[11.5px] text-muted-foreground">
-                <th className="w-[30%] pr-2 font-medium">Source</th>
-                <th className="w-[14%] px-2 font-medium">Type</th>
-                <th className="w-[13%] px-2 font-medium">Processing</th>
-                <th className="w-[12%] px-2 font-medium">State</th>
-                <th className="w-[10%] px-2 font-medium"><Term id="source-draft">Draft</Term></th>
-                <th className="w-[15%] px-2 font-medium">Last deployed</th>
-                <th className="w-[6%]"><span className="sr-only">Open</span></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
+        <div>
+          <Table density="compact" bleed tableClassName="min-w-[760px] table-fixed text-left">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Source</TableHead>
+                <TableHead className="w-[14%]">Type</TableHead>
+                <TableHead className="w-[13%]">Processing</TableHead>
+                <TableHead className="w-[12%]">State</TableHead>
+                <TableHead className="w-[10%]"><Term id="source-draft">Draft</Term></TableHead>
+                <TableHead className="w-[15%]">Last deployed</TableHead>
+                <TableHead className="w-[72px]"><span className="sr-only">Open</span></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {rows.map((pipeline, index) => (
-                <tr
+                <TableRow
                   key={pipeline.id}
+                  interactive
                   tabIndex={0}
                   onClick={() => onOpen(pipeline.id)}
                   onKeyDown={(event) => {
@@ -106,25 +115,25 @@ export function PipelineList({ pipelines, loading, error, canCreate, onCreate, o
                       next?.focus();
                     }
                   }}
-                  className="h-8 cursor-pointer outline-none hover:bg-card/50 focus-visible:bg-primary/5 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="focus-visible:bg-primary/5"
                 >
-                  <td className="py-1 pr-2">
+                  <TableCell>
                     <span className="block truncate text-[12.5px] font-medium" title={pipeline.description ? `${pipeline.description} (${pipeline.id})` : pipeline.id}>{pipeline.name}</span>
-                  </td>
-                  <td className="truncate px-2 font-mono text-[11.5px]">{pipeline.sourceType}</td>
-                  <td className="px-2 text-[11.5px]">
+                  </TableCell>
+                  <TableCell mono className="truncate">{pipeline.sourceType}</TableCell>
+                  <TableCell className="text-[11.5px]">
                     {pipeline.stepPlan ? <span>{pipeline.stepCount} step{pipeline.stepCount === 1 ? '' : 's'}</span> : <span className="text-muted-foreground">plain <Term id="vrl">VRL</Term></span>}
-                  </td>
-                  <td className="px-2">
+                  </TableCell>
+                  <TableCell>
                     <PipelineStateBadge state={!pipeline.enabled ? 'disabled' : pipeline.deployed ? 'live' : 'not_deployed'} />
-                  </td>
-                  <td className="px-2 text-[11.5px] text-muted-foreground">
+                  </TableCell>
+                  <TableCell className="text-[11.5px] text-muted-foreground">
                     {pipeline.hasDraft ? <span className="text-foreground">edit {pipeline.draftRevision}</span> : 'none'}
-                  </td>
-                  <td className="px-2 font-mono text-[11px] text-muted-foreground">
+                  </TableCell>
+                  <TableCell mono className="text-[11px] text-muted-foreground">
                     {pipeline.deployedAt ? <time dateTime={pipeline.deployedAt} title={formatUTC(pipeline.deployedAt)}>{formatUTCShort(pipeline.deployedAt)}</time> : '-'}
-                  </td>
-                  <td className="pr-2">
+                  </TableCell>
+                  <TableCell className="text-right">
                     <Button
                       variant="ghost"
                       className="h-6 px-1.5 text-[11px]"
@@ -133,11 +142,11 @@ export function PipelineList({ pipelines, loading, error, canCreate, onCreate, o
                     >
                       Open
                     </Button>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
           {rows.length === 0 && (
             <div className="p-10 text-center text-[11.5px] text-muted-foreground">
               No pipelines match this search and filter.

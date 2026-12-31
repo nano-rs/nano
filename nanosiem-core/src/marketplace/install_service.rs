@@ -708,15 +708,56 @@ impl MarketplaceInstallService {
         validate_bulk_feed_credential_provider(&cred.provider)
     }
 
-    /// Execute a computed [`BulkFeedWithdrawPlan`] against NanoStore and ClickHouse (R2-9 + R3-8).
+    /// Execute a computed [`BulkFeedWithdrawPlan`] against NanoStore, ClickHouse,
+    /// or the managed lookup table store (R2-9 + R3-8 + NAN-6430).
     async fn execute_bulk_feed_withdraw_plan(
         &self,
         slug: &str,
         slot: &str,
+        lookup_table_name: Option<&str>,
         plan: BulkFeedWithdrawPlan,
         context: &str,
     ) -> Result<(), MarketplaceError> {
         if !plan.withdraw_own_slot && !plan.withdraw_ip_geo {
+            return Ok(());
+        }
+
+        // NAN-6430: `lookup_table` BulkFeeds store rows in the lookup table store
+        // (Postgres / ClickHouse), NEVER in NanoStore enrichment snaps or `ip_geo`.
+        // P0-1: Only drop the lookup table when `lookup_tables_registry` explicitly
+        // confirms `managed_by_bulk_feed_slug == Some(slug)`.
+        if slot == "lookup_table" {
+            if plan.withdraw_own_slot {
+                if let Some(table_name) = lookup_table_name {
+                    let owner = self.fetch_lookup_table_bulk_feed_owner(table_name).await?;
+                    if !should_drop_managed_lookup_table(slug, owner.as_ref().map(|o| o.as_deref()))
+                    {
+                        info!(
+                            slug = %slug,
+                            table_name = %table_name,
+                            "Skipping lookup table drop during bulk feed withdraw: table absent or not owned by this bulk feed"
+                        );
+                        return Ok(());
+                    }
+                    let lookup_service = self
+                        .lookup_service_from_env()
+                        .map_err(MarketplaceError::Internal)?;
+                    match lookup_service.drop_table(table_name).await {
+                        Ok(()) | Err(crate::lookup::LookupError::TableNotFound(_)) => {}
+                        Err(crate::lookup::LookupError::TableInUse(_)) => {
+                            // P2-3: Return 409 Conflict without leaking detection rule names.
+                            return Err(MarketplaceError::Conflict(format!(
+                                "Cannot {context} lookup_table bulk feed '{slug}': lookup table '{table_name}' is referenced by active detection rules"
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(MarketplaceError::Internal(format!(
+                                "failed deleting lookup table '{table_name}' for {context} bulk feed '{slug}': {e}"
+                            )));
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -961,6 +1002,12 @@ impl MarketplaceInstallService {
         }
 
         let replaces_slot_str = spec.replaces_slot.map(|s| s.as_str().to_string());
+        if spec.kind == crate::enrichment::bulk_feed::BulkFeedKind::LookupTable {
+            if let Some(ref lt) = spec.lookup_table {
+                self.check_lookup_table_ownership_conflict(&entry.slug, &lt.table_name)
+                    .await?;
+            }
+        }
         if bulk_feed_claims_ip_geo(spec.slot.as_str(), replaces_slot_str.as_deref()) {
             let other_owner = Self::find_active_ip_geo_owner(&self.pool, &entry.slug).await?;
             check_ip_geo_owner_conflict(
@@ -1160,8 +1207,14 @@ impl MarketplaceInstallService {
 
             // R2-9 + R3-8: Withdraw artifacts BEFORE mutating `bulk_feed_installs` and propagate
             // errors so a failed withdraw leaves the row intact and cleanly retryable.
-            self.execute_bulk_feed_withdraw_plan(slug, &current_slot, withdraw_plan, "configure")
-                .await?;
+            self.execute_bulk_feed_withdraw_plan(
+                slug,
+                &current_slot,
+                None,
+                withdraw_plan,
+                "configure",
+            )
+            .await?;
 
             let enabled_override_or_conn = next_enabled
                 && ((current_replaces.as_deref() != Some("ip_geo")
@@ -1259,14 +1312,30 @@ impl MarketplaceInstallService {
             .acquire_bulk_feed_slug_lock(&entry.slug, entry.id)
             .await?;
         let outcome = async {
-            let row: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT slot, replaces_slot FROM bulk_feed_installs WHERE slug = $1",
+            let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+                "SELECT slot, replaces_slot, spec_yaml FROM bulk_feed_installs WHERE slug = $1",
             )
             .bind(&entry.slug)
             .fetch_optional(&self.pool)
             .await?;
 
-            let (slot, replaces_slot) = row.unwrap_or_else(|| ("ip_context".to_string(), None));
+            let (slot, replaces_slot, spec_yaml) = match row {
+                Some((s, r, y)) => (s, r, Some(y)),
+                None => ("ip_context".to_string(), None, None),
+            };
+            let lookup_table_name = if slot == "lookup_table" {
+                spec_yaml
+                    .as_deref()
+                    .and_then(|y| crate::enrichment::bulk_feed::BulkFeedSpec::from_yaml(y).ok())
+                    .or_else(|| {
+                        Self::extract_bulk_feed_yaml_and_spec(entry)
+                            .ok()
+                            .map(|(_, s)| s)
+                    })
+                    .and_then(|s| s.lookup_table.map(|lt| lt.table_name))
+            } else {
+                None
+            };
             let other_enabled_ip_geo_owner =
                 Self::find_active_ip_geo_owner(&self.pool, &entry.slug).await?;
             let withdraw_plan = plan_bulk_feed_uninstall_withdraw(
@@ -1275,8 +1344,14 @@ impl MarketplaceInstallService {
                 other_enabled_ip_geo_owner.as_deref(),
             );
 
-            self.execute_bulk_feed_withdraw_plan(&entry.slug, &slot, withdraw_plan, "uninstall")
-                .await?;
+            self.execute_bulk_feed_withdraw_plan(
+                &entry.slug,
+                &slot,
+                lookup_table_name.as_deref(),
+                withdraw_plan,
+                "uninstall",
+            )
+            .await?;
 
             if let Err(err) = sqlx::query("DELETE FROM bulk_feed_installs WHERE slug = $1")
                 .bind(&entry.slug)
@@ -1332,6 +1407,12 @@ impl MarketplaceInstallService {
         entry: &MarketplaceCatalogEntry,
     ) -> Result<(), MarketplaceError> {
         let (yaml, spec) = Self::extract_bulk_feed_yaml_and_spec(entry)?;
+        if spec.kind == crate::enrichment::bulk_feed::BulkFeedKind::LookupTable {
+            if let Some(ref lt) = spec.lookup_table {
+                self.check_lookup_table_ownership_conflict(&entry.slug, &lt.table_name)
+                    .await?;
+            }
+        }
         let res = sqlx::query(
             "UPDATE bulk_feed_installs SET spec_yaml = $2, slot = $3, updated_at = NOW() WHERE slug = $1",
         )
@@ -1775,6 +1856,136 @@ impl MarketplaceInstallService {
                 }
                 .await
             }
+            crate::enrichment::bulk_feed::CompiledBulkFeed::LookupTable {
+                table_name,
+                description,
+                columns: declared_columns,
+                rows,
+                sha256,
+                record_count,
+            } => {
+                let primary_key = spec
+                    .lookup_table
+                    .as_ref()
+                    .and_then(|lt| lt.primary_key.clone());
+                async {
+                    let lookup_service = self.lookup_service_from_env()?;
+                    let detected = crate::lookup::LookupService::detect_column_types(&rows, None);
+                    // P2-2: Project strictly `declared_columns` in declared order when present
+                    // (never appending extra undeclared columns).
+                    let mut by_name: std::collections::HashMap<String, crate::lookup::LookupColumn> =
+                        detected.into_iter().map(|c| (c.name.clone(), c)).collect();
+                    let ordered_columns: Vec<crate::lookup::LookupColumn> =
+                        if !declared_columns.is_empty() {
+                            declared_columns
+                                .iter()
+                                .map(|col| {
+                                    by_name
+                                        .remove(col)
+                                        .unwrap_or_else(|| crate::lookup::LookupColumn::text(col, true))
+                                })
+                                .collect()
+                        } else {
+                            let mut cols: Vec<crate::lookup::LookupColumn> =
+                                by_name.into_values().collect();
+                            cols.sort_by(|a, b| a.name.cmp(&b.name));
+                            cols
+                        };
+
+                    let effective_pk = primary_key
+                        .filter(|pk| ordered_columns.iter().any(|c| &c.name == pk));
+
+                    let new_table = crate::lookup::NewLookupTable {
+                        name: table_name.clone(),
+                        description,
+                        columns: ordered_columns,
+                        primary_key: effective_pk,
+                    };
+
+                    let exists = lookup_service
+                        .table_exists(&table_name)
+                        .await
+                        .map_err(|e| format!("check lookup table '{table_name}': {e}"))?;
+
+                    if exists {
+                        // P0-1: Assert this BulkFeed owns the existing registry row before
+                        // replacing so we can NEVER overwrite a user-managed or sibling table.
+                        let owner = self
+                            .fetch_lookup_table_bulk_feed_owner(&table_name)
+                            .await
+                            .map_err(|e| format!("check lookup table ownership for '{table_name}': {e}"))?;
+                        if !should_drop_managed_lookup_table(
+                            &spec.slug,
+                            owner.as_ref().map(|o| o.as_deref()),
+                        ) {
+                            return Err(format!(
+                                "refusing to replace lookup table '{table_name}': table is not owned by bulk feed '{}'",
+                                spec.slug
+                            ));
+                        }
+                        // Atomic staging + swap: searches never observe an empty table during refresh.
+                        lookup_service
+                            .replace_table(new_table, rows)
+                            .await
+                            .map_err(|e| format!("replace lookup table '{table_name}': {e}"))?;
+                        self.stamp_lookup_table_bulk_feed_owner(&table_name, &spec.slug)
+                            .await?;
+                    } else {
+                        match lookup_service.create_table(new_table.clone(), None).await {
+                            Ok(_) => {
+                                // P0-1: Stamp ownership immediately after creating the registry row.
+                                if let Err(e) = self
+                                    .stamp_lookup_table_bulk_feed_owner(&table_name, &spec.slug)
+                                    .await
+                                {
+                                    // Best-effort cleanup so an unowned empty table is never stranded.
+                                    let _ = lookup_service.drop_table(&table_name).await;
+                                    return Err(e);
+                                }
+                                if let Err(e) = lookup_service.insert_records(&table_name, rows).await {
+                                    // Best-effort cleanup so a failed first load never leaves an empty table behind.
+                                    let _ = lookup_service.drop_table(&table_name).await;
+                                    return Err(format!(
+                                        "populate lookup table '{table_name}': {e}"
+                                    ));
+                                }
+                            }
+                            Err(crate::lookup::LookupError::TableAlreadyExists(_)) => {
+                                // Concurrent creation race: verify ownership BEFORE replacing.
+                                let owner = self
+                                    .fetch_lookup_table_bulk_feed_owner(&table_name)
+                                    .await
+                                    .map_err(|e| {
+                                        format!("check lookup table ownership for '{table_name}': {e}")
+                                    })?;
+                                if !should_drop_managed_lookup_table(
+                                    &spec.slug,
+                                    owner.as_ref().map(|o| o.as_deref()),
+                                ) {
+                                    return Err(format!(
+                                        "refusing to replace lookup table '{table_name}': table is not owned by bulk feed '{}'",
+                                        spec.slug
+                                    ));
+                                }
+                                lookup_service
+                                    .replace_table(new_table, rows)
+                                    .await
+                                    .map_err(|e| {
+                                        format!("replace lookup table '{table_name}': {e}")
+                                    })?;
+                                self.stamp_lookup_table_bulk_feed_owner(&table_name, &spec.slug)
+                                    .await?;
+                            }
+                            Err(e) => {
+                                return Err(format!("create lookup table '{table_name}': {e}"));
+                            }
+                        }
+                    }
+
+                    Ok((record_count as i64, sha256))
+                }
+                .await
+            }
         };
 
         let (record_count, sha256) = match distribute_res {
@@ -1893,9 +2104,9 @@ impl MarketplaceInstallService {
         Ok(synced)
     }
 
-    /// Build a `ClickHouseLoader` from standard ClickHouse environment variables when
-    /// running in ClickHouse mode (`None` if `CLICKHOUSE_URL` is unset).
-    fn clickhouse_loader_from_env() -> Option<crate::platform_enrichment::loader::ClickHouseLoader> {
+    /// Build a `clickhouse::Client` from standard ClickHouse environment variables
+    /// (`None` if `CLICKHOUSE_URL` is unset).
+    fn clickhouse_client_from_env() -> Option<clickhouse::Client> {
         let url = std::env::var("CLICKHOUSE_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1910,6 +2121,126 @@ impl MarketplaceInstallService {
         if !password.is_empty() {
             ch = ch.with_password(&password);
         }
+        Some(ch)
+    }
+
+    /// Query `lookup_tables_registry.managed_by_bulk_feed_slug` for `table_name`.
+    /// Returns `None` if no registry row exists, `Some(None)` if user-managed, or
+    /// `Some(Some(slug))` if managed by a BulkFeed (NAN-6430 P0-1).
+    async fn fetch_lookup_table_bulk_feed_owner(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<Option<String>>, MarketplaceError> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT managed_by_bulk_feed_slug FROM lookup_tables_registry WHERE name = $1",
+        )
+        .bind(table_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(owner,)| owner))
+    }
+
+    /// Find another installed `lookup_table` BulkFeed (`slug != $1`) whose spec targets
+    /// `table_name` (NAN-6430 P0-1).
+    async fn find_sibling_lookup_table_claimant(
+        &self,
+        slug: &str,
+        table_name: &str,
+    ) -> Result<Option<String>, MarketplaceError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT slug, spec_yaml FROM bulk_feed_installs WHERE slot = 'lookup_table' AND slug != $1",
+        )
+        .bind(slug)
+        .fetch_all(&self.pool)
+        .await?;
+        for (other_slug, yaml) in rows {
+            if let Ok(other_spec) = crate::enrichment::bulk_feed::BulkFeedSpec::from_yaml(&yaml) {
+                if other_spec
+                    .lookup_table
+                    .as_ref()
+                    .is_some_and(|lt| lt.table_name == table_name)
+                {
+                    return Ok(Some(other_slug));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fail closed with `409 Conflict` if `table_name` is already owned by a user or
+    /// claimed by another `lookup_table` BulkFeed (NAN-6430 P0-1).
+    async fn check_lookup_table_ownership_conflict(
+        &self,
+        slug: &str,
+        table_name: &str,
+    ) -> Result<(), MarketplaceError> {
+        let registry_owner = self.fetch_lookup_table_bulk_feed_owner(table_name).await?;
+        let sibling = self
+            .find_sibling_lookup_table_claimant(slug, table_name)
+            .await?;
+        check_lookup_table_owner(
+            slug,
+            table_name,
+            registry_owner.as_ref().map(|o| o.as_deref()),
+            sibling.as_deref(),
+        )
+    }
+
+    /// Stamp `managed_by_bulk_feed_slug = slug` on `lookup_tables_registry`, failing
+    /// closed if another owner holds the row (NAN-6430 P0-1).
+    async fn stamp_lookup_table_bulk_feed_owner(
+        &self,
+        table_name: &str,
+        slug: &str,
+    ) -> Result<(), String> {
+        let res = sqlx::query(STAMP_LOOKUP_TABLE_BULK_FEED_OWNER_SQL)
+            .bind(table_name)
+            .bind(slug)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("stamp managed_by_bulk_feed_slug on '{table_name}': {e}"))?;
+        if res.rows_affected() != 1 {
+            return Err(format!(
+                "refusing to claim lookup table '{table_name}' for bulk feed '{slug}': table missing or owned by another principal"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve the effective [`LookupService`] using the exact same mode-aware backend
+    /// selection (`LookupStorageBackend::from_env_for_mode(is_nano_ocsf_mode())`):
+    /// PostgreSQL on `nano/spool`, ClickHouse/PostgreSQL on dual-mode.
+    fn lookup_service_from_env(&self) -> Result<crate::lookup::LookupService, String> {
+        let backend = crate::lookup::LookupStorageBackend::from_env_for_mode(
+            crate::enrichment::nano_feeds::is_nano_ocsf_mode(),
+        );
+        match backend {
+            crate::lookup::LookupStorageBackend::Postgres => Ok(crate::lookup::LookupService::new(
+                crate::lookup::LookupRepository::new(self.pool.clone()),
+            )),
+            crate::lookup::LookupStorageBackend::ClickHouse => {
+                let ch = Self::clickhouse_client_from_env().ok_or_else(|| {
+                    "CLICKHOUSE_URL is not configured for ClickHouse lookup storage backend"
+                        .to_string()
+                })?;
+                Ok(crate::lookup::LookupService::with_backend(
+                    crate::lookup::LookupStorageBackend::ClickHouse,
+                    self.pool.clone(),
+                    ch,
+                ))
+            }
+        }
+    }
+
+    /// Build a `ClickHouseLoader` from standard ClickHouse environment variables when
+    /// running in ClickHouse mode (`None` if `CLICKHOUSE_URL` is unset).
+    fn clickhouse_loader_from_env() -> Option<crate::platform_enrichment::loader::ClickHouseLoader> {
+        let ch = Self::clickhouse_client_from_env()?;
+        let url = std::env::var("CLICKHOUSE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let db = std::env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "nanosiem".to_string());
         let ch_admin = match (
             std::env::var("CLICKHOUSE_ADMIN_USER").ok(),
             std::env::var("CLICKHOUSE_ADMIN_PASSWORD").ok(),
@@ -2081,6 +2412,64 @@ pub(crate) fn is_bulk_feed_candidate_due(
     }
 }
 
+/// SQL that stamps `managed_by_bulk_feed_slug` on a BulkFeed-created/replaced lookup
+/// table only if unowned or already owned by the same BulkFeed slug (NAN-6430 P0-1).
+const STAMP_LOOKUP_TABLE_BULK_FEED_OWNER_SQL: &str = r#"
+    UPDATE lookup_tables_registry
+    SET managed_by_bulk_feed_slug = $2
+    WHERE name = $1
+      AND (managed_by_bulk_feed_slug IS NULL OR managed_by_bulk_feed_slug = $2)
+"#;
+
+/// Validate that a `lookup_table` BulkFeed `slug` may claim `table_name` (NAN-6430 P0-1).
+///
+/// Fails closed with `409 Conflict` (`MarketplaceError::Conflict`) if:
+/// - `lookup_tables_registry` already has a row for `table_name` owned by a user (`Some(None)`)
+///   or by another BulkFeed (`Some(Some(other))` where `other != slug`), OR
+/// - another installed `bulk_feed_installs` row (`sibling_claimant`) targets `table_name`.
+pub(crate) fn check_lookup_table_owner(
+    slug: &str,
+    table_name: &str,
+    registry_owner: Option<Option<&str>>,
+    sibling_claimant: Option<&str>,
+) -> Result<(), MarketplaceError> {
+    if let Some(owner_opt) = registry_owner {
+        match owner_opt {
+            Some(owner) if owner == slug => {}
+            Some(other) => {
+                return Err(MarketplaceError::Conflict(format!(
+                    "Lookup table '{table_name}' is already managed by bulk feed '{other}'"
+                )));
+            }
+            None => {
+                return Err(MarketplaceError::Conflict(format!(
+                    "Lookup table '{table_name}' already exists as a user-managed table and cannot be claimed by bulk feed '{slug}'"
+                )));
+            }
+        }
+    }
+    if let Some(sibling) = sibling_claimant {
+        if sibling != slug {
+            return Err(MarketplaceError::Conflict(format!(
+                "Lookup table '{table_name}' is already claimed by installed bulk feed '{sibling}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Return `true` ONLY when `lookup_tables_registry` confirms `table_name` exists and
+/// is explicitly owned by `slug` (`managed_by_bulk_feed_slug == Some(slug)`).
+///
+/// Prevents uninstalling an unsynced or conflicting `lookup_table` BulkFeed from ever
+/// deleting a user-created table or another feed's table (NAN-6430 P0-1).
+pub(crate) fn should_drop_managed_lookup_table(
+    slug: &str,
+    registry_owner: Option<Option<&str>>,
+) -> bool {
+    matches!(registry_owner, Some(Some(owner)) if owner == slug)
+}
+
 /// SQL that prompts a remaining enabled `ip_geo` owner to refresh immediately when a
 /// disabling/uninstalling feed skips `ip_geo` withdrawal because another owner exists (P2-5 / R3-8).
 const REFRESH_OTHER_IP_GEO_OWNER_NEXT_SYNC_SQL: &str = r#"
@@ -2178,11 +2567,13 @@ pub(crate) fn plan_bulk_feed_configure_withdraw(
     if !next_enabled {
         if current_enabled {
             // Disabling an enabled feed: clear `replaces_slot` and withdraw live artifacts.
+            // Pausing a `lookup_table` feed pauses scheduled refreshes without dropping the
+            // lookup table itself (uninstall drops the managed table).
             let row_claimed_ip_geo = bulk_feed_claims_ip_geo(current_slot, current_replaces);
             return (
                 None,
                 BulkFeedWithdrawPlan {
-                    withdraw_own_slot: current_slot != "ip_geo",
+                    withdraw_own_slot: current_slot != "ip_geo" && current_slot != "lookup_table",
                     withdraw_ip_geo: row_claimed_ip_geo && other_enabled_ip_geo_owner.is_none(),
                     refresh_other_ip_geo_owner: row_claimed_ip_geo
                         && other_enabled_ip_geo_owner.is_some(),
@@ -2627,6 +3018,112 @@ mod bulk_feed_r2_tests {
                 && COMPENSATE_POST_WITHDRAW_DISABLE_SQL.contains("replaces_slot = NULL")
                 && COMPENSATE_POST_WITHDRAW_DISABLE_SQL.contains("last_sync_status = 'failed'"),
             "R3-14 compensating disable SQL must disable and clear replaces_slot: {COMPENSATE_POST_WITHDRAW_DISABLE_SQL}"
+        );
+    }
+
+    #[test]
+    fn nan_6430_lookup_table_slot_withdraw_plans_never_touch_ip_geo_and_drop_only_on_uninstall() {
+        // Disabling a lookup_table bulk feed pauses refreshes without dropping the table or touching ip_geo.
+        let (next_rep, disable_plan) = plan_bulk_feed_configure_withdraw(
+            true,
+            "lookup_table",
+            None,
+            false,
+            None,
+            Some("spur_ip_context"),
+        );
+        assert_eq!(next_rep, None);
+        assert_eq!(
+            disable_plan,
+            BulkFeedWithdrawPlan {
+                withdraw_own_slot: false,
+                withdraw_ip_geo: false,
+                refresh_other_ip_geo_owner: false,
+            }
+        );
+
+        // Uninstalling a lookup_table bulk feed withdraws ONLY its own managed lookup table,
+        // never touching ip_geo or refreshing any ip_geo owner.
+        assert_eq!(
+            plan_bulk_feed_uninstall_withdraw("lookup_table", None, Some("spur_ip_context")),
+            BulkFeedWithdrawPlan {
+                withdraw_own_slot: true,
+                withdraw_ip_geo: false,
+                refresh_other_ip_geo_owner: false,
+            }
+        );
+        assert!(!bulk_feed_claims_ip_geo("lookup_table", None));
+        check_ip_geo_owner_conflict("lookup_table", None, Some("spur_ip_context"))
+            .expect("lookup_table feed must coexist with an active ip_geo owner");
+    }
+
+    #[test]
+    fn nan_6430_p0_1_lookup_table_ownership_conflict_and_drop_gating() {
+        // Fresh table (no registry row, no sibling) -> allowed.
+        check_lookup_table_owner("tranco_top_domains", "tranco_top_domains", None, None)
+            .expect("unclaimed table must be allowed");
+
+        // Table already owned by the SAME slug -> allowed (re-install / update).
+        check_lookup_table_owner(
+            "tranco_top_domains",
+            "tranco_top_domains",
+            Some(Some("tranco_top_domains")),
+            None,
+        )
+        .expect("re-claiming own table must be allowed");
+
+        // Existing user-created table (`managed_by_bulk_feed_slug IS NULL`) -> 409 Conflict.
+        let user_err = check_lookup_table_owner(
+            "tranco_top_domains",
+            "tranco_top_domains",
+            Some(None),
+            None,
+        )
+        .expect_err("must refuse claiming user-managed table");
+        assert_eq!(user_err.status_code(), 409);
+        assert!(matches!(user_err, MarketplaceError::Conflict(_)));
+
+        // Existing table owned by a DIFFERENT BulkFeed -> 409 Conflict.
+        let other_err = check_lookup_table_owner(
+            "pack_b",
+            "shared_domains",
+            Some(Some("pack_a")),
+            None,
+        )
+        .expect_err("must refuse claiming another pack's table");
+        assert_eq!(other_err.status_code(), 409);
+        assert!(matches!(other_err, MarketplaceError::Conflict(ref m) if m.contains("pack_a")));
+
+        // No registry row yet, but a sibling installed BulkFeed already targets the same table -> 409 Conflict.
+        let sibling_err = check_lookup_table_owner(
+            "pack_b",
+            "shared_domains",
+            None,
+            Some("pack_a"),
+        )
+        .expect_err("must refuse conflicting with installed sibling bulk feed");
+        assert_eq!(sibling_err.status_code(), 409);
+        assert!(matches!(sibling_err, MarketplaceError::Conflict(ref m) if m.contains("pack_a")));
+
+        // Uninstall/replace ownership gate: ONLY `Some(Some(slug))` returns true.
+        assert!(!should_drop_managed_lookup_table("tranco_top_domains", None));
+        assert!(!should_drop_managed_lookup_table("tranco_top_domains", Some(None)));
+        assert!(!should_drop_managed_lookup_table(
+            "tranco_top_domains",
+            Some(Some("other_feed"))
+        ));
+        assert!(should_drop_managed_lookup_table(
+            "tranco_top_domains",
+            Some(Some("tranco_top_domains"))
+        ));
+
+        // Stamp SQL must refuse hijacking a row owned by another BulkFeed.
+        assert!(
+            STAMP_LOOKUP_TABLE_BULK_FEED_OWNER_SQL
+                .contains("WHERE name = $1")
+                && STAMP_LOOKUP_TABLE_BULK_FEED_OWNER_SQL
+                    .contains("managed_by_bulk_feed_slug IS NULL OR managed_by_bulk_feed_slug = $2"),
+            "stamp SQL must guard ownership: {STAMP_LOOKUP_TABLE_BULK_FEED_OWNER_SQL}"
         );
     }
 }

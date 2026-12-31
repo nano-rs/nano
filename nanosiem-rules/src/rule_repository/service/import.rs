@@ -8,7 +8,7 @@
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use nanosiem_core::auth::{TargetEffect, TargetGrants};
+use nanosiem_core::auth::{RuleReadScope, TargetEffect, TargetGrants};
 use nanosiem_core::models::{NewDetectionRule, RuleMode, Severity};
 
 use super::super::error::RuleRepositoryError;
@@ -205,8 +205,10 @@ impl ImportLifecycle {
 
 /// The columns of an existing repository-imported detection that the update
 /// branch overwrites and that the promotion policy compares against.
+#[derive(sqlx::FromRow)]
 pub(crate) struct ExistingImportTarget {
     pub(crate) id: Uuid,
+    pub(crate) name: String,
     pub(crate) dataset: Option<String>,
     pub(crate) risk_score: Option<i32>,
     pub(crate) severity: Option<String>,
@@ -218,6 +220,7 @@ impl ExistingImportTarget {
     pub(crate) fn from_detection_rule(rule: &nanosiem_core::models::DetectionRule) -> Self {
         Self {
             id: rule.id,
+            name: rule.name.clone(),
             dataset: rule.dataset.clone(),
             risk_score: rule.risk_score,
             severity: Some(format!("{:?}", rule.severity).to_lowercase()),
@@ -227,12 +230,21 @@ impl ExistingImportTarget {
     }
 }
 
+fn name_in_use(name: &str) -> RuleRepositoryError {
+    RuleRepositoryError::ConversionFailed(format!(
+        "the name '{name}' is already in use here; import it under another name"
+    ))
+}
+
 /// Validate the freshly loaded rule under `acquire_rule_runtime_lock` before a
 /// repository-sync `UPDATE` (P2-3): refuses deleted or concurrently archived rules
 /// with `RuleNotFound`, re-checks promotion capabilities against the locked row,
-/// and re-runs risk-dataset invariants.
+/// and re-runs risk-dataset invariants. The rule must still come from this
+/// repository (`source_repository_id`) and must not have become a tenant's rule
+/// when the import is for the deployment.
 pub(crate) fn validate_locked_import_update_target<'a>(
     previous_rule: Option<&'a nanosiem_core::models::DetectionRule>,
+    source_repository_id: Option<Uuid>,
     repo_id: Uuid,
     path: &str,
     lifecycle: &ImportLifecycle,
@@ -240,7 +252,7 @@ pub(crate) fn validate_locked_import_update_target<'a>(
     new_query: &str,
 ) -> Result<&'a nanosiem_core::models::DetectionRule, RuleRepositoryError> {
     let prev = match previous_rule {
-        Some(r) if !r.archived => r,
+        Some(r) if !r.archived && source_repository_id == Some(repo_id) => r,
         _ => {
             return Err(RuleRepositoryError::RuleNotFound {
                 repo_id,
@@ -248,12 +260,23 @@ pub(crate) fn validate_locked_import_update_target<'a>(
             });
         }
     };
+    if !RuleReadScope::for_caller(grants.caller_tenant()).is_limited()
+        && nanosiem_core::search::tenant_findings::is_tenant_rule(&prev.tags)
+    {
+        return Err(name_in_use(&prev.name));
+    }
     let locked_target = ExistingImportTarget::from_detection_rule(prev);
     if lifecycle.requires_promote_for_update(&locked_target) {
         grants
             .ensure(TargetEffect::DetectionPromote)
             .map_err(|effect| RuleRepositoryError::Forbidden(effect.permission().to_string()))?;
     }
+    crate::detection::DetectionService::refuse_findings_in_tenant_rule(
+        &prev.tags,
+        prev.dataset.as_deref(),
+        new_query,
+    )
+    .map_err(|e| RuleRepositoryError::ConversionFailed(e.to_string()))?;
     crate::detection::DetectionService::validate_risk_dataset_rule(
         prev.dataset.as_deref(),
         new_query,
@@ -383,23 +406,21 @@ impl RuleRepositoryService {
     /// entire batch — before the first mutation. Errors raised here are raised
     /// identically by `import_rule` at the same point, before any write, so a
     /// batch caller may safely defer them to the execution loop.
+    ///
+    /// `grants` says whose rules the import may touch, as for `import_rule`.
     pub async fn plan_import(
         &self,
         repo_id: Uuid,
         path: &str,
         req: &ImportRequest,
+        grants: &TargetGrants,
     ) -> Result<RuleImportPlan, RuleRepositoryError> {
         let repo = self.get_repository(repo_id).await?;
         Self::ensure_supported_format(&repo)?;
         let repo_rule = self.get_rule(repo_id, path).await?;
 
-        let existing_import: Option<RuleImport> = self
-            .imports_repository
-            .find_by_repository_rule(repo_rule.id)
-            .await
-            .map_err(RuleRepositoryError::from_repo_error)?
-            .into_iter()
-            .next();
+        let scope = RuleReadScope::for_caller(grants.caller_tenant());
+        let existing_import = self.find_own_import(repo_rule.id, &scope).await?;
 
         let name = resolve_import_name(req.name.as_deref(), repo_rule.title.as_deref(), path);
 
@@ -419,9 +440,10 @@ impl RuleRepositoryService {
         let lifecycle =
             ImportLifecycle::resolve(req, repo_rule.severity.as_deref(), npl_parsed.as_ref());
 
-        let existing_by_name = self.find_existing_import_target(&name, repo_id).await?;
+        let (name, target) =
+            self.find_import_target(existing_import.as_ref(), req, name, repo_id, &scope).await?;
 
-        let (action, requires_promote) = match existing_by_name {
+        let (action, requires_promote) = match target {
             Some(existing) => (
                 RuleImportAction::Update,
                 lifecycle.requires_promote_for_update(&existing),
@@ -439,6 +461,71 @@ impl RuleRepositoryService {
         })
     }
 
+    /// The import of this catalog rule that the caller may see. Another tenant's
+    /// import of the same rule neither blocks this one nor is changed by it. For a
+    /// caller who sees every tenant, only an import of the deployment itself counts.
+    pub(super) async fn find_own_import(
+        &self,
+        repository_rule_id: Uuid,
+        scope: &RuleReadScope,
+    ) -> Result<Option<RuleImport>, RuleRepositoryError> {
+        let imports = self
+            .imports_repository
+            .find_by_repository_rule(repository_rule_id)
+            .await
+            .map_err(RuleRepositoryError::from_repo_error)?;
+        for import in imports {
+            if scope.allows_rule(&self.pg_pool, import.detection_rule_id).await? {
+                if scope.is_limited() || !self.is_rule_of_one_tenant(import.detection_rule_id).await? {
+                    return Ok(Some(import));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn is_rule_of_one_tenant(&self, rule_id: Uuid) -> Result<bool, RuleRepositoryError> {
+        let tags: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT COALESCE(tags, '{}'::text[]) FROM detection_rules WHERE id = $1",
+        )
+        .bind(rule_id)
+        .fetch_optional(&self.pg_pool)
+        .await
+        .map_err(RuleRepositoryError::Database)?;
+        Ok(tags.is_some_and(|tags| nanosiem_core::search::tenant_findings::is_tenant_rule(&tags)))
+    }
+
+    /// The detection an import would overwrite, and the name the rule has
+    /// afterwards. Without a name in the request, the caller's own import says
+    /// which rule it is, also after a rename; the name decides only when there is
+    /// no such rule. Shared by the preflight and the write path.
+    pub(super) async fn find_import_target(
+        &self,
+        own_import: Option<&RuleImport>,
+        req: &ImportRequest,
+        name: String,
+        repo_id: Uuid,
+        scope: &RuleReadScope,
+    ) -> Result<(String, Option<ExistingImportTarget>), RuleRepositoryError> {
+        if let Some(import) = own_import.filter(|_| req.name.is_none()) {
+            let target: Option<ExistingImportTarget> = sqlx::query_as(
+                "SELECT id, name, dataset, risk_score, severity, schedule_cron, lookback_minutes \
+                 FROM detection_rules \
+                 WHERE id = $1 AND source_repository_id = $2 AND archived = FALSE",
+            )
+            .bind(import.detection_rule_id)
+            .bind(repo_id)
+            .fetch_optional(&self.pg_pool)
+            .await
+            .map_err(RuleRepositoryError::Database)?;
+            if let Some(target) = target {
+                return Ok((target.name.clone(), Some(target)));
+            }
+        }
+        let target = self.find_existing_import_target(&name, repo_id, scope).await?;
+        Ok((name, target))
+    }
+
     /// Load the detection an import would overwrite, if one already exists from
     /// this repository under the same name. Shared by the preflight and the
     /// write path so both evaluate the promotion policy against the same row.
@@ -447,24 +534,19 @@ impl RuleRepositoryService {
     /// one made a re-import rewrite the archived row in place and report
     /// `Updated` while no rule came back (NAN-5672). Migration 287 already
     /// scopes the per-repo name guard to non-archived rows for this reason.
+    ///
+    /// That guard spans tenants, so a name held by a rule that is not the caller's
+    /// is refused here, before anything is written. A caller who sees every tenant
+    /// imports for the deployment: a tenant's rule is not theirs to update.
     async fn find_existing_import_target(
         &self,
         name: &str,
         repo_id: Uuid,
+        scope: &RuleReadScope,
     ) -> Result<Option<ExistingImportTarget>, RuleRepositoryError> {
-        /// `(id, dataset, risk_score, severity, schedule_cron, lookback_minutes)`
-        type ExistingImportTargetRow = (
-            Uuid,
-            Option<String>,
-            Option<i32>,
-            Option<String>,
-            Option<String>,
-            Option<i32>,
-        );
-
-        let row: Option<ExistingImportTargetRow> =
+        let target: Option<ExistingImportTarget> =
             sqlx::query_as(
-                "SELECT id, dataset, risk_score, severity, schedule_cron, lookback_minutes \
+                "SELECT id, name, dataset, risk_score, severity, schedule_cron, lookback_minutes \
                  FROM detection_rules \
                  WHERE name = $1 AND source_repository_id = $2 AND archived = FALSE LIMIT 1",
             )
@@ -474,18 +556,15 @@ impl RuleRepositoryService {
             .await
             .map_err(RuleRepositoryError::Database)?;
 
-        Ok(row.map(
-            |(id, dataset, risk_score, severity, schedule_cron, lookback_minutes)| {
-                ExistingImportTarget {
-                    id,
-                    dataset,
-                    risk_score,
-                    severity,
-                    schedule_cron,
-                    lookback_minutes,
-                }
-            },
-        ))
+        if let Some(target) = &target {
+            let own = scope.allows_rule(&self.pg_pool, target.id).await?
+                && (scope.is_limited() || !self.is_rule_of_one_tenant(target.id).await?);
+            if !own {
+                return Err(name_in_use(name));
+            }
+        }
+
+        Ok(target)
     }
 
     /// Import a rule from a repository into detection rules.
@@ -521,12 +600,8 @@ impl RuleRepositoryService {
         // Existing import bookkeeping: skip if already imported AND nothing
         // changed upstream; otherwise fall through to the update path so
         // re-imports refresh the linked detection rule with new content.
-        let existing_imports = self
-            .imports_repository
-            .find_by_repository_rule(repo_rule.id)
-            .await
-            .map_err(|e| RuleRepositoryError::from_repo_error(e))?;
-        let existing_import: Option<RuleImport> = existing_imports.into_iter().next();
+        let scope = RuleReadScope::for_caller(grants.caller_tenant());
+        let existing_import = self.find_own_import(repo_rule.id, &scope).await?;
 
         if let Some(ref existing) = existing_import {
             if !existing.upstream_changed {
@@ -662,16 +737,17 @@ impl RuleRepositoryService {
             baseline_version: None,
         };
 
-        // Check if a detection rule with this name already exists from this repo.
+        // Check if this import, or a detection rule with this name from this repo, already exists.
         // This catches duplicates that slip past the rule_imports check (e.g., race
         // conditions from concurrent batch imports, or re-imports after DB cleanup).
         // The existing rule's dataset/risk_score ride along for the NAN-1805
         // feedback-loop guard below.
-        let existing_by_name = self
-            .find_existing_import_target(&new_rule.name, repo_id)
+        let (name, target) = self
+            .find_import_target(existing_import.as_ref(), &req, new_rule.name, repo_id, &scope)
             .await?;
+        new_rule.name = name;
 
-        if let Some(existing) = existing_by_name {
+        if let Some(existing) = target {
             let ExistingImportTarget {
                 id: existing_id,
                 dataset: existing_dataset,
@@ -747,8 +823,16 @@ impl RuleRepositoryService {
                 Err(nanosiem_core::detection::DetectionError::RuleNotFound(_)) => None,
                 Err(e) => return Err(RuleRepositoryError::DetectionService(e.to_string())),
             };
+            let source_repository_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT source_repository_id FROM detection_rules WHERE id = $1")
+                    .bind(existing_id)
+                    .fetch_optional(&self.pg_pool)
+                    .await
+                    .map_err(RuleRepositoryError::Database)?
+                    .flatten();
             let previous_rule = validate_locked_import_update_target(
                 locked_rule.as_ref(),
+                source_repository_id,
                 repo_id,
                 path,
                 &lifecycle,
@@ -763,6 +847,12 @@ impl RuleRepositoryService {
                 new_rule.tags.clone(),
                 grants,
             )?;
+            crate::detection::DetectionService::refuse_findings_in_tenant_rule(
+                reconciled_tags.as_ref().unwrap_or(&previous_rule.tags),
+                previous_rule.dataset.as_deref(),
+                &new_rule.query,
+            )
+            .map_err(|e| RuleRepositoryError::ConversionFailed(e.to_string()))?;
 
             // Update the existing active rule's query, severity, and metadata
             let update_res = sqlx::query(
@@ -773,7 +863,7 @@ impl RuleRepositoryService {
                     schedule_cron = $7, lookback_minutes = $8,
                     tags = $9, source_rule_path = $10,
                     updated_at = NOW()
-                WHERE id = $1 AND archived = FALSE
+                WHERE id = $1 AND archived = FALSE AND source_repository_id = $11
                 "#,
             )
             .bind(existing_id)
@@ -786,6 +876,7 @@ impl RuleRepositoryService {
             .bind(new_rule.lookback_minutes)
             .bind(reconciled_tags.as_deref())
             .bind(path)
+            .bind(repo_id)
             .execute(&self.pg_pool)
             .await
             .map_err(map_rule_mitre_write_error)?;
@@ -814,9 +905,16 @@ impl RuleRepositoryService {
             // Mark the import record as synced so the row drops out of the
             // "updates available" view immediately — without this, the rule
             // stays UPDATED until the next repo sync rediscovers parity.
-            if let (Some(ref existing), Some(commit)) =
-                (&existing_import, repo.last_sync_commit.as_deref())
-            {
+            // Only that of the updated rule: another import of the same catalog
+            // rule keeps its flag.
+            let synced = self
+                .imports_repository
+                .find_by_repository_rule(repo_rule.id)
+                .await
+                .map_err(RuleRepositoryError::from_repo_error)?
+                .into_iter()
+                .find(|import| import.detection_rule_id == existing_id);
+            if let (Some(existing), Some(commit)) = (synced, repo.last_sync_commit.as_deref()) {
                 self.imports_repository
                     .update_sync(existing.id, commit)
                     .await
@@ -1334,6 +1432,7 @@ mod version_sync_tests {
         assert!(matches!(
             validate_locked_import_update_target(
                 None,
+                None,
                 repo_id,
                 path,
                 &lifecycle,
@@ -1349,6 +1448,7 @@ mod version_sync_tests {
         assert!(matches!(
             validate_locked_import_update_target(
                 Some(&archived),
+                Some(repo_id),
                 repo_id,
                 path,
                 &lifecycle,
@@ -1364,6 +1464,7 @@ mod version_sync_tests {
         assert!(matches!(
             validate_locked_import_update_target(
                 Some(&upgraded),
+                Some(repo_id),
                 repo_id,
                 path,
                 &lifecycle,
@@ -1374,6 +1475,7 @@ mod version_sync_tests {
         ));
         assert!(validate_locked_import_update_target(
             Some(&upgraded),
+            Some(repo_id),
             repo_id,
             path,
             &lifecycle,
@@ -1388,6 +1490,7 @@ mod version_sync_tests {
         assert!(matches!(
             validate_locked_import_update_target(
                 Some(&risk_rule),
+                Some(repo_id),
                 repo_id,
                 path,
                 &lifecycle,
@@ -1396,6 +1499,41 @@ mod version_sync_tests {
             ),
             Err(RuleRepositoryError::ConversionFailed(_))
         ));
+
+        // 5. The rule no longer comes from this repository -> never overwritten.
+        for source in [None, Some(Uuid::now_v7())] {
+            assert!(matches!(
+                validate_locked_import_update_target(
+                    Some(&base),
+                    source,
+                    repo_id,
+                    path,
+                    &lifecycle,
+                    &edit_and_promote,
+                    &base.query,
+                ),
+                Err(RuleRepositoryError::RuleNotFound { .. })
+            ));
+        }
+
+        // 6. Pinned to a tenant since the lookup: only that tenant may still update it.
+        let mut pinned = base.clone();
+        pinned.tags = vec!["tenant:acme".into()];
+        let check = |grants: &TargetGrants| {
+            validate_locked_import_update_target(
+                Some(&pinned),
+                Some(repo_id),
+                repo_id,
+                path,
+                &lifecycle,
+                grants,
+                &base.query,
+            )
+            .map(|_| ())
+        };
+        let refused = check(&edit_and_promote).unwrap_err().to_string();
+        assert!(refused.contains("already in use"), "{refused}");
+        check(&edit_and_promote.clone().with_caller_tenant(Some("acme".into()))).unwrap();
     }
 
     #[test]

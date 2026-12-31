@@ -4254,6 +4254,12 @@ impl AppState {
 }
 
 async fn run_baseline_retention_sweep(pool: &PgPool) -> Result<(u64, u64), String> {
+    // A case packet from an older release names its tenant only through its
+    // episode. Write the tenant down before the episode goes away.
+    nanosiem_core::gdpr::stamp_case_packet_owners(pool)
+        .await
+        .map_err(|e| format!("retention stamp case packets: {e}"))?;
+
     let episodes_deleted = sqlx::query(
         "DELETE FROM baseline_episodes \
           WHERE id IN ( \

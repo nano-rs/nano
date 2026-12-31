@@ -29,6 +29,8 @@ export interface SaveQueryDialogProps {
   onOpenChange: (open: boolean) => void;
   /** The window the query reopens on (NAN-5311). A preset stays relative to now. */
   timeRangeLabel: string;
+  /** Whether the user may share (`search:share`). Without it the search is saved as private. */
+  canShare: boolean;
   /** Rejecting keeps the dialog open and shows the error. */
   onSave: (values: SaveQueryValues) => Promise<void>;
 }
@@ -36,7 +38,7 @@ export interface SaveQueryDialogProps {
 const EMPTY: SaveQueryValues = { name: '', description: '', shared: false };
 
 /** Name and save the current search (NAN-374). Mounted while closed, so a cancelled draft is kept. */
-export function SaveQueryDialog({ open, onOpenChange, timeRangeLabel, onSave }: SaveQueryDialogProps) {
+export function SaveQueryDialog({ open, onOpenChange, timeRangeLabel, canShare, onSave }: SaveQueryDialogProps) {
   const [values, setValues] = useState(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,7 +58,7 @@ export function SaveQueryDialog({ open, onOpenChange, timeRangeLabel, onSave }: 
     setSaving(true);
     setError(null);
     try {
-      await onSave(values);
+      await onSave({ ...values, shared: canShare && values.shared });
       setValues(EMPTY);
       onOpenChange(false);
     } catch (err) {
@@ -115,14 +117,16 @@ export function SaveQueryDialog({ open, onOpenChange, timeRangeLabel, onSave }: 
                   {timeRangeLabel}
                 </span>
               </span>
-              <label className="inline-flex shrink-0 cursor-pointer items-center gap-2">
-                <Checkbox
-                  checked={values.shared}
-                  onCheckedChange={(checked) => setValues({ ...values, shared: checked === true })}
-                  className="h-3.5 w-3.5"
-                />
-                <span className="text-[12px] text-foreground/80">Share with team</span>
-              </label>
+              {canShare && (
+                <label className="inline-flex shrink-0 cursor-pointer items-center gap-2">
+                  <Checkbox
+                    checked={values.shared}
+                    onCheckedChange={(checked) => setValues({ ...values, shared: checked === true })}
+                    className="h-3.5 w-3.5"
+                  />
+                  <span className="text-[12px] text-foreground/80">Share with team</span>
+                </label>
+              )}
             </div>
             {error && (
               <p role="alert" className="m-0 text-[11.5px] text-destructive">

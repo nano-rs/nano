@@ -144,18 +144,21 @@ pub async fn get_system_overview(
     // deny set — an unscoped COUNT(*) here leaked existence/volume of
     // restricted-source alerts on the dashboard tiles.
     let alert_deny = alert_count_deny_vec(&auth);
+    // NAN-6308: and to the rules a tenant-scoped caller may see.
+    let hidden_rules = auth.rule_read_scope().hidden_rule_ids(&state.pool).await?;
 
     // Get alert counts
-    let alerts_current = get_alert_count(&state, start_time, now, alert_deny.as_ref()).await?;
+    let alerts_current = get_alert_count(&state, start_time, now, alert_deny.as_ref(), &hidden_rules).await?;
     let alerts_previous = get_alert_count(
         &state,
         start_time - Duration::hours(hours as i64),
         start_time,
         alert_deny.as_ref(),
+        &hidden_rules,
     )
     .await?;
     let alerts_1h =
-        get_alert_count(&state, now - Duration::hours(1), now, alert_deny.as_ref()).await?;
+        get_alert_count(&state, now - Duration::hours(1), now, alert_deny.as_ref(), &hidden_rules).await?;
 
     let alerts_trend = if alerts_previous > 0 {
         ((alerts_current as f64 - alerts_previous as f64) / alerts_previous as f64) * 100.0
@@ -167,12 +170,13 @@ pub async fn get_system_overview(
 
     // Get critical alert counts
     let critical_alerts_current =
-        get_critical_alert_count(&state, start_time, now, alert_deny.as_ref()).await?;
+        get_critical_alert_count(&state, start_time, now, alert_deny.as_ref(), &hidden_rules).await?;
     let critical_alerts_previous = get_critical_alert_count(
         &state,
         start_time - Duration::hours(hours as i64),
         start_time,
         alert_deny.as_ref(),
+        &hidden_rules,
     )
     .await?;
 
@@ -187,7 +191,9 @@ pub async fn get_system_overview(
     };
 
     // Get detection rule counts (current and previous for trend)
-    let detections = state.detection_service.list_rules().await?;
+    let read_scope = auth.rule_read_scope();
+    let mut detections = state.detection_service.list_rules().await?;
+    detections.retain(|r| read_scope.allows(&r.tags));
     let active_rules_current = detections
         .iter()
         .filter(|r| r.mode != RuleMode::Staging && r.mode != RuleMode::Paused)
@@ -197,7 +203,12 @@ pub async fn get_system_overview(
     // For active rules trend, we'll compare against the same time yesterday
     // This is a simple approach - in a real system you might want to track rule changes over time
     let active_rules_previous =
-        get_active_rules_count_at_time(&state, start_time - Duration::hours(hours as i64)).await?;
+        get_active_rules_count_at_time(
+            &state,
+            start_time - Duration::hours(hours as i64),
+            &read_scope,
+        )
+        .await?;
 
     let active_rules_trend = if active_rules_previous > 0 {
         ((active_rules_current as f64 - active_rules_previous as f64)
@@ -362,6 +373,7 @@ async fn get_alert_count(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     deny: Option<&Vec<String>>,
+    hidden_rules: &[uuid::Uuid],
 ) -> Result<i64, ApiError> {
     // F-33: append the same per-source deny predicate the alerts handlers use;
     // omitted entirely for an unrestricted caller so the SQL is unchanged.
@@ -370,17 +382,21 @@ async fn get_alert_count(
     } else {
         ""
     };
+    let hidden_sql = hidden_rules_sql(deny.is_some(), hidden_rules);
     let sql = format!(
         r#"
         SELECT COUNT(*) as count
         FROM alerts
-        WHERE created_at >= $1 AND created_at < $2 AND kind <> 'hunt_finding'{scope_sql}
+        WHERE created_at >= $1 AND created_at < $2 AND kind <> 'hunt_finding'{scope_sql}{hidden_sql}
     "#
     );
 
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(start).bind(end);
     if let Some(denied) = deny {
         query = query.bind(denied);
+    }
+    if !hidden_rules.is_empty() {
+        query = query.bind(hidden_rules);
     }
     let row = query
         .fetch_one(&state.pool)
@@ -391,6 +407,15 @@ async fn get_alert_count(
     Ok(count)
 }
 
+/// Drops alerts of `hidden_rules`, bound after the optional deny list.
+fn hidden_rules_sql(has_deny: bool, hidden_rules: &[uuid::Uuid]) -> String {
+    if hidden_rules.is_empty() {
+        return String::new();
+    }
+    let param = if has_deny { 4 } else { 3 };
+    format!(" AND {}", nanosiem_core::db::repository::alerts::rule_not_hidden_sql("rule_id", param))
+}
+
 /// Get critical alert count for a time range
 ///
 /// F-33: `deny` applies the same per-source scope filter as [`get_alert_count`].
@@ -399,23 +424,28 @@ async fn get_critical_alert_count(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     deny: Option<&Vec<String>>,
+    hidden_rules: &[uuid::Uuid],
 ) -> Result<i64, ApiError> {
     let scope_sql = if deny.is_some() {
         " AND ($3::text[] = '{}' OR NOT (source_types && $3::text[]))"
     } else {
         ""
     };
+    let hidden_sql = hidden_rules_sql(deny.is_some(), hidden_rules);
     let sql = format!(
         r#"
         SELECT COUNT(*) as count
         FROM alerts
-        WHERE created_at >= $1 AND created_at < $2 AND severity = 'critical' AND kind <> 'hunt_finding'{scope_sql}
+        WHERE created_at >= $1 AND created_at < $2 AND severity = 'critical' AND kind <> 'hunt_finding'{scope_sql}{hidden_sql}
     "#
     );
 
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(start).bind(end);
     if let Some(denied) = deny {
         query = query.bind(denied);
+    }
+    if !hidden_rules.is_empty() {
+        query = query.bind(hidden_rules);
     }
     let row = query
         .fetch_one(&state.pool)
@@ -431,6 +461,7 @@ async fn get_critical_alert_count(
 async fn get_active_rules_count_at_time(
     state: &AppState,
     _time: DateTime<Utc>,
+    read_scope: &nanosiem_core::auth::RuleReadScope,
 ) -> Result<i64, ApiError> {
     // Simplified: just return current active rules count
     // In production, you'd want to track rule enable/disable events over time
@@ -442,6 +473,7 @@ async fn get_active_rules_count_at_time(
     let active_count = detections
         .iter()
         .filter(|r| r.mode != RuleMode::Staging && r.mode != RuleMode::Paused)
+        .filter(|r| read_scope.allows(&r.tags))
         .count() as i64;
     Ok(active_count)
 }

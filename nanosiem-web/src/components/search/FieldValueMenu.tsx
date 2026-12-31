@@ -26,10 +26,11 @@ import { enrichTypeFor, openEnrich } from '@/enterprise/components/threat-intel/
 import { useEnrichEnabled } from '@/enterprise/components/threat-intel/use-threat-intel';
 import { SEMANTIC_FIELDS, isSchemaField, semanticFieldsFor, type SemanticField } from '@/lib/schema-fields';
 import { copyText } from '@/lib/clipboard';
+import { toast } from 'sonner';
 import { canNplExactExclude, nplExactEquals, nplRegexBody } from '@/lib/npl-quote';
 // NAN-2209: the single regex-aware base-search extractor. SearchResults
 // previously carried a quote-only copy that split inside `field=/re|gex/`.
-import { appendBaseSearchFilter, getBaseSearch, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { appendBaseSearchFilter, endsWithLineComment, getBaseSearch, buildGroupByQuery, nplFilterFieldRef, nplSearchFieldRef, unsearchableFieldMessage } from '@/lib/npl-pipeline';
 import { grantSearchAutoRun } from '@/lib/search-auto-run';
 import { assetPivotField } from '@/lib/asset-pivot';
 import { formatVendorField } from '@/lib/vendor-fields';
@@ -337,12 +338,18 @@ function FieldValueMenuPopup({
     value.trim().length > 0;
 
   // Build prevalence query: base search + exact field filter + prevalence command
-  const buildPrevalenceQuery = (field: string, val: string) => {
+  const openPrevalence = (field: string, val: string) => {
+    if (!onSetQuery) return;
+    const ref = nplSearchFieldRef(field);
+    if (!ref) {
+      toast.warning(unsearchableFieldMessage(field));
+      return;
+    }
     const baseSearch = query ? getBaseSearch(query) : '';
-    const filter = nplExactEquals(nplFilterFieldRef(field), val);
+    const filter = nplExactEquals(ref, val);
     const searchClause =
       baseSearch && baseSearch !== '*' ? appendBaseSearchFilter(baseSearch, filter) : filter;
-    return `${searchClause} | prevalence enrich=true window=24h`;
+    onSetQuery(`${searchClause}${endsWithLineComment(searchClause) ? '\n' : ' '}| prevalence enrich=true window=24h`);
   };
 
   // Check if query has host-level scoping (for process trees). Either profile's
@@ -396,9 +403,7 @@ function FieldValueMenuPopup({
           label: 'Check prevalence',
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
-            if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
-            }
+            openPrevalence(queryFieldName, stringValue);
           },
         });
         break;
@@ -422,9 +427,7 @@ function FieldValueMenuPopup({
             label: 'Check prevalence',
             icon: <ChartColumn className="w-4 h-4" />,
             onClick: () => {
-              if (onSetQuery) {
-                onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
-              }
+              openPrevalence(queryFieldName, stringValue);
             },
           });
         } else {
@@ -462,9 +465,7 @@ function FieldValueMenuPopup({
           label: 'Check prevalence',
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
-            if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
-            }
+            openPrevalence(queryFieldName, stringValue);
           },
         });
         break;
@@ -486,9 +487,7 @@ function FieldValueMenuPopup({
           label: 'Check prevalence',
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
-            if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
-            }
+            openPrevalence(queryFieldName, stringValue);
           },
         });
         break;
@@ -510,9 +509,7 @@ function FieldValueMenuPopup({
           label: 'Check prevalence',
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
-            if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
-            }
+            openPrevalence(queryFieldName, stringValue);
           },
         });
         break;

@@ -853,6 +853,38 @@ def _default_parity_wait_secs() -> float:
     return min(val, MAX_PARITY_WAIT_SECS)
 
 
+# `source_type` names nano-spool trusts as platform records, without the `_ocsf` ending.
+# drainer.rs has the same list; test_platform_source_types_match_the_drainer compares the two.
+PLATFORM_SOURCE_TYPES = frozenset(
+    {
+        "audit",
+        "findings",
+        "signals",
+        "detection_finding",
+        "synthetics",
+        "detection_findings",
+        "nanosiem_detection",
+    }
+)
+# The two that nano itself writes to ClickHouse; its landing views rewrite them for log senders.
+PLATFORM_WRITTEN_SOURCE_TYPES = frozenset({"audit", "findings"})
+SPOOF_MARKER = "reserved_spoof"
+CLASS_DETECTION_FINDING = 2004
+
+
+def guard_migrated_source_type(column_value: Any, mapped: str) -> tuple[str, bool, str | None]:
+    """Return (source_type, is_platform_record, claimed_name). Matches drainer.rs."""
+    if mapped.strip().lower().removesuffix("_ocsf") not in PLATFORM_SOURCE_TYPES:
+        return mapped, False, None
+    if column_value == mapped and mapped in PLATFORM_WRITTEN_SOURCE_TYPES:
+        return mapped, True, None
+    return SPOOF_MARKER, False, mapped
+
+
+def _without_nano_keys(obj: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in obj.items() if not str(k).startswith("_nano_")}
+
+
 def transform_ocsf_row(
     row: dict[str, Any],
     *,
@@ -907,12 +939,31 @@ def transform_ocsf_row(
     if not raw_st and isinstance(event_obj.get("metadata"), dict):
         raw_st = str(event_obj["metadata"].get("log_source") or "").strip()
     mapped_st = source_type_map.get(raw_st.lower(), raw_st or "unknown")
+    mapped_st, platform_record, claimed_st = guard_migrated_source_type(row.get("source_type"), mapped_st)
     event_obj["source_type"] = mapped_st
+    downgraded_finding = False
+    if not platform_record:
+        # `_nano_*` keys are engine annotations; from a log sender they are only claims.
+        event_obj = _without_nano_keys(event_obj)
+        if (
+            mapped_st.lower() in ("unknown", SPOOF_MARKER)
+            and str(event_obj.get("class_uid")).strip() in ("2004", "2004.0")
+        ):
+            downgraded_finding = True
+            event_obj.update(
+                class_uid=0,
+                class_name="Base Event",
+                category_uid=0,
+                category_name="Uncategorized",
+                type_uid=0,
+            )
 
     metadata = event_obj.get("metadata")
     if not isinstance(metadata, dict):
         metadata = {}
-        event_obj["metadata"] = metadata
+    elif not platform_record:
+        metadata = _without_nano_keys(metadata)
+    event_obj["metadata"] = metadata
     # Default missing/empty `metadata.version` to `"1.10.0"` so already-OCSF rows
     # hit nanostore's direct-OCSF fast path (`is_direct_ocsf_json`).
     if not _value_as_non_empty_str(metadata.get("version")):
@@ -928,6 +979,12 @@ def transform_ocsf_row(
         merged = dict(event_obj["unmapped"])
         merged.update(unmapped_obj)
         unmapped_obj = merged
+    if not platform_record:
+        unmapped_obj = _without_nano_keys(unmapped_obj)
+    if claimed_st is not None:
+        unmapped_obj["claimed_source_type"] = claimed_st
+    if downgraded_finding:
+        unmapped_obj["_downgraded_class_uid"] = CLASS_DETECTION_FINDING
     fallback_seed = f"{iso_ts}|{mapped_st}|{json.dumps(row, separators=(',', ':'), sort_keys=True)}"
     unmapped_obj["_nano_dedup_key"] = build_dedup_key(database, table, row_id, fallback_seed)
     unmapped_obj["_nano_replay"] = True
@@ -959,6 +1016,7 @@ def transform_legacy_log_row(
     iso_ts, epoch_ms = parse_timestamp_to_iso_and_ms(row.get("timestamp"))
     raw_st = str(row.get("source_type") or "unknown").strip()
     mapped_st = source_type_map.get(raw_st.lower(), raw_st or "unknown")
+    mapped_st, _platform_record, claimed_st = guard_migrated_source_type(row.get("source_type"), mapped_st)
     row_id = str(row.get("id") or "").strip()
 
     message = row.get("message")
@@ -1198,6 +1256,9 @@ def transform_legacy_log_row(
         "_nano_replay": True,
         "_nano_replay_source": f"{database}.{table}",
     }
+
+    if claimed_st is not None:
+        unmapped["claimed_source_type"] = claimed_st
 
     candidates: dict[str, Any] = {}
     for k, v in _parse_json_object_field(row.get("unmapped")).items():

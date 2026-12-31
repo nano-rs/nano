@@ -51,6 +51,7 @@ use crate::storage::entity_directory::{
     PgAssetIpInput, PgUserRegistryInput, SegmentIdentitySidecar,
     DEFAULT_ENTITY_DIR_RETENTION_DAYS, ENTITY_DIR_DEFAULT_FILE_NAME,
 };
+use crate::storage::gdpr_fit::{best_fit, inside_ascii_word, subject_fit, Fit};
 use crate::storage::hot_tail::{HotTailConfig, HotTailRing};
 use crate::storage::object_store::{
     CachedObjectSource, ColdTierConfig, ColdTierFormat, ColdTierProvider, LocalFsObjectStore,
@@ -791,12 +792,20 @@ pub fn configured_sparse_promote_age_secs() -> u64 {
 /// Exclusive non-blocking OS advisory `flock` on `<data_dir>/manifest.lock` preventing
 /// split-brain manifest corruption between a running `serve` process and offline CLI commands
 /// (e.g. `nano-spool reparse`). Zero `unsafe`: uses stabilized `std::fs::File::try_lock`.
-struct ManifestExclusiveLock {
+pub(crate) struct ManifestExclusiveLock {
     file: File,
 }
 
+/// Outcome of probing `<data_dir>/manifest.lock` without masking fatal filesystem I/O errors.
+pub(crate) enum ManifestLockOutcome {
+    Acquired(ManifestExclusiveLock),
+    HeldByLiveProcess(PathBuf),
+}
+
 impl ManifestExclusiveLock {
-    fn try_acquire(data_dir: &Path, guidance: &str) -> Result<Self> {
+    /// Non-blocking acquire distinguishing live-process contention (`HeldByLiveProcess`) from
+    /// fatal filesystem errors (`EACCES`, `ENOSPC`, `EROFS`, etc., returned as `Err`).
+    pub(crate) fn try_acquire_status(data_dir: &Path) -> Result<ManifestLockOutcome> {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let lock_path = data_dir.join(MANIFEST_LOCK_FILE_NAME);
@@ -808,16 +817,25 @@ impl ManifestExclusiveLock {
             .open(&lock_path)
             .with_context(|| format!("open manifest lock {}", lock_path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { file }),
+            Ok(()) => Ok(ManifestLockOutcome::Acquired(Self { file })),
             Err(std::fs::TryLockError::WouldBlock) => {
+                Ok(ManifestLockOutcome::HeldByLiveProcess(lock_path))
+            }
+            Err(std::fs::TryLockError::Error(err)) => Err(err).with_context(|| {
+                format!("acquire exclusive flock on {}", lock_path.display())
+            }),
+        }
+    }
+
+    pub(crate) fn try_acquire(data_dir: &Path, guidance: &str) -> Result<Self> {
+        match Self::try_acquire_status(data_dir)? {
+            ManifestLockOutcome::Acquired(lock) => Ok(lock),
+            ManifestLockOutcome::HeldByLiveProcess(lock_path) => {
                 bail!(
                     "{MANIFEST_LOCK_FILE_NAME} held by active serve process ({}); {guidance}",
                     lock_path.display()
                 );
             }
-            Err(std::fs::TryLockError::Error(err)) => Err(err).with_context(|| {
-                format!("acquire exclusive flock on {}", lock_path.display())
-            }),
         }
     }
 }
@@ -999,13 +1017,27 @@ fn decode_wal_frame_records(compressed: &[u8], max_bytes: usize) -> Result<(Vec<
         inner: decoder.take((max_bytes as u64).saturating_add(1)),
         n: 0,
     };
-    let batch = {
+    let streamed = {
         let reader = std::io::BufReader::with_capacity(64 * 1024, &mut counting);
         let mut de = serde_json::Deserializer::from_reader(reader);
-        let batch = <Vec<OcsfRecord> as serde::Deserialize>::deserialize(&mut de)
-            .context("decode WAL frame JSON")?;
-        de.end().context("trailing bytes after WAL frame JSON")?;
-        batch
+        <Vec<OcsfRecord> as serde::Deserialize>::deserialize(&mut de).and_then(|batch| {
+            de.end()?;
+            Ok(batch)
+        })
+    };
+    let batch = match streamed {
+        Ok(batch) => batch,
+        Err(err) if crate::storage::json_depth::is_recursion_limit_error(&err) => {
+            // f014: v2.7.6 and older acknowledged events that serde refuses to read back.
+            // Those frames are rare, so only they pay for a whole-frame buffer.
+            let raw = crate::storage::zstd_decode_stream_with_cap(compressed, max_bytes)
+                .context("decompress deeply nested WAL frame")?;
+            let mut batch: Vec<OcsfRecord> = crate::storage::json_depth::from_stored_slice(&raw)
+                .context("decode deeply nested WAL frame JSON")?;
+            crate::storage::json_depth::limit_records_json_depth(&mut batch);
+            return Ok((batch, raw.len()));
+        }
+        Err(err) => return Err(err).context("decode WAL frame JSON"),
     };
     // Drain whatever the deserializer did not need, so the cap counts the whole stream.
     std::io::copy(&mut counting, &mut std::io::sink()).context("read zstd stream")?;
@@ -2992,13 +3024,14 @@ pub struct ColdTierManifestState {
 }
 
 impl ColdTierManifestState {
+    /// Copy where and when the cold tier stores data. NOT the retention: an admin can change that
+    /// while a cycle with an older copy of `cfg` is still running (NAN-6368).
     pub fn apply_config(&mut self, cfg: &ColdTierConfig) {
         self.provider = cfg.provider;
         self.endpoint = cfg.effective_endpoint();
         self.bucket = cfg.bucket.clone();
         self.prefix = cfg.prefix.clone();
         self.hot_days = cfg.hot_days;
-        self.retention_days = cfg.retention_days;
     }
 }
 
@@ -3779,7 +3812,7 @@ impl SegmentManifest {
     }
 }
 
-fn detect_prevalence_file(data_dir: &Path) -> Option<String> {
+pub(crate) fn detect_prevalence_file(data_dir: &Path) -> Option<String> {
     for candidate in [PREVALENCE_SNAPSHOT_FILE_NAME, PREVALENCE_SNAPSHOT_ALT_FILE_NAME] {
         if data_dir.join(candidate).is_file() {
             return Some(candidate.to_string());
@@ -5327,6 +5360,7 @@ impl ManifestCoordinator {
             .map_err(|_| anyhow!("ManifestCoordinator mutex poisoned"))?;
         let mut next_state = guard.cold_tier.clone();
         next_state.apply_config(cold_cfg);
+        next_state.retention_days = cold_cfg.retention_days;
         if next_state == guard.cold_tier {
             return Ok(guard.generation);
         }
@@ -5575,6 +5609,18 @@ impl PrevalenceIndexedEntry {
         self.source_type_ids
             .iter()
             .any(|&id| u16::try_from(id).is_ok_and(|id16| rbac.allows(id16)))
+    }
+
+    /// Returns `true` only when EVERY source that contributed to `record` is permitted under
+    /// `rbac`. `record` is added up over all of them, so this (not [`Self::allows_rbac`]) is the
+    /// condition for showing its counts and times to a restricted caller.
+    #[inline]
+    pub fn fully_allowed_by_rbac(&self, rbac: &RbacScope) -> bool {
+        !self.source_type_ids.is_empty()
+            && self
+                .source_type_ids
+                .iter()
+                .all(|&id| u16::try_from(id).is_ok_and(|id16| rbac.allows(id16)))
     }
 }
 
@@ -6248,7 +6294,7 @@ pub fn save_prevalence_builder_state(
 
 /// Read `<dir>/prevalence.snap.state` (`None` when absent, unreadable or over the size cap; a
 /// bad state only costs the lossless seed, the snapshot fallback still applies).
-fn read_prevalence_builder_state(dir: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_prevalence_builder_state(dir: &Path) -> Option<Vec<u8>> {
     let path = dir.join(prevalence_state_file_name());
     let max_state_bytes = nano_budget::RuntimeResourceBudget::detect()
         .prevalence_builder_state_max_bytes()
@@ -9246,11 +9292,16 @@ impl LiveOcsfStore {
         if m_fp.is_some() || d_fp.is_some() {
             // Fast path: manifest checkpoint, delta log, prevalence file, AND entity_dir.snap
             // unchanged -> ~5 µs no-op!
-            let prev_unchanged = match &state.prevalence_file {
-                Some((pf_name, old_fp)) => {
-                    stat_fingerprint(&self.data_dir.join(pf_name)) == Some(*old_fp)
+            let fast_prev_name = detect_prevalence_file(&self.data_dir);
+            let fast_prev_fp = fast_prev_name
+                .as_deref()
+                .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
+            let prev_unchanged = match (&state.prevalence_file, &fast_prev_name, fast_prev_fp) {
+                (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
+                    old_n == new_n && *old_fp == new_fp
                 }
-                None => true,
+                (None, None, _) | (None, Some(_), None) => true,
+                _ => false,
             };
             let fast_ed_name = detect_entity_directory_file(&self.data_dir);
             let fast_ed_fp = fast_ed_name
@@ -10292,7 +10343,39 @@ pub struct GdprPurgeReport {
     pub old_segments_unlinked: usize,
     pub rewritten_segment_ids: Vec<String>,
     pub removed_segment_ids: Vec<String>,
+    /// Rows left in place because a match could be someone else (NAN-6332), and the segments
+    /// that hold them.
+    #[serde(default)]
+    pub rows_unclear: u64,
+    #[serde(default)]
+    pub unclear_segment_ids: Vec<String>,
+    /// The same for values of the prevalence and entity summaries. A value that is in more than
+    /// one summary counts more than once.
+    #[serde(default)]
+    pub values_unclear: u64,
     pub errors: Vec<String>,
+}
+
+impl GdprPurgeReport {
+    /// Record `rows` unclear rows of one segment.
+    pub(crate) fn note_unclear(&mut self, segment_id: &str, rows: u64) {
+        if rows > 0 {
+            self.rows_unclear = self.rows_unclear.saturating_add(rows);
+            self.unclear_segment_ids.push(segment_id.to_string());
+        }
+    }
+
+    /// Tell the operator what was left. Only counts and segment IDs, never the matched text.
+    pub(crate) fn log_unclear(&self) {
+        if self.rows_unclear + self.values_unclear > 0 {
+            tracing::warn!(
+                rows = self.rows_unclear,
+                values = self.values_unclear,
+                segments = ?self.unclear_segment_ids,
+                "GDPR erasure left possible matches in place because they could be another person; review them by hand"
+            );
+        }
+    }
 }
 
 /// Normalized subject digest used on disk: lowercase hex SHA-256 of [`gdpr_fold`] of the
@@ -10719,47 +10802,63 @@ impl HashedSubjects {
     }
 }
 
-/// Byte spans `(start, end)` of token-bounded slices of `hay_lower` whose SHA-256 is one of the
-/// hashed subjects (round 3 #7: the on-disk rules carry no plaintext). Longest match first, no
-/// overlaps; the same token rule as [`token_match_offsets`].
-fn hash_token_spans(hay_lower: &str, subjects: &HashedSubjects) -> Vec<(usize, usize)> {
+/// Byte spans `(start, end)` of the slices of `hay_lower` that are certainly one of the hashed
+/// subjects (round 3 #7: the on-disk rules carry no plaintext), longest match first, no overlaps;
+/// the same rule as [`token_matches`]. The flag tells whether an unclear match was left out.
+fn hash_token_spans(hay_lower: &str, subjects: &HashedSubjects) -> (Vec<(usize, usize)>, bool) {
     let mut out = Vec::new();
+    let mut unclear = false;
     if subjects.is_empty() || subjects.lens.is_empty() {
-        return out;
+        return (out, unclear);
     }
-    let b = hay_lower.as_bytes();
+    // `alice%40corp.local` is the other raw spelling of an email address.
+    let encoded_at = hay_lower.contains("%40");
     let mut s = 0usize;
-    while s < b.len() {
-        let mut advanced = false;
-        let start_kind = if hay_lower.is_char_boundary(s) { subject_start_kind(b, s) } else { None };
-        if let Some(after_joiner) = start_kind {
-            for &len in subjects.lens.iter().rev() {
+    'scan: while s < hay_lower.len() {
+        if hay_lower.is_char_boundary(s) && !inside_ascii_word(hay_lower, s) {
+            let spellings = subjects.lens.iter().rev().flat_map(|&len| {
+                [(len, false), (len + 2, true)].into_iter().take(if encoded_at { 2 } else { 1 })
+            });
+            for (len, encoded) in spellings {
                 let e = s + len;
-                if len == 0 || e > b.len() || !hay_lower.is_char_boundary(e) {
+                if len == 0 || e > hay_lower.len() || !hay_lower.is_char_boundary(e) {
                     continue;
                 }
-                let slice = &b[s..e];
-                if !subject_starts_at_ipv6_safe(b, s, slice)
-                    || !subject_ends_at_slice(b, e, slice)
-                {
+                let text = &hay_lower[s..e];
+                if encoded && (text.contains('@') || text.matches("%40").count() != 1) {
                     continue;
                 }
-                if after_joiner && !is_compound_subject(slice) {
+                let fit = subject_fit(hay_lower, s, e);
+                if fit == Fit::No || (fit == Fit::Unclear && unclear) {
                     continue;
                 }
-                if subjects.contains(&hex_encode(&sha256(&b[s..e]))) {
-                    out.push((s, e));
-                    s = e;
-                    advanced = true;
-                    break;
+                let hash = if encoded {
+                    sha256(text.replacen("%40", "@", 1).as_bytes())
+                } else {
+                    sha256(text.as_bytes())
+                };
+                if subjects.contains(&hex_encode(&hash)) {
+                    if fit == Fit::Exact {
+                        out.push((s, e));
+                        s = e;
+                        continue 'scan;
+                    }
+                    unclear = true;
                 }
             }
         }
-        if !advanced {
-            s += 1;
-        }
+        s += 1;
     }
-    out
+    (out, unclear)
+}
+
+/// [`Fit`] of the best hashed subject inside `hay_lower`.
+fn hash_token_fit(hay_lower: &str, subjects: &HashedSubjects) -> Fit {
+    match hash_token_spans(hay_lower, subjects) {
+        (spans, _) if !spans.is_empty() => Fit::Exact,
+        (_, true) => Fit::Unclear,
+        _ => Fit::No,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -10807,93 +10906,88 @@ impl TenantGdprMatcher {
                 }
             }
         }
-        folded_hit(val, &lowered, values_lower, hashes, true)
+        folded_fit(val, &lowered, values_lower, hashes) == Fit::Exact
     }
 
+    /// How well the best erased subject inside the text `val` fits.
     #[inline]
-    fn matches_text_value(
-        val: &str,
-        values_lower: &[String],
-        hashes: &HashedSubjects,
-    ) -> bool {
+    fn text_fit(val: &str, values_lower: &[String], hashes: &HashedSubjects) -> Fit {
         if val.is_empty() {
-            return false;
+            return Fit::No;
         }
         let lowered = val.to_ascii_lowercase();
-        if values_lower
-            .iter()
-            .any(|needle| contains_token_ascii_ci(&lowered, needle))
-        {
-            return true;
+        let mut fit = best_fit(values_lower.iter().map(|needle| token_fit(&lowered, needle)));
+        if fit == Fit::Exact {
+            return fit;
         }
         if !hashes.is_empty() {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                if hashes.contains(&trimmed.to_ascii_lowercase()) {
-                    return true;
-                }
-                let h_raw = hex_encode(&sha256(trimmed.as_bytes()));
-                if hashes.contains(&h_raw) {
-                    return true;
-                }
                 let t_low = trimmed.to_ascii_lowercase();
-                if t_low != trimmed {
-                    let h_low = hex_encode(&sha256(t_low.as_bytes()));
-                    if hashes.contains(&h_low) {
-                        return true;
-                    }
+                if hashes.contains(&t_low)
+                    || hashes.contains(&hex_encode(&sha256(trimmed.as_bytes())))
+                    || (t_low != trimmed && hashes.contains(&hex_encode(&sha256(t_low.as_bytes()))))
+                {
+                    return Fit::Exact;
                 }
             }
             // Round 3 #7: a hashed subject inside text (message, cmd_line, raw_data, ...).
-            if !hash_token_spans(&lowered, hashes).is_empty() {
-                return true;
+            fit = fit.max(hash_token_fit(&lowered, hashes));
+            if fit == Fit::Exact {
+                return fit;
             }
         }
-        folded_hit(val, &lowered, values_lower, hashes, false)
+        fit.max(folded_fit(val, &lowered, values_lower, hashes))
     }
 
-    fn matches_unmapped_value(
-        val: &Value,
-        values_lower: &[String],
-        hashes: &HashedSubjects,
-    ) -> bool {
+    /// [`Self::text_fit`] of the best leaf or object key of `val`.
+    fn json_fit(val: &Value, values_lower: &[String], hashes: &HashedSubjects) -> Fit {
         match val {
-            Value::String(s) => Self::matches_text_value(s, values_lower, hashes),
-            Value::Array(items) => items
-                .iter()
-                .any(|item| Self::matches_unmapped_value(item, values_lower, hashes)),
+            Value::String(s) => Self::text_fit(s, values_lower, hashes),
+            Value::Array(items) => {
+                best_fit(items.iter().map(|item| Self::json_fit(item, values_lower, hashes)))
+            }
             // R3-a3-3: the subject can also be an object key or a number.
-            Value::Object(map) => map.iter().any(|(k, v)| {
-                Self::matches_text_value(k, values_lower, hashes)
-                    || Self::matches_unmapped_value(v, values_lower, hashes)
-            }),
-            Value::Number(n) => Self::matches_identity_value(&n.to_string(), values_lower, hashes),
-            _ => false,
+            Value::Object(map) => best_fit(map.iter().map(|(k, v)| {
+                match Self::text_fit(k, values_lower, hashes) {
+                    Fit::Exact => Fit::Exact,
+                    fit => fit.max(Self::json_fit(v, values_lower, hashes)),
+                }
+            })),
+            Value::Number(n) if Self::matches_identity_value(&n.to_string(), values_lower, hashes) => {
+                Fit::Exact
+            }
+            _ => Fit::No,
         }
     }
 
-    fn should_drop_record(&self, rec: &OcsfRecord) -> bool {
+    /// How well `rec` fits the subjects whose rows are deleted.
+    fn drop_fit(&self, rec: &OcsfRecord) -> Fit {
         if self.drop_values_lower.is_empty() && self.drop_hashes.is_empty() {
-            return false;
+            return Fit::No;
         }
         let Some(root) = rec.payload.as_object() else {
-            return false;
+            return Fit::No;
         };
         for path in GDPR_IDENTITY_PATHS {
             if let Some(s) = lookup_nested_str(root, path) {
                 if Self::matches_identity_value(s, &self.drop_values_lower, &self.drop_hashes) {
-                    return true;
+                    return Fit::Exact;
                 }
             }
         }
         // R2 B3: the subject can sit in any field (`device.ip`, `email.from`,
         // `observables[].value`, `process.cmd_line`, ...), so check every string leaf, not only
         // the identity list, `raw_data`, `message` and `unmapped`.
-        root.values()
-            .any(|v| Self::matches_unmapped_value(v, &self.drop_values_lower, &self.drop_hashes))
+        best_fit(
+            root.values()
+                .map(|v| Self::json_fit(v, &self.drop_values_lower, &self.drop_hashes)),
+        )
     }
 
-    fn redact_record(&self, rec: &mut OcsfRecord) -> bool {
+    /// Redact the erased subjects in `rec`. True when changed; `unclear` is set when a match that
+    /// could be someone else was left in place.
+    fn redact_record(&self, rec: &mut OcsfRecord, unclear: &mut bool) -> bool {
         if self.redact_values_lower.is_empty() && self.redact_hashes.is_empty() {
             return false;
         }
@@ -10936,7 +11030,7 @@ impl TenantGdprMatcher {
         // R2 B3: scrub every string leaf of the event, not only `raw_data`, `message` and
         // `unmapped`.
         for v in root.values_mut() {
-            if scrub_unmapped_in_place(v, &all_needles, &self.redact_hashes) {
+            if scrub_unmapped_in_place(v, &all_needles, &self.redact_hashes, unclear) {
                 changed = true;
             }
         }
@@ -10950,34 +11044,27 @@ impl TenantGdprMatcher {
     }
 }
 
-/// R3-a3-3: the subject in an encoded or differently normalized form (percent-encoding, JSON
-/// escapes, Unicode case / NFD, IPv6 spelling, doubled spaces). Compares the [`gdpr_fold`] of
-/// `val` against folded plaintext needles and hashed subjects; `whole` matches the whole value
-/// (identity fields), otherwise any token-bounded slice.
-fn folded_hit(
-    val: &str,
-    lowered: &str,
-    values_lower: &[String],
-    hashes: &HashedSubjects,
-    whole: bool,
-) -> bool {
+/// Subjects that show only after decoding (`%XX`, JSON escapes, other Unicode forms, an IPv6
+/// address inside text written another way). Such a match is unclear (NAN-6332). Only a value
+/// that is, as a whole, the same IPv6 address in another notation is certain.
+fn folded_fit(val: &str, lowered: &str, values_lower: &[String], hashes: &HashedSubjects) -> Fit {
     let folded = match gdpr_fold_need(val) {
-        None => return false,
+        None => return Fit::No,
         Some(false) => gdpr_collapse_ws_lower(val),
         Some(true) => gdpr_fold(val),
     };
     if folded.is_empty() || folded == lowered.trim() {
-        return false;
+        return Fit::No;
     }
-    if values_lower.iter().any(|needle| {
-        let n = gdpr_fold(needle);
-        !n.is_empty() && if whole { folded == n } else { contains_token_ascii_ci(&folded, &n) }
-    }) {
-        return true;
+    let whole = hashes.contains(&hex_encode(&sha256(folded.as_bytes())))
+        || values_lower.iter().any(|needle| gdpr_fold(needle) == folded);
+    if whole {
+        let same_address = val.trim().parse::<std::net::Ipv6Addr>().is_ok();
+        return if same_address { Fit::Exact } else { Fit::Unclear };
     }
-    !hashes.is_empty()
-        && (hashes.contains(&hex_encode(&sha256(folded.as_bytes())))
-            || (!whole && !hash_token_spans(&folded, hashes).is_empty()))
+    best_fit(values_lower.iter().map(|needle| token_fit(&folded, &gdpr_fold(needle))))
+        .max(hash_token_fit(&folded, hashes))
+        .min(Fit::Unclear)
 }
 
 /// How much of [`gdpr_fold`] `val` needs: `None` when folding cannot change its trimmed ASCII
@@ -11047,125 +11134,80 @@ fn lookup_nested_str_mut<'a>(
     }
 }
 
-/// Characters that join name parts into one identifier when a letter or digit follows
-/// (`john.smith`, `john-pc`, `john@corp`). R3-a3-6: erasing user `john` must not rewrite
-/// `john.smith@corp.example`; a sentence-ending `john.` still matches. Before a match the same
-/// joiners only block a plain-word subject (see [`is_compound_subject`]).
-#[inline]
-fn is_identifier_joiner(c: u8) -> bool {
-    matches!(c, b'.' | b'-' | b'@')
-}
-
-#[inline]
-fn is_word_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-/// A compound subject (an email, an FQDN, an IP: it contains `@`, `.` or `:`) is specific
-/// enough to match after a joiner (`laptop-of-jdoe@corp.example`); a plain word is not
-/// (`smith.john` is not the user `john`).
-#[inline]
-fn is_compound_subject(slice: &[u8]) -> bool {
-    slice.iter().any(|c| matches!(c, b'@' | b'.' | b':'))
-}
-
-/// Where a subject match may start at byte `s` of `b`: `None` inside a word; `Some(true)` after
-/// a joiner that follows a word (only a compound subject may start there); `Some(false)` at a
-/// plain boundary.
-#[inline]
-fn subject_start_kind(b: &[u8], s: usize) -> Option<bool> {
-    if s == 0 {
-        return Some(false);
-    }
-    let prev = b[s - 1];
-    if is_word_byte(prev) {
-        return None;
-    }
-    Some(is_identifier_joiner(prev) && s >= 2 && is_word_byte(b[s - 2]))
-}
-
-/// Carbon-17 P2-12: when the matched slice looks like an IPv6 literal (contains `:`), prevent
-/// partial IPv6 matches (e.g. `2001:db8::1` matching inside `2001:db8::1:abcd` or `1::2` matching
-/// inside `2001:0:1::2`).
-#[inline]
-fn subject_starts_at_ipv6_safe(b: &[u8], s: usize, slice: &[u8]) -> bool {
-    if s > 0 && slice.contains(&b':') && b[s - 1] == b':' {
-        if s >= 2 && (b[s - 2].is_ascii_hexdigit() || b[s - 2] == b':') {
-            return false;
-        }
-    }
-    true
-}
-
-#[inline]
-fn subject_starts_at(b: &[u8], s: usize, slice: &[u8]) -> bool {
-    if !subject_starts_at_ipv6_safe(b, s, slice) {
-        return false;
-    }
-    match subject_start_kind(b, s) {
-        None => false,
-        Some(false) => true,
-        Some(true) => is_compound_subject(slice),
-    }
-}
-
-/// A subject match may end at byte `e` of `b` (end of text, or the next character neither
-/// continues a word nor joins another name part — including `:` continuations on IPv6 subjects).
-#[inline]
-fn subject_ends_at_slice(b: &[u8], e: usize, slice: &[u8]) -> bool {
-    if slice.contains(&b':') && b.get(e) == Some(&b':') {
-        if b.get(e + 1)
-            .is_some_and(|&n| n.is_ascii_hexdigit() || n == b':')
-        {
-            return false;
-        }
-    }
-    subject_ends_at(b, e)
-}
-
-#[inline]
-fn subject_ends_at(b: &[u8], e: usize) -> bool {
-    match b.get(e) {
-        None => true,
-        Some(&c) if is_word_byte(c) => false,
-        Some(&c) if is_identifier_joiner(c) => !b.get(e + 1).is_some_and(|&n| is_word_byte(n)),
-        Some(_) => true,
-    }
-}
-
-/// Byte offsets of `needle_lower` in `hay_lower` where the match is a whole token (R2 review
-/// P0-3: plain substring matching made `10.0.0.1` erase `10.0.0.10` and `dan` erase
-/// `standard`).
-fn token_match_offsets(hay_lower: &str, needle_lower: &str) -> Vec<usize> {
-    let hb = hay_lower.as_bytes();
-    let nb = needle_lower.as_bytes();
+/// Every place where `needle_lower` stands in `hay_lower`, and how well it fits there (R2 review
+/// P0-3: plain substring matching made `10.0.0.1` erase `10.0.0.10` and `dan` erase `standard`).
+fn token_matches<'a>(
+    hay_lower: &'a str,
+    needle_lower: &'a str,
+) -> impl Iterator<Item = (usize, Fit)> + 'a {
     hay_lower
         .match_indices(needle_lower)
-        .map(|(i, _)| i)
-        .filter(|&i| {
-            let end = i + needle_lower.len();
-            subject_starts_at(hb, i, nb) && subject_ends_at_slice(hb, end, nb)
-        })
-        .collect()
+        .filter(|_| !needle_lower.is_empty())
+        .map(|(i, m)| (i, subject_fit(hay_lower, i, i + m.len())))
 }
 
-fn contains_token_ascii_ci(hay_lower: &str, needle_lower: &str) -> bool {
-    !needle_lower.is_empty() && !token_match_offsets(hay_lower, needle_lower).is_empty()
+fn token_fit(hay_lower: &str, needle_lower: &str) -> Fit {
+    let fit = best_fit(token_matches(hay_lower, needle_lower).map(|(_, fit)| fit));
+    match url_spelling(needle_lower) {
+        Some(url) if fit != Fit::Exact => {
+            fit.max(best_fit(token_matches(hay_lower, &url).map(|(_, fit)| fit)))
+        }
+        _ => fit,
+    }
+}
+
+/// `alice%40corp.local`: the one other raw spelling of an email address that is certain.
+fn url_spelling(needle_lower: &str) -> Option<String> {
+    needle_lower.contains('@').then(|| needle_lower.replace('@', "%40"))
+}
+
+/// What the rules decide for one text, with the plain subject or only its hash.
+#[cfg(test)]
+pub(crate) fn gdpr_text_fit_for_tests(subject: &str, text: &str, hashed: bool) -> Fit {
+    let rule = GdprErasureRule {
+        rule_id: String::new(),
+        tenant_id: "t".into(),
+        subject_values: vec![subject.into()],
+        subject_hashes: Vec::new(),
+        subject_lengths: Vec::new(),
+        created_at_ms: 0,
+        mode: GdprErasureMode::DropMatchingRows,
+        subject_hash_alg: None,
+    };
+    let compiled = CompiledGdprRules::compile(&[if hashed { rule.to_persisted() } else { rule }]);
+    let m = &compiled.by_tenant["t"][0];
+    let fit = TenantGdprMatcher::text_fit(text, &m.drop_values_lower, &m.drop_hashes);
+    // A redaction must decide the same.
+    let (mut target, mut unclear) = (text.to_string(), false);
+    let needles: Vec<&str> = m.drop_values_lower.iter().map(String::as_str).collect();
+    let changed = scrub_string_in_place(&mut target, &needles, &m.drop_hashes, &mut unclear);
+    assert_eq!(changed, fit == Fit::Exact, "{subject:?} in {text:?}: redaction");
+    assert!(changed || unclear == (fit == Fit::Unclear), "{subject:?} in {text:?}: count");
+    fit
 }
 
 /// UTF-8-safe ASCII case-insensitive replacement of all non-overlapping occurrences of `needle_lower`
-/// (must already be ASCII-lowercased and non-empty). Returns `Some(replaced)` iff >= 1 hit occurred.
+/// (must already be ASCII-lowercased and non-empty). Returns `Some(replaced)` iff >= 1 hit occurred;
+/// sets `unclear` when a match that could be someone else stays.
 fn replace_ascii_case_insensitive(
     haystack: &str,
     needle_lower: &str,
     replacement: &str,
+    unclear: &mut bool,
 ) -> Option<String> {
     if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return None;
     }
     // `to_ascii_lowercase` preserves exact byte offsets for all UTF-8 codepoints.
     let hay_lower = haystack.to_ascii_lowercase();
-    let hits = token_match_offsets(&hay_lower, needle_lower);
+    let mut hits = Vec::new();
+    for (at, fit) in token_matches(&hay_lower, needle_lower) {
+        match fit {
+            Fit::Exact => hits.push(at),
+            Fit::Unclear => *unclear = true,
+            Fit::No => {}
+        }
+    }
     if hits.is_empty() {
         return None;
     }
@@ -11187,6 +11229,7 @@ fn scrub_string_in_place(
     target: &mut String,
     needles_lower: &[&str],
     hashes: &HashedSubjects,
+    unclear: &mut bool,
 ) -> bool {
     if target.is_empty() {
         return false;
@@ -11210,9 +11253,11 @@ fn scrub_string_in_place(
     }
 
     let mut changed = false;
-    for &needle in needles_lower {
+    let mut left = false;
+    let url_spellings: Vec<String> = needles_lower.iter().filter_map(|n| url_spelling(n)).collect();
+    for needle in needles_lower.iter().copied().chain(url_spellings.iter().map(String::as_str)) {
         if let Some(replaced) =
-            replace_ascii_case_insensitive(target, needle, GDPR_REDACTED_PLACEHOLDER)
+            replace_ascii_case_insensitive(target, needle, GDPR_REDACTED_PLACEHOLDER, &mut left)
         {
             *target = replaced;
             changed = true;
@@ -11220,14 +11265,15 @@ fn scrub_string_in_place(
     }
     for h in &hashes.set {
         if let Some(replaced) =
-            replace_ascii_case_insensitive(target, h, GDPR_REDACTED_PLACEHOLDER)
+            replace_ascii_case_insensitive(target, h, GDPR_REDACTED_PLACEHOLDER, &mut left)
         {
             *target = replaced;
             changed = true;
         }
     }
     // Round 3 #7: hashed subjects inside text, found without plaintext.
-    let spans = hash_token_spans(&target.to_ascii_lowercase(), hashes);
+    let (spans, left_hashed) = hash_token_spans(&target.to_ascii_lowercase(), hashes);
+    left |= left_hashed;
     if !spans.is_empty() {
         let mut out = String::with_capacity(target.len());
         let mut pos = 0usize;
@@ -11240,17 +11286,20 @@ fn scrub_string_in_place(
         *target = out;
         changed = true;
     }
-    // R3-a3-3 + Carbon-17 P1-6: ALWAYS check folded_hit on the post-inline-scrubbed `*target`
-    // (even when `changed == true`) so a string holding BOTH a plain copy AND an encoded/expanded
-    // copy (`jane@example.com` + `jane%40example.com`) never leaks the encoded copy!
+    // Also after a change: the text can hold a plain copy and an encoded one.
     {
         let lowered = target.to_ascii_lowercase();
         let needles: Vec<String> = needles_lower.iter().map(|n| n.to_string()).collect();
-        if folded_hit(target, &lowered, &needles, hashes, false) {
-            *target = GDPR_REDACTED_PLACEHOLDER.to_string();
-            changed = true;
+        match folded_fit(target, &lowered, &needles, hashes) {
+            Fit::Exact => {
+                *target = GDPR_REDACTED_PLACEHOLDER.to_string();
+                return true;
+            }
+            Fit::Unclear => left = true,
+            Fit::No => {}
         }
     }
+    *unclear |= left;
     changed
 }
 
@@ -11258,13 +11307,14 @@ fn scrub_unmapped_in_place(
     val: &mut Value,
     needles_lower: &[&str],
     hashes: &HashedSubjects,
+    unclear: &mut bool,
 ) -> bool {
     match val {
-        Value::String(s) => scrub_string_in_place(s, needles_lower, hashes),
+        Value::String(s) => scrub_string_in_place(s, needles_lower, hashes, unclear),
         Value::Array(items) => {
             let mut changed = false;
             for item in items {
-                if scrub_unmapped_in_place(item, needles_lower, hashes) {
+                if scrub_unmapped_in_place(item, needles_lower, hashes, unclear) {
                     changed = true;
                 }
             }
@@ -11273,7 +11323,7 @@ fn scrub_unmapped_in_place(
         Value::Object(map) => {
             let mut changed = false;
             for v in map.values_mut() {
-                if scrub_unmapped_in_place(v, needles_lower, hashes) {
+                if scrub_unmapped_in_place(v, needles_lower, hashes, unclear) {
                     changed = true;
                 }
             }
@@ -11282,7 +11332,7 @@ fn scrub_unmapped_in_place(
                 .keys()
                 .filter(|k| {
                     let mut probe = (*k).clone();
-                    scrub_string_in_place(&mut probe, needles_lower, hashes)
+                    scrub_string_in_place(&mut probe, needles_lower, hashes, unclear)
                 })
                 .cloned()
                 .collect();
@@ -11300,7 +11350,7 @@ fn scrub_unmapped_in_place(
         }
         Value::Number(n) => {
             let mut probe = n.to_string();
-            if scrub_string_in_place(&mut probe, needles_lower, hashes) {
+            if scrub_string_in_place(&mut probe, needles_lower, hashes, unclear) {
                 *val = Value::String(GDPR_REDACTED_PLACEHOLDER.to_string());
                 true
             } else {
@@ -11333,6 +11383,7 @@ impl GdprMemoryScrubber {
             return false;
         };
         let mut changed = false;
+        let mut unclear = false;
         for m in ms {
             for (vals, hashes) in [
                 (&m.drop_values_lower, &m.drop_hashes),
@@ -11340,8 +11391,12 @@ impl GdprMemoryScrubber {
             ] {
                 let mut needles: Vec<&str> = vals.iter().map(String::as_str).collect();
                 needles.sort_unstable_by_key(|n| std::cmp::Reverse(n.len()));
-                changed |= scrub_unmapped_in_place(v, &needles, hashes);
+                changed |= scrub_unmapped_in_place(v, &needles, hashes, &mut unclear);
             }
+        }
+        // Only a copy: the stored event has the same text and is counted by the purge.
+        if unclear {
+            tracing::debug!("GDPR: a possible match in an in-memory copy was left in place");
         }
         changed
     }
@@ -11364,6 +11419,9 @@ pub(crate) struct CompiledGdprRules {
     /// Keyed rules that could not be used because no receipt key was available (R3-a3-7). A
     /// purge with any reports an error, so the erasure is never called complete.
     pub(crate) keyed_without_key: usize,
+    /// Records and entity values left in place because a match could be someone else (NAN-6332).
+    /// A purge that looks at one twice counts it twice.
+    unclear: AtomicU64,
 }
 
 /// Rules file cache for the live flusher and WAL replay: reloads only when the file changes.
@@ -11508,7 +11566,7 @@ impl CompiledGdprRules {
                 by_tenant.entry(tenant).or_default().push(m);
             }
         }
-        Self { by_tenant, keyed_without_key }
+        Self { by_tenant, keyed_without_key, unclear: AtomicU64::new(0) }
     }
 
     #[inline]
@@ -11551,35 +11609,58 @@ impl CompiledGdprRules {
     /// of the tenant applies regardless of cutoff.
     pub(crate) fn value_matches(&self, tenant_id: &str, value: &str) -> bool {
         let key = Self::normalize_tenant_key(tenant_id);
-        self.by_tenant
+        let fits = self
+            .by_tenant
             .get(key.as_ref())
             .into_iter()
             .flatten()
-            .any(|m| {
-                TenantGdprMatcher::matches_text_value(value, &m.drop_values_lower, &m.drop_hashes)
-                    || TenantGdprMatcher::matches_text_value(
-                        value,
-                        &m.redact_values_lower,
-                        &m.redact_hashes,
-                    )
-            })
+            .map(|m| {
+                TenantGdprMatcher::text_fit(value, &m.drop_values_lower, &m.drop_hashes).max(
+                    TenantGdprMatcher::text_fit(value, &m.redact_values_lower, &m.redact_hashes),
+                )
+            });
+        self.is_exact(best_fit(fits))
     }
 
     /// True if any field of `rec` names an erased subject of `tenant_id` under either mode.
     pub(crate) fn record_matches(&self, tenant_id: &str, rec: &OcsfRecord) -> bool {
+        self.record_fit(tenant_id, rec) == Fit::Exact
+    }
+
+    /// [`Self::record_matches`], counting a record that is left because its match is unclear.
+    pub(crate) fn record_matches_counted(&self, tenant_id: &str, rec: &OcsfRecord) -> bool {
+        self.is_exact(self.record_fit(tenant_id, rec))
+    }
+
+    fn record_fit(&self, tenant_id: &str, rec: &OcsfRecord) -> Fit {
         let Some(root) = rec.payload.as_object() else {
-            return false;
+            return Fit::No;
         };
-        self.applicable(tenant_id, rec.ingest_time_ms).any(|m| {
-            root.values().any(|v| {
-                TenantGdprMatcher::matches_unmapped_value(v, &m.drop_values_lower, &m.drop_hashes)
-                    || TenantGdprMatcher::matches_unmapped_value(
-                        v,
-                        &m.redact_values_lower,
-                        &m.redact_hashes,
-                    )
+        best_fit(self.applicable(tenant_id, rec.ingest_time_ms).flat_map(|m| {
+            root.values().map(|v| {
+                TenantGdprMatcher::json_fit(v, &m.drop_values_lower, &m.drop_hashes).max(
+                    TenantGdprMatcher::json_fit(v, &m.redact_values_lower, &m.redact_hashes),
+                )
             })
-        })
+        }))
+    }
+
+    fn is_exact(&self, fit: Fit) -> bool {
+        if fit == Fit::Unclear {
+            self.unclear.fetch_add(1, Ordering::Relaxed);
+        }
+        fit == Fit::Exact
+    }
+
+    /// Take back what a first look counted, when the same rows are read again.
+    pub(crate) fn reset_unclear(&self, to: u64) {
+        self.unclear.store(to, Ordering::Relaxed);
+    }
+
+    /// Records and values counted as unclear so far. Callers take the difference around a unit
+    /// of work.
+    pub(crate) fn unclear_count(&self) -> u64 {
+        self.unclear.load(Ordering::Relaxed)
     }
 
     /// Apply active GDPR erasure rules for `tenant_id` in place, only to events ingested at or
@@ -11613,12 +11694,17 @@ impl CompiledGdprRules {
             return GdprRecordOutcome::Unchanged;
         }
         let ts = rec.ingest_time_ms;
-        if self.applicable(tenant_id, ts).any(|m| m.should_drop_record(rec)) {
+        let drop = best_fit(self.applicable(tenant_id, ts).map(|m| m.drop_fit(rec)));
+        if drop == Fit::Exact {
             return GdprRecordOutcome::Drop;
         }
         let mut changed = false;
+        let mut unclear = drop == Fit::Unclear;
         for m in self.applicable(tenant_id, ts) {
-            changed |= m.redact_record(rec);
+            changed |= m.redact_record(rec, &mut unclear);
+        }
+        if unclear {
+            self.unclear.fetch_add(1, Ordering::Relaxed);
         }
         if changed {
             GdprRecordOutcome::Redacted
@@ -11703,6 +11789,7 @@ fn purge_gdpr_erased_segments_impl(
     //     match now. The tombstone stays and the sweep drops it when it finds the file gone.
     purge_gdpr_pending_delete_files(coordinator, &compiled, &mut report);
 
+    let unclear_before_values = compiled.unclear_count();
     // 3. Prevalence snapshot on disk.
     if let Err(err) = scrub_gdpr_prevalence_snapshot(coordinator, &compiled) {
         report.errors.push(format!("scrub prevalence snapshot: {err:#}"));
@@ -11733,12 +11820,15 @@ fn purge_gdpr_erased_segments_impl(
             .push(format!("scrub behavior ledger: {err:#}"));
     }
 
+    report.values_unclear = compiled.unclear_count() - unclear_before_values;
+
     // 4. Cold tier objects.
     purge_gdpr_cold_segments(coordinator, &compiled, now_ms_val, &mut report);
 
     // 5. Verification: no WAL file may still hold the subject.
     verify_gdpr_wal_clean(coordinator.data_dir(), &compiled, &mut report);
 
+    report.log_unclear();
     Ok(report)
 }
 
@@ -11891,6 +11981,7 @@ fn purge_gdpr_hot_pass(
         let mut seg_rows_scanned: u64 = 0;
         let mut dropped: u64 = 0;
         let mut redacted: u64 = 0;
+        let unclear_before = compiled.unclear_count();
         let mut stream_out: Option<GdprStreamWriter> = None;
         let mut stream_err: Option<String> = None;
 
@@ -12011,8 +12102,10 @@ fn purge_gdpr_hot_pass(
         if dropped == 0 && redacted == 0 {
             report.segments_unchanged += 1;
             settled.insert(entry.segment_id.clone());
+            report.note_unclear(&entry.segment_id, compiled.unclear_count() - unclear_before);
             continue;
         }
+        let unclear = compiled.unclear_count() - unclear_before;
 
         let mut new_entries: Vec<ManifestSegmentEntry> = Vec::new();
         let mut new_paths: Vec<PathBuf> = Vec::new();
@@ -12067,6 +12160,7 @@ fn purge_gdpr_hot_pass(
             report.removed_segment_ids.push(entry.segment_id.clone());
             if let Some(nid) = new_seg_id {
                 settled.insert(nid.clone());
+                report.note_unclear(&nid, unclear);
                 report.segments_rewritten += 1;
                 report.rewritten_segment_ids.push(nid);
             } else {
@@ -12455,9 +12549,12 @@ fn purge_gdpr_cold_segments(
     };
     let scratch = coordinator.data_dir().join(COLD_EXPORT_TMP_DIR_NAME);
     for cref in affected {
-        if let Err(err) =
-            purge_gdpr_one_cold_segment(coordinator, compiled, store.as_ref(), &scratch, &cref, now_ms_val, report)
-        {
+        let unclear_before = compiled.unclear_count();
+        let res =
+            purge_gdpr_one_cold_segment(coordinator, compiled, store.as_ref(), &scratch, &cref, now_ms_val, report);
+        // A rewritten cold segment keeps its ID.
+        report.note_unclear(&cref.segment_id, compiled.unclear_count() - unclear_before);
+        if let Err(err) = res {
             report.errors.push(format!(
                 "erase cold segment {} ({}): {err:#}",
                 cref.segment_id, cref.object_key
@@ -12529,7 +12626,7 @@ fn purge_gdpr_one_cold_segment(
         let id = uuid::Uuid::parse_str(&row.id)
             .map(|u| *u.as_bytes())
             .map_err(|e| anyhow!("cold row id {}: {e}", row.id))?;
-        let payload: Value = serde_json::from_str(&row.ocsf_json)
+        let payload: Value = crate::storage::json_depth::from_stored_str(&row.ocsf_json)
             .map_err(|e| anyhow!("cold row {} JSON: {e}", row.id))?;
         let wire_bytes = row.ocsf_json.len();
         let tenant = row.tenant_id.clone();
@@ -13928,11 +14025,13 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
 
         // Load all nested arrays sorted by topological nesting depth (outer before inner).
         let mut array_paths: Vec<&str> = s_dir.arrays.keys().map(String::as_str).collect();
-        array_paths.sort_by_key(|k| (k.matches("[]").count(), *k));
-        let mut arrays: Vec<(&str, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
+        array_paths.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), *k));
+        let mut arrays: Vec<(Vec<&str>, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
         for arr_path in array_paths {
             let arr = reader.read_array_struct_stripe(s_idx, arr_path)?;
-            arrays.push((arr_path, arr));
+            if let Some(parts) = crate::storage::reader::readable_array_parts(s_dir, arr_path)? {
+                arrays.push((parts, arr));
+            }
         }
 
         // Pre-split non-system payload columns for fast inner loop.
@@ -13977,7 +14076,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
             if let Some(mc) = json_meta_col {
                 if let Some(s) = mc.as_str(r) {
                     if !s.is_empty() {
-                        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                        if let Ok(Value::Object(m)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                             deep_merge_objects(&mut root_map, m);
                         }
                     }
@@ -13996,7 +14095,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
             if let Some(tc) = unmapped_tail_col {
                 if let Some(tail_json) = tc.as_str(r) {
                     if !tail_json.is_empty() {
-                        if let Ok(Value::Object(mut tmap)) = serde_json::from_str::<Value>(tail_json)
+                        if let Ok(Value::Object(mut tmap)) = crate::storage::json_depth::from_stored_str::<Value>(tail_json)
                         {
                             if let Some(Value::Object(spilled)) =
                                 tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
@@ -14018,7 +14117,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
             }
 
             // 4. Reconstruct nested arrays in topological depth order.
-            for (arr_path, arr) in &arrays {
+            for (parts, arr) in &arrays {
                 if arr.level_offsets.is_empty() {
                     continue;
                 }
@@ -14027,11 +14126,10 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
                 if leaf_start == leaf_end {
                     continue;
                 }
-                let parts: Vec<&str> = arr_path.split("[].").collect();
                 if parts.len() == 1 {
                     insert_dotted(&mut root_map, parts[0], arr.reconstruct_row(r));
                 } else {
-                    attach_nested_array_from_stripe(&mut root_map, &parts, arr, 0, r);
+                    attach_nested_array_from_stripe(&mut root_map, parts, arr, 0, r);
                 }
             }
 
@@ -14047,6 +14145,9 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
                 .max(avg_wire_bytes)
                 .max(avg_uncompressed_col_bytes);
 
+            let mut payload = Value::Object(root_map);
+            crate::storage::json_depth::limit_json_depth(&mut payload);
+
             records.push(OcsfRecord {
                 id,
                 event_time_ms,
@@ -14055,7 +14156,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
                 ocsf_version,
                 source_type_id,
                 source_type,
-                payload: Value::Object(root_map),
+                payload,
                 wire_bytes: raw_len,
                 matched_rule_ids: Vec::new(),
             });
@@ -14105,7 +14206,7 @@ fn reconstruct_array_elements(
                 continue;
             }
             if let Some(raw_json) = m.strip_prefix("__json__") {
-                if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+                if let Ok(v) = crate::storage::json_depth::from_stored_str::<Value>(raw_json) {
                     items.push(v);
                     continue;
                 }
@@ -14122,7 +14223,7 @@ fn reconstruct_array_elements(
         let mut obj = meta_col
             .and_then(|mc| mc.as_str(elem_idx))
             .filter(|s| !s.is_empty() && *s != "__null__" && !s.starts_with("__json__"))
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok())
             .and_then(|v| match v {
                 Value::Object(m) => Some(m),
                 _ => None,
@@ -14190,6 +14291,56 @@ fn explicit_dedup_key(rec: &OcsfRecord) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Prefix of dedup keys that ingest derives from what a sender supplied (see
+/// `stamp_client_dedup_keys`). Every other key was minted by nano itself.
+const CLIENT_DEDUP_KEY_PREFIX: &str = "client:";
+
+/// Identity under which a record with an explicit dedup key is collapsed at compaction, `None` if
+/// it has no key.
+///
+/// A `client:` key can come out of the event itself (`idempotency_key`), so anyone who controls a
+/// log line can reuse the key of another event. The key alone must therefore never remove a stored
+/// event: the content has to match as well (f289). A sender's retry repeats the same content and
+/// still collapses.
+fn explicit_dedup_identity(rec: &OcsfRecord) -> Option<(u16, u128)> {
+    let key = explicit_dedup_key(rec)?;
+    let key_hash = xxh3_128(key.as_bytes());
+    if !key.starts_with(CLIENT_DEDUP_KEY_PREFIX) {
+        return Some((rec.source_type_id, key_hash));
+    }
+    let mut both = [0u8; 32];
+    both[..16].copy_from_slice(&key_hash.to_le_bytes());
+    both[16..].copy_from_slice(&retry_content_hash(rec).to_le_bytes());
+    Some((rec.source_type_id, xxh3_128(&both)))
+}
+
+/// Hash of the parts of an event that a retry repeats: `raw_data`, or without it the payload minus
+/// what the server fills in on every attempt (receive time, `metadata`, enrichments, `_nano_*`).
+fn retry_content_hash(rec: &OcsfRecord) -> u128 {
+    let payload = rec.payload.as_object();
+    if let Some(raw) = payload
+        .and_then(|p| p.get("raw_data"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return xxh3_128(raw.as_bytes());
+    }
+    let mut buf = Vec::with_capacity(256);
+    for (k, v) in payload.into_iter().flatten() {
+        if matches!(k.as_str(), "time" | "time_dt" | "metadata" | "enrichments") {
+            continue;
+        }
+        if let (true, Some(unmapped)) = (k == "unmapped", v.as_object()) {
+            for (uk, uv) in unmapped.iter().filter(|(uk, _)| !uk.starts_with('_')) {
+                let _ = serde_json::to_writer(&mut buf, &(k, uk, uv));
+            }
+            continue;
+        }
+        let _ = serde_json::to_writer(&mut buf, &(k, v));
+    }
+    xxh3_128(&buf)
 }
 
 /// Return `true` iff this record is explicitly marked as a retry/replay (`unmapped._nano_replay = true`,
@@ -14324,7 +14475,8 @@ fn content_dedup_key(rec: &OcsfRecord) -> (i64, u16, u128) {
 /// - **Legitimate identical same-second events** (e.g. 50 identical 1s-precision SSH brute-force
 ///   or firewall syslog lines with distinct `UUIDv8`s and NO replay/dedup marker) ALL SURVIVE!
 /// - **Exact duplicate `UUIDv8`s** (e.g. WAL crash-recovery duplicate rows) deduplicate to 1 row.
-/// - **Explicit shipper keys** (`unmapped._nano_dedup_key`) deduplicate per `(source_type_id, key)`.
+/// - **Explicit shipper keys** (`unmapped._nano_dedup_key`) deduplicate per `(source_type_id, key)`,
+///   and for sender-supplied `client:` keys only when the content matches too.
 /// - **Explicit replays** (`unmapped._nano_replay = true` / `X-Nano-Replay: true`) deduplicate by
 ///   per-batch content ordinal `(content_key, within_batch_ordinal)` so:
 ///   - `K` originals + `K` replays in a replay batch collapse cleanly to `K` rows,
@@ -14348,8 +14500,7 @@ impl CompactDedupFilter {
     }
 
     pub(crate) fn push(&mut self, rec: OcsfRecord, out: &mut Vec<OcsfRecord>) {
-        if let Some(dk) = explicit_dedup_key(&rec) {
-            let key = (rec.source_type_id, xxh3_128(dk.as_bytes()));
+        if let Some(key) = explicit_dedup_identity(&rec) {
             if self.seen_explicit_keys.insert(key) {
                 self.seen_ids.insert(rec.id);
                 *self
@@ -15142,8 +15293,7 @@ impl StreamingDedupState {
 
     /// Return `true` iff `rec` is emitted now. Explicit replays are deferred (returns `false`).
     fn admit(&mut self, input_idx: usize, ordinal: u64, rec: &OcsfRecord) -> bool {
-        if let Some(dk) = explicit_dedup_key(rec) {
-            let key = (rec.source_type_id, xxh3_128(dk.as_bytes()));
+        if let Some(key) = explicit_dedup_identity(rec) {
             if self.seen_explicit_keys.insert(key) {
                 self.seen_ids.insert(rec.id);
                 self.count_content(rec);
@@ -17715,6 +17865,20 @@ pub fn run_cold_tier_cycle_coordinated(
     opts: &ColdTierOptions,
     now_ms_val: i64,
 ) -> Result<ColdTierReport> {
+    let fixed = || opts.retention_days;
+    run_cold_tier_cycle_with_live_retention(coordinator, cold_cfg, store, opts, &fixed, now_ms_val)
+}
+
+/// [`run_cold_tier_cycle_coordinated`] for a running server: the uploads can take hours, so
+/// expired objects are found with `live_retention_days` and not with `opts` (NAN-6368).
+fn run_cold_tier_cycle_with_live_retention(
+    coordinator: &ManifestCoordinator,
+    cold_cfg: &ColdTierConfig,
+    store: &dyn ObjectStore,
+    opts: &ColdTierOptions,
+    live_retention_days: &dyn Fn() -> u32,
+    now_ms_val: i64,
+) -> Result<ColdTierReport> {
     if !cold_cfg.is_enabled() {
         return Ok(ColdTierReport::default());
     }
@@ -17986,43 +18150,12 @@ pub fn run_cold_tier_cycle_coordinated(
     }
 
     // 5. Cold Retention TTL Enforcement: delete expired cold objects on cold store, THEN remove from manifest.
-    if opts.retention_days > 0 {
-        let cold_cutoff_ms =
-            now_ms_val.saturating_sub((opts.retention_days as i64).saturating_mul(MS_PER_DAY));
-        let cur_snap = coordinator.snapshot();
-        let expired: Vec<ColdSegmentRef> = cur_snap
-            .cold_segments
-            .iter()
-            .filter(|c| c.max_event_time_ms < cold_cutoff_ms)
-            .cloned()
-            .collect();
-
-        let mut deleted_ids: HashSet<String> = HashSet::new();
-        for cref in expired {
-            match store.delete(&cref.object_key) {
-                Ok(()) => {
-                    deleted_ids.insert(cref.segment_id.clone());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        segment_id = %cref.segment_id,
-                        object_key = %cref.object_key,
-                        error = %err,
-                        "failed deleting expired cold Parquet object; retaining ref for retry"
-                    );
-                }
-            }
-        }
-        if !deleted_ids.is_empty() {
-            let removed = coordinator.remove_cold_segments(&deleted_ids, now_ms_val)?;
-            for c in removed {
-                report.cold_segments_expired += 1;
-                report.cold_rows_expired = report.cold_rows_expired.saturating_add(c.row_count);
-                report.cold_bytes_expired = report.cold_bytes_expired.saturating_add(c.bytes);
-                report.expired_segment_ids.push(c.segment_id);
-            }
-        }
-    }
+    let expired =
+        evict_expired_cold_segments_live(coordinator, store, live_retention_days, now_ms_val)?;
+    report.cold_segments_expired = expired.cold_segments_expired;
+    report.cold_rows_expired = expired.cold_rows_expired;
+    report.cold_bytes_expired = expired.cold_bytes_expired;
+    report.expired_segment_ids = expired.expired_segment_ids;
 
     if report.segments_tiered == 0 {
         let _ = coordinator.record_cold_tier_run(cold_cfg, now_ms_val);
@@ -18062,16 +18195,30 @@ pub fn evict_expired_cold_segments_with_store(
     retention_days: u32,
     now_ms_val: i64,
 ) -> Result<ColdTierReport> {
-    if retention_days == 0 {
-        return Ok(ColdTierReport::default());
-    }
-    let cold_cutoff_ms =
-        now_ms_val.saturating_sub((retention_days as i64).saturating_mul(MS_PER_DAY));
+    evict_expired_cold_segments_live(coordinator, store, &|| retention_days, now_ms_val)
+}
+
+/// Like [`evict_expired_cold_segments_with_store`], but asks for the retention again before every
+/// delete, because deletes cannot be undone and an admin may raise it meanwhile (NAN-6368).
+/// `0` keeps everything.
+fn evict_expired_cold_segments_live(
+    coordinator: &ManifestCoordinator,
+    store: &dyn ObjectStore,
+    live_retention_days: &dyn Fn() -> u32,
+    now_ms_val: i64,
+) -> Result<ColdTierReport> {
+    let is_expired = |c: &ColdSegmentRef| match live_retention_days() {
+        0 => false,
+        days => {
+            c.max_event_time_ms
+                < now_ms_val.saturating_sub(i64::from(days).saturating_mul(MS_PER_DAY))
+        }
+    };
     let cur_snap = coordinator.snapshot();
     let expired: Vec<ColdSegmentRef> = cur_snap
         .cold_segments
         .iter()
-        .filter(|c| c.max_event_time_ms < cold_cutoff_ms)
+        .filter(|c| is_expired(c))
         .cloned()
         .collect();
     if expired.is_empty() {
@@ -18079,6 +18226,9 @@ pub fn evict_expired_cold_segments_with_store(
     }
     let mut deleted_ids: HashSet<String> = HashSet::new();
     for cref in expired {
+        if !is_expired(&cref) {
+            continue;
+        }
         match store.delete(&cref.object_key) {
             Ok(()) => {
                 deleted_ids.insert(cref.segment_id.clone());
@@ -18088,7 +18238,7 @@ pub fn evict_expired_cold_segments_with_store(
                     segment_id = %cref.segment_id,
                     object_key = %cref.object_key,
                     error = %err,
-                    "failed deleting expired cold Parquet object during manual retention run"
+                    "failed deleting expired cold Parquet object; retaining ref for retry"
                 );
             }
         }
@@ -18787,20 +18937,7 @@ pub fn reparse_segments_coordinated(
                 }
                 seg_dry_matching += 1;
 
-                let raw_text = orig
-                    .payload
-                    .get("raw_data")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        orig.payload
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| serde_json::to_string(&orig.payload).unwrap_or_default());
+                let raw_text = crate::types::reparse_raw_text(&orig).unwrap_or_default();
 
                 if raw_text.is_empty() {
                     seg_rows_unchanged += 1;
@@ -19773,13 +19910,12 @@ impl LiveRetentionHandle {
             Some(d) => validate_retention_days(d)?,
             None => self.retention_days.load(Ordering::Acquire),
         };
-        let cold_policy = self.current_cold_tier_retention_days();
-        let effective_cold_days: Option<u32> = match cold_policy {
-            Some(0) => None,
-            Some(c) => Some(c),
-            None => (effective_days > 0).then_some(effective_days),
-        };
-        if effective_days == 0 && effective_cold_days.is_none() {
+        // Without an override, both tiers follow the live setting while this runs (NAN-6368).
+        let live_hot_days =
+            || override_days.unwrap_or_else(|| self.retention_days.load(Ordering::Acquire));
+        let live_cold_days =
+            || self.current_cold_tier_retention_days().unwrap_or_else(live_hot_days);
+        if effective_days == 0 && live_cold_days() == 0 {
             return Ok(LiveRetentionRunReport::default());
         }
         let ts = now_ms();
@@ -19791,6 +19927,7 @@ impl LiveRetentionHandle {
                 .pending_deletes_swept
                 .fetch_add(swept.files_deleted, Ordering::Relaxed);
         }
+        let effective_days = live_hot_days();
         let hot = if effective_days > 0 {
             let h = evict_expired_segments_with_grace(
                 &self.manifest,
@@ -19812,11 +19949,11 @@ impl LiveRetentionHandle {
         };
         let mut cold_segments_evicted = 0usize;
         let mut cold_rows_deleted = 0u64;
-        if let (Some(ref store), Some(cold_days)) = (&self.cold_store, effective_cold_days) {
-            let cold = evict_expired_cold_segments_with_store(
+        if let Some(ref store) = self.cold_store {
+            let cold = evict_expired_cold_segments_live(
                 &self.manifest,
                 store.as_ref(),
-                cold_days,
+                &live_cold_days,
                 ts,
             )?;
             cold_segments_evicted = cold.cold_segments_expired;
@@ -19885,12 +20022,219 @@ pub struct LiveIngestHandle {
     entity_dir_publish_state: Arc<Mutex<EntityDirPublishState>>,
     entity_dir_rev_seq: Arc<AtomicU64>,
     entity_dir_erasure_gen: Arc<AtomicU64>,
+    prev_builder: Arc<Mutex<PrevalenceBuilder>>,
+    prev_sources: Arc<Mutex<HashMap<(String, PrevalenceEntityKind, String), Vec<u32>>>>,
+    prev_folded_gen: Arc<AtomicU64>,
+    prev_publish_io_lock: Arc<Mutex<()>>,
+    prev_rev_seq: Arc<AtomicU64>,
     behavior_ledger: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
     enricher: Option<Arc<IngestEnricher>>,
     /// Bounded in-memory hot-tail `.seg` chunk ring when `NANO_HOT_TAIL_ENABLED=true` (`NAN-6224`).
     hot_tail_ring: Option<Arc<HotTailRing>>,
     recovery: WalRecoveryReport,
     _manifest_lock: ManifestExclusiveLock,
+}
+
+/// Result of reloading persisted `<data_dir>/prevalence.snap` (+ lossless `.state` / `.prev`)
+/// into a running Single-VM [`LiveIngestPipeline`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePrevalenceReloadReport {
+    pub reloaded: bool,
+    pub seed_source: String,
+    pub seeded_entities: usize,
+    pub total_entities: usize,
+    pub has_disk_index: bool,
+    pub revision: Option<String>,
+}
+
+/// Lightweight cloneable handle enabling authenticated live reload of `<data_dir>/prevalence.snap`
+/// (e.g. after running `nano-spool backfill-prevalence` against a live node) without holding any
+/// mutex on [`LiveIngestHandle`].
+#[derive(Clone)]
+pub struct LivePrevalenceReloadHandle {
+    data_dir: PathBuf,
+    manifest: Arc<ManifestCoordinator>,
+    builder: Arc<Mutex<PrevalenceBuilder>>,
+    sources: Arc<Mutex<HashMap<(String, PrevalenceEntityKind, String), Vec<u32>>>>,
+    folded_gen: Arc<AtomicU64>,
+    publish_io_lock: Arc<Mutex<()>>,
+    rev_seq: Arc<AtomicU64>,
+    enricher: Option<Arc<IngestEnricher>>,
+}
+
+impl LivePrevalenceReloadHandle {
+    /// Merge persisted `<data_dir>/prevalence.snap.state` and `<data_dir>/prevalence.snap`
+    /// (+ optional `prevalence.prev` disk index and RBAC `source_type_ids` attributions) losslessly
+    /// into the running [`PrevalenceBuilder`], hot-swap [`IngestEnricher`], and register
+    /// `prevalence.snap` in `manifest.json`.
+    ///
+    /// Follows the strict lock order `publish_io_lock -> builder -> sources`.
+    pub fn reload_from_disk(&self) -> Result<LivePrevalenceReloadReport> {
+        let _io_guard = self
+            .publish_io_lock
+            .lock()
+            .map_err(|_| anyhow!("prevalence publish IO mutex poisoned"))?;
+
+        let state_bytes = read_prevalence_builder_state(&self.data_dir);
+        let mut loaded_snap: Option<PrevalenceSnapshot> = None;
+        let mut loaded_sources: HashMap<(String, PrevalenceEntityKind, String), Vec<u32>> =
+            HashMap::new();
+        let detected_file = detect_prevalence_file(&self.data_dir);
+        if let Some(ref pf) = detected_file {
+            let pf_path = self.data_dir.join(pf);
+            match load_prevalence_snapshot_with_index(&pf_path) {
+                Ok((snap, idx)) => {
+                    for entry in idx.entries {
+                        if !entry.source_type_ids.is_empty() {
+                            let tenant = if entry.tenant_id.trim().is_empty() {
+                                DEFAULT_TENANT_ID.to_string()
+                            } else {
+                                entry.tenant_id.trim().to_ascii_lowercase()
+                            };
+                            let val = entry.value.trim().to_ascii_lowercase();
+                            if val.is_empty() {
+                                continue;
+                            }
+                            let slot = loaded_sources
+                                .entry((tenant, entry.kind, val))
+                                .or_default();
+                            for sid in entry.source_type_ids {
+                                if !slot.contains(&sid) {
+                                    slot.push(sid);
+                                }
+                            }
+                            slot.sort_unstable();
+                        }
+                    }
+                    loaded_snap = Some(snap);
+                }
+                Err(err) => {
+                    if state_bytes.is_none() {
+                        return Err(err).with_context(|| {
+                            format!("load prevalence snapshot {}", pf_path.display())
+                        });
+                    }
+                    tracing::warn!(
+                        path = %pf_path.display(),
+                        error = %format!("{err:#}"),
+                        "failed to load prevalence snapshot during live reload; falling back to lossless state"
+                    );
+                }
+            }
+        }
+
+        if state_bytes.is_none() && loaded_snap.is_none() {
+            let total_entities = self
+                .builder
+                .lock()
+                .map(|pb| pb.len())
+                .unwrap_or(0);
+            return Ok(LivePrevalenceReloadReport {
+                reloaded: false,
+                seed_source: "empty".to_string(),
+                seeded_entities: 0,
+                total_entities,
+                has_disk_index: false,
+                revision: None,
+            });
+        }
+
+        let loaded_disk_index = loaded_snap
+            .as_ref()
+            .and_then(|s| s.active_disk_index())
+            .or_else(|| {
+                self.enricher
+                    .as_ref()
+                    .and_then(|e| e.prevalence_snapshot())
+                    .and_then(|s| s.active_disk_index())
+            });
+
+        let ts = now_ms();
+        let (seed_outcome, total_entities, snap) = {
+            let mut pb = self
+                .builder
+                .lock()
+                .map_err(|_| anyhow!("PrevalenceBuilder mutex poisoned"))?;
+            let outcome = pb.seed_from_persisted(state_bytes.as_deref(), loaded_snap.as_ref());
+            let _ = pb.evict_expired_watermark();
+            let rev = self.rev_seq.fetch_add(1, Ordering::Relaxed);
+            let snap = pb.build_snapshot(format!("reload-r{rev}"), ts);
+            let total = pb.len();
+
+            let mut src_map = self.sources.lock().map_err(|_| {
+                anyhow!("prevalence source attribution mutex poisoned; aborting live reload to preserve RBAC attribution")
+            })?;
+            for (k, ids) in loaded_sources {
+                let entry = src_map.entry(k).or_default();
+                for id in ids {
+                    if !entry.contains(&id) {
+                        entry.push(id);
+                    }
+                }
+                entry.sort_unstable();
+            }
+            src_map.retain(|k, _| {
+                if !snap.tenant_entries.is_empty() {
+                    snap.tenant_entries.contains_key(k)
+                } else {
+                    snap.entries.contains_key(&(k.1, k.2.clone()))
+                }
+            });
+            drop(src_map);
+            (outcome, total, snap)
+        };
+
+        let has_disk_index = loaded_disk_index.is_some();
+        let effective_snap = if let Some(disk_idx) = loaded_disk_index {
+            let owned = Arc::try_unwrap(snap).unwrap_or_else(|a| (*a).clone());
+            Arc::new(owned.with_disk_index(Some(disk_idx)))
+        } else {
+            snap
+        };
+        let revision = effective_snap.revision.clone();
+
+        if let Some(ref enr) = self.enricher {
+            enr.hot_swap_prevalence(Arc::clone(&effective_snap));
+        }
+        self.folded_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(pf) = detected_file {
+            if let Err(err) = self.manifest.commit_prevalence_file(pf.clone()) {
+                tracing::warn!(
+                    prevalence_file = %pf,
+                    error = %format!("{err:#}"),
+                    "failed committing reloaded prevalence file to manifest.json"
+                );
+            }
+        }
+
+        let (seed_source, seeded_entities) = match seed_outcome {
+            crate::ingest::enrich::PrevalenceSeedOutcome::Lossless { entities } => {
+                ("lossless_state".to_string(), entities)
+            }
+            crate::ingest::enrich::PrevalenceSeedOutcome::LegacySnapshot { entities } => {
+                ("snapshot".to_string(), entities)
+            }
+            crate::ingest::enrich::PrevalenceSeedOutcome::Empty => ("empty".to_string(), 0),
+        };
+
+        tracing::info!(
+            seed_source = %seed_source,
+            seeded_entities,
+            total_entities,
+            has_disk_index,
+            revision = %revision,
+            "reloaded prevalence state from disk into live Single-VM pipeline"
+        );
+
+        Ok(LivePrevalenceReloadReport {
+            reloaded: true,
+            seed_source,
+            seeded_entities,
+            total_entities,
+            has_disk_index,
+            revision: Some(revision),
+        })
+    }
 }
 
 /// Lightweight cloneable handle enabling background Single-VM Postgres `user_registry` /
@@ -20314,6 +20658,27 @@ impl LiveIngestHandle {
     #[cfg(test)]
     pub(crate) fn adaptive_flush_tuner(&self) -> &crate::storage::adaptive_flush::AdaptiveFlushTuner {
         &self.adaptive_flush
+    }
+
+    /// Clone a lightweight [`LivePrevalenceReloadHandle`] for merging updated on-disk
+    /// `prevalence.snap` (+ `.state` / `.prev`) into the live Single-VM pipeline without restarting.
+    pub fn prevalence_reload_handle(&self) -> LivePrevalenceReloadHandle {
+        LivePrevalenceReloadHandle {
+            data_dir: self.data_dir.clone(),
+            manifest: Arc::clone(&self.manifest),
+            builder: Arc::clone(&self.prev_builder),
+            sources: Arc::clone(&self.prev_sources),
+            folded_gen: Arc::clone(&self.prev_folded_gen),
+            publish_io_lock: Arc::clone(&self.prev_publish_io_lock),
+            rev_seq: Arc::clone(&self.prev_rev_seq),
+            enricher: self.enricher.clone(),
+        }
+    }
+
+    /// Merge persisted `<data_dir>/prevalence.snap` (+ `.state` / `.prev`) directly into this
+    /// running Single-VM pipeline and hot-swap [`IngestEnricher`].
+    pub fn reload_prevalence_from_disk(&self) -> Result<LivePrevalenceReloadReport> {
+        self.prevalence_reload_handle().reload_from_disk()
     }
 
     /// Clone a lightweight [`LiveEntityDirectorySyncHandle`] for applying optional Postgres
@@ -21908,19 +22273,20 @@ impl LiveIngestPipeline {
                             // forever or `Some(d)` = finite `d` days) intact across hot-only
                             // runtime updates (`set_retention_days`); inherit live hot retention
                             // ONLY when cold retention was explicitly omitted (`None`).
-                            cold_cfg.retention_days = match decode_live_cold_retention_policy(
-                                cold_policy_atomic.load(Ordering::Acquire),
-                            ) {
-                                Some(0) => 0,
-                                Some(days) => days,
-                                None => cold_retention_days_atomic.load(Ordering::Acquire),
+                            let live_retention_days = || {
+                                decode_live_cold_retention_policy(
+                                    cold_policy_atomic.load(Ordering::Acquire),
+                                )
+                                .unwrap_or_else(|| cold_retention_days_atomic.load(Ordering::Acquire))
                             };
+                            cold_cfg.retention_days = live_retention_days();
                             let opts = ColdTierOptions::from_config(&cold_cfg, cold_gc_grace);
-                            match run_cold_tier_cycle_coordinated(
+                            match run_cold_tier_cycle_with_live_retention(
                                 &cold_manifest,
                                 &cold_cfg,
                                 cstore.as_ref(),
                                 &opts,
+                                &live_retention_days,
                                 ts,
                             ) {
                                 Ok(rep) => {
@@ -22746,6 +23112,12 @@ impl LiveIngestPipeline {
             manifest.set_gdpr_entity_dir_sync(Some(Arc::clone(&entity_dir_publish_io_lock)));
         }
         let flusher_spill_dir = shared_spill_dir;
+        let prev_rev_seq = Arc::new(AtomicU64::new(1));
+        let handle_prev_builder = Arc::clone(&prev_builder_arc);
+        let handle_prev_sources = Arc::clone(&prev_sources);
+        let handle_prev_folded_gen = Arc::clone(&prev_folded_gen);
+        let handle_prev_publish_io_lock = Arc::clone(&prev_publish_io_lock);
+        let handle_prev_rev_seq = Arc::clone(&prev_rev_seq);
         let flusher_ed_builder = Arc::clone(&entity_dir_builder_arc);
         let flusher_ed_io_lock = Arc::clone(&entity_dir_publish_io_lock);
         let flusher_ed_journal_lock = Arc::clone(&entity_dir_fdr_journal_lock);
@@ -22878,7 +23250,6 @@ impl LiveIngestPipeline {
                 let inflight_bytes = Arc::new(AtomicUsize::new(0));
                 let prev_publish_inflight = Arc::new(AtomicBool::new(false));
                 let ed_publish_inflight = Arc::new(AtomicBool::new(false));
-                let prev_rev_seq = Arc::new(AtomicU64::new(1));
 
                 let spawn_write = |mut recs: Vec<OcsfRecord>,
                                    wal_seqs: Vec<u64>,
@@ -24359,10 +24730,11 @@ impl LiveIngestPipeline {
         let sink_shutdown = Arc::clone(&shutdown_requested);
         let sink_max_wal_bytes = config.disk_pressure.max_wal_bytes;
         let tx_mu = Mutex::new(tx);
-        let sink: FallibleIngestSink = Arc::new(move |batch: Vec<OcsfRecord>| {
+        let sink: FallibleIngestSink = Arc::new(move |mut batch: Vec<OcsfRecord>| {
             if batch.is_empty() {
                 return Ok(());
             }
+            crate::storage::json_depth::limit_records_json_depth(&mut batch);
             if sink_shutdown.load(Ordering::Acquire) {
                 return Err("live ingest pipeline shutting down".to_string());
             }
@@ -24437,6 +24809,11 @@ impl LiveIngestPipeline {
             entity_dir_publish_state,
             entity_dir_rev_seq,
             entity_dir_erasure_gen,
+            prev_builder: handle_prev_builder,
+            prev_sources: handle_prev_sources,
+            prev_folded_gen: handle_prev_folded_gen,
+            prev_publish_io_lock: handle_prev_publish_io_lock,
+            prev_rev_seq: handle_prev_rev_seq,
             behavior_ledger,
             enricher: handle_enricher,
             hot_tail_ring,
@@ -30043,6 +30420,48 @@ mod tests {
     // R2 bug 2: back-parse vs L0->L1 compaction race (intermittent `reparsed=0`)
     // ---------------------------------------------------------------------------------------
 
+    /// f290: the `message` of a parsed event is text its sender chose. A reparse must not feed it
+    /// to a parser as if it were the raw log; unparsed rows are still reparsed from `message`.
+    #[test]
+    fn f290_reparse_does_not_treat_message_of_a_parsed_event_as_the_raw_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = ManifestCoordinator::open(tmp.path()).unwrap();
+        let base = now_ms() - 60_000;
+        let forged = r#"{"reparse_kind":"custom_auth","account":"forged-admin"}"#;
+        let row = |n: u64, class_uid: u32, payload: Value| {
+            let id = mint_uuidv8(base, class_uid, 1, n);
+            let mut r = make_quarantined_reparse_record(id, base, base, "custom_win_auth", "");
+            r.class_uid = class_uid;
+            r.payload = payload;
+            r
+        };
+        let parsed = json!({ "class_uid": 1007, "process": { "name": "evil.exe" }, "message": forged });
+        let unparsed = json!({ "class_uid": 0, "message": forged.replace("forged-admin", "real") });
+        write_committed_segment(&coord, tmp.path(), "f290_a", DEFAULT_TENANT_ID, vec![row(1, 1007, parsed)]);
+        write_committed_segment(&coord, tmp.path(), "f290_b", DEFAULT_TENANT_ID, vec![row(2, 0, unparsed)]);
+        for class_uid in [1007, 0] {
+            let opts = ReparseOptions {
+                source_type: Some("custom_win_auth".into()),
+                class_uid: Some(class_uid),
+                gc_grace_secs: 0,
+                ..ReparseOptions::default()
+            };
+            reparse_segments_coordinated(&coord, &r2_bug2_registry(), &opts).unwrap();
+        }
+        let mut seen: Vec<String> = coord
+            .snapshot()
+            .segments
+            .iter()
+            .flat_map(|e| {
+                let r = SegmentReader::open_local(tmp.path().join(&e.file_name)).unwrap();
+                read_all_records_from_segment(&r).unwrap()
+            })
+            .map(|r| format!("{} {}{}", r.class_uid, r.payload["process"]["name"], r.payload["user"]["name"]))
+            .collect();
+        seen.sort();
+        assert_eq!(seen, [r#"1007 "evil.exe"null"#, r#"3002 null"real""#]);
+    }
+
     /// Five L0 segments x 2 class_uid 0 rows of `custom_win_auth` in one UTC day.
     fn r2_bug2_seed(coord: &ManifestCoordinator, data_dir: &Path, base: i64) {
         for seg in 0..5u16 {
@@ -30906,7 +31325,7 @@ mod tests {
 
         let compiled = CompiledGdprRules::compile(&[p.clone()]);
         let m = &compiled.by_tenant["t"][0];
-        let hit = |text: &str| TenantGdprMatcher::matches_text_value(text, &m.drop_values_lower, &m.drop_hashes);
+        let hit = |text: &str| TenantGdprMatcher::text_fit(text, &m.drop_values_lower, &m.drop_hashes) == Fit::Exact;
         assert!(hit("login by dan.smith@corp.example from vpn"));
         assert!(hit("DAN.SMITH@CORP.EXAMPLE"));
         assert!(hit("conn 10.0.0.1:443 open"));
@@ -30919,11 +31338,63 @@ mod tests {
         let compiled = CompiledGdprRules::compile(&[red]);
         let m = &compiled.by_tenant["t"][0];
         let mut text = Value::String("mail from Dan.Smith@corp.example to 10.0.0.10 and 10.0.0.1".into());
-        assert!(scrub_unmapped_in_place(&mut text, &[], &m.redact_hashes));
+        assert!(scrub_unmapped_in_place(&mut text, &[], &m.redact_hashes, &mut false));
         assert_eq!(
             text,
             Value::String(format!("mail from {GDPR_REDACTED_PLACEHOLDER} to 10.0.0.10 and {GDPR_REDACTED_PLACEHOLDER}"))
         );
+    }
+
+    /// NAN-6332: the entity directory loses the subject's records and nobody else's, by plain
+    /// value and by hash.
+    #[test]
+    fn nan6332_gdpr_entity_directory_loses_only_the_subject() {
+        use crate::storage::entity_directory::{EntityDirectoryBuilder, PgUserRegistryInput};
+        let person = |n: u32, username: &str, email: &str| PgUserRegistryInput {
+            external_id: Some(format!("S-1-5-21-7-{n}")),
+            username: username.into(),
+            upn: None,
+            email: Some(email.into()),
+            display_name: None,
+            department: None,
+            title: None,
+        };
+        let plain = GdprErasureRule {
+            rule_id: String::new(),
+            tenant_id: "t".into(),
+            subject_values: vec!["alice@corp.local".into()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: 0,
+            mode: GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+        for rule in [plain.to_persisted(), plain] {
+            let compiled = CompiledGdprRules::compile(&[rule]);
+            let mut dir = EntityDirectoryBuilder::new(30);
+            dir.apply_pg_user_registry(
+                "t",
+                vec![
+                    person(1, "alice", "Alice@Corp.Local"),
+                    person(2, "mary", "mary.alice@corp.local"),
+                    person(3, "alice2", "alice@corp.local.example"),
+                    person(4, "bob", "bob@corp.local"),
+                ],
+                (1, 4),
+                1_760_000_000_000,
+            );
+            assert!(dir.scrub_gdpr_with(|t, v| compiled.value_matches(t, v)) > 0);
+            // The two longer addresses stay, and they are counted.
+            assert!(compiled.unclear_count() >= 2);
+            compiled.reset_unclear(0);
+            // A second pass finds nothing more, so all that is left belongs to other people.
+            assert_eq!(dir.scrub_gdpr_with(|t, v| compiled.value_matches(t, v)), 0);
+            let mut left = |email: &str| dir.scrub_gdpr_with(|_, v| v.eq_ignore_ascii_case(email)) > 0;
+            assert!(!left("alice@corp.local"));
+            for other in ["mary.alice@corp.local", "alice@corp.local.example", "bob@corp.local"] {
+                assert!(left(other), "{other}");
+            }
+        }
     }
 
     #[test]
@@ -35212,7 +35683,9 @@ mod rc17_ws1_compaction_tests {
         assert_eq!(snap.stats.hot_rows, 5);
         assert_eq!(snap.stats.hot_bytes, good_bytes);
         assert_eq!(snap.total_rows, 5);
-        assert_eq!(store.unreadable_segment_count(), 1);
+        // A file that is gone is reported as missing, not as corrupt (#10972).
+        assert_eq!(store.missing_segments(), vec!["l0_missing.seg".to_string()]);
+        assert_eq!(store.unreadable_segment_count(), 0);
     }
 
     #[test]
@@ -36734,6 +37207,135 @@ mod rc17_ws1_compaction_tests {
                 "omitted cold_tier_retention_days should inherit hot retention update"
             );
             let _ = handle.shutdown();
+        }
+    }
+
+    /// NAN-6368: an admin changes the retention while a cycle is between its upload and its deletes.
+    #[test]
+    fn nan_6368_cold_cycle_deletes_with_the_retention_that_applies_now() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+        /// Sets `days` after an upload, or after the n-th delete.
+        struct AdminStore {
+            inner: InMemoryObjectStore,
+            days: Arc<AtomicU32>,
+            on_put: Option<u32>,
+            on_delete: Option<(usize, u32)>,
+            deletes: AtomicUsize,
+            coord: Arc<ManifestCoordinator>,
+        }
+        impl AdminStore {
+            fn set(&self, days: u32) {
+                self.days.store(days, Ordering::Release);
+                self.coord.update_retention_days(days).unwrap();
+            }
+        }
+        impl ObjectStore for AdminStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                let meta = self.inner.put(key, data)?;
+                if let Some(days) = self.on_put {
+                    self.set(days);
+                }
+                Ok(meta)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)?;
+                let n = self.deletes.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some((at, days)) = self.on_delete {
+                    if n == at {
+                        self.set(days);
+                    }
+                }
+                Ok(())
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let now = now_ms();
+        // (retention at the start, change after the upload, change after the n-th delete,
+        //  ages that are left after this cycle, and after the next one)
+        type Case = (u32, Option<u32>, Option<(usize, u32)>, &'static [i64], &'static [i64]);
+        let cases: [Case; 6] = [
+            (30, None, None, &[10, 20], &[10, 20]),
+            (30, Some(60), None, &[10, 20, 40, 50], &[10, 20, 40, 50]),
+            (30, Some(0), None, &[10, 20, 40, 50, 70], &[10, 20, 40, 50, 70]),
+            (30, None, Some((1, 0)), &[10, 20, 40, 50], &[10, 20, 40, 50]),
+            (30, Some(15), None, &[10], &[10]),
+            (30, None, Some((1, 15)), &[10, 20], &[10]),
+        ];
+        for (start, on_put, on_delete, left_now, left_next) in cases {
+            let ctx = format!("{start} days, {on_put:?}, {on_delete:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let coord = Arc::new(ManifestCoordinator::open(dir.path()).unwrap());
+            let days = Arc::new(AtomicU32::new(start));
+            let cfg = ColdTierConfig::local(dir.path().join("cold"), 7, start);
+            coord.update_cold_tier_config(&cfg).unwrap();
+            let opts = ColdTierOptions {
+                eligible_tiers: ColdEligibleTiers::AnyTier,
+                ..ColdTierOptions::from_config(&cfg, 0)
+            };
+            let add = |age: i64| {
+                let file = format!("age_{age}.seg");
+                let rec = super::tests::make_record(now - age * MS_PER_DAY, 1007, 1, "sysmon", age as u64, "h", "10.0.0.1", "m");
+                let wcfg = WriterConfig { segment_id: format!("{age}"), ..WriterConfig::default() };
+                let (meta, _) = write_segment_atomic_with_sidecar(dir.path().join(&file), vec![rec], wcfg).unwrap();
+                coord.commit_segment(ManifestSegmentEntry::from_meta(&meta, file, TIER_L2), None).unwrap();
+            };
+            // Cold objects from earlier cycles, oldest first; no retention yet.
+            [70, 50, 40, 20].into_iter().for_each(add);
+            let store = AdminStore {
+                inner: InMemoryObjectStore::new(),
+                days: Arc::clone(&days),
+                on_put: None,
+                on_delete,
+                deletes: AtomicUsize::new(0),
+                coord: Arc::clone(&coord),
+            };
+            let keep_all = || 0;
+            run_cold_tier_cycle_with_live_retention(&coord, &cfg, &store, &opts, &keep_all, now).unwrap();
+            assert_eq!(coord.snapshot().cold_segments.len(), 4, "{ctx}");
+            assert_eq!(coord.snapshot().cold_tier.retention_days, start, "{ctx}");
+
+            let store = AdminStore { on_put, ..store };
+            add(10);
+            let live = || days.load(Ordering::Acquire);
+            let check = |want: &[i64], when: &str| {
+                let snap = coord.snapshot();
+                let mut ages: Vec<i64> = snap.cold_segments.iter().map(|c| c.segment_id.parse().unwrap()).collect();
+                ages.sort_unstable();
+                assert_eq!(ages, want, "{ctx}, {when}");
+                for c in &snap.cold_segments {
+                    store.head(&c.object_key).unwrap_or_else(|e| panic!("{ctx}, {when}: object is gone: {e}"));
+                }
+                assert_eq!(store.list_prefix("").unwrap().len(), want.len(), "{ctx}, {when}: objects");
+                assert_eq!(snap.cold_tier.retention_days, live(), "{ctx}, {when}: manifest");
+            };
+            run_cold_tier_cycle_with_live_retention(&coord, &cfg, &store, &opts, &live, now).unwrap();
+            check(left_now, "this cycle");
+            // The next cycle uploads nothing, so it goes through `record_cold_tier_run`; `cfg` still
+            // holds the old retention.
+            run_cold_tier_cycle_with_live_retention(&coord, &cfg, &store, &opts, &live, now).unwrap();
+            check(left_next, "next cycle");
         }
     }
 

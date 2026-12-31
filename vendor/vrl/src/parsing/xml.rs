@@ -40,6 +40,18 @@ pub static DEFAULT_PARSE_BOOL: Value = Value::Boolean(true);
 pub static DEFAULT_PARSE_NULL: Value = Value::Boolean(true);
 pub static DEFAULT_PARSE_NUMBER: Value = Value::Boolean(true);
 
+/// The deepest element nesting `parse_xml` accepts (nano change, NAN-6313).
+///
+/// `Document::parse` and [`process_node`] call themselves once per level, and so
+/// do the drop, clone and encoding of the nested [`Value`] they produce. Without
+/// a limit a small document with thousands of nested tags overflows the thread's
+/// stack, which aborts the whole process. Real log records nest a handful of levels.
+///
+/// Measured with attributes and several children on every level: 64 levels fit a
+/// 64 KiB stack in a release build and need 1.25 MiB of the default 2 MiB thread
+/// stack in an unoptimized one.
+pub const MAX_XML_DEPTH: usize = 64;
+
 /// Configuration to determine which XML options will be used when
 /// parsing a roxmltree `Node`.
 #[derive(Debug, Clone)]
@@ -149,9 +161,78 @@ pub fn parse_xml(value: Value, options: ParseOptions) -> Resolved {
     };
     // Trim whitespace around XML elements, if applicable.
     let parse = if trim { trim_xml(&string) } else { string };
+    if exceeds_depth(&parse, MAX_XML_DEPTH) {
+        return Err(format!(
+            "unable to parse xml: elements are nested more than {MAX_XML_DEPTH} levels deep"
+        )
+        .into());
+    }
     let doc = Document::parse(&parse).map_err(|e| format!("unable to parse xml: {e}"))?;
     let value = process_node(doc.root(), &config);
     Ok(value)
+}
+
+/// Whether `xml` opens more than `limit` elements inside each other.
+///
+/// Reads the text with a loop before `Document::parse`, because that parser also
+/// calls itself once per level. It only counts tags; it does not validate. On
+/// well-formed input the count is exact. At the first malformed construct
+/// `Document::parse` stops too, so what follows it cannot matter.
+fn exceeds_depth(xml: &str, limit: usize) -> bool {
+    let bytes = xml.as_bytes();
+    let mut depth = 0_usize;
+    let mut pos = 0;
+    while let Some(offset) = xml[pos..].find('<') {
+        let tag = pos + offset;
+        let rest = &xml[tag..];
+        let skip_to = |open: usize, close: &str| {
+            rest[open..]
+                .find(close)
+                .map(|end| tag + open + end + close.len())
+        };
+        let next = if rest.starts_with("<!--") {
+            skip_to(4, "-->")
+        } else if rest.starts_with("<![CDATA[") {
+            skip_to(9, "]]>")
+        } else if rest.starts_with("<?") {
+            skip_to(2, "?>")
+        } else if rest.starts_with("</") {
+            depth = depth.saturating_sub(1);
+            skip_to(2, ">")
+        } else {
+            // A `>` or `/` inside a quoted attribute value does not end the tag.
+            let mut quote = None;
+            let end = bytes[tag + 1..].iter().position(|&byte| match quote {
+                Some(open) => {
+                    if byte == open {
+                        quote = None;
+                    }
+                    false
+                }
+                None => {
+                    if byte == b'"' || byte == b'\'' {
+                        quote = Some(byte);
+                    }
+                    byte == b'>'
+                }
+            });
+            end.map(|end| {
+                let close = tag + 1 + end;
+                if bytes[close - 1] != b'/' {
+                    depth += 1;
+                }
+                close + 1
+            })
+        };
+        if depth > limit {
+            return true;
+        }
+        match next {
+            Some(next) => pos = next,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Processes an XML `Node` and returns a VRL `Value`.
@@ -283,4 +364,114 @@ fn process_text<'a>(text: &'a str, config: &ParseXmlConfig<'a>) -> Value {
 #[inline]
 fn trim_xml(xml: &str) -> Cow<'_, str> {
     XML_RE.replace_all(xml, "><")
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn nested(levels: usize) -> Value {
+        format!("{}x{}", "<a>".repeat(levels), "</a>".repeat(levels)).into()
+    }
+
+    #[test]
+    fn accepts_nesting_up_to_the_limit() {
+        // The default thread stack, set here so RUST_MIN_STACK cannot hide a regression.
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| assert!(parse_xml(nested(MAX_XML_DEPTH), ParseOptions::default()).is_ok()))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parse_xml(nested(MAX_XML_DEPTH + 1), ParseOptions::default()).is_err());
+    }
+
+    // The two deepest shapes. Attributes and several children per level take the
+    // deepest call path in `process_node`. The same tag repeated on every level
+    // makes an array on every level, so the value nests twice as deep as the XML.
+    // The value is also cloned, encoded and dropped here, because each of those
+    // walks the nesting too.
+    #[test]
+    fn full_records_at_the_limit_fit_the_default_stack() {
+        // The innermost element is the last level.
+        let levels = MAX_XML_DEPTH - 1;
+        let shape = |open: &str, inner: &str, close: &str| {
+            format!("{}{inner}{}", open.repeat(levels), close.repeat(levels))
+        };
+        for record in [
+            shape(
+                "<a b='1' c='two'><z>1</z><z d='3'>2</z><y/>t",
+                "x",
+                "u<w>9</w></a>",
+            ),
+            shape("<a b='1' c='two'><a/>", "<a>x</a>", "</a>"),
+        ] {
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let value = parse_xml(record.into(), ParseOptions::default()).unwrap();
+                    assert_eq!(value.clone(), value);
+                    assert!(
+                        serde_json::to_string(&value)
+                            .unwrap()
+                            .contains("\"@c\":\"two\"")
+                    );
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn siblings_do_not_count_as_depth() {
+        let wide = format!("<r>{}</r>", "<a><b>x</b></a>".repeat(5_000));
+        assert!(parse_xml(wide.into(), ParseOptions::default()).is_ok());
+        let late = format!(
+            "<r><a/><b>x</b>{}x{}</r>",
+            "<a>".repeat(MAX_XML_DEPTH),
+            "</a>".repeat(MAX_XML_DEPTH)
+        );
+        assert!(parse_xml(late.into(), ParseOptions::default()).is_err());
+    }
+
+    #[test]
+    fn only_real_open_tags_count() {
+        let many = |piece: &str| format!("<r>{}</r>", piece.repeat(MAX_XML_DEPTH * 4));
+        for piece in [
+            "<a/>",
+            "<a b='>' c=\"/>\"/>",
+            "<a b=\"'>\">x</a>",
+            "<!-- <a> -->",
+            "<![CDATA[<a><b>]]>",
+            "<?pi <a> ?>",
+        ] {
+            assert!(!exceeds_depth(&many(piece), MAX_XML_DEPTH), "{piece}");
+            assert!(
+                parse_xml(many(piece).into(), ParseOptions::default()).is_ok(),
+                "{piece}"
+            );
+        }
+        for piece in ["<a b='/'>", "<a b='/>'>", "<!-- </a> --><a>", "<é>"] {
+            assert!(exceeds_depth(&many(piece), MAX_XML_DEPTH), "{piece}");
+        }
+        for broken in ["<", "<a", "<a b='", "<!--", "<![CDATA[", "<?", "</", "é<é"] {
+            assert!(!exceeds_depth(broken, MAX_XML_DEPTH), "{broken}");
+        }
+    }
+
+    // The process would abort, not fail, if any step recursed per level.
+    #[test]
+    fn very_deep_nesting_is_an_error_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                for levels in [1_000, 100_000, 1_000_000] {
+                    assert!(parse_xml(nested(levels), ParseOptions::default()).is_err());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

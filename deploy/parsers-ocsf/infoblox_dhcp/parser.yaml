@@ -1,6 +1,6 @@
 name: infoblox_dhcp_ocsf
 display_name: Infoblox DHCP (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Infoblox NIOS dhcpd syslog (DHCPDISCOVER / OFFER / REQUEST / ACK /
@@ -21,9 +21,9 @@ parser_vrl: |
 
   time_ms = to_int(to_unix_timestamp(now(), unit: "milliseconds"))
   server_host = null
-  body = raw_log
+  body = replace(raw_log, r'[\r\n]+$', "")
 
-  syslog_match, syslog_err = parse_regex(raw_log, r'^(?:<(?P<pri>\d+)>)?(?P<ts>[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+)\s+(?P<host>\S+)\s+(?P<proc>[^:\x5B]+)(?:\[\d+\])?:\s+(?P<body>.*)$')
+  syslog_match, syslog_err = parse_regex(body, r'(?s)^(?:<(?P<pri>\d+)>)?(?P<ts>[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+)\s+(?P<host>\S+)\s+(?P<proc>[^:\x5B]+)(?:\[\d+\])?:\s+(?P<body>.*)$')
   if syslog_err == null && syslog_match != null {
       body = string!(syslog_match.body)
       hv = to_string(syslog_match.host)
@@ -51,6 +51,13 @@ parser_vrl: |
       }
   }
 
+  # Other headers (ISO timestamp, RFC 5424): what follows the FIRST `dhcpd` tag,
+  # because a client's text can only come later in the line.
+  if syslog_err != null {
+      other, other_err = parse_regex(body, r'(?s)^(?P<head>(?:<\d+>)?(?:\d\s+)?(?:(?:\d{4}-\d{2}-\d{2}\S*|\d{9,}\S*|[A-Z][a-z]{2}\s+\d{1,2}(?:\s+\d{4})?\s+\d{2}:\d{2}:\S+)\s+(?:\S+\s+){0,3}?)?(?:\S+\s+)?)dhcpd(?:\[\d+\]:\s+|:\s+|\s+\S+\s+\S+\s+(?:-|\[.*?\])\s+)(?P<body>.*)$')
+      if other_err == null && !match(to_string(other.head), r'\b(?:DHCP|BOOT)[A-Z]+\s') { body = to_string(other.body) }
+  }
+
   # ---- DHCP message type -> activity_id ----
   dhcp_type = ""
   type_match, type_err = parse_regex(body, r'^(?P<type>DHCP[A-Z]+)')
@@ -74,61 +81,36 @@ parser_vrl: |
   client_host = null
   iface = null
 
-  # "on 10.1.2.3 to aa:bb:.. (host) via eth1"  (OFFER / ACK / NAK)
-  m, e = parse_regex(body, r'\bon\s+(?P<ip>\d+\.\d+\.\d+\.\d+)\s+to\s+(?P<mac>[0-9a-fA-F:]{17})(?:\s+\((?P<host>[^\x29]*)\))?')
+  # The hostname in `(...)` is the client's own text (DHCP option 12). So the
+  # address and the MAC are read only right after the message type, and the relay
+  # interface after the LAST `) via`, which dhcpd writes behind the hostname.
+  #   DHCPACK|OFFER|NAK|EXPIRE on <ip> to <mac> [(host)] via <if> ...
+  #   DHCPREQUEST for <ip> [(<server ip>)] from <mac> [(host)] via <if>
+  #   DHCPRELEASE|DECLINE of <ip> from <mac> [(host)] via <if> (found)
+  #   DHCPDISCOVER from <mac> [(host)] via <if>
+  #   DHCPINFORM from <ip> via <if>, DHCPACK to <ip> (<mac>) via <if>
+  tail = ""
+  m, e = parse_regex(body, r'(?s)^(?:DHCP|BOOT)[A-Z]+\s+(?:(?:on|for|of)\s+(?P<ip>\d+\.\d+\.\d+\.\d+)(?:\s+\(\d+\.\d+\.\d+\.\d+\))?\s+(?:to|from)\s+(?P<mac>[0-9a-fA-F:]{17})|from\s+(?P<mac2>[0-9a-fA-F:]{17})|(?:from|to|for)\s+(?P<ip2>\d+\.\d+\.\d+\.\d+)(?:\s+\((?P<mac3>[0-9a-fA-F:]{17})\))?)(?P<tail>.*)$')
   if e == null && m != null {
-      client_ip = string!(m.ip)
-      client_mac = downcase(string!(m.mac))
-      hh = to_string(m.host)
-      if hh != "" { client_host = hh }
-  }
-
-  # "for 10.1.2.3 from aa:bb:.. (host)"  (REQUEST)
-  if client_ip == null {
-      m2, e2 = parse_regex(body, r'\bfor\s+(?P<ip>\d+\.\d+\.\d+\.\d+)\s+from\s+(?P<mac>[0-9a-fA-F:]{17})(?:\s+\((?P<host>[^\x29]*)\))?')
-      if e2 == null && m2 != null {
-          client_ip = string!(m2.ip)
-          client_mac = downcase(string!(m2.mac))
-          hh2 = to_string(m2.host)
-          if hh2 != "" { client_host = hh2 }
+      ipv = to_string(m.ip) + to_string(m.ip2)
+      if is_ipv4(ipv) { client_ip = ipv }
+      macv = to_string(m.mac) + to_string(m.mac2) + to_string(m.mac3)
+      if macv != "" { client_mac = downcase(macv) }
+      tail = to_string(m.tail)
+      mh, mhe = parse_regex(tail, r'(?s)^\s+\((?P<host>.*)\)(?P<rest>\s+via\s.*)$')
+      if mhe != null { mh, mhe = parse_regex(tail, r'(?s)^\s+\((?P<host>[^\x29]*)\)(?P<rest>.*)$') }
+      if mhe == null && mh != null {
+          hh = to_string(mh.host)
+          if hh != "" { client_host = hh }
+          tail = to_string(mh.rest)
       }
-  }
-
-  # "of 10.1.2.3 from aa:bb:.. (host)"  (RELEASE / DECLINE)
-  if client_ip == null {
-      m3, e3 = parse_regex(body, r'\bof\s+(?P<ip>\d+\.\d+\.\d+\.\d+)\s+from\s+(?P<mac>[0-9a-fA-F:]{17})(?:\s+\((?P<host>[^\x29]*)\))?')
-      if e3 == null && m3 != null {
-          client_ip = string!(m3.ip)
-          client_mac = downcase(string!(m3.mac))
-          hh3 = to_string(m3.host)
-          if hh3 != "" { client_host = hh3 }
-      }
-  }
-
-  # "from aa:bb:.." with no lease IP (DISCOVER)
-  if client_mac == null {
-      m4, e4 = parse_regex(body, r'\bfrom\s+(?P<mac>[0-9a-fA-F:]{17})')
-      if e4 == null && m4 != null { client_mac = downcase(string!(m4.mac)) }
-  }
-
-  # "from 10.1.2.3 via eth1" (INFORM)
-  if client_ip == null {
-      m5, e5 = parse_regex(body, r'\bfrom\s+(?P<ip>\d+\.\d+\.\d+\.\d+)')
-      if e5 == null && m5 != null { client_ip = string!(m5.ip) }
-  }
-
-  mi, mie = parse_regex(body, r'\bvia\s+(?P<iface>\S+)')
-  if mie == null && mi != null { iface = string!(mi.iface) }
-
-  # "(hostname)" as a standalone trailing token, when not captured above
-  if client_host == null {
-      mh, mhe = parse_regex(body, r'\((?P<host>[^\x29]{1,253})\)\s+via\b')
-      if mhe == null && mh != null { client_host = string!(mh.host) }
+      mi, mie = parse_regex(tail, r'\bvia\s+(?P<iface>\S+?):?(?:\s|$)')
+      if mie == null && mi != null { iface = string!(mi.iface) }
   }
 
   # lease duration, when dhcpd emits it
   lease_dur = null
-  ml, mle = parse_regex(body, r'\blease-duration\s+(?P<d>\d+)|\blease\s+time\s+(?P<d2>\d+)')
+  ml, mle = parse_regex(tail, r'\blease-duration\s+(?P<d>\d+)|\blease\s+time\s+(?P<d2>\d+)')
   if mle == null && ml != null {
       d = to_string(ml.d)
       if d == "" { d = to_string(ml.d2) }
@@ -153,6 +135,16 @@ parser_vrl: |
       action = "Denied"
       severity_id = 2
       severity = "Low"
+  }
+  # A line that is no DHCP message but talks about one, or about a problem, says
+  # nothing about an outcome.
+  if dhcp_type == "" && match(body, r'(?i)\b(?:dhcp(?:discover|offer|request|decline|ack|nak|release|inform|expire)|error|timed out|abandon(?:ed|ing)|no free leases|fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?)\b') {
+      status_id = 0
+      status_str = "Unknown"
+      disposition_id = 0
+      disposition = "Unknown"
+      action_id = 0
+      action = "Unknown"
   }
   is_renewal = activity_id == 3 && client_ip != null
 
@@ -282,3 +274,99 @@ samples:
     activity_id: 3
     src_endpoint.ip: 10.20.30.44
     disposition_id: 1
+# NAN-6313: text the sender chose must not decide the outcome, name or address.
+# NAN-6313: every format variant, normal and forged.
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPREQUEST for 10.20.30.44 from 00:0c:29:3a:1b:5f (x on 192.0.2.1 to 00:11:22:33:44:55) via eth1"
+  hostile: true
+  expect:
+    src_endpoint.ip: "10.20.30.44"
+    src_endpoint.mac: "00:0c:29:3a:1b:5f"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPDISCOVER from 00:0c:29:3a:1b:5f (x via eth9) via eth1"
+  hostile: true
+  expect:
+    src_endpoint.interface_name: "eth1"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPREQUEST for 10.20.30.44 (10.1.1.1) from 00:0c:29:3a:1b:5f (LAP 7) via eth1"
+  expect:
+    activity_id: 3
+    src_endpoint.ip: "10.20.30.44"
+    src_endpoint.mac: "00:0c:29:3a:1b:5f"
+    src_endpoint.hostname: "LAP 7"
+    src_endpoint.interface_name: "eth1"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPREQUEST for 10.20.30.44 from 00:0c:29:3a:1b:5f via eth1: unknown lease 10.20.30.44."
+  expect:
+    src_endpoint.interface_name: "eth1"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPACK to 10.20.30.44 (00:0c:29:3a:1b:5f) via eth1"
+  expect:
+    src_endpoint.ip: "10.20.30.44"
+    src_endpoint.mac: "00:0c:29:3a:1b:5f"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPACK on 10.20.30.44 to 00:0c:29:3a:1b:5f (x) via eth9 lease-duration 1 (y) via eth1 relay 10.1.1.1 lease-duration 86400"
+  hostile: true
+  expect:
+    src_endpoint.interface_name: "eth1"
+    src_endpoint.hostname: "x) via eth9 lease-duration 1 (y"
+    lease_dur: 86400
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPDISCOVER from 00:0c:29:3a:1b:5f (for 192.0.2.1 from 00:11:22:33:44:55) via 10.9.9.9"
+  hostile: true
+  expect:
+    src_endpoint.mac: "00:0c:29:3a:1b:5f"
+    src_endpoint.interface_name: "10.9.9.9"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPRELEASE of 10.20.30.44 from 00:0c:29:3a:1b:5f (from 192.0.2.1) via eth1 (found)"
+  hostile: true
+  expect:
+    src_endpoint.ip: "10.20.30.44"
+    src_endpoint.interface_name: "eth1"
+    src_endpoint.hostname: "from 192.0.2.1"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: BOOTREQUEST from 00:0c:29:3a:1b:5f via eth1"
+  expect:
+    src_endpoint.mac: "00:0c:29:3a:1b:5f"
+- raw: "2026-01-25T13:13:13Z infoblox02 dhcpd[1236]: DHCPACK on 10.20.30.44 to 00:0c:29:3a:1b:5f via eth1"
+  expect:
+    src_endpoint.ip: "10.20.30.44"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: Unable to add forward map from x dhcpd: DHCPACK on 192.0.2.1 to 00:11:22:33:44:55 via eth9 to 10.20.30.44: timed out"
+  hostile: true
+  expect:
+    class_uid: 4004
+- raw: "2026-01-25T13:13:13Z infoblox02 dhcpd[1236]: DHCPACK on 10.20.30.44 to 00:11:22:33:44:55 (pc1) via eth1"
+  expect:
+    class_uid: 4004
+    activity_id: 5
+    src_endpoint.ip: "10.20.30.44"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPREQUEST for 10.20.30.44 (10.1.1.1) from 00:11:22:33:44:55 via eth1: unknown lease 10.20.30.44."
+  expect:
+    activity_id: 3
+    src_endpoint.ip: "10.20.30.44"
+    src_endpoint.interface_name: "eth1"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: the request was blocked"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: the request is ready"
+  hostile: true
+  expect:
+    status_id: 1
+# NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+- raw: "2026-01-25T13:13:13Z infoblox02 dhcpd[1236]: DHCPNAK on 203.0.113.9 to a6:9d:46:0e:47:6c via eth0\n"
+  expect:
+    class_uid: 4004
+    activity_id: 6
+    status_id: 2
+    "src_endpoint.ip": "203.0.113.9"
+- raw: "2026-01-25T13:13:13Z infoblox02 dhcpd[1236]: DHCPNAK on 203.0.113.9 to a6:9d:46:0e:47:6c via eth0\r\n"
+  expect:
+    class_uid: 4004
+    activity_id: 6
+    status_id: 2
+    "src_endpoint.ip": "203.0.113.9"
+- raw: "Jan 25 13:13:13 infoblox02 dhcpd[1236]: DHCPACK on 203.0.113.9 to a6:9d:46:0e:47:6c (pc\n1) via eth0"
+  hostile: true
+  expect:
+    class_uid: 4004
+    activity_id: 5
+    status_id: 1
+    "src_endpoint.interface_name": "eth0"
+- raw: "Jan 25 13:13:13 dns1 dhcpd[1236]: Added new forward map from failover-01.corp to 10.20.30.44"
+  expect:
+    class_uid: 4004
+    status_id: 1
+    disposition_id: 1
+    severity_id: 1

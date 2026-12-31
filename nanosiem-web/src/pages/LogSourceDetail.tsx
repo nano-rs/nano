@@ -35,6 +35,14 @@ import { Input } from '@/components/ui/input';
 import { MetaRow } from '@/components/ui/page-header';
 import { SectionLabel } from '@/components/ui/section-label';
 import { StatusText } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import {
@@ -1160,7 +1168,7 @@ export function LogSourceDetail() {
 
   return (
     <TooltipProvider delayDuration={200}>
-      <div className="flex h-full min-h-0 w-full flex-col px-6 pt-5">
+      <div className="flex h-full min-h-0 w-full flex-col px-1 sm:px-6 pt-5">
         <LogSourceHero
           source={logSource}
           connectDetail={connectDetail ?? null}
@@ -1230,7 +1238,7 @@ export function LogSourceDetail() {
 
         <div
           className={cn(
-            'flex-1 min-h-0',
+            '-mx-6 flex-1 min-h-0 px-6',
             activeTab === 'vrl' ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-auto',
           )}
         >
@@ -2236,39 +2244,37 @@ function OverviewTab({
             </div>
           )}
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-[11.5px]">
-              <thead>
-                <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
-                  <th className="text-left font-medium pr-4 py-1.5">Time</th>
-                  <th className="text-left font-medium pr-4 py-1.5">Level</th>
-                  <th className="text-left font-medium pr-4 py-1.5">Message</th>
-                  <th className="text-left font-medium pr-4 py-1.5">Code</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {collectorErrors.map((e, i) => (
-                  <tr key={`${e.timestamp}-${i}`} className="align-top hover:bg-card/50">
-                    <td className="py-1.5 font-mono text-[11px] text-foreground/70 whitespace-nowrap">
-                      {formatUTCCompact(e.timestamp)}
-                    </td>
-                    <td className="py-1.5 font-mono text-[11px] whitespace-nowrap">
-                      <span className={e.level === 'ERROR' ? 'text-destructive' : 'text-warning'}>
-                        {e.level || '-'}
-                      </span>
-                    </td>
-                    <td className="py-1.5 text-foreground/90">{e.message || '-'}</td>
-                    <td className="py-1.5 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-                      {e.error_code || '-'}
-                      {e.stage && (
-                        <div className="mt-0.5 text-foreground/50">{e.stage}</div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <Table density="compact" bleed tableClassName="text-[11.5px]">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Time</TableHead>
+                <TableHead>Level</TableHead>
+                <TableHead>Message</TableHead>
+                <TableHead>Code</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {collectorErrors.map((e, i) => (
+                <TableRow key={`${e.timestamp}-${i}`} className="align-top">
+                  <TableCell mono className="align-top text-[11px] text-foreground/70">
+                    {formatUTCCompact(e.timestamp)}
+                  </TableCell>
+                  <TableCell mono className="align-top text-[11px]">
+                    <span className={e.level === 'ERROR' ? 'text-destructive' : 'text-warning'}>
+                      {e.level || '-'}
+                    </span>
+                  </TableCell>
+                  <TableCell wrap className="align-top text-foreground/90">{e.message || '-'}</TableCell>
+                  <TableCell mono className="align-top text-[11px] text-muted-foreground">
+                    {e.error_code || '-'}
+                    {e.stage && (
+                      <div className="mt-0.5 text-foreground/50">{e.stage}</div>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
 
           {(health?.collector_errors_24h ?? 0) > collectorErrors.length && (
             <div className="py-2 text-[11px] text-muted-foreground border-t border-border">
@@ -3505,27 +3511,17 @@ function VersionsTab({
           </div>
         }
       >
-        <table className="w-full">
-          <thead>
-            <tr className="border-b border-border">
-              <th className="text-left pr-4 py-2 w-[110px] text-[11.5px] font-medium text-muted-foreground">
-                Version
-              </th>
-              <th className="text-left pr-4 py-2 w-[160px] text-[11.5px] font-medium text-muted-foreground">
-                Reason
-              </th>
-              <th className="text-left pr-4 py-2 w-[200px] text-[11.5px] font-medium text-muted-foreground">
-                Date
-              </th>
-              <th className="text-right pl-4 py-2 w-[180px] text-[11.5px] font-medium text-muted-foreground">
-                Change
-              </th>
-              <th className="text-right pl-4 py-2 w-[120px] text-[11.5px] font-medium text-muted-foreground">
-                Actions
-              </th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table density="compact" bleed>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-[120px]">Version</TableHead>
+              <TableHead className="w-[160px]">Reason</TableHead>
+              <TableHead className="w-[200px]">Date</TableHead>
+              <TableHead className="text-right w-[180px]">Change</TableHead>
+              <TableHead className="text-right w-[120px]">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
             {versions.map((v, i) => {
               const open = openVersion === v.id;
               const prev = versions[i + 1] ?? null;
@@ -3543,8 +3539,8 @@ function VersionsTab({
                 />
               );
             })}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </LSCard>
     </div>
   );
@@ -3569,14 +3565,12 @@ function VersionRow({
 }) {
   return (
     <>
-      <tr
-        className={cn(
-          'border-b border-border/60 hover:bg-card/50 cursor-pointer transition-colors',
-          open && 'bg-card/50',
-        )}
+      <TableRow
+        interactive
+        className={cn(open && 'bg-card/50')}
         onClick={onToggleOpen}
       >
-        <td className="pr-4 py-2">
+        <TableCell>
           <div className="flex items-center gap-2">
             <ChevronRight className={cn('w-3 h-3 text-muted-foreground/70 transition-transform', open && 'rotate-90')} />
             <span className="font-mono text-[11.5px] text-foreground">v{v.version_number}</span>
@@ -3587,17 +3581,17 @@ function VersionRow({
               <span className="text-[11px] text-muted-foreground">Latest</span>
             )}
           </div>
-        </td>
-        <td className="pr-4 py-2">
+        </TableCell>
+        <TableCell>
           <ReasonBadge reason={v.change_reason} />
           {v.reverted_from_version != null && (
             <span className="text-[11px] text-muted-foreground ml-2">from v{v.reverted_from_version}</span>
           )}
-        </td>
-        <td className="pr-4 py-2">
-          <span className="font-mono text-[10.5px] text-muted-foreground">{formatUTCCompact(v.created_at)}</span>
-        </td>
-        <td className="pl-4 py-2 text-right">
+        </TableCell>
+        <TableCell mono className="text-[10.5px] text-muted-foreground">
+          {formatUTCCompact(v.created_at)}
+        </TableCell>
+        <TableCell className="text-right">
           {stats ? (
             <span className="inline-flex items-center gap-2 font-mono text-[10.5px] tabular-nums">
               <span className="text-success">+{stats.added}</span>
@@ -3607,8 +3601,8 @@ function VersionRow({
           ) : (
             <span className="font-mono text-[10.5px] text-muted-foreground/70">-</span>
           )}
-        </td>
-        <td className="pl-4 py-2 text-right">
+        </TableCell>
+        <TableCell className="text-right">
           {!v.is_active && (
             <Button
               variant="outline"
@@ -3623,14 +3617,14 @@ function VersionRow({
               Revert
             </Button>
           )}
-        </td>
-      </tr>
+        </TableCell>
+      </TableRow>
       {open && (
-        <tr className="border-b border-border">
-          <td colSpan={5} className="p-0">
+        <TableRow className="border-b border-border hover:bg-transparent">
+          <TableCell colSpan={5} wrap className="p-0 first:pl-0 last:pr-0">
             <VersionDiffPanel v={v} prev={prev} />
-          </td>
-        </tr>
+          </TableCell>
+        </TableRow>
       )}
     </>
   );

@@ -724,6 +724,20 @@ impl DetectionService {
         Ok(())
     }
 
+    /// A rule that belongs to one tenant of a shared install must not read the
+    /// findings of other rules: it would tell the tenant their names (NAN-6308).
+    /// Refused on every save path and again when the rule runs.
+    pub fn refuse_findings_in_tenant_rule(
+        tags: &[String],
+        dataset: Option<&str>,
+        query: &str,
+    ) -> Result<(), DetectionError> {
+        match nanosiem_core::search::tenant_findings::refuse_tenant_rule(tags, dataset, query) {
+            Some(reason) => Err(DetectionError::InvalidQuery(reason.to_string())),
+            None => Ok(()),
+        }
+    }
+
     /// Create a new detection rule with query validation
     /// New rules default to Live mode for bake-in period
     #[instrument(skip(self, rule), fields(rule_name = %rule.name))]
@@ -782,6 +796,11 @@ impl DetectionService {
 
         // NAN-1805: feedback-loop guard for dataset=risk rules (this path is
         // also the rule-import entry point, so it must enforce the guard too).
+        Self::refuse_findings_in_tenant_rule(
+            rule.tags.as_deref().unwrap_or_default(),
+            rule.dataset.as_deref(),
+            &rule.query,
+        )?;
         Self::validate_risk_dataset_rule(
             rule.dataset.as_deref(),
             &rule.query,
@@ -949,6 +968,11 @@ impl DetectionService {
         let detection_mode = rule.detection_mode.unwrap_or(DetectionMode::Scheduled);
 
         // NAN-1805: feedback-loop guard for dataset=risk rules.
+        Self::refuse_findings_in_tenant_rule(
+            rule.tags.as_deref().unwrap_or_default(),
+            rule.dataset.as_deref(),
+            &rule.query,
+        )?;
         Self::validate_risk_dataset_rule(
             rule.dataset.as_deref(),
             &rule.query,
@@ -1220,6 +1244,11 @@ impl DetectionService {
         // NAN-1805: feedback-loop guard on the EFFECTIVE (post-patch) rule —
         // a patch can introduce the risk dataset, a nonzero score, modifiers,
         // or a `| risk` body onto a rule that was previously compliant.
+        Self::refuse_findings_in_tenant_rule(
+            update.tags.as_ref().unwrap_or(&existing_rule.tags),
+            update.dataset.as_deref().or(existing_rule.dataset.as_deref()),
+            update.query.as_deref().unwrap_or(&existing_rule.query),
+        )?;
         Self::validate_risk_dataset_rule(
             update
                 .dataset
@@ -1356,6 +1385,11 @@ impl DetectionService {
         }
 
         // NAN-1805: feedback-loop guard on the EFFECTIVE (post-patch) rule.
+        Self::refuse_findings_in_tenant_rule(
+            update.tags.as_ref().unwrap_or(&existing_rule.tags),
+            update.dataset.as_deref().or(existing_rule.dataset.as_deref()),
+            update.query.as_deref().unwrap_or(&existing_rule.query),
+        )?;
         Self::validate_risk_dataset_rule(
             update
                 .dataset

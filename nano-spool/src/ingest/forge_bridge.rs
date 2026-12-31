@@ -45,7 +45,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use vrl::compiler::Program;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Default cooldown (in seconds) after a blocked drift repair before re-attempting repair (P2-3).
@@ -531,6 +530,9 @@ impl ForgeAutoSynthesizer {
 
     /// Construct a bridge around a custom [`ForgeEngine`] (e.g. custom backend or schema contract).
     pub fn with_engine(engine: ForgeEngine) -> Self {
+        // A unit test binary cannot serve as the VRL worker.
+        #[cfg(test)]
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         Self {
             engine: Arc::new(engine),
             tracked: RwLock::new(BTreeMap::new()),
@@ -729,6 +731,11 @@ impl ForgeAutoSynthesizer {
             )
         };
 
+        for hit in ocsf_forge::identity_guard::constant_identities(&artifact.ir) {
+            effective_verification.gate1_compile_ok = false;
+            effective_verification.passed = false;
+            effective_verification.errors.push(hit.diagnostic());
+        }
         if let Err(static_errs) = artifact.ir.validate_static() {
             effective_verification.gate1_compile_ok = false;
             effective_verification.passed = false;
@@ -867,7 +874,7 @@ impl ForgeAutoSynthesizer {
             });
         }
 
-        let baseline_keys = collect_baseline_unmapped_keys(&compiled.program, samples);
+        let baseline_keys = collect_baseline_unmapped_keys(&compiled, samples);
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tracked_key = (effective_tenant.clone(), safe_name.to_ascii_lowercase());
         let next_revision = self
@@ -897,11 +904,10 @@ impl ForgeAutoSynthesizer {
 
         // Atomic `< 1 ms` ArcSwap hot-swap strictly scoped to `(effective_tenant, safe_name)`.
         let t_swap = Instant::now();
-        let lowered_program =
-            compile_vrl_program_with_safe_fallback(&artifact.parser_vrl, compiled.program);
-        let generation = match registry.try_hot_swap_compiled_vrl_program_with_metadata(
+        let lowered_program = compile_vrl_program_with_safe_fallback(&artifact.parser_vrl, compiled);
+        let generation = match lowered_program.and_then(|program| registry.try_hot_swap_compiled_vrl_program_with_metadata(
             &safe_name,
-            lowered_program,
+            program,
             artifact.parser_vrl.len(),
             Some(artifact.parser_vrl.as_bytes()),
             &artifact.ocsf_version,
@@ -919,7 +925,7 @@ impl ForgeAutoSynthesizer {
                 allow_tenant_builtin_override: false,
                 ocsf_auto_normalize: false,
             },
-        ) {
+        )) {
             Ok(g) => g,
             Err(collision) => {
                 return Ok(ForgeHotSwapResult {
@@ -1337,11 +1343,12 @@ impl ForgeAutoSynthesizer {
         // P1-01: Treat deterministic YAML/golden validation errors (e.g. whitespace-only/empty
         // embedded goldens) as terminal rejection (`Ok(promoted=false)`), NEVER retryable `Err`
         // wedging `/readyz` during cold PG hydration!
-        let val_report = match validate_parser_yaml_with_options(
+        let val_report = match validate_parser_yaml_inner(
             parser_yaml,
             &effective_samples,
             None,
             allow_raw_vrl,
+            replace_fingerprints,
         ) {
             Ok(rep) => rep,
             Err(val_err) => {
@@ -1521,7 +1528,7 @@ impl ForgeAutoSynthesizer {
             }
         }
 
-        let baseline_keys = collect_baseline_unmapped_keys(&compiled.program, &effective_samples);
+        let baseline_keys = collect_baseline_unmapped_keys(&compiled, &effective_samples);
         let mut baseline_sorted: Vec<String> = baseline_keys.iter().cloned().collect();
         baseline_sorted.sort();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1554,11 +1561,10 @@ impl ForgeAutoSynthesizer {
         } else {
             all_fps.first().map(String::as_str)
         };
-        let lowered_program =
-            compile_vrl_program_with_safe_fallback(&parsed.parser_vrl, compiled.program);
-        let mut generation = match registry.try_hot_swap_compiled_vrl_program_with_metadata(
+        let lowered_program = compile_vrl_program_with_safe_fallback(&parsed.parser_vrl, compiled);
+        let mut generation = match lowered_program.and_then(|program| registry.try_hot_swap_compiled_vrl_program_with_metadata(
             &safe_name,
-            lowered_program,
+            program,
             parsed.parser_vrl.len(),
             Some(parsed.parser_vrl.as_bytes()),
             &ocsf_version,
@@ -1586,7 +1592,7 @@ impl ForgeAutoSynthesizer {
                 allow_tenant_builtin_override: do_tenant_builtin_override,
                 ocsf_auto_normalize: parsed_yaml_meta.ocsf_auto_normalize,
             },
-        ) {
+        )) {
             Ok(g) => g,
             Err(collision) => {
                 return Ok(ForgeHotSwapResult {
@@ -2000,6 +2006,20 @@ impl ForgeAutoSynthesizer {
                 continue;
             }
 
+            // The samples run below only without recorded baseline keys. This keeps boot from
+            // starting one worker process per installed parser (NAN-6314).
+            let needs_baseline = !embedded_raws.is_empty()
+                && meta.as_ref().is_none_or(|m| m.baseline_unmapped_keys.is_empty());
+            if let Some(ir) = needs_baseline
+                .then(|| {
+                    meta.as_ref()
+                        .and_then(|m| m.ir.as_ref())
+                        .or_else(|| parsed_forged.as_ref().and_then(|p| p.ir.as_ref()))
+                })
+                .flatten()
+            {
+                ocsf_forge::verifier::recognize_installed(ir, self.engine.active_contract());
+            }
             let compiled = match compile_vrl_safe(&parsed_yaml.parser_vrl) {
                 Ok(c) => c,
                 Err(e) => {
@@ -2018,7 +2038,7 @@ impl ForgeAutoSynthesizer {
             {
                 Some(m) => m.baseline_unmapped_keys.iter().cloned().collect(),
                 None if !embedded_raws.is_empty() => {
-                    collect_baseline_unmapped_keys(&compiled.program, &embedded_raws)
+                    collect_baseline_unmapped_keys(&compiled, &embedded_raws)
                 }
                 None => HashSet::new(),
             };
@@ -2048,11 +2068,10 @@ impl ForgeAutoSynthesizer {
             }
 
             let primary_fp = fingerprints.first().map(String::as_str);
-            let lowered_program =
-                compile_vrl_program_with_safe_fallback(&parsed_yaml.parser_vrl, compiled.program);
-            if let Err(collision) = registry.try_hot_swap_compiled_vrl_program_with_metadata(
+            let lowered_program = compile_vrl_program_with_safe_fallback(&parsed_yaml.parser_vrl, compiled);
+            if let Err(collision) = lowered_program.and_then(|program| registry.try_hot_swap_compiled_vrl_program_with_metadata(
                 &canonical_name,
-                lowered_program,
+                program,
                 parsed_yaml.parser_vrl.len(),
                 Some(parsed_yaml.parser_vrl.as_bytes()),
                 &parsed_yaml.ocsf_version,
@@ -2070,7 +2089,7 @@ impl ForgeAutoSynthesizer {
                     allow_tenant_builtin_override: is_builtin_override,
                     ocsf_auto_normalize: parsed_yaml.ocsf_auto_normalize,
                 },
-            ) {
+            )) {
                 failures.push(CompileFailure {
                     path: yaml_path.display().to_string(),
                     name: canonical_name,
@@ -2727,7 +2746,7 @@ impl ForgeAutoSynthesizer {
             .map(|g| g.raw.clone())
             .collect();
         combined_samples.extend(non_empty_drifted.iter().cloned());
-        let baseline_keys = collect_baseline_unmapped_keys(&compiled.program, &combined_samples);
+        let baseline_keys = collect_baseline_unmapped_keys(&compiled, &combined_samples);
         let mut baseline_sorted: Vec<String> = baseline_keys.iter().cloned().collect();
         baseline_sorted.sort();
 
@@ -2774,11 +2793,10 @@ impl ForgeAutoSynthesizer {
             all_fps.first().map(String::as_str)
         };
         let t_swap = Instant::now();
-        let lowered_program =
-            compile_vrl_program_with_safe_fallback(&repair.artifact.parser_vrl, compiled.program);
-        let mut generation = match registry.try_hot_swap_compiled_vrl_program_with_metadata(
+        let lowered_program = compile_vrl_program_with_safe_fallback(&repair.artifact.parser_vrl, compiled);
+        let mut generation = match lowered_program.and_then(|program| registry.try_hot_swap_compiled_vrl_program_with_metadata(
             &effective_name,
-            lowered_program,
+            program,
             repair.artifact.parser_vrl.len(),
             Some(repair.artifact.parser_vrl.as_bytes()),
             &repair.artifact.ocsf_version,
@@ -2804,7 +2822,7 @@ impl ForgeAutoSynthesizer {
                 allow_tenant_builtin_override: do_tenant_builtin_override,
                 ocsf_auto_normalize: false,
             },
-        ) {
+        )) {
             Ok(g) => g,
             Err(collision) => {
                 self.record_drift_blocked_with_dir(
@@ -3706,7 +3724,7 @@ impl ForgeAutoSynthesizer {
             .unwrap_or_else(|| {
                 let sample_raws: Vec<String> =
                     parsed.golden_samples.iter().map(|g| g.raw.clone()).collect();
-                collect_baseline_unmapped_keys(&compiled.program, &sample_raws)
+                collect_baseline_unmapped_keys(&compiled, &sample_raws)
             });
         let mut baseline_sorted: Vec<String> = baseline_keys.iter().cloned().collect();
         baseline_sorted.sort();
@@ -3735,12 +3753,10 @@ impl ForgeAutoSynthesizer {
 
         let primary_fp = fingerprints.first().map(String::as_str);
         let t_swap = Instant::now();
-        let lowered_program =
-            compile_vrl_program_with_safe_fallback(&parsed.parser_vrl, compiled.program);
-        let generation = registry
-            .try_hot_swap_compiled_vrl_program_with_metadata(
+        let lowered_program = compile_vrl_program_with_safe_fallback(&parsed.parser_vrl, compiled);
+        let generation = lowered_program.and_then(|program| registry.try_hot_swap_compiled_vrl_program_with_metadata(
                 &safe_name,
-                lowered_program,
+                program,
                 parsed.parser_vrl.len(),
                 Some(parsed.parser_vrl.as_bytes()),
                 &ocsf_version,
@@ -3760,7 +3776,7 @@ impl ForgeAutoSynthesizer {
                     allow_tenant_builtin_override: is_builtin_override,
                     ocsf_auto_normalize: parsed_yaml_meta.ocsf_auto_normalize,
                 },
-            )
+            ))
             .map_err(|e| anyhow!("rollback hot-swap refused: {e}"))?;
         for extra_fp in fingerprints.iter().skip(1) {
             let _ = registry.bind_fingerprint_for_tenant(&effective_tenant, extra_fp, &safe_name);
@@ -4030,12 +4046,10 @@ impl ForgeAutoSynthesizer {
         }
 
         let primary_fp = fingerprints.first().map(String::as_str);
-        let lowered_program =
-            compile_vrl_program_with_safe_fallback(&parsed_yaml.parser_vrl, compiled.program);
-        let gen = registry
-            .try_hot_swap_compiled_vrl_program_with_metadata(
+        let lowered_program = compile_vrl_program_with_safe_fallback(&parsed_yaml.parser_vrl, compiled);
+        let gen = lowered_program.and_then(|program| registry.try_hot_swap_compiled_vrl_program_with_metadata(
                 safe_name,
-                lowered_program,
+                program,
                 parsed_yaml.parser_vrl.len(),
                 Some(parsed_yaml.parser_vrl.as_bytes()),
                 &parsed_yaml.ocsf_version,
@@ -4053,7 +4067,7 @@ impl ForgeAutoSynthesizer {
                     allow_tenant_builtin_override: is_builtin_override,
                     ocsf_auto_normalize: parsed_yaml.ocsf_auto_normalize,
                 },
-            )
+            ))
             .map_err(|e| anyhow!("re-enable hot-swap refused: {e}"))?;
         for extra_fp in fingerprints.iter().skip(1) {
             let _ = registry.bind_fingerprint_for_tenant(effective_tenant, extra_fp, safe_name);
@@ -5150,46 +5164,6 @@ fn normalize_vrl_for_compare(src: &str) -> String {
         .to_string()
 }
 
-/// Identity and endpoint paths that must never be bound to a constant (R2 B2).
-fn is_identity_or_endpoint_path(path: &str) -> bool {
-    const SUFFIXES: &[&str] = &[
-        ".ip", ".hostname", ".mac", ".uid", ".email_addr", ".domain", ".name",
-    ];
-    const ROOTS: &[&str] = &[
-        "src_endpoint.", "dst_endpoint.", "device.", "user.", "actor.user.", "actor.process.user.",
-        "process.user.", "email.", "http_request.url.",
-    ];
-    ROOTS.iter().any(|r| path.starts_with(r))
-        && (SUFFIXES.iter().any(|s| path.ends_with(s)) || path.ends_with("url_string"))
-}
-
-/// `(branch, target_path, constant)` for every binding that sets an identity or endpoint field
-/// to a fixed value other than an "unknown" placeholder.
-fn ir_constant_identity_bindings(ir: &OcsfParserIr) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    for b in &ir.router.branches {
-        for fb in &b.bindings {
-            if !is_identity_or_endpoint_path(&fb.target_path) {
-                continue;
-            }
-            if let ocsf_forge::ir::TransformOp::Constant { value } = &fb.transform {
-                let placeholder = match value {
-                    JsonValue::Null => true,
-                    JsonValue::String(s) => {
-                        let t = s.trim().to_ascii_lowercase();
-                        t.is_empty() || t == "unknown" || t == "-" || t == "n/a"
-                    }
-                    _ => false,
-                };
-                if !placeholder {
-                    out.push((b.name.clone(), fb.target_path.clone(), value.to_string()));
-                }
-            }
-        }
-    }
-    out
-}
-
 fn vrl_sources_match(expected_vrl: &str, actual_vrl: &str) -> bool {
     normalize_vrl_for_compare(expected_vrl) == normalize_vrl_for_compare(actual_vrl)
 }
@@ -5214,6 +5188,20 @@ pub fn validate_parser_yaml_with_options(
     min_entity_coverage: Option<f64>,
     allow_raw_vrl: bool,
 ) -> Result<ValidateParserYamlReport> {
+    validate_parser_yaml_inner(parser_yaml, external_samples, min_entity_coverage, allow_raw_vrl, false)
+}
+
+/// `stored_revision`: the parser is an already accepted revision being loaded again (hydration,
+/// rollback, reconciliation), not a new submission.
+fn validate_parser_yaml_inner(
+    parser_yaml: &str,
+    external_samples: &[String],
+    min_entity_coverage: Option<f64>,
+    allow_raw_vrl: bool,
+    stored_revision: bool,
+) -> Result<ValidateParserYamlReport> {
+    #[cfg(test)]
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let contract = OcsfContract::global();
     let parsed = parse_parser_yaml(parser_yaml)?;
 
@@ -5271,18 +5259,22 @@ pub fn validate_parser_yaml_with_options(
     if let Some(ref ir) = parsed.ir {
         // R2 B2: a valid IR can still hard-code who or where an event came from for a chosen
         // input. Refuse constant identity or endpoint values outright.
-        for (branch, path, value) in ir_constant_identity_bindings(ir) {
+        for hit in ocsf_forge::identity_guard::constant_identities(ir) {
+            if stored_revision && !hit.direct {
+                // An older release accepted this parser. Dropping it on upgrade would send its
+                // events to quarantine, so it keeps running until its next edit or repair.
+                tracing::warn!(
+                    parser = %parsed.name,
+                    branch = %hit.branch,
+                    path = %hit.path,
+                    value = %hit.value,
+                    "stored parser sets an identity field to a constant; edit or re-forge it to bind the field to the event"
+                );
+                continue;
+            }
             report.gate1_compile_ok = false;
             report.passed = false;
-            report.errors.push(Diagnostic {
-                gate: "gate1_compile".to_string(),
-                code: "IR_CONSTANT_IDENTITY".to_string(),
-                attribute_path: path.clone(),
-                message: format!(
-                    "branch `{branch}` sets identity or endpoint field `{path}` to the constant {value}; identity and endpoint fields must come from the event"
-                ),
-                suggestion: Some("Bind the field to a source path, or leave it unset.".to_string()),
-            });
+            report.errors.push(hit.diagnostic());
         }
         if let Err(static_errs) = ir.validate_static() {
             report.gate1_compile_ok = false;
@@ -5350,7 +5342,7 @@ pub fn validate_parser_yaml_with_options(
                 };
                 for (idx, g) in parsed.golden_samples.iter().enumerate() {
                     match ocsf_forge::verifier::execute_vrl_on_sample_normalized_with_hints(
-                        &compiled.program,
+                        &compiled,
                         &g.raw,
                         contract,
                         parsed.ocsf_auto_normalize,
@@ -5949,6 +5941,9 @@ pub struct ForgeDaemonStatus {
     pub auto_forged_offline: u64,
     pub auto_forged_llm: u64,
     pub staged_count: usize,
+    /// Oldest drafts dropped because a tenant or this node reached the staged-draft limit.
+    #[serde(default)]
+    pub staged_evicted: u64,
     pub drift_repaired: u64,
     pub budget_throttled_tenants: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6025,6 +6020,34 @@ struct StagedDraftKey {
     parser_name_lc: String,
 }
 
+/// How many staged drafts, and how many bytes of parser YAML, are kept for review.
+#[derive(Debug, Clone, Copy)]
+struct StagedDraftLimits {
+    tenant_drafts: usize,
+    tenant_bytes: usize,
+    total_drafts: usize,
+    total_bytes: usize,
+}
+
+/// Staged drafts kept per tenant, in memory and on disk.
+const MAX_STAGED_DRAFTS_PER_TENANT: usize = 256;
+
+impl StagedDraftLimits {
+    /// `total_bytes` comes from the memory plan (`sizing.rs`); one tenant gets at most half.
+    fn for_total_bytes(total_bytes: usize) -> Self {
+        Self {
+            tenant_drafts: MAX_STAGED_DRAFTS_PER_TENANT,
+            tenant_bytes: (total_bytes / 2).min(32 * 1024 * 1024),
+            total_drafts: 2_048,
+            total_bytes,
+        }
+    }
+
+    fn current() -> Self {
+        Self::for_total_bytes(crate::sizing::resolved_staged_drafts_max_bytes())
+    }
+}
+
 #[derive(Debug, Default)]
 struct ForgeDaemonState {
     cycles_run: u64,
@@ -6039,6 +6062,7 @@ struct ForgeDaemonState {
     /// [`UnknownQuarantine`], never by `(tenant_id, fingerprint)` alone!
     attempts: HashMap<QuarantineKey, FingerprintAttempt>,
     staged_drafts: BTreeMap<StagedDraftKey, StagedParserDraft>,
+    staged_evicted: u64,
     staged_drift_keys: HashSet<(String, String, u64)>,
     /// Per-parser `(tenant_id, parser_name_lc)` timestamp of last live promotion (B6 flap breaker).
     last_promoted_at_ms: HashMap<(String, String), i64>,
@@ -6284,6 +6308,89 @@ impl ForgeDaemonState {
         );
     }
 
+    /// Keep `draft`, dropping the oldest drafts over the limits: this tenant's own first, then
+    /// those of the tenant holding the most of what is over its limit, so one tenant cannot push
+    /// out another's (f264). Between equals, the oldest draft goes. The new draft always stays.
+    /// A dropped draft stays marked as staged and is not forged again. Returns the dropped ones.
+    fn insert_staged_draft(
+        &mut self,
+        key: StagedDraftKey,
+        draft: StagedParserDraft,
+        limits: StagedDraftLimits,
+    ) -> Vec<StagedParserDraft> {
+        let mut evicted = Vec::new();
+        let own = key.tenant_id.clone();
+        self.staged_drafts.insert(key.clone(), draft);
+        loop {
+            // Per tenant: drafts, bytes, and its oldest draft other than the new one.
+            #[derive(Default)]
+            struct Held<'a> {
+                drafts: usize,
+                bytes: usize,
+                oldest: Option<(i64, &'a StagedDraftKey)>,
+            }
+            let mut per_tenant: BTreeMap<&str, Held> = BTreeMap::new();
+            let mut total_bytes = 0usize;
+            for (k, d) in &self.staged_drafts {
+                let t = per_tenant.entry(k.tenant_id.as_str()).or_default();
+                t.drafts += 1;
+                t.bytes += d.parser_yaml.len();
+                total_bytes += d.parser_yaml.len();
+                if *k != key && t.oldest.is_none_or(|o| (d.staged_at_ms, k) < o) {
+                    t.oldest = Some((d.staged_at_ms, k));
+                }
+            }
+            let own_over = per_tenant
+                .get(own.as_str())
+                .filter(|t| t.drafts > limits.tenant_drafts || t.bytes > limits.tenant_bytes);
+            // Only tenants that have a draft to give: the new one alone may be the largest.
+            let evictable = per_tenant.values().filter_map(|t| t.oldest.map(|o| (t, std::cmp::Reverse(o))));
+            let oldest = if own_over.is_some_and(|t| t.oldest.is_some()) {
+                own_over.and_then(|t| t.oldest)
+            } else if self.staged_drafts.len() > limits.total_drafts {
+                evictable.max_by_key(|(t, o)| (t.drafts, *o)).map(|(_, o)| o.0)
+            } else if total_bytes > limits.total_bytes {
+                evictable.max_by_key(|(t, o)| (t.bytes, *o)).map(|(_, o)| o.0)
+            } else {
+                None
+            };
+            // The new draft alone may be over the byte limit; it is kept.
+            let oldest = oldest.map(|(_, k)| k.clone());
+            let Some(dropped) = oldest.and_then(|k| self.staged_drafts.remove(&k)) else {
+                break;
+            };
+            self.staged_evicted = self.staged_evicted.saturating_add(1);
+            evicted.push(dropped);
+        }
+        evicted.retain(|e| {
+            e.staged_path.is_none()
+                || !self.staged_drafts.values().any(|d| d.staged_path == e.staged_path)
+        });
+        evicted
+    }
+
+    /// Remember that a repair of this parser revision is staged. Older revisions are forgotten.
+    fn record_staged_drift(&mut self, tenant_id: &str, parser_name_lc: String, revision: u64) {
+        self.staged_drift_keys
+            .retain(|(t, p, _)| t != tenant_id || *p != parser_name_lc);
+        if self.staged_drift_keys.len() >= MAX_DAEMON_TRACKED_ENTRIES {
+            self.staged_drift_keys.clear();
+        }
+        self.staged_drift_keys
+            .insert((tenant_id.to_string(), parser_name_lc, revision));
+    }
+
+    fn record_promoted(&mut self, tenant_id: &str, parser_name: &str, now_ms: i64) {
+        if self.last_promoted_at_ms.len() >= MAX_DAEMON_TRACKED_ENTRIES {
+            let oldest = self.last_promoted_at_ms.iter().min_by_key(|(_, ms)| **ms);
+            if let Some(key) = oldest.map(|(k, _)| k.clone()) {
+                self.last_promoted_at_ms.remove(&key);
+            }
+        }
+        self.last_promoted_at_ms
+            .insert((tenant_id.to_string(), parser_name.to_ascii_lowercase()), now_ms);
+    }
+
     fn clear_attempt(&mut self, key: &QuarantineKey) {
         self.attempts.remove(key);
     }
@@ -6340,6 +6447,7 @@ impl ForgeDaemon {
             auto_forged_offline: st.auto_forged_offline,
             auto_forged_llm: st.auto_forged_llm,
             staged_count: st.staged_drafts.len(),
+            staged_evicted: st.staged_evicted,
             drift_repaired: st.drift_repaired,
             budget_throttled_tenants: throttled,
             last_cycle_ms: st.last_cycle_ms,
@@ -6748,10 +6856,7 @@ impl ForgeDaemon {
                 Ok(res) if res.promoted => {
                     let mut st = self.state.lock().expect("forge daemon state lock poisoned");
                     st.clear_attempt(qkey);
-                    st.last_promoted_at_ms.insert(
-                        (tenant_id.to_string(), res.parser_name.to_ascii_lowercase()),
-                        now_ms,
-                    );
+                    st.record_promoted(tenant_id, &res.parser_name, now_ms);
                     if used_llm {
                         st.auto_forged_llm = st.auto_forged_llm.saturating_add(1);
                         report.auto_forged_llm += 1;
@@ -6829,7 +6934,7 @@ impl ForgeDaemon {
                 staged_path,
             };
             let mut st = self.state.lock().expect("forge daemon state lock poisoned");
-            st.staged_drafts.insert(draft_key, draft);
+            let evicted = st.insert_staged_draft(draft_key, draft, StagedDraftLimits::current());
             st.record_attempt_staged(qkey, now_ms);
             if used_llm {
                 st.auto_forged_llm = st.auto_forged_llm.saturating_add(1);
@@ -6838,7 +6943,9 @@ impl ForgeDaemon {
                 st.auto_forged_offline = st.auto_forged_offline.saturating_add(1);
                 report.auto_forged_offline += 1;
             }
+            drop(st);
             report.staged_count += 1;
+            drop_evicted_drafts(auto_parsers_dir, tenant_id, &evicted, report);
         }
     }
 
@@ -6856,10 +6963,7 @@ impl ForgeDaemon {
         if self.config.auto_promote {
             if outcome.promoted_v2 {
                 let mut st = self.state.lock().expect("forge daemon state lock poisoned");
-                st.last_promoted_at_ms.insert(
-                    (tenant_id.to_string(), parser_name.to_ascii_lowercase()),
-                    now_ms,
-                );
+                st.record_promoted(tenant_id, parser_name, now_ms);
                 st.drift_repaired = st.drift_repaired.saturating_add(1);
                 report.drift_repaired += 1;
                 report.promoted_count += 1;
@@ -6891,7 +6995,7 @@ impl ForgeDaemon {
                 staged_path,
             };
             let mut st = self.state.lock().expect("forge daemon state lock poisoned");
-            st.staged_drafts.insert(
+            let evicted = st.insert_staged_draft(
                 StagedDraftKey {
                     tenant_id: tenant_id.to_string(),
                     source_type_id: 0,
@@ -6900,15 +7004,14 @@ impl ForgeDaemon {
                     parser_name_lc: parser_name.to_ascii_lowercase(),
                 },
                 draft,
+                StagedDraftLimits::current(),
             );
-            st.staged_drift_keys.insert((
-                tenant_id.to_string(),
-                parser_name.to_ascii_lowercase(),
-                prior_revision,
-            ));
+            st.record_staged_drift(tenant_id, parser_name.to_ascii_lowercase(), prior_revision);
             st.drift_repaired = st.drift_repaired.saturating_add(1);
+            drop(st);
             report.drift_repaired += 1;
             report.staged_count += 1;
+            drop_evicted_drafts(auto_parsers_dir, tenant_id, &evicted, report);
         }
     }
 
@@ -7025,6 +7128,50 @@ fn persist_daemon_budgets_atomic(
             "ForgeDaemon failed persisting daily budgets"
         );
     }
+}
+
+/// Remove the files of dropped drafts and of the oldest leftovers from earlier runs, and report it.
+fn drop_evicted_drafts(
+    auto_parsers_dir: Option<&Path>,
+    tenant_id: &str,
+    evicted: &[StagedParserDraft],
+    report: &mut ForgeDaemonCycleReport,
+) {
+    let remove = |dir: &Path| {
+        if let Err(err) = fs::remove_dir_all(dir) {
+            tracing::warn!(dir = %dir.display(), error = %err, "could not remove an old staged parser draft");
+        }
+    };
+    for draft in evicted {
+        let message = format!(
+            "staged draft limit reached: dropped the oldest draft {} of tenant {}; review staged drafts to keep new ones",
+            draft.parser_name, draft.tenant_id
+        );
+        tracing::warn!("{message}");
+        report.errors.push(message);
+        if let Some(dir) = draft.staged_path.as_deref().and_then(|p| Path::new(p).parent()) {
+            remove(dir);
+        }
+    }
+    let Some(root) = auto_parsers_dir else { return };
+    let Ok(tenant_dir) = sanitize_tenant_dir(&normalize_tenant_id(tenant_id)) else { return };
+    for dir in oldest_staged_dirs(&root.join(STAGED_SUBDIR).join(tenant_dir), MAX_STAGED_DRAFTS_PER_TENANT) {
+        remove(&dir);
+    }
+}
+
+/// Draft directories below `tenant_dir` beyond the newest `keep`, by last write.
+fn oldest_staged_dirs(tenant_dir: &Path, keep: usize) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(tenant_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.into_iter().skip(keep).map(|(_, p)| p).collect()
 }
 
 fn persist_staged_draft_atomic(
@@ -7302,10 +7449,13 @@ fn collect_matching_tenant_subdirs_best_effort(
     matched
 }
 
-fn collect_baseline_unmapped_keys(program: &Program, samples: &[String]) -> HashSet<String> {
+fn collect_baseline_unmapped_keys(
+    compiled: &ocsf_forge::verifier::CompiledVrl,
+    samples: &[String],
+) -> HashSet<String> {
     let mut keys = HashSet::new();
     for sample in samples {
-        if let Ok(out) = execute_vrl_on_sample(program, sample) {
+        if let Ok(out) = execute_vrl_on_sample(compiled, sample) {
             if let Some(map) = out.get("unmapped").and_then(JsonValue::as_object) {
                 for k in map.keys() {
                     if !k.starts_with('_') {
@@ -7861,13 +8011,45 @@ pub(crate) mod tests {
         let regressive_bridge = ForgeAutoSynthesizer::with_backend(
             ForgeConfig {
                 max_rounds: 1,
+                // The offline pass would find the right class by itself.
+                seed_with_offline: false,
                 ..ForgeConfig::default()
             },
             Arc::new(WrongClassRegressionBackend),
         )
         .with_drift_policy(policy.clone());
-        // Seed the regressive bridge with v1's tracked record
-        regressive_bridge.register_tracked_parser(bridge.get_tracked_record(&parser_name).unwrap());
+        // With v1's saved rules the draft is merged into them, so a wrong class cannot replace
+        // v1's branch: every golden and drifted sample stays 4002.
+        let v1_record = bridge.get_tracked_record(&parser_name).unwrap();
+        assert!(v1_record.ir.is_some());
+        regressive_bridge.register_tracked_parser(v1_record.clone());
+        let merged = regressive_bridge
+            .repair_and_maybe_promote(
+                &reg,
+                &v1_record.parser_yaml,
+                &snap.unmapped_key_spike_samples,
+                "tenant-drift",
+                &v1_record.fingerprints,
+                Some(&parser_name),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(merged.golden_total >= 1);
+        assert_eq!(merged.golden_passed, merged.golden_total);
+        let classes = &merged.verification.as_ref().unwrap().class_uid_distribution;
+        assert_eq!(classes.keys().copied().collect::<Vec<_>>(), [4002]);
+
+        // A parser without saved rules (hand-written, or from before they were saved) is replaced
+        // as a whole: there the golden samples are what stops the wrong class.
+        let mut without_rules = v1_record;
+        without_rules.ir = None;
+        let mut doc: serde_yaml::Mapping =
+            serde_yaml::from_str(&without_rules.parser_yaml).unwrap();
+        doc.remove("ir");
+        without_rules.parser_yaml = serde_yaml::to_string(&doc).unwrap();
+        regressive_bridge.register_tracked_parser(without_rules);
 
         let blocked = regressive_bridge
             .check_and_repair_drift(&reg, &parser_name, Some(&auto_dir))
@@ -7877,7 +8059,7 @@ pub(crate) mod tests {
         assert!(blocked.drift_detected);
         assert!(blocked.trigger_reason.is_triggered());
         assert!(blocked.repair_attempted);
-        assert!(!blocked.promotion_allowed, "golden regression MUST block promotion");
+        assert!(!blocked.promotion_allowed, "golden regression MUST block promotion: {blocked:?}");
         assert!(!blocked.promoted_v2);
         assert!(blocked.v1_kept_live, "v1 MUST remain live on golden regression");
         assert!(blocked.blocked_reason.is_some());
@@ -8576,9 +8758,9 @@ samples:
                                     omit_if_empty: true,
                                 },
                                 ocsf_forge::ir::FieldBinding {
-                                    target_path: "actor.user.name".to_string(),
+                                    target_path: "cloud.account.name".to_string(),
                                     transform: ocsf_forge::ir::TransformOp::Constant {
-                                        value: serde_json::json!("tenant_a_repaired_actor"),
+                                        value: serde_json::json!("tenant_a_repaired_marker"),
                                     },
                                     omit_if_empty: false,
                                 },
@@ -8649,7 +8831,7 @@ samples:
         assert_eq!(rec_a.class_uid, 6003);
         assert_eq!(rec_b.class_uid, 6003);
         assert_eq!(
-            rec_a.payload["actor"]["user"]["name"], "tenant_a_repaired_actor",
+            rec_a.payload["cloud"]["account"]["name"], "tenant_a_repaired_marker",
             "tenant-a must resolve its tenant-scoped built-in override first"
         );
         assert_eq!(
@@ -8657,15 +8839,15 @@ samples:
             "tenant-b MUST still use untouched global built-in"
         );
         assert!(
-            rec_b.payload.pointer("/actor/user/name").is_none(),
+            rec_b.payload.pointer("/cloud/account/name").is_none(),
             "tenant-a repair must NEVER bleed into tenant-b"
         );
         // Unhinted classification also respects tenant-a override while isolating tenant-b!
         let rec_a_unhinted = reg.parse_raw_for_tenant("tenant-a", None, sample, ingest_ms, 0);
         let rec_b_unhinted = reg.parse_raw_for_tenant("tenant-b", None, sample, ingest_ms, 0);
         assert_eq!(
-            rec_a_unhinted.payload["actor"]["user"]["name"],
-            "tenant_a_repaired_actor"
+            rec_a_unhinted.payload["cloud"]["account"]["name"],
+            "tenant_a_repaired_marker"
         );
         assert_eq!(
             rec_b_unhinted.payload["unmapped"]["marker"],
@@ -8717,8 +8899,8 @@ samples:
             0,
         );
         assert_eq!(
-            rec_a_reloaded.payload["actor"]["user"]["name"],
-            "tenant_a_repaired_actor",
+            rec_a_reloaded.payload["cloud"]["account"]["name"],
+            "tenant_a_repaired_marker",
             "tenant-a built-in override must persist across restarts"
         );
         assert_eq!(
@@ -10796,6 +10978,7 @@ parser_vrl: |
                     pipeline_control: Arc::new(crate::ingest::pipeline_control::PipelineControlStore::new()),
                     vector_native_live: None,
                     otel_store: None,
+                    deployed_retention_days: 0,
                     flusher,
                     control_plane_hydrated: Arc::clone(&hydrated),
                     draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -11435,6 +11618,7 @@ parser_vrl: |
 
     #[test]
     fn dry_run_cold_promote_and_replace_mode_honor_allow_raw_vrl_strictly() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         let samples = vec![
             r#"{"ts":"2026-07-15T12:00:00Z","src":"192.0.2.10","dst":"198.51.100.20","bytes":128}"#
                 .to_string(),
@@ -11559,5 +11743,183 @@ t, _ = parse_timestamp(ts_str, "%+")
         let parsed = reg.parse_raw_for_tenant("default", Some("raw_net"), &samples[0], 1_784_116_800_000, 0);
         assert_eq!(parsed.class_uid, 4001);
         assert_eq!(parsed.payload["src_endpoint"]["ip"], "192.0.2.10");
+    }
+
+    fn staged(tenant: &str, n: i64, bytes: usize) -> (StagedDraftKey, StagedParserDraft) {
+        let name = format!("p{n}");
+        (
+            StagedDraftKey {
+                tenant_id: tenant.to_string(),
+                source_type_id: 0,
+                normalized_source_hint: String::new(),
+                fingerprint: format!("fp{n}"),
+                parser_name_lc: name.clone(),
+            },
+            StagedParserDraft {
+                parser_name: name,
+                tenant_id: tenant.to_string(),
+                fingerprint: format!("fp{n}"),
+                source_type_id: 0,
+                source_hint: None,
+                source_type: "x".to_string(),
+                ocsf_version: "1.10.0".to_string(),
+                backend_used: "offline".to_string(),
+                is_drift_repair: false,
+                staged_at_ms: n,
+                parser_yaml: "y".repeat(bytes),
+                staged_path: None,
+            },
+        )
+    }
+
+    #[test]
+    fn f264_staged_drafts_are_bounded_per_tenant_and_in_total() {
+        let limits = StagedDraftLimits { tenant_drafts: 3, tenant_bytes: 100, total_drafts: 5, total_bytes: 160 };
+        let mut st = ForgeDaemonState::default();
+        let add = |st: &mut ForgeDaemonState, t: &str, n: i64, bytes: usize| -> Vec<String> {
+            let (k, d) = staged(t, n, bytes);
+            st.insert_staged_draft(k, d, limits).into_iter().map(|d| format!("{}/{}", d.tenant_id, d.parser_name)).collect()
+        };
+        assert!(add(&mut st, "quiet", 0, 10).is_empty());
+        for n in 1..=3 {
+            assert!(add(&mut st, "noisy", n, 10).is_empty());
+        }
+        // Count and byte limits drop the noisy tenant's own oldest drafts.
+        assert_eq!(add(&mut st, "noisy", 4, 10), ["noisy/p1"]);
+        assert_eq!(add(&mut st, "noisy", 5, 85), ["noisy/p2", "noisy/p3"]);
+        // The total limit takes from the largest tenant, not from the oldest draft.
+        assert_eq!(add(&mut st, "third", 6, 60), ["noisy/p4"]);
+        assert!(st.staged_drafts.keys().any(|k| k.tenant_id == "quiet"));
+        // Replacing a draft is not growth.
+        assert!(add(&mut st, "third", 6, 60).is_empty());
+        assert_eq!(st.staged_evicted, 4);
+    }
+
+    /// Many tenants with one draft each used to pass the total limits: the new tenant was picked
+    /// as the largest, had nothing else to give, and the loop ended.
+    #[test]
+    fn f264_many_tenants_with_one_draft_each_stay_within_the_total_limits() {
+        let run = |limits: StagedDraftLimits, bytes: fn(i64) -> usize, reverse: bool| {
+            let mut st = ForgeDaemonState::default();
+            for i in 1..=50i64 {
+                let name = format!("t{:04}", if reverse { 1_000 - i } else { i });
+                let (k, d) = staged(&name, i, bytes(i));
+                st.insert_staged_draft(k.clone(), d, limits);
+                assert!(st.staged_drafts.contains_key(&k), "the new draft stays");
+                let total: usize = st.staged_drafts.values().map(|d| d.parser_yaml.len()).sum();
+                assert!(st.staged_drafts.len() <= limits.total_drafts, "{}", st.staged_drafts.len());
+                assert!(total <= limits.total_bytes, "{total}");
+            }
+            st
+        };
+        let limits = StagedDraftLimits { tenant_drafts: 3, tenant_bytes: 1_000, total_drafts: 4, total_bytes: 1_000 };
+        for reverse in [false, true] {
+            // Equal sizes: the four newest stay.
+            let st = run(limits, |_| 10, reverse);
+            let mut kept: Vec<i64> = st.staged_drafts.values().map(|d| d.staged_at_ms).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, [47, 48, 49, 50]);
+            // Each new tenant is larger than all before it.
+            run(StagedDraftLimits { total_drafts: 100, ..limits }, |i| 10 * i as usize, reverse);
+        }
+
+        // Over the count, the tenant with the most drafts gives one, not the one with most bytes.
+        let limits = StagedDraftLimits { tenant_drafts: 10, tenant_bytes: 1_000, total_drafts: 5, total_bytes: 10_000 };
+        let mut st = ForgeDaemonState::default();
+        for (t, n, bytes) in [("big", 1, 900), ("many", 2, 10), ("many", 3, 10), ("many", 4, 10), ("many", 5, 10)] {
+            let (k, d) = staged(t, n, bytes);
+            assert!(st.insert_staged_draft(k, d, limits).is_empty());
+        }
+        let (k, d) = staged("new", 6, 10);
+        let dropped = st.insert_staged_draft(k, d, limits);
+        assert_eq!(dropped.iter().map(|d| (d.tenant_id.as_str(), d.staged_at_ms)).collect::<Vec<_>>(), [("many", 2)]);
+    }
+
+    #[test]
+    fn f264_drift_and_promotion_maps_are_bounded() {
+        let mut st = ForgeDaemonState::default();
+        for rev in 0..50 {
+            st.record_staged_drift("t", "p".to_string(), rev);
+        }
+        assert_eq!(st.staged_drift_keys.len(), 1);
+        for i in 0..(MAX_DAEMON_TRACKED_ENTRIES as i64 + 50) {
+            st.record_staged_drift("t", format!("p{i}"), 1);
+            st.record_promoted("t", &format!("p{i}"), i);
+        }
+        assert!(st.staged_drift_keys.len() <= MAX_DAEMON_TRACKED_ENTRIES);
+        assert_eq!(st.last_promoted_at_ms.len(), MAX_DAEMON_TRACKED_ENTRIES);
+        assert!(!st.last_promoted_at_ms.contains_key(&("t".to_string(), "p0".to_string())));
+    }
+
+    #[test]
+    fn f264_dropped_drafts_lose_their_files_and_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_staged_draft_atomic(dir.path(), "t", "old", "name: old").unwrap();
+        let kept = persist_staged_draft_atomic(dir.path(), "t", "new", "name: new").unwrap();
+        let (_, mut d) = staged("t", 1, 1);
+        d.staged_path = Some(path.display().to_string());
+        let mut report = ForgeDaemonCycleReport::default();
+        drop_evicted_drafts(Some(dir.path()), "t", &[d], &mut report);
+        assert!(!path.exists() && kept.exists());
+        assert_eq!(report.errors.len(), 1);
+        let tenant_dir = kept.parent().unwrap().parent().unwrap();
+        assert_eq!(oldest_staged_dirs(tenant_dir, 1).len(), 0);
+        persist_staged_draft_atomic(dir.path(), "t", "newer", "name: newer").unwrap();
+        assert_eq!(oldest_staged_dirs(tenant_dir, 1).len(), 1);
+    }
+
+    /// f113: every way to activate a parser refuses a hidden constant identity, except loading a
+    /// revision an older release already accepted (an upgrade must not stop its events).
+    #[tokio::test]
+    async fn f113_constant_identity_is_refused_on_every_new_promotion() {
+        use ocsf_forge::ir::{FieldBinding, TransformOp};
+
+        let samples: Vec<String> = (0..12)
+            .map(|i| format!(
+                r#"{{"timestamp":"2026-12-01T01:00:{i:02}Z","src_ip":"10.1.1.{i}","dst_ip":"10.1.2.{i}","action":"allow","msg":"m{i}"}}"#
+            ))
+            .collect();
+        let bridge = ForgeAutoSynthesizer::offline();
+        let artifact = bridge
+            .forge_only(&samples, Some("f113_feed"))
+            .await
+            .expect("offline forge");
+        assert!(artifact.verification.passed);
+
+        let poisoned = |transform: TransformOp| {
+            let mut a = artifact.clone();
+            a.ir.router.branches[0].bindings.push(FieldBinding {
+                target_path: "device.hostname".to_string(),
+                transform,
+                omit_if_empty: true,
+            });
+            a.parser_vrl = compile_ir_to_vrl_with_contract(&a.ir, OcsfContract::global()).unwrap();
+            a.parser_yaml = ocsf_forge::vrl_compiler::render_parser_yaml(&a.ir, &a.parser_vrl).unwrap();
+            a
+        };
+        let direct = TransformOp::Constant { value: serde_json::json!("dc01") };
+        let hidden = TransformOp::Lowercase { input: Box::new(direct.clone()) };
+        let promote = |yaml: &str, stored: bool| {
+            bridge
+                .promote_parser_yaml_with_replace_mode(
+                    &ParserRegistry::new(), yaml, Some("t"), None, &[], Some("f113_feed"),
+                    &samples, None, None, false, false, stored,
+                )
+                .unwrap()
+        };
+        assert!(promote(&artifact.parser_yaml, false).promoted, "the unmodified parser is fine");
+        for (op, stored_ok) in [(direct, false), (hidden, true)] {
+            let bad = poisoned(op);
+            let res = promote(&bad.parser_yaml, false);
+            assert!(!res.promoted);
+            assert!(res.diagnostics.iter().any(|d| d.code == "IR_CONSTANT_IDENTITY"), "{:?}", res.diagnostics);
+            assert_eq!(promote(&bad.parser_yaml, true).promoted, stored_ok);
+
+            let res = bridge
+                .promote_verified_artifact(&ParserRegistry::new(), bad, "t", "fp", &samples, None)
+                .unwrap();
+            assert!(!res.promoted, "the LLM and daemon path");
+            assert!(res.diagnostics.iter().any(|d| d.code == "IR_CONSTANT_IDENTITY"));
+        }
     }
 }

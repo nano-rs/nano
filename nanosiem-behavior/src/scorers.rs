@@ -2124,8 +2124,7 @@ fn harmonic_c(n: usize) -> f64 {
         1.0
     } else {
         let nf = n as f64;
-        const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
-        2.0 * ((nf - 1.0).ln() + EULER_GAMMA) - (2.0 * (nf - 1.0) / nf)
+        2.0 * ((nf - 1.0).ln() + std::f64::consts::EULER_GAMMA) - (2.0 * (nf - 1.0) / nf)
     }
 }
 

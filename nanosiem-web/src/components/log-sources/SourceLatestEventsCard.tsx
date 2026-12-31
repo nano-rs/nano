@@ -7,6 +7,14 @@ import { api } from '@/lib/api';
 import { formatUTCCompact } from '@/lib/date-utils';
 import { nplFieldEquals } from '@/lib/npl-quote';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 
 export interface SourceLatestEventsCardProps {
   sourceSlugs: string[];
@@ -304,46 +312,45 @@ export function SourceLatestEventsCard({
           No events indexed in the last 24 hours.
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full table-fixed text-[12.5px]">
-            <thead>
-              <tr className="border-b border-border text-left text-[12px] text-muted-foreground">
-                <th className="py-2 pr-4 font-normal w-[22%]">Time (UTC)</th>
-                <th className="py-2 pr-4 font-normal w-[27%]">User</th>
-                <th className="py-2 pr-4 font-normal w-[35%]">Action</th>
-                <th className="py-2 font-normal w-[16%]">Outcome</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60 font-mono text-[12px]">
-              {events.map((ev, idx) => {
-                const nestedEvent = getNestedEventObject(ev);
-                const date = parseEventDate(ev, nestedEvent);
-                const user = resolveEventActor(ev, nestedEvent);
-                const action = resolveEventAction(ev, nestedEvent);
-                const outcome = resolveEventOutcome(ev, nestedEvent);
-                return (
-                  <tr key={`${date ? date.getTime() : 'no-ts'}-${idx}`} className="hover:bg-card/50">
-                    <td
-                      className="py-2.5 pr-4 text-foreground/85 whitespace-nowrap tabular-nums"
-                      title={date ? formatUTCCompact(date) : undefined}
-                    >
-                      {date ? formatUtcDateTime(date) : '-'}
-                    </td>
-                    <td className="py-2.5 pr-4 text-foreground truncate" title={user}>
-                      {user}
-                    </td>
-                    <td className="py-2.5 pr-4 text-foreground truncate" title={action}>
-                      {action}
-                    </td>
-                    <td className="py-2.5 text-foreground/85 truncate" title={outcome}>
-                      {outcome}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <Table density="compact" bleed tableClassName="table-fixed text-[12px]">
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-[22%]">Time (UTC)</TableHead>
+              <TableHead className="w-[27%]">User</TableHead>
+              <TableHead className="w-[35%]">Action</TableHead>
+              <TableHead className="w-[16%]">Outcome</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {events.map((ev, idx) => {
+              const nestedEvent = getNestedEventObject(ev);
+              const date = parseEventDate(ev, nestedEvent);
+              const user = resolveEventActor(ev, nestedEvent);
+              const action = resolveEventAction(ev, nestedEvent);
+              const outcome = resolveEventOutcome(ev, nestedEvent);
+              return (
+                <TableRow key={`${date ? date.getTime() : 'no-ts'}-${idx}`}>
+                  <TableCell
+                    mono
+                    className="text-foreground/85"
+                    title={date ? formatUTCCompact(date) : undefined}
+                  >
+                    {date ? formatUtcDateTime(date) : '-'}
+                  </TableCell>
+                  <TableCell mono className="text-foreground truncate" title={user}>
+                    {user}
+                  </TableCell>
+                  <TableCell mono className="text-foreground truncate" title={action}>
+                    {action}
+                  </TableCell>
+                  <TableCell mono className="text-foreground/85 truncate" title={outcome}>
+                    {outcome}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
       )}
     </section>
   );

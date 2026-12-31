@@ -931,6 +931,18 @@ fn aggregation(input: &str) -> ParseResult<'_, Aggregation> {
                     .parse(rest)?;
                     (rest, None, None, alias, Some(expr))
                 }
+            } else if !save_input.trim_start().starts_with(')') {
+                // An expression that does not start with a name: `sum((a + b) * 2)`
+                let (rest, _) = multispace0(save_input)?;
+                let (rest, expr) = eval_expression(rest)?;
+                let (rest, _) = multispace0(rest)?;
+                let (rest, _) = char(')').parse(rest)?;
+                let (rest, alias) = opt(preceded(
+                    delimited(multispace1, tag_no_case("as"), multispace1),
+                    alt((quoted_string, field_name)),
+                ))
+                .parse(rest)?;
+                (rest, None, None, alias, Some(expr))
             } else {
                 // No field name — empty parens like count()
                 let (rest, _) = multispace0(save_input)?;

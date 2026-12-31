@@ -17,10 +17,12 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../lib/api';
+import { assertSafeApiPath, pathSegment } from '../lib/api/path-segment';
 import { sessionCredentials } from '../lib/session-credentials';
 import { accessOnlyRefreshResult, coordinateBrowserRefresh } from '../lib/refresh-coordinator';
 import { setAccessToken, getAccessToken, clearAccessToken, setCookieOnlySession, persistDemoSession, restoreDemoSession, getDemoRefreshToken } from '../lib/auth-token';
 import { ProviderMissingError } from '@/lib/stale-build';
+import { isWithheldFromTenant } from '@/lib/tenant-permissions';
 import { clearSessionPresenceCookie, shouldProbeSilentRefresh } from '../lib/session-presence';
 import {
   enclaveChannelName,
@@ -62,6 +64,10 @@ export interface User {
   isApiKey?: boolean;
   /** NAN-5328: the role's data scope hides some sources from live data. */
   data_scope_restricted?: boolean;
+  /** NAN-6318: the user's roles hide some log sources; they cannot create or change hunts. */
+  source_restricted?: boolean;
+  /** NAN-6308: belongs to one tenant of a deployment that hosts several. */
+  tenant_limited?: boolean;
 }
 
 /**
@@ -218,6 +224,7 @@ async function apiRequest<T>(
   options: RequestInit = {},
   accessToken?: string
 ): Promise<T> {
+  assertSafeApiPath(endpoint);
   const headers: HeadersInit = {
     'Content-Type': 'application/json',
     ...options.headers,
@@ -698,6 +705,20 @@ export function AuthProvider({ children }: AuthProviderProps) {
     };
   }, [refreshAuth, handleAuthFailure]);
 
+  // The sign-in responses do not say whether the user's roles hide log sources
+  // (refresh and /api/auth/me do). Read it in the background: only the hunt
+  // pages use it, and the server refuses the write either way.
+  const fillSourceRestricted = useCallback(async (user: User, accessToken: string): Promise<void> => {
+    if (user.source_restricted !== undefined) return;
+    try {
+      const me = await apiRequest<User>('/api/auth/me', { signal: AbortSignal.timeout(10_000) }, accessToken);
+      if (typeof me?.source_restricted !== 'boolean') return;
+      setState(prev => (prev.user?.id === user.id ? { ...prev, user: { ...prev.user, source_restricted: me.source_restricted } } : prev));
+    } catch {
+      // Unknown: the pages stay as they are.
+    }
+  }, []);
+
   // Login with email and password (may return MFA challenge)
   const login = useCallback(async (email: string, password: string): Promise<LoginOutcome> => {
     setState(prev => ({ ...prev, isLoading: true, error: null }));
@@ -743,6 +764,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
 
       scheduleTokenRefresh(authResponse.tokens.expires_in);
+      void fillSourceRestricted(authResponse.user, authResponse.tokens.access_token);
       return 'authenticated';
     } catch (error) {
       const message = error instanceof AuthError
@@ -756,7 +778,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }));
       throw error;
     }
-  }, [scheduleTokenRefresh]);
+  }, [scheduleTokenRefresh, fillSourceRestricted]);
 
   // Verify MFA challenge (TOTP code or backup code)
   const verifyMfa = useCallback(async (code: string): Promise<void> => {
@@ -786,6 +808,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
 
       scheduleTokenRefresh(response.tokens.expires_in);
+      void fillSourceRestricted(response.user, response.tokens.access_token);
     } catch (error) {
       const message = error instanceof AuthError
         ? error.message
@@ -798,7 +821,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }));
       throw error;
     }
-  }, [challengeToken, scheduleTokenRefresh]);
+  }, [challengeToken, scheduleTokenRefresh, fillSourceRestricted]);
 
   // Cancel MFA challenge (go back to login)
   const cancelMfa = useCallback(() => {
@@ -882,14 +905,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setState(prev => ({ ...prev, isLoading: true, error: null }));
 
     try {
-      const redirectUri = `${window.location.origin}${resolveEnclaveUrl(`/auth/callback/${providerSlug}`)}`;
+      const redirectUri = `${window.location.origin}${resolveEnclaveUrl(`/auth/callback/${pathSegment(providerSlug)}`)}`;
       // Sanitize returnTo to prevent open redirect attacks
       const returnTo = sanitizeReturnPath(currentPath);
 
       const response = await apiRequest<{
         url: string;
         state: string;
-      }>(`/api/auth/oidc/${providerSlug}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`);
+      }>(`/api/auth/oidc/${pathSegment(providerSlug)}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`);
 
       // Store the state token client-side too so the callback page can do a
       // local sanity check before round-tripping. The server-side transaction
@@ -949,7 +972,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
           refresh_token: string;
           expires_in: number;
         };
-      }>(`/api/auth/oidc/${providerSlug}/callback`, {
+      }>(`/api/auth/oidc/${pathSegment(providerSlug)}/callback`, {
         method: 'POST',
         body: JSON.stringify({
           code,
@@ -969,6 +992,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
 
       scheduleTokenRefresh(response.tokens.expires_in);
+      void fillSourceRestricted(response.user, response.tokens.access_token);
 
       clearOidcState();
 
@@ -988,7 +1012,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       clearOidcState();
       throw error;
     }
-  }, [scheduleTokenRefresh]);
+  }, [scheduleTokenRefresh, fillSourceRestricted]);
 
   // Logout - returns true when complete, caller handles navigation
   const logout = useCallback(async (): Promise<void> => {
@@ -1027,6 +1051,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   // Permission helpers
   const hasPermission = useCallback((permission: string): boolean => {
     if (!state.user) return false;
+    if (isWithheldFromTenant(state.user, permission)) return false;
     // Admin has all permissions
     if (state.user.permissions.includes('*')) return true;
     return state.user.permissions.includes(permission);
@@ -1034,15 +1059,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   const hasAnyPermission = useCallback((permissions: string[]): boolean => {
     if (!state.user) return false;
-    if (state.user.permissions.includes('*')) return true;
-    return permissions.some(p => state.user!.permissions.includes(p));
-  }, [state.user]);
+    if (state.user.permissions.includes('*') && !state.user.tenant_limited) return true;
+    return permissions.some(hasPermission);
+  }, [state.user, hasPermission]);
 
   const hasAllPermissions = useCallback((permissions: string[]): boolean => {
     if (!state.user) return false;
-    if (state.user.permissions.includes('*')) return true;
-    return permissions.every(p => state.user!.permissions.includes(p));
-  }, [state.user]);
+    return permissions.every(hasPermission);
+  }, [state.user, hasPermission]);
 
   const clearError = useCallback(() => {
     setState(prev => ({ ...prev, error: null }));

@@ -64,6 +64,7 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::handlers::principal_admission::principal_key;
 use crate::handlers::backparse_jobs::{
     dedupe_source_types, run_fast_recent_backparse, BackparseJobRegistry, BackparseSummary,
     DEFAULT_FAST_BACKPARSE_MAX_ROWS, DEFAULT_FAST_BACKPARSE_WINDOW_MINS,
@@ -1380,6 +1381,49 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
     }
 
     Ok(scrubbed)
+}
+
+/// Names of the stored parsers of `tenant_id`, old revisions included, in which `is_unclear` finds
+/// text that [`scrub_forged_parser_artifacts_for_gdpr`] left alone.
+pub async fn forged_parsers_with_unclear_gdpr_match(
+    pool: &PgPool,
+    tenant_id: &str,
+    is_unclear: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<BTreeSet<String>, ApiError> {
+    use futures::TryStreamExt;
+    fn any_text(val: &Value, is_unclear: &(dyn Fn(&str) -> bool + Send + Sync)) -> bool {
+        match val {
+            Value::String(s) => is_unclear(s),
+            Value::Array(items) => items.iter().any(|v| any_text(v, is_unclear)),
+            Value::Object(map) => map.values().any(|v| any_text(v, is_unclear)),
+            _ => false,
+        }
+    }
+    let mut names = BTreeSet::new();
+    // The whole row as JSON: older schemas do not have every column.
+    for sql in [
+        "SELECT name, to_jsonb(p) FROM forged_parsers p WHERE lower(tenant_id) = lower($1)",
+        "SELECT parser_name, to_jsonb(r) FROM forged_parser_revisions r WHERE lower(tenant_id) = lower($1)",
+    ] {
+        let mut rows = sqlx::query_as::<_, (String, Value)>(sql).bind(tenant_id).fetch(pool);
+        loop {
+            let (name, row) = match rows.try_next().await {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => break,
+                Err(e) => {
+                    return Err(ApiError::DatabaseError(format!(
+                        "check forged parsers after the GDPR scrub: {e}"
+                    )));
+                }
+            };
+            let scrubbed = ["yaml_body", "ir_json", "verification_json", "fingerprint", "fingerprints"];
+            if !names.contains(&name) && scrubbed.iter().any(|key| any_text(&row[*key], is_unclear)) {
+                names.insert(name);
+            }
+        }
+    }
+    Ok(names)
 }
 
 impl<'a> PgForgeRegistryStore<'a> {
@@ -3150,12 +3194,10 @@ pub(crate) fn caller_has_tenant_scope(auth: &AuthContext) -> bool {
         .any(|r| r.trim().to_ascii_lowercase().starts_with("tenant:"))
 }
 
-/// Core platform-admin privilege set held by every unrestricted `"admin"`-preset API key
-/// (`NAN-5900` snapshots all catalogue permissions onto an API key whose `roles` carry
-/// `["api_key"]` without `"admin"` or wildcard `"*"`). Requiring every one of these permissions
-/// alongside unrestricted source scopes and no `tenant:*` / agent-lane restriction keeps scoped,
-/// read-only, analyst, and parser-editor-only API keys strictly fail-closed.
-const ADMIN_API_KEY_REQUIRED_PERMISSIONS: &[&str] = &[
+/// Every permission a platform-global administrator holds. Authority is decided
+/// by these, never by a role's name: role names are free text, so anyone who can
+/// create a role can create one called `admin` (NAN-6308).
+const PLATFORM_ADMIN_REQUIRED_PERMISSIONS: &[&str] = &[
     permissions::PARSERS_EDIT,
     permissions::SOURCE_SCOPES_VIEW_ALL,
     permissions::SETTINGS_SYSTEM,
@@ -3167,14 +3209,12 @@ const ADMIN_API_KEY_REQUIRED_PERMISSIONS: &[&str] = &[
 ];
 
 /// Returns `true` ONLY for an explicit unrestricted platform-global administrator:
-/// - No `tenant:*` role claim
+/// - No `tenant:*` role claim, and not a brokered MSSP session
 /// - Not an agent-lane / agent credential
 /// - Unrestricted `denied_sources` and `effective_viewer_scope()`
-/// - Explicit platform admin role (`admin` / `super_admin`), wildcard `*` permission, OR an
-///   unrestricted API key carrying the full platform-admin privilege set (`ADMIN_API_KEY_REQUIRED_PERMISSIONS`)
-/// - Holds both `parsers:edit` and `source_scopes:view_all` (or wildcard `*`)
+/// - Wildcard `*` permission, or every one of [`PLATFORM_ADMIN_REQUIRED_PERMISSIONS`]
 pub(crate) fn is_unrestricted_platform_global_admin(auth: &AuthContext) -> bool {
-    if caller_has_tenant_scope(auth) {
+    if caller_has_tenant_scope(auth) || nanosiem_core::auth::has_mssp_role(&auth.claims.roles) {
         return false;
     }
     if auth.is_agent_credential() {
@@ -3183,20 +3223,8 @@ pub(crate) fn is_unrestricted_platform_global_admin(auth: &AuthContext) -> bool 
     if auth.denied_sources.is_restricted() || auth.effective_viewer_scope().is_restricted() {
         return false;
     }
-    let has_admin_role = auth.claims.roles.iter().any(|r| {
-        let lc = r.trim().to_ascii_lowercase();
-        lc == "admin" || lc == "super_admin"
-    });
-    let has_wildcard = auth.claims.permissions.iter().any(|p| p.trim() == "*");
-    let has_admin_api_key_privileges = auth.is_api_key
-        && ADMIN_API_KEY_REQUIRED_PERMISSIONS
-            .iter()
-            .all(|perm| auth.has_permission(perm));
-    if !has_admin_role && !has_wildcard && !has_admin_api_key_privileges {
-        return false;
-    }
-    auth.has_permission(permissions::PARSERS_EDIT)
-        && (has_wildcard || auth.has_permission(permissions::SOURCE_SCOPES_VIEW_ALL))
+    auth.claims.permissions.iter().any(|p| p.trim() == "*")
+        || PLATFORM_ADMIN_REQUIRED_PERMISSIONS.iter().all(|perm| auth.has_permission(perm))
 }
 
 /// Compute the authoritative `allow_global_builtin_override` boolean (`NEW-P0-1`).
@@ -3353,15 +3381,7 @@ pub(crate) fn resolve_deployment_tenant_id_from_lookup<F>(lookup: F) -> String
 where
     F: Fn(&str) -> Option<String>,
 {
-    for key in ["NANO_ENCLAVE_ID", "NANO_TENANT_ID"] {
-        if let Some(val) = lookup(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_ascii_lowercase();
-            }
-        }
-    }
-    "default".to_string()
+    nanosiem_core::gdpr::deployment_tenant_id_from_lookup(lookup)
 }
 
 /// Round 3 #6: a reqwest builder for calls to nanostore nodes, carrying the internal CA and the
@@ -3895,7 +3915,7 @@ pub(crate) async fn forge_compile_ir_inner(
     let sanitized_samples = sanitize_optional_samples(req.samples)?;
     let min_cov = validate_and_clamp_min_entity_coverage(req.min_entity_coverage)?;
 
-    let response = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+    let response = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || -> Result<Value, ApiError> {
         let contract = OcsfContract::global();
         let mut ir: OcsfParserIr = if let Some(recipe) = req
             .recipe_yaml
@@ -3953,6 +3973,9 @@ pub(crate) async fn forge_compile_ir_inner(
                 static_errs.join("; ")
             )));
         }
+        if let Some(hit) = ocsf_forge::identity_guard::constant_identities(&ir).first() {
+            return Err(ApiError::BadRequest(hit.diagnostic().message));
+        }
 
         let compiled_metrics = compile_ir_to_vrl_with_metrics(&ir, contract)
             .map_err(|e| ApiError::BadRequest(format!("IR failed VRL compilation: {e}")))?;
@@ -3988,7 +4011,9 @@ pub(crate) async fn forge_compile_ir_inner(
             });
         }
 
+        // The IR is the caller's, so a worker process compiles it (NAN-6314).
         let compiled = compile_vrl_safe(&parser_vrl)
+            .and_then(|compiled| compiled.installable().map(|()| compiled))
             .map_err(|e| ApiError::BadRequest(format!("compiled VRL failed safety check: {e}")))?;
 
         let hints = ocsf_forge::OcsfNormalizeHints {
@@ -4001,7 +4026,7 @@ pub(crate) async fn forge_compile_ir_inner(
         let mut previews: Vec<Value> = Vec::new();
         let mut auto_goldens: Vec<ocsf_forge::ir::GoldenSample> = Vec::new();
         for raw in sample_lines.iter().take(5) {
-            match execute_vrl_on_sample(&compiled.program, raw) {
+            match execute_vrl_on_sample(&compiled, raw) {
                 Ok(mut out) => {
                     let norm_report = if req.ocsf_auto_normalize {
                         ocsf_forge::ocsf_normalize::normalize_ocsf_event_with_hints(
@@ -4921,6 +4946,7 @@ pub async fn forge_status(
         )
         .await
         .unwrap_or_default()
+        .for_caller(&auth)
         .into_response_with_env(
             crate::handlers::settings::etch_auto_heal::env_auto_heal_override(),
             chrono::Utc::now().date_naive(),
@@ -5656,7 +5682,23 @@ pub async fn forge_list_revisions(
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<ForgedParserRevisionsResponse>), ApiError> {
     let store = PgForgeRegistryStore::new(&state.pool);
-    forge_list_revisions_inner(&auth, &name, &store).await
+    ensure_permission(&auth, permissions::PARSERS_VIEW)?;
+    let log_sources = ServiceLogSourceStore::new(&state.log_source_service);
+    match ensure_forged_parser_visible(&auth, &name, &store, &log_sources).await {
+        Ok(()) => forge_list_revisions_inner(&auth, &name, &store).await,
+        // A parser without revisions answers 200 with an empty list.
+        Err(ApiError::NotFound(_)) => Ok((
+            StatusCode::OK,
+            Json(ForgedParserRevisionsResponse {
+                parser_name: sanitize_safe_path_segment(&name).unwrap_or(name),
+                tenant_id: try_derive_tenant_id(&auth)?,
+                current_revision: None,
+                status: None,
+                revisions: Vec::new(),
+            }),
+        )),
+        Err(error) => Err(error),
+    }
 }
 
 /// Roll back a forged parser to a target historical revision (or `current_revision - 1`),
@@ -5690,6 +5732,8 @@ pub async fn forge_rollback(
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     let token = resolve_internal_control_token();
     let store = PgForgeRegistryStore::new(&state.pool);
+    let log_sources = ServiceLogSourceStore::new(&state.log_source_service);
+    ensure_forged_parser_visible(&auth, &name, &store, &log_sources).await?;
     let (status, Json(payload)) =
         forge_rollback_inner(&auth, &name, req, &base_urls, token.as_deref(), &store).await?;
     if status == StatusCode::OK {
@@ -5732,6 +5776,8 @@ pub async fn forge_update_status(
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     let token = resolve_internal_control_token();
     let store = PgForgeRegistryStore::new(&state.pool);
+    let log_sources = ServiceLogSourceStore::new(&state.log_source_service);
+    ensure_forged_parser_visible(&auth, &name, &store, &log_sources).await?;
     let (status, Json(payload)) =
         forge_update_status_inner(&auth, &name, req, &base_urls, token.as_deref(), &store).await?;
     if status == StatusCode::OK {
@@ -5775,6 +5821,8 @@ pub async fn forge_delete(
     let base_urls = resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
     let token = resolve_internal_control_token();
     let store = PgForgeRegistryStore::new(&state.pool);
+    let log_sources = ServiceLogSourceStore::new(&state.log_source_service);
+    ensure_forged_parser_visible(&auth, &name, &store, &log_sources).await?;
     let (status, Json(payload)) =
         forge_delete_inner(&auth, &name, &base_urls, token.as_deref(), &store).await?;
     if status == StatusCode::OK {
@@ -6828,7 +6876,13 @@ pub(crate) struct LogSourceActivationOutcome {
     pub log_source_id: Option<String>,
     pub log_source_uuid: Option<Uuid>,
     pub canonical_source_type: Option<String>,
+    /// Why the parser is live but its log source did not change, when the caller can act on it.
+    pub message: Option<&'static str>,
 }
+
+/// NAN-6314: activating a draft deploys it, so it takes the permission of a deploy.
+const DRAFT_NEEDS_DEPLOY_PERMISSION: &str = "The parser is live, but the log source is still a draft. \
+     Ask someone with the \"Deploy log sources\" permission (log_sources:deploy) to publish it.";
 
 /// Verify that a resolved `LogSource` is permitted under the caller's [`ScopeSet`].
 pub(crate) fn log_source_allowed_for_scope(source: &LogSource, scope: &ScopeSet) -> bool {
@@ -7164,8 +7218,8 @@ pub(crate) async fn try_activate_log_source_after_promote_with_samples(
         return LogSourceActivationOutcome::default();
     }
 
-    // P2-1: Overwriting or activating a non-draft log source requires the same
-    // RBAC permissions as `publish_log_source` (`log_sources:edit` + `log_sources:deploy`).
+    // P2-1: Overwriting or activating a non-draft log source changes its parser text and puts
+    // it live, so it takes the permissions of both (`log_sources:edit` + `log_sources:deploy`).
     // A caller with only `parsers:edit` can never escalate to modify or activate non-draft `log_sources`.
     if !is_draft
         && (ensure_permission(auth, permissions::LOG_SOURCES_EDIT).is_err()
@@ -7188,6 +7242,19 @@ pub(crate) async fn try_activate_log_source_after_promote_with_samples(
             "skipping log source auto-activation after forge promote: target log source is outside caller scope"
         );
         return LogSourceActivationOutcome::default();
+    }
+
+    if is_draft && ensure_permission(auth, permissions::LOG_SOURCES_DEPLOY).is_err() {
+        tracing::warn!(
+            user_id = %auth.user_id(),
+            log_source_id = %target.id,
+            log_source_name = %target.name,
+            "forged parser is live, but its log source stays a draft: caller lacks log_sources:deploy"
+        );
+        return LogSourceActivationOutcome {
+            message: Some(DRAFT_NEEDS_DEPLOY_PERMISSION),
+            ..Default::default()
+        };
     }
 
     let canonical_source_type =
@@ -7242,6 +7309,7 @@ pub(crate) async fn try_activate_log_source_after_promote_with_samples(
                 log_source_id: Some(encoded),
                 log_source_uuid: Some(activated.id),
                 canonical_source_type: Some(canonical_source_type),
+                message: None,
             }
         }
         Err(err) => {
@@ -7274,6 +7342,145 @@ pub(crate) fn ensure_parser_name_in_scope(parser_name: &str, scope: &ScopeSet) -
     if !forge_source_allowed_for_scope(&probe, scope, &denied_names, &denied_bases) {
         return Err(ApiError::Forbidden(format!(
             "caller scope does not allow access to parser `{parser_name}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Everything ingest binds when it installs a parser: the names in the YAML (it installs under the
+/// YAML's own `name`, not the name in the request), its routes, and the source hint. Refuses the
+/// parser when the caller is denied any of them: by per-source RBAC, or `audit` without
+/// `audit:view`.
+fn ensure_forged_yaml_in_scope(
+    parser_yaml: &str,
+    source_hint: Option<&str>,
+    scope: &ScopeSet,
+) -> Result<(), ApiError> {
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let (parsed, meta) = match nano_spool::ingest::forge_bridge::validate_cold_parser_yaml_schema(parser_yaml) {
+        Ok(read) => read,
+        // Ingest reads the YAML the same way, so this one binds nothing. Without per-source RBAC
+        // the route answers as it always did.
+        Err(_) if !scope.is_artifact_restricted() => return Ok(()),
+        Err(e) => return Err(ApiError::BadRequest(format!("invalid parser.yaml: {e}"))),
+    };
+    let ir_source = parsed.ir.as_ref().map(|ir| ir.source_type.as_str());
+    let canonical = canonical_forged_parser_name(&parsed.name);
+    let bound = std::iter::once(parsed.name.as_str())
+        .chain(canonical.as_deref())
+        .chain(parsed.source_type.as_deref())
+        .chain(ir_source)
+        .chain(source_hint)
+        .chain(meta.match_values.iter().map(String::as_str));
+    ensure_no_denied_source(bound, scope)
+}
+
+/// Refuses when the caller is denied one of `names`, with or without the `_ocsf` ending.
+fn ensure_no_denied_source<'a>(
+    mut names: impl Iterator<Item = &'a str>,
+    scope: &ScopeSet,
+) -> Result<(), ApiError> {
+    let base = |raw: &str| {
+        let lc = raw.trim().to_ascii_lowercase();
+        lc.strip_suffix("_ocsf").map(str::to_owned).unwrap_or(lc)
+    };
+    let denied: BTreeSet<String> =
+        scope.deny_set().iter().map(|d| base(d)).filter(|d| !d.is_empty()).collect();
+    if names.any(|name| denied.contains(&base(name))) {
+        return Err(ApiError::Forbidden(
+            "caller scope does not allow a source this parser reads".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The check of [`ensure_forged_yaml_in_scope`] on a repair that ingest answered. Ingest can know a
+/// parser that this service cannot look up, so only the answer says which sources it reads.
+fn ensure_repair_answer_in_scope(payload: &Value, scope: &ScopeSet) -> Result<(), ApiError> {
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    ensure_no_denied_source([text("parser_name"), text("source_type")].into_iter().flatten(), scope)?;
+    match text("repaired_yaml") {
+        Some(yaml) => ensure_forged_yaml_in_scope(yaml, None, scope),
+        None => Ok(()),
+    }
+}
+
+/// Whether a stored parser belongs to a source hidden from the caller, even though its name does
+/// not say so (its YAML, its source hint, its IR, or the log source it is linked to).
+async fn forged_record_hidden(
+    rec: Option<&ForgedParserRecord>,
+    scope: &ScopeSet,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+) -> bool {
+    if !scope.is_restricted() {
+        return false;
+    }
+    let Some(rec) = rec else { return false };
+    if matches!(
+        ensure_forged_yaml_in_scope(&rec.yaml_body, rec.source_hint.as_deref(), scope),
+        Err(ApiError::Forbidden(_))
+    ) {
+        return true;
+    }
+    let prior_ir = extract_prior_ir_from_record(rec);
+    if !scope.is_artifact_restricted() {
+        // Only `audit` is denied. Hide what is known to read it; a parser of an unnamed source, or
+        // one whose log source is gone, stays usable.
+        let names = [Some(rec.name.as_str()), prior_ir.as_ref().map(|ir| ir.source_type.as_str())];
+        if ensure_no_denied_source(names.into_iter().flatten(), scope).is_err() {
+            return true;
+        }
+        return match (rec.log_source_id, log_source_store) {
+            (Some(id), Some(sources)) => match sources.find_by_id(id).await {
+                Ok(Some(source)) => !log_source_allowed_for_scope(&source, scope),
+                Ok(None) => false,
+                Err(_) => true,
+            },
+            _ => false,
+        };
+    }
+    !is_forged_parser_record_allowed_for_scope(rec, &rec.tenant_id, scope, prior_ir.as_ref(), log_source_store)
+        .await
+}
+
+/// Refuse to replace a stored parser of a source hidden from the caller.
+async fn ensure_forged_record_in_scope(
+    rec: Option<&ForgedParserRecord>,
+    parser_name: &str,
+    scope: &ScopeSet,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+) -> Result<(), ApiError> {
+    if forged_record_hidden(rec, scope, log_source_store).await {
+        return Err(ApiError::Forbidden(format!(
+            "caller scope does not allow access to parser `{parser_name}`"
+        )));
+    }
+    Ok(())
+}
+
+/// For the routes that name one stored parser: a hidden one answers like a missing one.
+async fn ensure_forged_parser_visible(
+    auth: &AuthContext,
+    name: &str,
+    store: &dyn ForgeRegistryStore,
+    log_source_store: &dyn ForgeLogSourceStore,
+) -> Result<(), ApiError> {
+    let scope = auth.effective_viewer_scope();
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let Some(safe_name) = sanitize_safe_path_segment(name) else { return Ok(()) };
+    ensure_parser_name_in_scope(&safe_name, &scope)?;
+    let tenant_id = try_derive_tenant_id(auth)?;
+    let rec = store.get_parser(&tenant_id, &safe_name).await?;
+    if forged_record_hidden(rec.as_ref(), &scope, Some(log_source_store)).await {
+        return Err(ApiError::NotFound(format!(
+            "forged parser `{safe_name}` not found in tenant `{tenant_id}`"
         )));
     }
     Ok(())
@@ -8395,7 +8602,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
         let prior_builtin = prior_rec.is_builtin_override;
         let prior_status = prior_rec.status.clone();
         let prior_yaml_sha = sha256_bytes_to_hex(&yaml_content_sha256(&prior_rec.yaml_body));
-        let repair = tokio::task::spawn_blocking(move || {
+        let repair = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
             rt_handle.block_on(tokio::time::timeout(
                 Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
                 engine.repair_on_drift_with_prior_ir(
@@ -8443,7 +8650,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
     } else {
         // Offload CPU-heavy synchronous profiling/IR-lowering/VRL-compile/5-Gate verification onto
         // the blocking pool so offline synthesis cannot starve Tokio async worker threads.
-        let artifact = tokio::task::spawn_blocking(move || {
+        let artifact = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
             rt_handle.block_on(tokio::time::timeout(
                 Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
                 engine.forge(&samples_for_synth, source_hint_for_synth.as_deref()),
@@ -8618,7 +8825,9 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
         .and_then(canonical_forged_parser_name)
         .or_else(|| canonical_forged_parser_name(&artifact.parser_name))
         .unwrap_or_else(|| artifact.parser_name.clone());
-    ensure_parser_name_in_scope(&canonical_name, &auth.effective_viewer_scope())?;
+    let scope = auth.effective_viewer_scope();
+    ensure_parser_name_in_scope(&canonical_name, &scope)?;
+    ensure_forged_yaml_in_scope(&artifact.parser_yaml, req.source_hint.as_deref(), &scope)?;
 
     // B4 (migration 406 PG-first invariant) & B7 (zero 404 re-synthesis fallback):
     // Persist the candidate revision in Postgres BEFORE fanning out to ingest nodes, and on
@@ -8637,6 +8846,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
     } else {
         None
     };
+    ensure_forged_record_in_scope(prior_rec.as_ref(), &canonical_name, &scope, log_source_store).await?;
     if let Some(ref expected) = effective_expected_state {
         check_expected_forge_row_state(expected, prior_rec.as_ref(), &canonical_name)?;
     }
@@ -8651,6 +8861,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
     );
     // P1-01: Execute exact typed empty-registry cold promotion check before PG persistence.
     run_cold_ingest_precheck(
+        &principal_key(auth),
         &artifact.parser_yaml,
         &tenant_id,
         Some(&fingerprint),
@@ -8923,6 +9134,7 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 "parser_yaml": artifact.parser_yaml,
                 "log_source_activated": activation.activated,
                 "log_source_id": activation.log_source_id,
+                "log_source_message": activation.message,
                 "backparse": backparse_summary,
             });
             attach_synth_evolution_telemetry(&mut resp_body, &evolution_telemetry);
@@ -9046,7 +9258,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
     let min_cov = validate_and_clamp_min_entity_coverage(req.min_entity_coverage)?;
     let allow_raw_vrl = req.allow_raw_vrl && is_unrestricted_platform_global_admin(auth);
     let union_embedded_goldens = guard.is_repair;
-    let details = tokio::task::spawn_blocking(move || {
+    let details = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
         validate_parser_yaml_detailed_with_options_inner(
             &yaml_for_val,
             &samples_for_val,
@@ -9085,7 +9297,9 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
             candidate_raw_name
         ))
     })?;
-    ensure_parser_name_in_scope(&safe_name, &auth.effective_viewer_scope())?;
+    let scope = auth.effective_viewer_scope();
+    ensure_parser_name_in_scope(&safe_name, &scope)?;
+    ensure_forged_yaml_in_scope(&req.yaml, req.source_hint.as_deref(), &scope)?;
 
     let tenant_id = try_derive_tenant_id(auth)?;
     let fingerprint = req
@@ -9143,7 +9357,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
     let embed_cap = recommended_embedded_golden_cap(details.ir_branch_count);
     let yaml_to_embed = req.yaml.clone();
     let ext_samples_for_embed = sanitized_samples.clone();
-    let persisted_yaml = tokio::task::spawn_blocking(move || {
+    let persisted_yaml = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
         ocsf_forge::vrl_compiler::embed_sanitized_golden_samples_in_yaml(
             &yaml_to_embed,
             &ext_samples_for_embed,
@@ -9172,7 +9386,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
         details.clone()
     } else {
         let cold_yaml_for_val = persisted_yaml.clone();
-        tokio::task::spawn_blocking(move || {
+        ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
             validate_parser_yaml_detailed_with_options(
                 &cold_yaml_for_val,
                 &[],
@@ -9228,6 +9442,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
     } else {
         None
     };
+    ensure_forged_record_in_scope(prior_rec.as_ref(), &safe_name, &scope, log_source_store).await?;
     // P1-08: Abort stale promotion BEFORE upsert or fleet fan-out if an operator
     // disabled the parser or saved a newer revision while repair/gating was in flight.
     if let Some(ref expected) = guard.expected_state {
@@ -9245,6 +9460,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
     // P1-01: Execute the exact typed empty-registry cold promotion check before persisting to PG
     // (rejects scalar `match_values`, schema mismatches, and non-replayable artifacts).
     run_cold_ingest_precheck(
+        &principal_key(auth),
         &persisted_yaml,
         &tenant_id,
         fingerprint.as_deref(),
@@ -9500,6 +9716,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
                     "parser_yaml": req.yaml,
                     "log_source_activated": activation.activated,
                     "log_source_id": activation.log_source_id,
+                    "log_source_message": activation.message,
                     "backparse": backparse_summary,
                 })),
             ))
@@ -9515,11 +9732,14 @@ pub(crate) async fn forge_list_revisions_inner(
     ensure_permission(auth, permissions::PARSERS_VIEW)?;
     let safe_name = sanitize_safe_path_segment(name)
         .ok_or_else(|| ApiError::BadRequest(format!("invalid parser name `{name}`")))?;
-    ensure_parser_name_in_scope(&safe_name, &auth.effective_viewer_scope())?;
+    let scope = auth.effective_viewer_scope();
+    ensure_parser_name_in_scope(&safe_name, &scope)?;
     let tenant_id = try_derive_tenant_id(auth)?;
 
     let current = store.get_parser(&tenant_id, &safe_name).await?;
-    let revisions = store.list_revisions(&tenant_id, &safe_name).await?;
+    let mut revisions = store.list_revisions(&tenant_id, &safe_name).await?;
+    // An older revision can read another source than the current one.
+    revisions.retain(|revision| ensure_forged_yaml_in_scope(&revision.yaml_body, None, &scope).is_ok());
 
     Ok((
         StatusCode::OK,
@@ -9598,6 +9818,8 @@ pub(crate) async fn forge_rollback_inner(
             "stored revision v{target_revision} YAML contains empty or whitespace-only golden sample `raw` field"
         )));
     }
+
+    ensure_forged_yaml_in_scope(&target.yaml_body, None, &auth.effective_viewer_scope())?;
 
     let change_reason = req
         .change_reason
@@ -11488,7 +11710,7 @@ pub(crate) async fn forge_validate_inner(
         }
     }
 
-    let report = tokio::task::spawn_blocking(move || {
+    let report = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
         validate_parser_yaml_in_process_with_options(
             &req.parser_yaml,
             &sanitized_samples,
@@ -11828,6 +12050,7 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
         }
     }
 
+    let scope = auth.effective_viewer_scope();
     let tenant_id = try_derive_tenant_id(auth)?;
     if let Some(pname) = req
         .parser_name
@@ -11835,7 +12058,17 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        ensure_parser_name_in_scope(pname, &auth.effective_viewer_scope())?;
+        ensure_parser_name_in_scope(pname, &scope)?;
+        // Checked before the repair: its answer holds the stored parser and its sample events.
+        if let (true, Some(s), Some(safe)) =
+            (scope.is_restricted(), store, sanitize_safe_path_segment(pname))
+        {
+            let rec = s.get_parser(&tenant_id, &safe).await?;
+            ensure_forged_record_in_scope(rec.as_ref(), pname, &scope, log_source_store).await?;
+        }
+    }
+    if let Some(yaml) = req.existing_yaml.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ensure_forged_yaml_in_scope(yaml, None, &scope)?;
     }
     // NEW-P0-1: Tenant-scoped, restricted, or non-admin callers can NEVER override global
     // built-in parsers even if `allow_global_builtin_override: true` was passed in the request.
@@ -11909,6 +12142,10 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
                 )
             })
     });
+    // Before live events of its source are fetched or shown to a model.
+    if let Some(yaml) = resolved_existing_yaml.as_deref() {
+        ensure_forged_yaml_in_scope(yaml, None, &scope)?;
+    }
 
     // NAN-6098: When caller omits `drifted_samples`, collect buffered drift samples across ALL
     // configured ingest nodes (not just `.first()`!) so drift on Node 1..N is never missed!
@@ -11954,7 +12191,7 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
             let existing_yaml_for_repair = existing_yaml.clone();
             let drifted_for_repair = drifted.clone();
             let prior_ir_for_repair = pg_existing_ir.clone();
-            let repair = tokio::task::spawn_blocking(move || {
+            let repair = ocsf_forge::vrl_sandbox::run_job_for(&principal_key(auth), move || {
                 rt_handle.block_on(tokio::time::timeout(
                     Duration::from_secs(FORGE_SYNTH_TIMEOUT_SECS),
                     engine.repair_on_drift_with_prior_ir(
@@ -11973,6 +12210,7 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
             })?
             .map_err(|e| ApiError::BadRequest(format!("ocsf-forge drift repair failed: {e}")))?;
             drop(_repair_permit);
+            ensure_forged_yaml_in_scope(&repair.artifact.parser_yaml, None, &scope)?;
 
             let gate_ok = repair.promotion_allowed && repair.artifact.verification.passed;
             let parser_name = req
@@ -12054,7 +12292,8 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
 
             let canonical_parser_name = canonical_forged_parser_name(&parser_name)
                 .unwrap_or_else(|| parser_name.clone());
-            ensure_parser_name_in_scope(&canonical_parser_name, &auth.effective_viewer_scope())?;
+            ensure_parser_name_in_scope(&canonical_parser_name, &scope)?;
+            ensure_forged_yaml_in_scope(&repair.artifact.parser_yaml, None, &scope)?;
 
             // B4 (PG-first invariant) & B7 (no 404 re-synthesis fallback): persist v2 in Postgres
             // BEFORE fanning out; revert PG and compensate any synced nodes if ANY node rejects
@@ -12072,6 +12311,13 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
             } else {
                 None
             };
+            ensure_forged_record_in_scope(
+                prior_rec.as_ref(),
+                &canonical_parser_name,
+                &scope,
+                log_source_store,
+            )
+            .await?;
             // P1-08: Abort stale auto-heal BEFORE upsert or fleet notification if an operator
             // disabled the parser or saved a newer revision while repair was in flight!
             if let Some(ref expected) = expected_state {
@@ -12102,6 +12348,7 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
             );
             // P1-01: Execute exact typed empty-registry cold promotion check before PG persistence.
             run_cold_ingest_precheck(
+                &principal_key(auth),
                 &repair.artifact.parser_yaml,
                 &tenant_id,
                 Some(&fingerprint),
@@ -12360,11 +12607,13 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
         PROXY_SYNTH_TIMEOUT_SECS,
     )
     .await?;
+    ensure_repair_answer_in_scope(&payload, &scope)?;
 
     if pg_first {
         if let Some(s) = store {
             return promote_proxied_repair_pg_first(
                 s,
+                log_source_store,
                 auth,
                 &tenant_id,
                 allow_global_override,
@@ -12499,6 +12748,7 @@ pub(crate) async fn forge_repair_inner_with_stores_guarded(
 #[allow(clippy::too_many_arguments)]
 async fn promote_proxied_repair_pg_first(
     store: &dyn ForgeRegistryStore,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
     auth: &AuthContext,
     tenant_id: &str,
     allow_global_override: bool,
@@ -12539,12 +12789,15 @@ async fn promote_proxied_repair_pg_first(
     let yaml = ocsf_forge::vrl_compiler::sanitize_parser_yaml_goldens(&raw_yaml, None)
         .map(|(sanitized, _)| sanitized)
         .unwrap_or(raw_yaml);
-    ensure_parser_name_in_scope(&parser_name, &auth.effective_viewer_scope())?;
+    let scope = auth.effective_viewer_scope();
+    ensure_parser_name_in_scope(&parser_name, &scope)?;
+    ensure_forged_yaml_in_scope(&yaml, None, &scope)?;
 
     let actor = auth.user_id().to_string();
     // R2 bug 1: hold the parser key across read-prior -> write -> fan-out -> compensate.
     let _forge_key_guard = lock_forge_key(tenant_id, &parser_name).await;
     let prior_rec = store.get_parser(tenant_id, &parser_name).await?;
+    ensure_forged_record_in_scope(prior_rec.as_ref(), &parser_name, &scope, log_source_store).await?;
     if let Some(exp) = expected_state.as_ref() {
         check_expected_forge_row_state(exp, prior_rec.as_ref(), &parser_name)?;
     }
@@ -12862,8 +13115,16 @@ fn scrub_global_drift_entry(entry: &mut Value) {
     }
 }
 
-/// Filter `auto_forged_parsers`, `drift_telemetry`, `quarantined_entries`, and `persisted_parsers`
-/// strictly by caller `tenant_id` and [`ScopeSet`] (`P2-2` / `NAN-6098`) so restricted callers
+/// The normalized parser name of a status entry.
+fn forge_entry_parser_name(entry: &Value) -> Option<String> {
+    let name = entry.get("parser_name").and_then(Value::as_str)?.trim();
+    (!name.is_empty()).then(|| {
+        canonical_forged_parser_name(name).unwrap_or_else(|| name.to_ascii_lowercase())
+    })
+}
+
+/// Filter `auto_forged_parsers`, `drift_telemetry`, `quarantined_entries`, `persisted_parsers`,
+/// and `forge_control` strictly by caller `tenant_id` and [`ScopeSet`] (`P2-2` / `NAN-6098`) so restricted callers
 /// never observe cross-tenant or denied-source parser records or raw sample lines.
 pub(crate) fn filter_forge_status_for_caller(
     payload: &mut Value,
@@ -12882,6 +13143,8 @@ pub(crate) fn filter_forge_status_for_caller(
         .collect();
 
     if let Some(obj) = payload.as_object_mut() {
+        let mut shown_parsers: BTreeSet<String> = BTreeSet::new();
+        let mut withheld_parsers: BTreeSet<String> = BTreeSet::new();
         for field in [
             "auto_forged_parsers",
             "drift_telemetry",
@@ -12890,8 +13153,19 @@ pub(crate) fn filter_forge_status_for_caller(
         ] {
             if let Some(arr) = obj.get_mut(field).and_then(Value::as_array_mut) {
                 arr.retain(|entry| {
-                    forge_entry_matches_tenant(entry, caller_tenant)
-                        && forge_source_allowed_for_scope(entry, scope, &denied_names, &denied_bases)
+                    if !forge_entry_matches_tenant(entry, caller_tenant) {
+                        return false;
+                    }
+                    let allowed =
+                        forge_source_allowed_for_scope(entry, scope, &denied_names, &denied_bases);
+                    if let Some(name) = forge_entry_parser_name(entry) {
+                        if !allowed {
+                            withheld_parsers.insert(name);
+                        } else if matches!(field, "auto_forged_parsers" | "persisted_parsers") {
+                            shown_parsers.insert(name);
+                        }
+                    }
+                    allowed
                 });
                 if field == "drift_telemetry" {
                     for entry in arr.iter_mut() {
@@ -12899,6 +13173,22 @@ pub(crate) fn filter_forge_status_for_caller(
                     }
                 }
             }
+        }
+        // NAN-6317: a ledger row names a parser but not its source, and the two names can differ.
+        // A source-restricted caller therefore only sees rows of parsers shown in a list above.
+        let source_restricted = !scope.artifact_deny_set().is_empty();
+        if let Some(arr) = obj.get_mut("forge_control").and_then(Value::as_array_mut) {
+            arr.retain(|entry| {
+                forge_entry_matches_tenant(entry, caller_tenant)
+                    && forge_source_allowed_for_scope(entry, scope, &denied_names, &denied_bases)
+                    && match forge_entry_parser_name(entry) {
+                        Some(name) => {
+                            !withheld_parsers.contains(&name)
+                                && (!source_restricted || shown_parsers.contains(&name))
+                        }
+                        None => !source_restricted,
+                    }
+            });
         }
     }
 }
@@ -13592,6 +13882,7 @@ fn normalize_vrl_for_compare(src: &str) -> String {
 /// cleanly at the API boundary so an invalid revision can NEVER be persisted and wedge `/readyz`
 /// on fresh HPA replicas.
 async fn run_cold_ingest_precheck(
+    principal: &str,
     parser_yaml: &str,
     tenant_id: &str,
     fingerprint: Option<&str>,
@@ -13605,7 +13896,7 @@ async fn run_cold_ingest_precheck(
     let fp_owned = fingerprint.map(str::to_owned);
     let fps_owned = fingerprints.to_vec();
     let hint_owned = source_hint.map(str::to_owned);
-    let res = tokio::task::spawn_blocking(move || {
+    let res = ocsf_forge::vrl_sandbox::run_job_for(principal, move || {
         nano_spool::ingest::forge_bridge::dry_run_cold_promote_yaml_with_options(
             &yaml_owned,
             &tid_owned,
@@ -13768,6 +14059,11 @@ fn validate_parser_yaml_detailed_with_options_inner(
     // B2: Enforce deterministic IR->VRL equivalence whenever `ir:` is present, and reject
     // hand-written raw VRL without `ir:` unless privileged `allow_raw_vrl` was granted.
     if let Some(ref ir) = parsed.ir {
+        for hit in ocsf_forge::identity_guard::constant_identities(ir) {
+            report.gate1_compile_ok = false;
+            report.passed = false;
+            report.errors.push(hit.diagnostic());
+        }
         if let Err(static_errs) = ir.validate_static() {
             report.gate1_compile_ok = false;
             report.passed = false;
@@ -13865,7 +14161,7 @@ fn validate_parser_yaml_detailed_with_options_inner(
 
             for raw in &clean_ext_samples {
                 match ocsf_forge::verifier::execute_vrl_on_sample_normalized_with_hints(
-                    &compiled.program,
+                    &compiled,
                     raw,
                     contract,
                     parsed.ocsf_auto_normalize,
@@ -13996,7 +14292,7 @@ fn validate_parser_yaml_detailed_with_options_inner(
                 };
                 for (idx, g) in parsed.golden_samples.iter().enumerate() {
                     match ocsf_forge::verifier::execute_vrl_on_sample_normalized_with_hints(
-                        &compiled.program,
+                        &compiled,
                         &g.raw,
                         contract,
                         parsed.ocsf_auto_normalize,
@@ -15578,6 +15874,44 @@ mod tests {
         assert_eq!(drift[0]["parser_name"], "acme_fw_ocsf");
     }
 
+    /// NAN-6317: the parser ledger (`forge_control`) is cut down like the other lists.
+    #[test]
+    fn forge_status_filters_the_parser_ledger_by_tenant_and_scope() {
+        let payload = json!({
+            "auto_forged_parsers": [
+                { "parser_name": "acme_fw_ocsf", "source_type": "acme_fw", "tenant_id": "tenant-a" },
+                { "parser_name": "staff_feed_ocsf", "source_type": "hr_payroll", "tenant_id": "tenant-a" }
+            ],
+            "persisted_parsers": [],
+            "forge_control": [
+                { "tenant_id": "tenant-a", "parser_name": "acme_fw_ocsf", "active_revision": 2 },
+                { "tenant_id": "tenant-a", "parser_name": "hr_payroll_ocsf", "active_revision": 1 },
+                { "tenant_id": "tenant-a", "parser_name": "staff_feed_ocsf", "active_revision": 1 },
+                { "tenant_id": "tenant-a", "parser_name": "old_feed_ocsf", "tombstone_revision": 4 },
+                { "tenant_id": "tenant-b", "parser_name": "other_fw_ocsf", "active_revision": 1 }
+            ]
+        });
+        let ledger_for = |perms: &[&str], denied: &[&str]| -> Vec<String> {
+            let mut auth = auth_with_perms(perms);
+            auth.claims.roles.push("tenant:tenant-a".to_string());
+            auth.denied_sources =
+                ScopeSet::from_denied(denied.iter().map(|s| (*s).to_string()).collect());
+            let mut payload = payload.clone();
+            filter_forge_status_for_caller(
+                &mut payload,
+                &derive_tenant_id(&auth),
+                &auth.effective_viewer_scope(),
+            );
+            let rows = payload["forge_control"].as_array().unwrap();
+            rows.iter().map(|r| r["parser_name"].as_str().unwrap().to_string()).collect()
+        };
+        let own = ["acme_fw_ocsf", "hr_payroll_ocsf", "staff_feed_ocsf", "old_feed_ocsf"];
+        assert_eq!(ledger_for(&[permissions::PARSERS_VIEW, permissions::AUDIT_VIEW], &[]), own);
+        assert_eq!(ledger_for(&[permissions::PARSERS_VIEW], &[]), own, "view-only");
+        // `staff_feed` reads the denied source under another name; `old_feed` cannot be told.
+        assert_eq!(ledger_for(&[permissions::PARSERS_VIEW], &["hr_payroll"]), ["acme_fw_ocsf"]);
+    }
+
     #[tokio::test]
     async fn tenant_repair_with_existing_yaml_none_routes_via_melod_and_blocks_global_override() {
         use async_trait::async_trait;
@@ -15797,13 +16131,10 @@ mod tests {
 
         // Unrestricted platform-global admin explicitly requesting global override -> allowed!
         cap1.lock().unwrap().clear();
-        let mut global_admin = auth_with_perms(&[
-            permissions::PARSERS_EDIT,
-            permissions::SOURCE_SCOPES_VIEW_ALL,
-            permissions::AUDIT_VIEW,
-            permissions::DETECTIONS_VIEW,
-        ]);
-        global_admin.claims.roles = vec!["admin".to_string()];
+        let mut admin_perms = PLATFORM_ADMIN_REQUIRED_PERMISSIONS.to_vec();
+        admin_perms.push(permissions::DETECTIONS_VIEW);
+        let mut global_admin = auth_with_perms(&admin_perms);
+        global_admin.claims.roles = vec!["Admin".to_string()];
 
         let (st_g, _) = forge_repair_inner_with_dirs(
             &global_admin,
@@ -18487,6 +18818,7 @@ mod tests {
             permissions::PARSERS_CREATE,
             permissions::PARSERS_EDIT,
             permissions::LOG_SOURCES_EDIT,
+            permissions::LOG_SOURCES_DEPLOY,
         ]);
         let forge_store = InMemoryForgeRegistryStore::default();
         let ls_store = InMemoryLogSourceStore::default();
@@ -18834,7 +19166,11 @@ mod tests {
 
         // 2. Caller whose ScopeSet denies `secret_fw` cannot activate it even with explicit ID!
         let mut scoped_editor =
-            auth_with_perms(&[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT]);
+            auth_with_perms(&[
+                permissions::PARSERS_EDIT,
+                permissions::LOG_SOURCES_EDIT,
+                permissions::LOG_SOURCES_DEPLOY,
+            ]);
         scoped_editor.denied_sources =
             ScopeSet::from_denied(["secret_fw".to_string()].into_iter().collect());
         let res_denied = try_activate_log_source_after_promote(
@@ -18852,7 +19188,11 @@ mod tests {
 
         // 3. Cross-tenant caller refused when deployment tenant is explicitly pinned.
         let mut tenant_b =
-            auth_with_perms(&[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT]);
+            auth_with_perms(&[
+                permissions::PARSERS_EDIT,
+                permissions::LOG_SOURCES_EDIT,
+                permissions::LOG_SOURCES_DEPLOY,
+            ]);
         tenant_b.claims.roles.push("tenant:tenant-b".to_string());
         let res_xtenant = try_activate_log_source_after_promote(
             &tenant_b,
@@ -18869,7 +19209,11 @@ mod tests {
 
         // 4. Enrichment source refused even for matching tenant + unrestricted admin.
         let mut admin =
-            auth_with_perms(&[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT]);
+            auth_with_perms(&[
+                permissions::PARSERS_EDIT,
+                permissions::LOG_SOURCES_EDIT,
+                permissions::LOG_SOURCES_DEPLOY,
+            ]);
         admin.claims.roles.push("tenant:tenant-a".to_string());
         let res_enrich = try_activate_log_source_after_promote(
             &admin,
@@ -18920,6 +19264,51 @@ mod tests {
         assert_eq!(activated.lifecycle_status, "active");
         assert!(activated.deployed && activated.enabled && activated.validated);
         assert_eq!(activated.parser_vrl, ".class_uid = 4002");
+    }
+
+    /// NAN-6314 (f084): the parser goes live either way; a draft log source only with the
+    /// permission to deploy it. Who cannot see the source is not told about it.
+    #[tokio::test]
+    async fn nan_6314_activating_a_draft_needs_log_sources_deploy() {
+        const EDITOR: &[&str] = &[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT];
+        const DEPLOYER: &[&str] =
+            &[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_EDIT, permissions::LOG_SOURCES_DEPLOY];
+        for (who, perms, role, denied_source, activates, told) in [
+            ("admin", DEPLOYER, None, None, true, false),
+            ("parsers and deploy", &[permissions::PARSERS_EDIT, permissions::LOG_SOURCES_DEPLOY][..], None, None, true, false),
+            ("editor", EDITOR, None, None, false, true),
+            ("parsers only", &[permissions::PARSERS_EDIT][..], None, None, false, true),
+            ("viewer", &[permissions::PARSERS_VIEW, permissions::LOG_SOURCES_VIEW][..], None, None, false, false),
+            ("source-restricted deployer", DEPLOYER, None, Some("draft_feed"), false, false),
+            ("source-restricted editor", EDITOR, None, Some("draft_feed"), false, false),
+            ("other tenant", DEPLOYER, Some("tenant:other"), None, false, false),
+        ] {
+            let ls_store = InMemoryLogSourceStore::default();
+            let draft = draft_log_source_fixture("Draft Feed", "routed", Some(vec!["draft_feed"]));
+            let id = draft.id;
+            let before = draft.parser_vrl.clone();
+            ls_store.insert(draft);
+            let mut caller = auth_with_perms(perms);
+            caller.claims.roles.extend(role.map(str::to_string));
+            caller.denied_sources = ScopeSet::from_denied(denied_source.map(str::to_string).into_iter().collect());
+            let typeid = nanosiem_core::typeid::encode(nanosiem_core::typeid::log_source::PREFIX, &id);
+            let outcome = try_activate_log_source_after_promote(
+                &caller,
+                Some(&typeid),
+                "draft_feed",
+                None,
+                Some(".class_uid = 4002"),
+                None,
+                Some(&ls_store),
+            )
+            .await;
+            assert_eq!(outcome.activated, activates, "{who}");
+            assert_eq!(outcome.message.is_some(), told, "{who}");
+            let row = ls_store.get_row(id).unwrap();
+            assert_eq!(row.lifecycle_status, if activates { "active" } else { "draft" }, "{who}");
+            assert_eq!(row.enabled && row.deployed, activates, "{who}");
+            assert_eq!(row.parser_vrl == before, !activates, "{who}");
+        }
     }
 
     #[tokio::test]
@@ -19795,6 +20184,7 @@ ocsf:
             permissions::PARSERS_CREATE,
             permissions::PARSERS_EDIT,
             permissions::LOG_SOURCES_EDIT,
+            permissions::LOG_SOURCES_DEPLOY,
         ]);
         let forge_store = InMemoryForgeRegistryStore::default();
         let ls_store = InMemoryLogSourceStore::default();
@@ -20985,6 +21375,7 @@ ocsf:
         let payload = json!({ "repaired_yaml": v2, "promotion_allowed": true, "parser_name": name });
         let (st, Json(body)) = promote_proxied_repair_pg_first(
             &store,
+            None,
             &editor,
             tenant,
             false,
@@ -23343,6 +23734,11 @@ parser_vrl: |
         assert_eq!(rev_after, 3, "NEW-P1-02: GDPR scrub must NEVER roll back concurrent rev 3");
         assert!(yaml_after.contains("REV3_MARKER"), "NEW-P1-02: rev 3 body preserved");
         assert!(!yaml_after.contains(pii_email) && !yaml_after.contains(custom_subj));
+        // The check for unclear matches reads the text of every revision, and only the text.
+        for (needle, found) in [("REV3_MARKER", true), ("acme_vpn_ocsf", true), ("no such text", false), (tenant, false)] {
+            let names = forged_parsers_with_unclear_gdpr_match(&pool, tenant, &|s| s.contains(needle)).await.unwrap();
+            assert_eq!(names.contains("acme_vpn_ocsf"), found, "{needle}: {names:?}");
+        }
 
         let rev2_verif_after: Value = sqlx::query_scalar(
             "SELECT verification_json FROM forged_parser_revisions \
@@ -23388,6 +23784,12 @@ parser_vrl: |
         assert!(
             matches!(stale_pg, Err(ApiError::Conflict(_))),
             "P1-08 PG: concurrent disable must abort stale repair: {stale_pg:?}"
+        );
+
+        // The ingest node creates this table and its trigger when it connects; migrations do not.
+        drop(
+            nano_spool::ingest::shared_state::PgSharedIngestState::connect(&pg_url)
+                .expect("create the shared ingest tables"),
         );
 
         // 5. P2-03: Migration 426 `BEFORE UPDATE ON nanostore_ingest_idempotency` trigger clears
@@ -23729,6 +24131,7 @@ parser_vrl: |
 
     #[tokio::test]
     async fn forge_compile_ir_compiles_recipe_yaml_and_previews_normalized_ocsf() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         let auth = auth_with_perms(&[permissions::PARSERS_VIEW]);
         let recipe = r#"
 parser: acme_vpn_easy_ocsf
@@ -23783,6 +24186,46 @@ branches:
         assert_eq!(preview["src_endpoint"]["ip"], "10.1.2.3");
         assert_eq!(preview["src_endpoint"]["port"], 51422);
         assert_eq!(body["verification"]["passed"], true);
+    }
+
+    /// f113: recipes and submitted parser.yaml may not set who or where to a fixed value.
+    #[tokio::test]
+    async fn f113_constant_identity_is_refused_in_recipes_and_parser_yaml() {
+        use ocsf_forge::ir::{FieldBinding, TransformOp};
+
+        let samples = http_proxy_samples();
+        let artifact = ForgeEngine::offline(ForgeConfig::default())
+            .forge(&samples, Some("acme_api_gate3"))
+            .await
+            .expect("offline forge");
+        let mut ir = artifact.ir.clone();
+        ir.router.branches[0].bindings.push(FieldBinding {
+            target_path: "device.hostname".to_string(),
+            transform: TransformOp::Lowercase {
+                input: Box::new(TransformOp::Constant { value: json!("DC01") }),
+            },
+            omit_if_empty: true,
+        });
+        let vrl = compile_ir_to_vrl_with_contract(&ir, OcsfContract::global()).unwrap();
+        let yaml = ocsf_forge::vrl_compiler::render_parser_yaml(&ir, &vrl).unwrap();
+        let out = validate_parser_yaml_in_process(&yaml, &samples, None).unwrap();
+        assert_eq!(out["passed"], false);
+        assert!(out["verification"]["errors"].as_array().unwrap().iter()
+            .any(|e| e["code"] == "IR_CONSTANT_IDENTITY" && e["attribute_path"] == "device.hostname"), "{out}");
+
+        let err = forge_compile_ir_inner(
+            &auth_with_perms(&[permissions::PARSERS_VIEW]),
+            ParsersForgeCompileIrRequest {
+                ir: Some(serde_json::to_value(&ir).unwrap()),
+                recipe_yaml: None,
+                samples,
+                ocsf_auto_normalize: true,
+                min_entity_coverage: None,
+            },
+        )
+        .await
+        .expect_err("a constant identity is refused");
+        assert!(matches!(err, ApiError::BadRequest(ref m) if m.contains("device.hostname")), "{err:?}");
     }
 
     #[tokio::test]
@@ -23840,7 +24283,7 @@ branches:
     fn lane2_admin_preset_api_key_is_platform_global_admin_and_scoped_keys_fail_closed() {
         use nanosiem_core::auth::ApiKeyInfo;
 
-        let admin_perms: Vec<String> = ADMIN_API_KEY_REQUIRED_PERMISSIONS
+        let admin_perms: Vec<String> = PLATFORM_ADMIN_REQUIRED_PERMISSIONS
             .iter()
             .map(|p| (*p).to_string())
             .collect();
@@ -23936,17 +24379,30 @@ branches:
         assert!(!is_unrestricted_platform_global_admin(&readonly_key));
 
         // 8. Unrestricted JWT admin -> TRUE
-        let mut jwt_admin = auth_with_perms(&[
-            permissions::PARSERS_EDIT,
-            permissions::SOURCE_SCOPES_VIEW_ALL,
-            permissions::AUDIT_VIEW,
-        ]);
-        jwt_admin.claims.roles = vec!["admin".to_string()];
+        let mut jwt_admin = auth_with_perms(PLATFORM_ADMIN_REQUIRED_PERMISSIONS);
+        jwt_admin.claims.roles = vec!["Admin".to_string()];
         assert!(is_unrestricted_platform_global_admin(&jwt_admin));
+
+        // 9. A custom role NAMED admin without the permissions -> FALSE (f222)
+        for name in ["admin", "Admin", "super_admin"] {
+            let mut impostor = auth_with_perms(&[
+                permissions::PARSERS_EDIT,
+                permissions::SOURCE_SCOPES_VIEW_ALL,
+                permissions::AUDIT_VIEW,
+            ]);
+            impostor.claims.roles = vec![name.to_string()];
+            assert!(!is_unrestricted_platform_global_admin(&impostor), "{name}");
+        }
+
+        // 10. A brokered MSSP session -> FALSE, whatever it holds
+        let mut broker = jwt_admin.clone();
+        broker.claims.roles = vec!["mssp:enclave_admin".to_string()];
+        assert!(!is_unrestricted_platform_global_admin(&broker));
     }
 
     #[tokio::test]
     async fn lane2_allow_raw_vrl_promote_succeeds_for_admin_preset_api_key_and_fails_for_scoped_key() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         use nanosiem_core::auth::ApiKeyInfo;
 
         let raw_vrl_yaml = r#"name: custom_raw_vrl_auth_ocsf
@@ -24085,7 +24541,7 @@ parser_vrl: |
         let admin_key = AuthContext::from_api_key(&ApiKeyInfo {
             id: Uuid::now_v7(),
             name: "ops-admin-key".to_string(),
-            permissions: ADMIN_API_KEY_REQUIRED_PERMISSIONS
+            permissions: PLATFORM_ADMIN_REQUIRED_PERMISSIONS
                 .iter()
                 .map(|p| (*p).to_string())
                 .collect(),
@@ -25466,9 +25922,9 @@ samples:
         // Execute v2 VRL on ALL 3 shapes (prior net_conn + prior auth_login + new dns_query)!
         let v2_vrl = body2["parser_vrl"].as_str().expect("v2 parser_vrl");
         let v2_compiled = compile_vrl_safe(v2_vrl).expect("compile v2 VRL");
-        let out_net = execute_vrl_on_sample(&v2_compiled.program, &phase1_samples[0]).unwrap();
-        let out_auth = execute_vrl_on_sample(&v2_compiled.program, &phase1_samples[2]).unwrap();
-        let out_dns = execute_vrl_on_sample(&v2_compiled.program, &phase2_samples[0]).unwrap();
+        let out_net = execute_vrl_on_sample(&v2_compiled, &phase1_samples[0]).unwrap();
+        let out_auth = execute_vrl_on_sample(&v2_compiled, &phase1_samples[2]).unwrap();
+        let out_dns = execute_vrl_on_sample(&v2_compiled, &phase2_samples[0]).unwrap();
         assert_eq!(out_net["class_uid"], 4001);
         assert_eq!(out_auth["class_uid"], 3002);
         assert_eq!(out_dns["class_uid"], 4003);
@@ -25504,6 +25960,406 @@ samples:
         assert_eq!(body3["branches_after"], 1);
 
         handle.abort();
+    }
+
+    /// NAN-6316 (f097, f132): what a caller may promote, repair or roll back depends on every source
+    /// the parser binds, not only on the parser name in the request.
+    #[tokio::test]
+    async fn a_parser_cannot_be_bound_to_a_source_hidden_from_the_caller() {
+        let app = axum::Router::new().route(
+            "/internal/parsers/forge/promote",
+            axum::routing::post(|| async {
+                axum::Json(json!({ "promoted": true, "generation": 1, "hotswap_us": 1 }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = [format!("http://{}", listener.local_addr().unwrap())];
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let samples = http_proxy_samples();
+        let engine = ForgeEngine::offline(ForgeConfig::default());
+        let secret = engine.forge(&samples, Some("secret_fw")).await.unwrap().parser_yaml;
+        let public = engine.forge(&samples, Some("public_fw")).await.unwrap().parser_yaml;
+        assert!(secret.contains("name: secret_fw_ocsf") && public.contains("name: public_fw_ocsf"));
+        // Neutral name, but the parser still reads `secret_fw`.
+        let disguised = secret.replace("name: secret_fw_ocsf", "name: neutral_ocsf");
+        let aliased = {
+            let mut doc: serde_yaml::Value = serde_yaml::from_str(&public).unwrap();
+            doc["match_values"] = serde_yaml::from_str("[public_fw, secret_fw]").unwrap();
+            serde_yaml::to_string(&doc).unwrap()
+        };
+        let neutral_public = public.replace("name: public_fw_ocsf", "name: neutral_ocsf");
+
+        let perms = [permissions::PARSERS_VIEW, permissions::PARSERS_CREATE, permissions::PARSERS_EDIT];
+        let admin = {
+            let mut held = perms.to_vec();
+            held.push(permissions::AUDIT_VIEW);
+            auth_with_perms(&held)
+        };
+        let editor = auth_with_perms(&perms);
+        let viewer = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        let denied = |source: &str| {
+            let mut auth = auth_with_perms(&perms);
+            auth.denied_sources = ScopeSet::from_denied([source.to_string()].into_iter().collect());
+            auth
+        };
+
+        for (who, auth, may_edit, sees_secret) in [
+            ("admin", admin, true, true),
+            ("editor", editor, true, true),
+            ("view only", viewer, false, true),
+            ("another source denied", denied("unrelated"), true, true),
+            ("source denied", denied("secret_fw"), true, false),
+        ] {
+            let promote = |yaml: &str, hint: Option<&str>| ParsersForgePromoteRequest {
+                yaml: yaml.to_string(),
+                source_hint: hint.map(str::to_string),
+                fingerprint: None,
+                change_reason: None,
+                samples: samples.clone(),
+                min_entity_coverage: None,
+                log_source_id: None,
+                allow_raw_vrl: false,
+                backparse_recent: false,
+                backparse_all_historical: false,
+            };
+            for (what, yaml, hint, reads_secret) in [
+                ("its own source", &public, Some("public_fw"), false),
+                ("the source's name", &secret, None, true),
+                ("a neutral name", &disguised, None, true),
+                ("a route alias", &aliased, None, true),
+                ("the source hint", &public, Some("secret_fw"), true),
+            ] {
+                let store = InMemoryForgeRegistryStore::default();
+                let result =
+                    forge_promote_inner_with_store(&auth, promote(yaml, hint), &nodes, None, Some(&store)).await;
+                let refused = matches!(result, Err(ApiError::Forbidden(_)));
+                assert_eq!(refused, !may_edit || (reads_secret && !sees_secret), "{who}: promote, {what}: {result:?}");
+                if refused {
+                    for name in ["secret_fw_ocsf", "public_fw_ocsf", "neutral_ocsf"] {
+                        assert!(store.get_parser("default", name).await.unwrap().is_none(), "{who}: {what}");
+                    }
+                } else if !reads_secret {
+                    // The hand-edited ones may still fail a later quality gate.
+                    assert_eq!(result.unwrap().0, StatusCode::OK, "{who}: promote, {what}");
+                }
+            }
+
+            // The name in a repair request says one thing, the YAML that ingest installs another.
+            for (what, yaml, reads_secret) in [("same source", &public, false), ("another source", &secret, true)] {
+                let store = InMemoryForgeRegistryStore::default();
+                let result = forge_repair_inner_with_store(
+                    &auth,
+                    ParsersForgeRepairRequest {
+                        existing_yaml: Some(yaml.to_string()),
+                        parser_name: Some("public_fw_ocsf".to_string()),
+                        drifted_samples: samples.clone(),
+                        fingerprint: None,
+                        promote: true,
+                        provider: Some("offline".to_string()),
+                        max_rounds: Some(1),
+                        allow_global_builtin_override: false,
+                    },
+                    &nodes,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    Some(&store),
+                )
+                .await;
+                let refused = matches!(result, Err(ApiError::Forbidden(_)));
+                assert_eq!(refused, !may_edit || (reads_secret && !sees_secret), "{who}: repair, {what}: {result:?}");
+            }
+
+            // A stored parser with a neutral name, linked to the hidden log source.
+            let log_sources = InMemoryLogSourceStore::default();
+            let linked = draft_log_source_fixture("People Team", "splunk_hec", Some(vec!["secret_fw"]));
+            let linked_id = linked.id;
+            log_sources.insert(linked);
+            let store = InMemoryForgeRegistryStore::default();
+            for (name, yaml, log_source_id) in [
+                ("linked_ocsf", &neutral_public, Some(linked_id)),
+                ("neutral_ocsf", &disguised, None),
+                ("neutral_ocsf", &neutral_public, None),
+            ] {
+                store
+                    .upsert_parser_revision(UpsertForgedParserInput {
+                        tenant_id: "default",
+                        name,
+                        yaml_body: yaml,
+                        ir_json: None,
+                        fingerprint: None,
+                        fingerprints: &[],
+                        source_hint: None,
+                        log_source_id,
+                        is_builtin_override: false,
+                        allow_raw_vrl: false,
+                        samples_count: Some(1),
+                        verification_json: None,
+                        change_reason: "seed",
+                        actor: None,
+                        expected_state: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let visible = ensure_forged_parser_visible(&auth, "linked_ocsf", &store, &log_sources).await;
+            assert_eq!(visible.is_ok(), sees_secret, "{who}: linked parser");
+            if let Err(hidden) = visible {
+                // The answer a parser that does not exist gets.
+                let status = ParsersForgeStatusUpdateRequest { status: "disabled".to_string() };
+                let missing = forge_update_status_inner(&auth, "missing_ocsf", status, &nodes, None, &store)
+                    .await
+                    .unwrap_err();
+                assert_eq!(hidden.to_string(), missing.to_string().replace("missing_ocsf", "linked_ocsf"));
+            }
+            assert!(ensure_forged_parser_visible(&auth, "neutral_ocsf", &store, &log_sources).await.is_ok(), "{who}");
+
+            // Revision 1 of `neutral_ocsf` read the hidden source.
+            let rollback = ParsersForgeRollbackRequest { revision: Some(1), ..Default::default() };
+            let result = forge_rollback_inner(&auth, "neutral_ocsf", rollback, &nodes, None, &store).await;
+            let refused = matches!(result, Err(ApiError::Forbidden(_)));
+            assert_eq!(refused, !may_edit || !sees_secret, "{who}: rollback: {result:?}");
+        }
+        server.abort();
+    }
+
+    fn stored_parser<'a>(
+        name: &'a str,
+        yaml: &'a str,
+        source_hint: Option<&'a str>,
+        log_source_id: Option<Uuid>,
+    ) -> UpsertForgedParserInput<'a> {
+        UpsertForgedParserInput {
+            tenant_id: "default",
+            name,
+            yaml_body: yaml,
+            ir_json: None,
+            fingerprint: None,
+            fingerprints: &[],
+            source_hint,
+            log_source_id,
+            is_builtin_override: false,
+            allow_raw_vrl: false,
+            samples_count: Some(1),
+            verification_json: None,
+            change_reason: "seed",
+            actor: None,
+            expected_state: None,
+        }
+    }
+
+    /// Callers that may edit parsers: with and without `audit:view`, and with `secret_fw` denied.
+    fn forge_editors() -> [(&'static str, AuthContext); 3] {
+        let perms = [permissions::PARSERS_VIEW, permissions::PARSERS_CREATE, permissions::PARSERS_EDIT];
+        let mut with_audit = perms.to_vec();
+        with_audit.push(permissions::AUDIT_VIEW);
+        let mut denied = auth_with_perms(&with_audit);
+        denied.denied_sources = ScopeSet::from_denied(["secret_fw".to_string()].into_iter().collect());
+        [("admin", auth_with_perms(&with_audit)), ("editor", auth_with_perms(&perms)), ("source denied", denied)]
+    }
+
+    /// NAN-6316 (f097, f132): without `audit:view` nobody binds a parser to `audit`, whatever its
+    /// name says, and everything else about the forge stays as it was for an Editor.
+    #[tokio::test]
+    async fn an_editor_cannot_bind_a_parser_to_audit_and_keeps_the_rest() {
+        let app = axum::Router::new().route(
+            "/internal/parsers/forge/promote",
+            axum::routing::post(|| async {
+                axum::Json(json!({ "promoted": true, "generation": 1, "hotswap_us": 1 }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = [format!("http://{}", listener.local_addr().unwrap())];
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let samples = http_proxy_samples();
+        let public = ForgeEngine::offline(ForgeConfig::default())
+            .forge(&samples, Some("public_fw"))
+            .await
+            .unwrap()
+            .parser_yaml
+            .replace("name: public_fw_ocsf", "name: neutral_ocsf");
+        let bound_to = |field: &str, value: serde_yaml::Value| {
+            let mut doc: serde_yaml::Value = serde_yaml::from_str(&public).unwrap();
+            doc[field] = value;
+            serde_yaml::to_string(&doc).unwrap()
+        };
+        let by_source = bound_to("source_type", "audit".into());
+        let by_alias = bound_to("match_values", serde_yaml::from_str("[public_fw, Audit_OCSF]").unwrap());
+
+        for (who, auth) in forge_editors() {
+            let sees_audit = who != "editor";
+            let scope = auth.effective_viewer_scope();
+            for (what, yaml, hint, reads_audit) in [
+                ("ordinary", &public, None, false),
+                ("ordinary, unnamed source", &public, Some("unknown"), false),
+                ("source type", &by_source, None, true),
+                ("route alias", &by_alias, None, true),
+                ("source hint", &public, Some("audit"), true),
+            ] {
+                let refused = reads_audit && !sees_audit;
+                let store = InMemoryForgeRegistryStore::default();
+                let promote = ParsersForgePromoteRequest {
+                    yaml: yaml.to_string(),
+                    source_hint: hint.map(str::to_string),
+                    fingerprint: None,
+                    change_reason: None,
+                    samples: samples.clone(),
+                    min_entity_coverage: None,
+                    log_source_id: None,
+                    allow_raw_vrl: false,
+                    backparse_recent: false,
+                    backparse_all_historical: false,
+                };
+                let result = forge_promote_inner_with_store(&auth, promote, &nodes, None, Some(&store)).await;
+                assert_eq!(matches!(result, Err(ApiError::Forbidden(_))), refused, "{who}: promote, {what}: {result:?}");
+                assert!(!refused || store.list_parsers("default").await.unwrap().is_empty(), "{who}: {what}");
+
+                let repair = ParsersForgeRepairRequest {
+                    existing_yaml: Some(yaml.to_string()),
+                    parser_name: Some("neutral_ocsf".to_string()),
+                    drifted_samples: samples.clone(),
+                    fingerprint: None,
+                    promote: false,
+                    provider: Some("offline".to_string()),
+                    max_rounds: Some(1),
+                    allow_global_builtin_override: false,
+                };
+                if hint.is_none() {
+                    let result =
+                        forge_repair_inner_with_store(&auth, repair, &nodes, None, None, &[], &[], None).await;
+                    assert_eq!(matches!(result, Err(ApiError::Forbidden(_))), refused, "{who}: repair, {what}: {result:?}");
+                }
+
+                // The same parser, stored by somebody else, and then replaced by an ordinary one.
+                let sources = InMemoryLogSourceStore::default();
+                let store = InMemoryForgeRegistryStore::default();
+                store.upsert_parser_revision(stored_parser("neutral_ocsf", yaml, hint, None)).await.unwrap();
+                let visible = ensure_forged_parser_visible(&auth, "neutral_ocsf", &store, &sources).await;
+                // A caller with per-source RBAC never sees a parser of an unnamed source.
+                let unnamed = who == "source denied" && hint == Some("unknown");
+                assert_eq!(visible.is_err(), refused || unnamed, "{who}: stored, {what}: {visible:?}");
+                store.upsert_parser_revision(stored_parser("neutral_ocsf", &public, None, None)).await.unwrap();
+                let rollback = ParsersForgeRollbackRequest { revision: Some(1), ..Default::default() };
+                let result = forge_rollback_inner(&auth, "neutral_ocsf", rollback, &nodes, None, &store).await;
+                // Revisions do not carry the hint.
+                let refused = refused && hint.is_none();
+                assert_eq!(matches!(result, Err(ApiError::Forbidden(_))), refused, "{who}: rollback, {what}: {result:?}");
+            }
+
+            // A parser whose log source was deleted: an Editor keeps it.
+            let gone = InMemoryForgeRegistryStore::default();
+            gone.upsert_parser_revision(stored_parser("neutral_ocsf", &public, None, Some(Uuid::now_v7())))
+                .await
+                .unwrap();
+            let rec = gone.get_parser("default", "neutral_ocsf").await.unwrap();
+            let sources = InMemoryLogSourceStore::default();
+            let hidden = forged_record_hidden(rec.as_ref(), &scope, Some(&sources)).await;
+            assert_eq!(hidden, who == "source denied", "{who}");
+
+            // The parsers that ship with nano.
+            let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/parsers-ocsf");
+            let mut checked = 0;
+            for entry in std::fs::read_dir(bundled).unwrap().flatten() {
+                let Ok(yaml) = std::fs::read_to_string(entry.path().join("parser.yaml")) else { continue };
+                assert!(ensure_forged_yaml_in_scope(&yaml, None, &scope).is_ok(), "{who}: {:?}", entry.path());
+                checked += 1;
+            }
+            assert!(checked > 30, "{checked}");
+        }
+        server.abort();
+    }
+
+    /// NAN-6316 (f097, f132): a repair by name refuses a parser of a hidden source before it fetches
+    /// live events, and when only ingest knows the parser it refuses the answer. Old revisions of a
+    /// hidden source are left out.
+    #[tokio::test]
+    async fn repair_and_revisions_do_not_show_a_hidden_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let samples = http_proxy_samples();
+        let engine = ForgeEngine::offline(ForgeConfig::default());
+        let public = engine.forge(&samples, Some("public_fw")).await.unwrap().parser_yaml;
+        let public = public.replace("name: public_fw_ocsf", "name: neutral_ocsf");
+        let secret = engine.forge(&samples, Some("secret_fw")).await.unwrap().parser_yaml;
+        let secret = secret.replace("name: secret_fw_ocsf", "name: neutral_ocsf");
+
+        for (who, auth) in forge_editors() {
+            for (what, yaml, reads_secret) in [("public", &public, false), ("secret", &secret, true)] {
+                let refused = reads_secret && who == "source denied";
+                let fetched = Arc::new(AtomicUsize::new(0));
+                let live = {
+                    let (fetched, samples) = (fetched.clone(), samples.clone());
+                    move || {
+                        fetched.fetch_add(1, Ordering::SeqCst);
+                        let answer = json!({ "source_type": "neutral", "samples": samples.clone(), "shapes": [] });
+                        async move { axum::Json(answer) }
+                    }
+                };
+                let answer = json!({
+                    "parser_name": "neutral_ocsf",
+                    "promotion_allowed": true,
+                    "promoted_v2": false,
+                    "repaired_yaml": yaml,
+                });
+                let app = axum::Router::new()
+                    .route("/internal/parsers/forge/samples", axum::routing::get(live))
+                    .route(
+                        "/internal/parsers/forge/repair",
+                        axum::routing::post(move || async move { axum::Json(answer) }),
+                    );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let nodes = [format!("http://{}", listener.local_addr().unwrap())];
+                let server = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                let repair = || ParsersForgeRepairRequest {
+                    existing_yaml: None,
+                    parser_name: Some("neutral_ocsf".to_string()),
+                    drifted_samples: Vec::new(),
+                    fingerprint: None,
+                    promote: false,
+                    provider: Some("offline".to_string()),
+                    max_rounds: Some(1),
+                    allow_global_builtin_override: false,
+                };
+
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir(dir.path().join("neutral_ocsf")).unwrap();
+                std::fs::write(dir.path().join("neutral_ocsf/parser.yaml"), yaml).unwrap();
+                let on_disk = [dir.path().to_path_buf()];
+                let store = InMemoryForgeRegistryStore::default();
+                let result =
+                    forge_repair_inner_with_store(&auth, repair(), &nodes, None, None, &[], &on_disk, Some(&store))
+                        .await;
+                assert_eq!(matches!(result, Err(ApiError::Forbidden(_))), refused, "{who}: on disk, {what}: {result:?}");
+                assert_eq!(result.is_ok(), !refused, "{who}: on disk, {what}: {result:?}");
+                assert_eq!(fetched.load(Ordering::SeqCst) == 0, refused, "{who}: live events, {what}");
+
+                // Only ingest knows the parser.
+                let result =
+                    forge_repair_inner_with_store(&auth, repair(), &nodes, None, None, &[], &[], Some(&store)).await;
+                assert_eq!(matches!(result, Err(ApiError::Forbidden(_))), refused, "{who}: ingest, {what}: {result:?}");
+                assert_eq!(result.is_ok(), !refused, "{who}: ingest, {what}: {result:?}");
+                server.abort();
+            }
+
+            let store = InMemoryForgeRegistryStore::default();
+            for yaml in [&secret, &public] {
+                store.upsert_parser_revision(stored_parser("neutral_ocsf", yaml, None, None)).await.unwrap();
+            }
+            let (_, Json(listed)) = forge_list_revisions_inner(&auth, "neutral_ocsf", &store).await.unwrap();
+            let mut shown: Vec<i32> = listed.revisions.iter().map(|revision| revision.revision).collect();
+            shown.sort_unstable();
+            assert_eq!(shown, if who == "source denied" { vec![2] } else { vec![1, 2] }, "{who}");
+            assert_eq!(listed.current_revision, Some(2), "{who}");
+        }
     }
 
     #[tokio::test]
@@ -27097,6 +27953,7 @@ samples:
 
     #[tokio::test]
     async fn nan6230_fable_r1_p1_1_and_p2_1_repair_union_rejects_failing_drift_and_enforces_caps() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         use ocsf_forge::ir::{
             ActivityRule, BranchSpec, FieldBinding, FramingSpec, GoldenSample, OcsfParserIr,
             RouterSpec, TransformOp,

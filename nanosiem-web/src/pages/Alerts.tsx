@@ -872,7 +872,7 @@ export function Alerts() {
   });
 
   return (
-    <div className="w-full px-6 pt-5 pb-6">
+    <div className="w-full px-1 sm:px-6 pt-5 pb-6">
       {/* Clean Page Title */}
       <h1 className="text-[20px] font-semibold leading-tight tracking-tight text-foreground">
         Alerts
@@ -887,7 +887,7 @@ export function Alerts() {
           placeholder="Search alerts, rules, names, addresses or case IDs"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          className="h-8 flex-1 min-w-[240px] rounded-md bg-card px-3 text-[13px]"
+          className="h-8 w-full sm:w-auto sm:flex-1 sm:min-w-[240px] rounded-md bg-card px-3 text-[13px]"
         />
 
         <Select

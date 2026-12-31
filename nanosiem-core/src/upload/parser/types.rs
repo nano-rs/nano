@@ -243,7 +243,10 @@ impl RecordError {
         Self {
             line_number,
             error_message: message.into(),
-            raw: Some(content.to_string()),
+            raw: Some(
+                crate::text_bounds::prefix_at_most(content, super::limits::MAX_ERROR_RAW_BYTES)
+                    .to_string(),
+            ),
         }
     }
 }
@@ -259,7 +262,8 @@ pub struct ParseResult {
     pub successful: usize,
     /// Number of failed records
     pub failed: usize,
-    /// Errors encountered during parsing
+    /// Errors encountered during parsing (the first ones only; `failed` is
+    /// the full count)
     pub errors: Vec<RecordError>,
     /// Column headers (for CSV files)
     pub headers: Option<Vec<String>>,
@@ -286,7 +290,9 @@ impl ParseResult {
 
     /// Add an error for a failed record
     pub fn add_error(&mut self, error: RecordError) {
-        self.errors.push(error);
+        if self.errors.len() < super::limits::MAX_RETAINED_ERRORS {
+            self.errors.push(error);
+        }
         self.failed += 1;
     }
 
@@ -328,6 +334,10 @@ pub enum ParseError {
 
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
+
+    /// The file would take far more memory than its size suggests.
+    #[error("File is too large to load: {0}")]
+    TooLarge(String),
 
     #[error("Empty file")]
     EmptyFile,

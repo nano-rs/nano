@@ -113,6 +113,7 @@ import { Button } from '@/components/ui/button';
 import { BetaBadge } from '@/components/ui/beta-badge';
 import { StatusBar } from './StatusBar';
 import { Logo } from '@/components/ui/logo';
+import { isValidBrandingLogoUrl, useWorkspaceBranding } from '@/lib/workspace-branding';
 import { ThemeSwatches } from '@/components/ui/theme-swatches';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 
@@ -764,7 +765,7 @@ function TopBar({
 
   return (
     <div
-      className="flex items-center gap-3 px-3.5 h-[42px] border-b border-border shrink-0"
+      className="flex items-center gap-2 sm:gap-3 px-2.5 sm:px-3.5 h-[42px] border-b border-border shrink-0"
       style={{ background: 'var(--panel)' }}
     >
       {/* Mobile hamburger menu */}
@@ -808,7 +809,7 @@ function TopBar({
         <div className="hidden md:flex empty:hidden items-center gap-2 min-w-0 text-muted-foreground">
           <AppBreadcrumbs />
         </div>
-        <span aria-current="page" className="font-medium text-foreground truncate shrink-0">
+        <span aria-current="page" className="font-medium text-foreground truncate min-w-0">
           {currentTitle}
         </span>
       </div>
@@ -925,6 +926,11 @@ function MainAppShell({ children }: AppLayoutProps) {
   const desktopNavRef = useRef<HTMLElement>(null);
   const pivt = usePivtState();
   const { capabilities, edition } = useCapabilities();
+  const branding = useWorkspaceBranding();
+  const customHeaderLogo =
+    branding.showInHeader && isValidBrandingLogoUrl(branding.logoDataUrl)
+      ? branding.logoDataUrl
+      : null;
   const { storageEngine } = useDeploymentFlags();
 
   // ── PIVT keyboard shortcuts (⌘. / ⌘⇧.) ────────────────────────────────
@@ -1682,10 +1688,21 @@ function MainAppShell({ children }: AppLayoutProps) {
                   'nano-nav-logo-link',
                   sidebarCollapsed ? 'nano-nav-sq' : 'inline-flex items-center rounded-md',
                 )}
-                title={sidebarCollapsed ? 'nano' : undefined}
+                title={sidebarCollapsed ? (branding.organizationName || 'nano') : undefined}
               >
                 {sidebarCollapsed ? (
                   <Logo className="w-[17px] h-[17px]" size="small" />
+                ) : customHeaderLogo ? (
+                  <span className="inline-flex items-center gap-2">
+                    <img
+                      src={customHeaderLogo}
+                      alt={branding.organizationName || 'Organization logo'}
+                      className="max-h-[22px] max-w-[124px] object-contain"
+                      data-testid="nav-custom-logo"
+                    />
+                    <span className="h-3.5 w-px shrink-0 bg-border" aria-hidden="true" />
+                    <Logo className="h-[13px] w-[13px] shrink-0 text-muted-foreground" size="small" alt="" />
+                  </span>
                 ) : (
                   <Logo className="h-[17px]" size="normal" />
                 )}
@@ -1996,8 +2013,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                     <DemoBanner />
                     <div
                       ref={scrollContainerRef}
-                      style={{ scrollbarGutter: 'stable both-edges' }}
-                      className="relative flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
+                      className="nano-scrollbar-gutter relative flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
                     >
                       <ScrollContainerProvider value={scrollContainerRef}>
                         <SidebarCollapsedProvider value={sidebarCollapsed}>
@@ -2032,7 +2048,19 @@ function MainAppShell({ children }: AppLayoutProps) {
                   onClick={(e) => handleNavClick(e, '/')}
                   className="inline-flex items-center"
                 >
-                  <Logo className="h-[17px]" size="normal" />
+                  {customHeaderLogo ? (
+                    <span className="inline-flex items-center gap-2">
+                      <img
+                        src={customHeaderLogo}
+                        alt={branding.organizationName || 'Organization logo'}
+                        className="max-h-[22px] max-w-[136px] object-contain"
+                      />
+                      <span className="h-3.5 w-px shrink-0 bg-border" aria-hidden="true" />
+                      <Logo className="h-[13px] w-[13px] shrink-0 text-muted-foreground" size="small" alt="" />
+                    </span>
+                  ) : (
+                    <Logo className="h-[17px]" size="normal" />
+                  )}
                 </Link>
               </div>
               {canSearch && (

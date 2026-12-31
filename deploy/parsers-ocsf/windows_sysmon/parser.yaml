@@ -1,6 +1,6 @@
 name: windows_sysmon_ocsf
 display_name: Microsoft Sysmon (OCSF)
-version: "1.1.1"
+version: "1.1.2"
 description: >
   Parses Windows Sysmon events in JSON form (top-level event_id + event_data)
   into complete OCSF 1.10.0 records, routed by Sysmon EventID:
@@ -151,7 +151,8 @@ parser_vrl: |
       hashes = []
       hs = string(ed.Hashes) ?? ""
       if hs != "" && hs != "-" {
-          for_each(split(hs, ",")) -> |_hi, htok| {
+          rows = map_values(split(hs, ",")) -> |htok| {
+              row = null
               htrim = strip_whitespace(htok)
               if contains(htrim, "=") {
                   hp = split(htrim, "=", limit: 2)
@@ -159,19 +160,21 @@ parser_vrl: |
                   hval = downcase(strip_whitespace(string(hp[1]) ?? ""))
                   if hval != "" && hval != "-" {
                       if halg == "MD5" {
-                          hashes = push(hashes, { "algorithm_id": 1, "algorithm": "MD5", "value": hval })
+                          row = { "algorithm_id": 1, "algorithm": "MD5", "value": hval }
                       } else if halg == "SHA1" || halg == "SHA-1" {
-                          hashes = push(hashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval })
+                          row = { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval }
                       } else if halg == "SHA256" || halg == "SHA-256" {
-                          hashes = push(hashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval })
+                          row = { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval }
                       } else if halg == "SHA512" || halg == "SHA-512" {
-                          hashes = push(hashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval })
+                          row = { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval }
                       } else if halg == "IMPHASH" {
-                          hashes = push(hashes, { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval })
+                          row = { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval }
                       }
                   }
               }
+              row
           }
+          hashes = filter(rows) -> |_ri, row| { row != null }
       }
 
       # The Image-based (acting/subject) process, assembled once. For 1007
@@ -211,6 +214,8 @@ parser_vrl: |
       category_name = "System Activity"
       activity_id = 99
       activity_name = "Other"
+
+      unread = false
 
       ocsf = {}
 
@@ -381,8 +386,8 @@ parser_vrl: |
           ocsf.query = { "hostname": downcase(string(ed.QueryName) ?? "") }
           qr = string(ed.QueryResults) ?? ""
           if qr != "" && qr != "-" {
-              ans_list = []
-              for_each(split(qr, ";")) -> |_ai, raw_a| {
+              rows = map_values(split(qr, ";")) -> |raw_a| {
+                  row = null
                   at = strip_whitespace(raw_a)
                   if at != "" && at != "-" {
                       ans = {}
@@ -403,9 +408,11 @@ parser_vrl: |
                       } else {
                           ans.rdata = replace(downcase(at), "::ffff:", "")
                       }
-                      if ans.rdata != "" { ans_list = push(ans_list, ans) }
+                      if ans.rdata != "" { row = ans }
                   }
+                  row
               }
+              ans_list = filter(rows) -> |_ri, row| { row != null }
               if length(ans_list) > 0 { ocsf.answers = ans_list }
           }
           actor_process = subject_process
@@ -414,6 +421,7 @@ parser_vrl: |
           ocsf.device = { "hostname": computer }
       } else {
           # unknown EventID -> Process Activity / Other, carry context.
+          unread = true
           # 1007 requires `process`; the only process this record describes is the
           # Image-based one, so it is both subject and (with its parent) actor.
           ocsf.process = subject_process
@@ -435,6 +443,11 @@ parser_vrl: |
       ocsf.severity = "Informational"
       ocsf.status_id = 1
       ocsf.status = "Success"
+      # An unread record that talks about a failure or a block does not say Success.
+      if unread && match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+          ocsf.status_id = 0
+          ocsf.status = "Unknown"
+      }
       ocsf.time = time_ms
       ocsf.raw_data = raw_log
       # Windows record_id is only unique within a host/channel stream and can be
@@ -558,3 +571,11 @@ samples:
       "class_uid": 1007
       "activity_id": 99
       "metadata.version": "1.10.0"
+  - raw: "{\"EventID\":999,\"note\":\"the request was blocked\"}"
+    hostile: true
+    expect:
+      status_id: 0
+  - raw: "{\"EventID\":999,\"note\":\"the request is ready\"}"
+    hostile: true
+    expect:
+      status_id: 1

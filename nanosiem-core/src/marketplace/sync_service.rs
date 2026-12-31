@@ -37,7 +37,8 @@ const MAX_MANIFEST_SIZE: u64 = 1_048_576;
 /// - 1: NAN-3514 introduced the version (every existing repo re-parses once).
 /// - 2: NAN-5284 `runtime: connector` agent entries map to `lookup`.
 /// - 3: declarative `runtime: bulk_feed` + adjacent `bulk_feed.yaml` dynamic sync.
-pub const SYNC_SCHEMA_VERSION: i32 = 3;
+/// - 4: NAN-6430 declarative `BulkFeed` `compression: zip` + `kind/slot: lookup_table`.
+pub const SYNC_SCHEMA_VERSION: i32 = 4;
 
 /// Whether `repo` is already synced at `commit` by the running sync code.
 ///
@@ -1115,7 +1116,7 @@ mod bulk_feed_sync_tests {
 
     #[test]
     fn dynamic_bulk_feed_runtime_syncs_arbitrary_slug_without_allowlist_and_rejects_symlinks() {
-        assert_eq!(SYNC_SCHEMA_VERSION, 3);
+        assert_eq!(SYNC_SCHEMA_VERSION, 4);
         let dir = std::env::temp_dir().join(format!(
             "nano_bf_sync_{}",
             uuid::Uuid::now_v7().simple()

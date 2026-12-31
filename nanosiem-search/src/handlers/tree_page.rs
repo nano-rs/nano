@@ -269,12 +269,12 @@ pub async fn get_tree_page(
             "Preview supports only the first roots page".into(),
         ));
     }
-    let query = preview_query(
-        request
-            .query
-            .as_deref()
-            .ok_or_else(|| SearchError::BadRequest("Missing preview query".into()))?,
-    )?;
+    let query = request
+        .query
+        .as_deref()
+        .ok_or_else(|| SearchError::BadRequest("Missing preview query".into()))?;
+    super::search::enforce_ai_query_policy(&state, query, "tree_page").await?;
+    let query = preview_query(query)?;
     let range = request
         .time_range
         .clone()
@@ -314,11 +314,30 @@ pub async fn get_tree_page(
         } else {
             None
         };
-        let mut resp = super::search::run_with_agent_class_if_needed(
-            &auth,
-            nano.execute_search_for_tenant(&preview_req, &scope, caller_tenant.as_deref()),
-        )
-        .await?;
+        // An agent credential stays in the Agent Lane pool here too (per-key rate limit, timeout,
+        // row cap): a preview is an ordinary search and must not be a way around those limits.
+        let mut resp = if auth.agent_credential {
+            let cancel =
+                std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
+            let tenant_nano = nano.for_tenant(caller_tenant.clone());
+            let principal = auth.credential_principal_id().to_string();
+            nanosiem_core::search::request_actor::with_request_actor(
+                admission_user,
+                state.agentlane.execute_npl_search_response(
+                    &tenant_nano,
+                    &principal,
+                    &preview_req,
+                    &scope,
+                    Some(std::sync::Arc::clone(&cancel)),
+                    None,
+                ),
+            )
+            .await
+            .map_err(|err| super::search::agentlane_search_error(err, cancel.is_cancelled()))?
+        } else {
+            nano.execute_search_for_tenant(&preview_req, &scope, caller_tenant.as_deref())
+                .await?
+        };
         nanosiem_core::search::external_executor::redact_search_response_for_tenant(
             &mut resp,
             caller_tenant.as_deref(),

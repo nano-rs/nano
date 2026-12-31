@@ -90,6 +90,12 @@ impl Aggregation {
         {
             return format!("perc{pct}({field})");
         }
+        // A plain field is shown as written: this is a column label, not nPL.
+        if let (Some(field), None, None) = (&self.field, &self.field_expr, &self.condition) {
+            if !matches!(self.func, AggFunc::HistogramQuantile(_)) {
+                return format!("{}({field})", self.func.as_str());
+            }
+        }
         Aggregation { alias: None, ..self.clone() }.pretty_print()
     }
 

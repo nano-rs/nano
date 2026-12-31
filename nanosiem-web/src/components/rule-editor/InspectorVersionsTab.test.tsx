@@ -2,38 +2,23 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { RuleVersionResponse } from '@/lib/api/types';
 
 const mock = vi.hoisted(() => ({
   versions: [] as RuleVersionResponse[],
   loading: false,
+  error: null as { message: string } | null,
   refetch: vi.fn(),
-  revert: vi.fn(),
-  reverting: false,
-  toastSuccess: vi.fn(),
-  toastInfo: vi.fn(),
-  toastError: vi.fn(),
 }));
 
 vi.mock('@/hooks/use-api', () => ({
   useRuleVersions: () => ({
     data: mock.versions,
     loading: mock.loading,
+    error: mock.error,
     refetch: mock.refetch,
   }),
-  useRevertRuleVersion: () => ({
-    mutate: mock.revert,
-    loading: mock.reverting,
-  }),
-}));
-
-vi.mock('sonner', () => ({
-  toast: {
-    success: (...args: unknown[]) => mock.toastSuccess(...args),
-    info: (...args: unknown[]) => mock.toastInfo(...args),
-    error: (...args: unknown[]) => mock.toastError(...args),
-  },
 }));
 
 import { InspectorVersionsTab } from './InspectorVersionsTab';
@@ -43,11 +28,12 @@ function makeVersion(
 ): RuleVersionResponse {
   return {
     rule_id: 'rule_123',
-    name: 'suspicious_powershell',
+    name: 'nano_threatfox_ioc_hit',
     severity: 'high',
     enabled: true,
     is_active: false,
-    created_at: new Date(Date.now() - 60_000).toISOString(),
+    created_at: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+    created_by_name: 'nano demo admin',
     change_reason: 'manual_edit',
     ...overrides,
   };
@@ -57,279 +43,214 @@ beforeEach(() => {
   vi.clearAllMocks();
   mock.versions = [];
   mock.loading = false;
-  mock.reverting = false;
-  mock.revert.mockResolvedValue({});
+  mock.error = null;
 });
 
 afterEach(cleanup);
 
-describe('InspectorVersionsTab', () => {
-  it('diffs CURRENT version against its predecessor (v2 -> v3) so edits are visible', () => {
+describe('InspectorVersionsTab (NAN-6288 plain version list)', () => {
+  it('renders newest-first list with helper text, plain-English reasons, and zero inline diff or Revert buttons', () => {
     const v1 = makeVersion({
       id: 1,
       version_number: 1,
-      query: 'class_uid=1007 process.name="powershell.exe"',
+      query: 'class_uid=1007',
       change_reason: 'initial_creation',
+      created_by_name: 'nano.rs',
     });
     const v2 = makeVersion({
       id: 2,
       version_number: 2,
-      query: 'class_uid=1007 process.name="powershell.exe" | where count > 1',
-      change_reason: 'manual_edit',
+      query: 'class_uid=1007',
+      change_reason: 'AI tuning triage hints approved: scanner filter',
+      created_by_name: 'nano demo admin',
     });
     const v3 = makeVersion({
       id: 3,
       version_number: 3,
-      query: 'class_uid=1007 process.name="powershell.exe" | where count > 5',
-      change_reason: 'Auto-tuning applied: raise threshold',
-      is_active: true,
-    });
-    mock.versions = [v3, v2, v1];
-
-    render(<InspectorVersionsTab ruleId="rule_123" currentQuery={v3.query} />);
-    fireEvent.click(screen.getByTestId('rule-version-v3'));
-
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v2 → v3');
-    const diffEl = screen.getByTestId('version-diff-view');
-    expect(diffEl.textContent).toContain('| where count > 1');
-    expect(diffEl.textContent).toContain('| where count > 5');
-    // v3 equals currentQuery, so no comparison toggle or revert button is needed.
-    expect(screen.queryByRole('group', { name: 'Diff comparison mode' })).toBeNull();
-    expect(screen.queryByRole('button', { name: /Revert to v3/i })).toBeNull();
-  });
-
-  it('defaults older versions to vs prev and toggles cleanly to vs current', () => {
-    const v1 = makeVersion({
-      id: 1,
-      version_number: 1,
-      query: 'class_uid=3002 status_id=2',
-      change_reason: 'initial_creation',
-    });
-    const v2 = makeVersion({
-      id: 2,
-      version_number: 2,
-      query: 'class_uid=3002 status_id=2 user.name!="svc_health"',
+      query: 'class_uid=1007 action_id!=2',
       change_reason: 'manual_edit',
-    });
-    const v3 = makeVersion({
-      id: 3,
-      version_number: 3,
-      query: 'class_uid=3002 status_id=2 user.name!="svc_health" | stats count by src_endpoint.ip',
-      change_reason: 'Auto-tuning applied',
+      created_by_name: 'nano demo admin',
       is_active: true,
     });
-    mock.versions = [v3, v2, v1];
+    // Pass ascending to verify newest-first sorting
+    mock.versions = [v1, v2, v3];
 
-    render(<InspectorVersionsTab ruleId="rule_123" currentQuery={v3.query} />);
-    fireEvent.click(screen.getByTestId('rule-version-v2'));
-
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v1 → v2');
-    const vsPrev = screen.getByRole('button', { name: 'vs prev' });
-    const vsCurrent = screen.getByRole('button', { name: 'vs current' });
-    expect(vsPrev.getAttribute('aria-pressed')).toBe('true');
-    expect(vsCurrent.getAttribute('aria-pressed')).toBe('false');
-
-    fireEvent.click(vsCurrent);
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v2 vs current');
-    expect(vsCurrent.getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByTestId('version-diff-view').textContent).toContain(
-      '| stats count by src_endpoint.ip',
+    const onSelectVersion = vi.fn();
+    render(
+      <InspectorVersionsTab
+        ruleId="rule_123"
+        versions={mock.versions}
+        selectedVersionId={null}
+        onSelectVersion={onSelectVersion}
+      />,
     );
 
-    // Selecting another version resets the toggle back to vs prev.
-    fireEvent.click(screen.getByTestId('rule-version-v3'));
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v2 → v3');
-  });
+    expect(screen.getByText('Select a version to compare it with current.')).toBeTruthy();
 
-  it('renders an active initial v1 cleanly as Initial snapshot with no misleading diff header', () => {
-    const v1 = makeVersion({
-      id: 10,
-      version_number: 1,
-      query: 'class_uid=4003 query.hostname="evil.example"',
-      change_reason: 'initial_creation',
-      is_active: true,
-    });
-    mock.versions = [v1];
+    const rows = screen.getAllByRole('button');
+    expect(rows.map((r) => r.getAttribute('data-testid'))).toEqual([
+      'rule-version-v3',
+      'rule-version-v2',
+      'rule-version-v1',
+    ]);
 
-    render(<InspectorVersionsTab ruleId="rule_123" currentQuery={v1.query} />);
-    fireEvent.click(screen.getByTestId('rule-version-v1'));
+    expect(rows[0].textContent).toContain('v3');
+    expect(rows[0].textContent).toContain('Current');
+    expect(rows[0].textContent).toContain('Query edited');
+    expect(rows[0].textContent).toContain('nano demo admin');
+    expect(rows[0].getAttribute('aria-current')).toBe('true');
 
-    const snapshot = screen.getByTestId('version-initial-snapshot');
-    expect(snapshot.textContent).toContain('Initial snapshot');
-    expect(snapshot.textContent).toContain('class_uid=4003 query.hostname="evil.example"');
-    expect(snapshot.textContent).not.toContain('Removed');
-    expect(snapshot.textContent).not.toContain('Added');
-    expect(snapshot.textContent).not.toContain('selected vs current');
+    expect(rows[1].textContent).toContain('Triage hint approved from AI tuning');
+    expect(rows[2].textContent).toContain('Rule created');
+    expect(rows[2].textContent).toContain('nano.rs');
+
+    // Selecting v2 emits v2 to parent; zero inline diff or Revert button in the rail.
+    fireEvent.click(rows[1]);
+    expect(onSelectVersion).toHaveBeenCalledWith(v2);
     expect(screen.queryByTestId('version-diff-view')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Revert|Restore/i })).toBeNull();
   });
 
-  it('renders non-active v1 that differs from currentQuery as v1 vs current with revert action', async () => {
-    const v1 = makeVersion({
-      id: 1,
-      version_number: 1,
-      query: 'class_uid=1007 process.name="cmd.exe"',
-      change_reason: 'initial_creation',
-      is_active: false,
-    });
-    const v2 = makeVersion({
-      id: 2,
-      version_number: 2,
-      query: 'class_uid=1007 process.name="cmd.exe" actor.user.name!="SYSTEM"',
-      change_reason: 'Auto-tuning applied',
-      is_active: true,
-    });
-    mock.versions = [v2, v1];
-    const onReverted = vi.fn();
+  it('marks the compared version with "Comparing" and clicking Current returns to editor', () => {
+    const v1 = makeVersion({ id: 1, version_number: 1, query: 'class_uid=3002', change_reason: 'initial_creation' });
+    const v2 = makeVersion({ id: 2, version_number: 2, query: 'class_uid=3002 status_id=2', is_active: true });
+
+    const onSelectVersion = vi.fn();
+    render(
+      <InspectorVersionsTab
+        ruleId="rule_123"
+        versions={[v2, v1]}
+        selectedVersionId={1}
+        onSelectVersion={onSelectVersion}
+      />,
+    );
+
+    const v1Row = screen.getByTestId('rule-version-v1');
+    const v2Row = screen.getByTestId('rule-version-v2');
+    expect(v1Row.textContent).toContain('Comparing');
+    expect(v1Row.getAttribute('aria-current')).toBe('true');
+    expect(v2Row.textContent).toContain('Current');
+    expect(v2Row.getAttribute('aria-current')).toBeNull();
+
+    fireEvent.click(v2Row);
+    expect(onSelectVersion).toHaveBeenCalledWith(null);
+  });
+
+  it('shows Draft (unsaved) when dirty and allows comparing saved Current against draft', () => {
+    const v1 = makeVersion({ id: 1, version_number: 1, query: 'class_uid=3002', is_active: true });
+    const onSelectVersion = vi.fn();
 
     render(
       <InspectorVersionsTab
         ruleId="rule_123"
-        currentQuery={v2.query}
-        onReverted={onReverted}
+        versions={[v1]}
+        dirty
+        selectedVersionId={null}
+        onSelectVersion={onSelectVersion}
       />,
     );
+
+    const draftRow = screen.getByTestId('rule-version-draft');
+    expect(draftRow.textContent).toContain('Draft (unsaved)');
+    expect(draftRow.getAttribute('aria-current')).toBe('true');
+
+    // Clicking saved v1 while dirty opens v1 vs unsaved draft comparison
     fireEvent.click(screen.getByTestId('rule-version-v1'));
+    expect(onSelectVersion).toHaveBeenCalledWith(v1);
 
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v1 vs current');
-    expect(screen.queryByRole('group', { name: 'Diff comparison mode' })).toBeNull();
-    expect(screen.getByTestId('version-diff-view').textContent).toContain('actor.user.name!="SYSTEM"');
+    // Clicking Draft returns to editor
+    fireEvent.click(draftRow);
+    expect(onSelectVersion).toHaveBeenLastCalledWith(null);
+  });
 
-    // Revert flow remains intact.
-    fireEvent.click(screen.getByRole('button', { name: 'Revert to v1' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Revert rule' }));
-
-    await waitFor(() =>
-      expect(mock.revert).toHaveBeenCalledWith({ ruleId: 'rule_123', versionId: 1 }),
+  it('shows "No earlier versions to compare." when only one version exists and not dirty', () => {
+    const v1 = makeVersion({ id: 1, version_number: 1, query: 'class_uid=3002', is_active: true });
+    render(<InspectorVersionsTab ruleId="rule_123" versions={[v1]} />);
+    expect(screen.getByTestId('no-earlier-versions').textContent).toBe(
+      'No earlier versions to compare.',
     );
-    expect(mock.refetch).toHaveBeenCalledTimes(1);
-    expect(onReverted).toHaveBeenCalledTimes(1);
-    expect(mock.toastSuccess).toHaveBeenCalledWith('Reverted to v1');
   });
 
-  it('renders non-active v1 equal to currentQuery as Initial snapshot without empty diff chrome', () => {
-    const v1 = makeVersion({
-      id: 1,
-      version_number: 1,
-      query: 'class_uid=1007 process.name="cmd.exe"',
-      change_reason: 'initial_creation',
-      is_active: false,
-    });
-    const v2 = makeVersion({
-      id: 2,
-      version_number: 2,
-      query: 'class_uid=1007 process.name="cmd.exe"',
-      change_reason: 'AI tuning triage hints approved',
-      is_active: true,
-    });
-    mock.versions = [v2, v1];
+  it('renders loading and error states with Retry', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <InspectorVersionsTab ruleId="rule_123" versions={[]} loading onRetry={onRetry} />,
+    );
+    expect(screen.getByText('Loading versions…')).toBeTruthy();
 
-    render(<InspectorVersionsTab ruleId="rule_123" currentQuery={v2.query} />);
-    fireEvent.click(screen.getByTestId('rule-version-v1'));
-
-    expect(screen.getByTestId('version-initial-snapshot').textContent).toContain('Initial snapshot');
-    expect(screen.getByRole('button', { name: 'Revert to v1' })).toBeTruthy();
-
-    // Clicking v2 (hints update with identical query) clarifies no query changes occurred.
-    fireEvent.click(screen.getByTestId('rule-version-v2'));
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v1 → v2');
-    expect(screen.getByTestId('version-diff-view').textContent).toContain('No query changes');
+    rerender(
+      <InspectorVersionsTab
+        ruleId="rule_123"
+        versions={[]}
+        loading={false}
+        error={{ message: '503 Service Unavailable' }}
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.getByText('Could not load versions')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it('focuses an externally requested version id and notifies caller', () => {
+  it('supports keyboard ArrowDown/ArrowUp navigation and resolves focusVersionId deep link', () => {
     const v1 = makeVersion({ id: 101, version_number: 1, query: 'class_uid=3002' });
-    const v2 = makeVersion({
-      id: 102,
-      version_number: 2,
-      query: 'class_uid=3002 status_id=2',
-      is_active: true,
-    });
-    mock.versions = [v2, v1];
+    const v2 = makeVersion({ id: 102, version_number: 2, query: 'class_uid=3002 status_id=2', is_active: true });
+    const onSelectVersion = vi.fn();
     const onFocusConsumed = vi.fn();
 
     render(
       <InspectorVersionsTab
         ruleId="rule_123"
-        currentQuery={v2.query}
-        focusVersionId={102}
+        versions={[v2, v1]}
+        onSelectVersion={onSelectVersion}
+        focusVersionId={101}
         onFocusConsumed={onFocusConsumed}
       />,
     );
 
+    expect(onSelectVersion).toHaveBeenCalledWith(v1);
     expect(onFocusConsumed).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v1 → v2');
+
+    const v2Row = screen.getByTestId('rule-version-v2');
+    const v1Row = screen.getByTestId('rule-version-v1');
+    v2Row.focus();
+    fireEvent.keyDown(v2Row.closest('ol')!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(v1Row);
+    fireEvent.keyDown(v1Row.closest('ol')!, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(v2Row);
   });
 
-  it('shows v1 vs current diff when active v1 has unsaved editor edits', () => {
-    const v1 = makeVersion({
-      id: 1,
-      version_number: 1,
-      query: 'class_uid=1007 process.name="powershell.exe"',
-      change_reason: 'initial_creation',
-      is_active: true,
-    });
-    mock.versions = [v1];
+  it('waits while loading and consumes focusVersionId even when the target ID is absent', () => {
+    const v1 = makeVersion({ id: 101, version_number: 1, query: 'class_uid=3002', is_active: true });
+    const onSelectVersion = vi.fn();
+    const onFocusConsumed = vi.fn();
 
-    render(
+    const { rerender } = render(
       <InspectorVersionsTab
         ruleId="rule_123"
-        currentQuery='class_uid=1007 process.name="powershell.exe" actor.user.name!="svc"'
+        versions={[]}
+        loading
+        onSelectVersion={onSelectVersion}
+        focusVersionId={999}
+        onFocusConsumed={onFocusConsumed}
       />,
     );
-    fireEvent.click(screen.getByTestId('rule-version-v1'));
 
-    expect(screen.queryByTestId('version-initial-snapshot')).toBeNull();
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v1 vs current');
-    expect(screen.getByTestId('version-diff-view').textContent).toContain('actor.user.name!="svc"');
-  });
+    // Must not consume before versions finish loading
+    expect(onFocusConsumed).not.toHaveBeenCalled();
 
-  it('shows an informative toast when revert returns changed: false (hints/pause-only no-op)', async () => {
-    const v1 = makeVersion({
-      id: 1,
-      version_number: 1,
-      query: 'class_uid=1007 process.name="cmd.exe"',
-      change_reason: 'initial_creation',
-      is_active: false,
-    });
-    const v2 = makeVersion({
-      id: 2,
-      version_number: 2,
-      query: 'class_uid=1007 process.name="cmd.exe"',
-      change_reason: 'AI tuning triage hints approved',
-      is_active: true,
-    });
-    mock.versions = [v2, v1];
-    mock.revert.mockResolvedValue({ success: true, changed: false, new_version_id: 2 });
-
-    render(<InspectorVersionsTab ruleId="rule_123" currentQuery={v2.query} />);
-    fireEvent.click(screen.getByTestId('rule-version-v1'));
-    fireEvent.click(screen.getByRole('button', { name: 'Revert to v1' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Revert rule' }));
-
-    await waitFor(() =>
-      expect(mock.revert).toHaveBeenCalledWith({ ruleId: 'rule_123', versionId: 1 }),
+    rerender(
+      <InspectorVersionsTab
+        ruleId="rule_123"
+        versions={[v1]}
+        loading={false}
+        onSelectVersion={onSelectVersion}
+        focusVersionId={999}
+        onFocusConsumed={onFocusConsumed}
+      />,
     );
-    expect(mock.toastSuccess).not.toHaveBeenCalled();
-    expect(mock.toastInfo).toHaveBeenCalledWith(
-      'Rule query and metadata already match v1 (triage hints and pause state are managed separately).',
-    );
-  });
 
-  it('sorts versions descending and resets expanded selection when ruleId changes', () => {
-    const v1 = makeVersion({ id: 1, version_number: 1, query: 'class_uid=3002' });
-    const v2 = makeVersion({
-      id: 2,
-      version_number: 2,
-      query: 'class_uid=3002 status_id=2',
-      is_active: true,
-    });
-    // Intentionally pass ascending order to verify descending sort.
-    mock.versions = [v1, v2];
-
-    const { rerender } = render(<InspectorVersionsTab ruleId="rule_A" currentQuery={v2.query} />);
-    fireEvent.click(screen.getByTestId('rule-version-v2'));
-    expect(screen.getByTestId('version-diff-label').textContent).toBe('v1 → v2');
-
-    rerender(<InspectorVersionsTab ruleId="rule_B" currentQuery={v2.query} />);
-    expect(screen.queryByTestId('version-diff-view')).toBeNull();
+    expect(onSelectVersion).not.toHaveBeenCalled();
+    expect(onFocusConsumed).toHaveBeenCalledTimes(1);
   });
 });

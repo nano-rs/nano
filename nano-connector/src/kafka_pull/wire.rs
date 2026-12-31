@@ -37,6 +37,18 @@ pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 /// Maximum decompressed size of a single RecordBatch / MessageSet (`128 MiB`).
 pub const MAX_DECOMPRESSED_BATCH_BYTES: usize = 128 * 1024 * 1024;
 
+/// Bytes one Fetch response may decompress to, summed over every partition and
+/// batch in it. The per-batch cap alone let a 64 MiB frame full of small
+/// compressed batches expand to many GiB before anything was emitted. Batches
+/// past this budget are left for the next poll, not dropped.
+pub const MAX_DECOMPRESSED_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// In-memory bookkeeping (record structs, topic names, header entries) one Fetch
+/// response may need. A header costs 2 bytes on the wire and about 48 in memory,
+/// so the byte budget above does not bound it. Room for a full batch of one
+/// million records, even with the longest legal topic name.
+pub const MAX_RESPONSE_RECORD_OVERHEAD_BYTES: usize = 384 * 1024 * 1024;
+
 /// Default connect, TLS handshake, read, and write timeout (`30s`).
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -85,6 +97,22 @@ pub enum WireError {
     UnsupportedCompression(String),
     #[error("decompressed batch exceeds limit of {MAX_DECOMPRESSED_BATCH_BYTES} bytes")]
     DecompressedTooLarge,
+    #[error(
+        "record batch needs more than {MAX_RESPONSE_RECORD_OVERHEAD_BYTES} bytes to hold its records and headers"
+    )]
+    RecordOverheadTooLarge,
+    /// The batch itself may be fine: earlier batches of the same Fetch response
+    /// used up the shared budget. Internal to the decoder, which defers it.
+    #[error("Fetch response decode budget is used up")]
+    ResponseBudgetExhausted,
+    #[error("record batch has {0}, more than the supported limit")]
+    TooManyEntries(String),
+    /// The response ends inside its first batch. The rest is still on the broker.
+    #[error("record batch was cut off in the Fetch response")]
+    CutOffBatch {
+        /// Size of the whole batch, when its header arrived.
+        needed: Option<usize>,
+    },
     #[error("unsupported Kafka record magic byte: {0}")]
     UnsupportedMagic(i8),
     #[error("SASL error: {0}")]
@@ -304,6 +332,31 @@ pub struct FetchPartitionRequest {
     pub max_bytes: i32,
 }
 
+/// Why the batch at the head of a partition could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeFailure {
+    pub error: String,
+    pub kind: DecodeFailureKind,
+}
+
+/// What a consumer may do about an undecodable batch. Losing good logs is worse
+/// than a waiting partition, so everything that is not listed as
+/// [`Self::Unusable`] must be kept and tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeFailureKind {
+    /// The whole batch arrived and is proven to be damaged, or it is over the
+    /// hard size limit. No later try can read it.
+    Unusable {
+        /// Offset right after the batch.
+        skip_to: i64,
+    },
+    /// Only a part of the batch arrived: fetch again with more room.
+    CutOff { needed: Option<usize> },
+    /// The batch may be fine, but this version cannot read it (unknown codec or
+    /// record version), or reading failed for another reason.
+    Unreadable,
+}
+
 /// Fetch response for a single partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchPartitionResponse {
@@ -316,10 +369,8 @@ pub struct FetchPartitionResponse {
     /// Next offset after the highest decoded batch/record (including control batches),
     /// or `None` if no batches were present in this response.
     pub next_offset: Option<i64>,
-    /// Isolated per-partition batch decode error (corrupted CRC, zip-bomb cap,
-    /// malformed compression frame) so sibling partitions in the same Fetch
-    /// response continue without starvation (Pull P0-3).
-    pub decode_error: Option<String>,
+    /// Set when the batch at the requested offset could not be decoded.
+    pub decode_failure: Option<DecodeFailure>,
 }
 
 /// Pure-Rust Kafka broker connection implementing core consumer RPCs.
@@ -842,7 +893,7 @@ impl KafkaBrokerClient {
         let mut r = WireReader::new(&resp);
         let _throttle_time_ms = r.read_i32()?;
         let topic_count = r.read_array_len()?;
-        let mut results = Vec::new();
+        let mut parts: Vec<(FetchPartitionResponse, Vec<u8>)> = Vec::new();
         for _ in 0..topic_count {
             let topic = r.read_string()?;
             let part_count = r.read_array_len()?;
@@ -857,40 +908,60 @@ impl KafkaBrokerClient {
                     let _producer_id = r.read_i64()?;
                     let _first_offset = r.read_i64()?;
                 }
-                let raw_records = r.read_nullable_bytes()?;
+                let raw_records = r.read_nullable_bytes()?.unwrap_or_default();
+                parts.push((
+                    FetchPartitionResponse {
+                        topic: topic.clone(),
+                        partition,
+                        error_code,
+                        high_watermark,
+                        last_stable_offset,
+                        records: Vec::new(),
+                        next_offset: None,
+                        decode_failure: None,
+                    },
+                    raw_records,
+                ));
+            }
+        }
+        drop(resp);
+
+        // Decode in the order the caller asked for, whatever order the broker
+        // answered in: the first partition always has the whole budget, so a
+        // caller that rotates its request order starves no partition.
+        let request_rank: HashMap<(&str, i32), usize> = topics
+            .iter()
+            .flat_map(|(topic, ps)| ps.iter().map(move |p| (*topic, p.partition)))
+            .enumerate()
+            .map(|(rank, key)| (key, rank))
+            .collect();
+        parts.sort_by_key(|(resp, _)| {
+            request_rank
+                .get(&(resp.topic.as_str(), resp.partition))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+
+        let mut budget = DecodeBudget::for_response();
+        let mut results = Vec::with_capacity(parts.len());
+        for (mut part, raw_records) in parts {
+            if part.error_code == ERR_NONE && !raw_records.is_empty() {
                 let min_offset = requested_offsets
-                    .get(&(topic.as_str(), partition))
+                    .get(&(part.topic.as_str(), part.partition))
                     .copied()
                     .unwrap_or(0);
-
-                let (records, next_offset, decode_error) = match raw_records {
-                    Some(bytes) if !bytes.is_empty() && error_code == ERR_NONE => {
-                        match decode_records_buffer(&topic, partition, &bytes) {
-                            Ok(decoded) => {
-                                let filtered = decoded
-                                    .records
-                                    .into_iter()
-                                    .filter(|rec| rec.offset >= min_offset)
-                                    .collect();
-                                (filtered, decoded.next_offset, None)
-                            }
-                            Err(err) => (Vec::new(), None, Some(err.to_string())),
-                        }
-                    }
-                    _ => (Vec::new(), None, None),
-                };
-
-                results.push(FetchPartitionResponse {
-                    topic: topic.clone(),
-                    partition,
-                    error_code,
-                    high_watermark,
-                    last_stable_offset,
-                    records,
-                    next_offset,
-                    decode_error,
-                });
+                let decoded = decode_partition_records(
+                    &part.topic,
+                    part.partition,
+                    &raw_records,
+                    min_offset,
+                    &mut budget,
+                );
+                part.records = decoded.records;
+                part.next_offset = decoded.next_offset;
+                part.decode_failure = decoded.failure;
             }
+            results.push(part);
         }
         Ok(results)
     }
@@ -1060,101 +1131,321 @@ pub fn decode_records_buffer(
     partition: i32,
     buf: &[u8],
 ) -> Result<DecodedBatchBuffer, WireError> {
-    decode_records_buffer_with_depth(topic, partition, buf, 0)
+    let mut out = DecodedBatchBuffer {
+        records: Vec::new(),
+        next_offset: None,
+    };
+    decode_batches(topic, partition, buf, 0, &mut DecodeBudget::for_response(), &mut out)
+        .map_err(|stop| stop.error)?;
+    Ok(out)
 }
 
-fn decode_records_buffer_with_depth(
+/// What is left of the per-response decode limits.
+#[derive(Clone, Copy)]
+struct DecodeBudget {
+    decompressed: usize,
+    overhead: usize,
+    untouched: bool,
+}
+
+impl DecodeBudget {
+    fn for_response() -> Self {
+        Self::new(
+            MAX_DECOMPRESSED_RESPONSE_BYTES,
+            MAX_RESPONSE_RECORD_OVERHEAD_BYTES,
+        )
+    }
+
+    fn new(decompressed: usize, overhead: usize) -> Self {
+        Self {
+            decompressed,
+            overhead,
+            untouched: true,
+        }
+    }
+
+    fn charge_overhead(&mut self, bytes: usize) -> Result<(), WireError> {
+        self.untouched = false;
+        self.overhead = self
+            .overhead
+            .checked_sub(bytes)
+            .ok_or(WireError::ResponseBudgetExhausted)?;
+        Ok(())
+    }
+
+    fn charge_record(&mut self, topic: &str) -> Result<(), WireError> {
+        self.charge_overhead(std::mem::size_of::<KafkaRecord>() + topic.len())
+    }
+
+    fn decompress(&mut self, codec: u8, data: &[u8]) -> Result<Vec<u8>, WireError> {
+        self.untouched = false;
+        let limit = self.decompressed.min(MAX_DECOMPRESSED_BATCH_BYTES);
+        let out = match codec {
+            1 => gunzip_bounded(data, limit),
+            2 => snappy_decompress_bounded(data, limit),
+            3 => lz4_frame_decompress_bounded(data, limit),
+            4 => zstd_decompress_bounded(data, limit),
+            other => Err(WireError::UnsupportedCompression(format!(
+                "unknown codec {other}"
+            ))),
+        }
+        .map_err(|e| match e {
+            WireError::DecompressedTooLarge if limit < MAX_DECOMPRESSED_BATCH_BYTES => {
+                WireError::ResponseBudgetExhausted
+            }
+            e => e,
+        })?;
+        self.decompressed -= out.len();
+        Ok(out)
+    }
+}
+
+/// Why [`decode_batches`] stopped, and where the batch it stopped at sits.
+struct DecodeStop {
+    error: WireError,
+    /// No budget had been used when the batch was tried, so it cannot be decoded
+    /// at all, however often it is fetched.
+    had_full_budget: bool,
+    /// Offset after the batch, when its (or the following batch's) header says so.
+    skip_to: Option<i64>,
+}
+
+impl WireError {
+    /// True only for an error that proves a complete batch is damaged or over a
+    /// hard size limit. Everything else, also a new kind of error, is kept.
+    fn proves_batch_unusable(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol(_)
+                | Self::CrcMismatch { .. }
+                | Self::DecompressedTooLarge
+                | Self::RecordOverheadTooLarge
+                | Self::TooManyEntries(_)
+        )
+    }
+}
+
+struct DecodedPartition {
+    records: Vec<KafkaRecord>,
+    next_offset: Option<i64>,
+    failure: Option<DecodeFailure>,
+}
+
+/// Decode one partition of a Fetch response starting at `min_offset`.
+///
+/// Good batches ahead of a bad one are returned, so the bad batch is at the head
+/// of the next fetch. `failure` is set only when the bad batch IS at the head.
+/// A batch that merely ran into the shared response budget is left for the next
+/// poll without an error.
+fn decode_partition_records(
+    topic: &str,
+    partition: i32,
+    buf: &[u8],
+    min_offset: i64,
+    budget: &mut DecodeBudget,
+) -> DecodedPartition {
+    let mut out = DecodedBatchBuffer {
+        records: Vec::new(),
+        next_offset: None,
+    };
+    let stop = decode_batches(topic, partition, buf, 0, budget, &mut out).err();
+    out.records.retain(|rec| rec.offset >= min_offset);
+    let progressed = out.next_offset.is_some_and(|next| next > min_offset);
+    let failure = stop.filter(|_| !progressed).and_then(|stop| {
+        let error = match stop.error {
+            WireError::ResponseBudgetExhausted if !stop.had_full_budget => return None,
+            WireError::ResponseBudgetExhausted => WireError::RecordOverheadTooLarge,
+            other => other,
+        };
+        let kind = match &error {
+            WireError::CutOffBatch { needed } => DecodeFailureKind::CutOff { needed: *needed },
+            e if e.proves_batch_unusable() => DecodeFailureKind::Unusable {
+                skip_to: stop
+                    .skip_to
+                    .filter(|&to| to > min_offset)
+                    .unwrap_or_else(|| min_offset.saturating_add(1)),
+            },
+            _ => DecodeFailureKind::Unreadable,
+        };
+        Some(DecodeFailure {
+            error: error.to_string(),
+            kind,
+        })
+    });
+    DecodedPartition {
+        records: out.records,
+        next_offset: out.next_offset,
+        failure,
+    }
+}
+
+/// Offset right after the batch at `pos`. A damaged header must not make us skip
+/// good data, so it is taken from the first of these that can be trusted:
+/// the next batch when that one is intact, the batch's own header when its
+/// checksum is right, else the smaller of the two counts in its header.
+fn offset_after_batch(buf: &[u8], pos: usize) -> Option<i64> {
+    let i64_at = |at: usize| Some(i64::from_be_bytes(buf.get(at..at + 8)?.try_into().ok()?));
+    let i32_at = |at: usize| Some(i32::from_be_bytes(buf.get(at..at + 4)?.try_into().ok()?));
+    let end_of = |at: usize| {
+        let len = usize::try_from(i32_at(at + 8)?).ok()?;
+        at.checked_add(12)?.checked_add(len).filter(|&end| end <= buf.len())
+    };
+    // Magic 2, at least a full header, and the right CRC-32C.
+    let intact = |at: usize, end: usize| {
+        end - at >= 61
+            && buf[at + 16] == 2
+            && i32_at(at + 17).is_some_and(|crc| crc as u32 == crc32c(&buf[at + 21..end]))
+    };
+    let base = i64_at(pos)?;
+    let end = end_of(pos)?;
+    if end_of(end).is_some_and(|next_end| intact(end, next_end)) {
+        if let Some(next_base) = i64_at(end).filter(|&next| next > base) {
+            return Some(next_base);
+        }
+    }
+    if *buf.get(pos + 16)? != 2 {
+        return base.checked_add(1);
+    }
+    let offsets = i64::from(i32_at(pos + 23)?).checked_add(1)?;
+    let offsets = if intact(pos, end) {
+        offsets
+    } else {
+        // Same bound as `records_count`.
+        offsets.min(i64::from(i32_at(pos + 57)?)).min(1_000_000)
+    };
+    base.checked_add(offsets.max(1))
+}
+
+/// Decode consecutive batches into `out`. On error `out` keeps every batch
+/// before the failing one and nothing of the failing one.
+fn decode_batches(
     topic: &str,
     partition: i32,
     buf: &[u8],
     depth: u8,
-) -> Result<DecodedBatchBuffer, WireError> {
+    budget: &mut DecodeBudget,
+    out: &mut DecodedBatchBuffer,
+) -> Result<(), DecodeStop> {
+    let mut pos = 0usize;
+    let mut batches_seen = 0usize;
+    while pos < buf.len() {
+        let had_full_budget = budget.untouched;
+        let before = *budget;
+        let kept = out.records.len();
+        match decode_batch_at(topic, partition, buf, pos, depth, batches_seen, budget, &mut out.records) {
+            Ok(Some((batch_next, len))) => {
+                out.next_offset = Some(out.next_offset.map_or(batch_next, |p| p.max(batch_next)));
+                pos += len;
+                batches_seen += 1;
+            }
+            // Trailing partial batch.
+            Ok(None) => break,
+            Err(error) => {
+                out.records.truncate(kept);
+                // The failed batch's memory is freed again. An exhausted budget
+                // stays exhausted, so the rest of the response is not
+                // decompressed for nothing.
+                if !matches!(error, WireError::ResponseBudgetExhausted) {
+                    *budget = before;
+                }
+                return Err(DecodeStop {
+                    error,
+                    had_full_budget,
+                    skip_to: offset_after_batch(buf, pos),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Only the Fetch response itself can be cut off. Inside a compressed wrapper,
+/// which arrived whole, missing bytes are damage.
+fn cut_off(depth: u8, needed: Option<usize>) -> WireError {
+    if depth == 0 {
+        WireError::CutOffBatch { needed }
+    } else {
+        WireError::Protocol("truncated message inside a compressed MessageSet".into())
+    }
+}
+
+/// Decode the batch at `pos`; returns its next offset and encoded length, or
+/// `None` for the trailing partial batch Kafka may append after a complete one.
+#[allow(clippy::too_many_arguments)]
+fn decode_batch_at(
+    topic: &str,
+    partition: i32,
+    buf: &[u8],
+    pos: usize,
+    depth: u8,
+    batches_seen: usize,
+    budget: &mut DecodeBudget,
+    records: &mut Vec<KafkaRecord>,
+) -> Result<Option<(i64, usize)>, WireError> {
     if depth > MAX_LEGACY_NESTING_DEPTH {
-        return Err(WireError::Protocol(
+        return Err(WireError::UnsupportedCompression(
             "compressed legacy MessageSet nesting depth exceeded".into(),
         ));
     }
-    let mut pos = 0usize;
-    let mut records = Vec::new();
-    let mut next_offset: Option<i64> = None;
-    let mut batches_seen = 0usize;
-
-    while pos < buf.len() {
-        let remaining = buf.len() - pos;
-        if remaining < 12 {
-            // Trailing partial record header allowed by Kafka Fetch framing
-            // after at least one complete batch has been decoded.
-            if batches_seen > 0 {
-                break;
-            }
-            return Err(WireError::Protocol(
-                "truncated record batch header in Fetch response".into(),
-            ));
+    let remaining = buf.len() - pos;
+    if remaining < 12 {
+        // Trailing partial record header allowed by Kafka Fetch framing
+        // after at least one complete batch has been decoded.
+        if batches_seen > 0 {
+            return Ok(None);
         }
-
-        let base_offset = i64::from_be_bytes(buf[pos..pos + 8].try_into().expect("8 bytes"));
-        let batch_len_i32 = i32::from_be_bytes(buf[pos + 8..pos + 12].try_into().expect("4 bytes"));
-        if batch_len_i32 < 0 {
-            return Err(WireError::Protocol(format!(
-                "negative record batch length {batch_len_i32}"
-            )));
-        }
-        let batch_len = batch_len_i32 as usize;
-        let total_len = 12usize
-            .checked_add(batch_len)
-            .ok_or_else(|| WireError::Protocol("batch length overflow".into()))?;
-
-        if pos + total_len > buf.len() {
-            if batches_seen > 0 {
-                break;
-            }
-            return Err(WireError::Protocol(
-                "truncated record batch body in Fetch response".into(),
-            ));
-        }
-        if batch_len < 5 {
-            return Err(WireError::Protocol(
-                "record batch too short to hold magic byte".into(),
-            ));
-        }
-
-        // Both RecordBatch v2 (offset(8)+len(4)+epoch(4)+magic(1)) and
-        // MessageSet v0/v1 (offset(8)+len(4)+crc(4)+magic(1)) store `magic` at pos + 16.
-        let magic = buf[pos + 16] as i8;
-        let entry = &buf[pos..pos + total_len];
-        match magic {
-            2 => {
-                let batch_next = decode_record_batch_v2(topic, partition, entry, &mut records)?;
-                next_offset = Some(next_offset.map_or(batch_next, |prev| prev.max(batch_next)));
-            }
-            0 | 1 => {
-                let msg_next = decode_legacy_message(
-                    topic,
-                    partition,
-                    base_offset,
-                    &entry[12..],
-                    depth,
-                    &mut records,
-                )?;
-                next_offset = Some(next_offset.map_or(msg_next, |prev| prev.max(msg_next)));
-            }
-            other => return Err(WireError::UnsupportedMagic(other)),
-        }
-
-        pos += total_len;
-        batches_seen += 1;
+        return Err(cut_off(depth, None));
     }
 
-    Ok(DecodedBatchBuffer {
-        records,
-        next_offset,
-    })
+    let base_offset = i64::from_be_bytes(buf[pos..pos + 8].try_into().expect("8 bytes"));
+    let batch_len_i32 = i32::from_be_bytes(buf[pos + 8..pos + 12].try_into().expect("4 bytes"));
+    if batch_len_i32 < 0 {
+        return Err(WireError::Protocol(format!(
+            "negative record batch length {batch_len_i32}"
+        )));
+    }
+    let batch_len = batch_len_i32 as usize;
+    let total_len = 12usize
+        .checked_add(batch_len)
+        .ok_or_else(|| WireError::Protocol("batch length overflow".into()))?;
+
+    if total_len > remaining {
+        if batches_seen > 0 {
+            return Ok(None);
+        }
+        return Err(cut_off(depth, Some(total_len)));
+    }
+    if batch_len < 5 {
+        return Err(WireError::Protocol(
+            "record batch too short to hold magic byte".into(),
+        ));
+    }
+
+    // Both RecordBatch v2 (offset(8)+len(4)+epoch(4)+magic(1)) and
+    // MessageSet v0/v1 (offset(8)+len(4)+crc(4)+magic(1)) store `magic` at pos + 16.
+    let magic = buf[pos + 16] as i8;
+    let entry = &buf[pos..pos + total_len];
+    let next_offset = match magic {
+        2 => decode_record_batch_v2(topic, partition, entry, budget, records)?,
+        0 | 1 => decode_legacy_message(
+            topic,
+            partition,
+            base_offset,
+            &entry[12..],
+            depth,
+            budget,
+            records,
+        )?,
+        other => return Err(WireError::UnsupportedMagic(other)),
+    };
+    Ok(Some((next_offset, total_len)))
 }
 
 fn decode_record_batch_v2(
     topic: &str,
     partition: i32,
     entry: &[u8],
+    budget: &mut DecodeBudget,
     out: &mut Vec<KafkaRecord>,
 ) -> Result<i64, WireError> {
     // 12 (base_offset + batch_length) + 49 (header fields) = 61 bytes minimum.
@@ -1190,10 +1481,13 @@ fn decode_record_batch_v2(
     let _base_sequence = r.read_i32()?;
     let records_count = r.read_i32()?;
 
-    if records_count < 0 || records_count > 1_000_000 {
+    if records_count < 0 {
         return Err(WireError::Protocol(format!(
             "RecordBatch v2 invalid records_count {records_count}"
         )));
+    }
+    if records_count > 1_000_000 {
+        return Err(WireError::TooManyEntries(format!("{records_count} records")));
     }
 
     let next_offset = base_offset
@@ -1208,33 +1502,17 @@ fn decode_record_batch_v2(
 
     let compressed_payload = &entry[r.position()..];
     let raw_records: Vec<u8>;
-    let records_slice: &[u8] = match attributes & 0x07 {
+    let records_slice: &[u8] = match (attributes & 0x07) as u8 {
         0 => compressed_payload,
-        1 => {
-            raw_records = gunzip_bounded(compressed_payload)?;
+        codec => {
+            raw_records = budget.decompress(codec, compressed_payload)?;
             &raw_records
-        }
-        2 => {
-            raw_records = snappy_decompress_bounded(compressed_payload)?;
-            &raw_records
-        }
-        3 => {
-            raw_records = lz4_frame_decompress_bounded(compressed_payload)?;
-            &raw_records
-        }
-        4 => {
-            raw_records = zstd_decompress_bounded(compressed_payload)?;
-            &raw_records
-        }
-        other => {
-            return Err(WireError::UnsupportedCompression(format!(
-                "unknown codec {other}"
-            )));
         }
     };
 
     let mut rr = WireReader::new(records_slice);
     for _ in 0..records_count {
+        budget.charge_record(topic)?;
         let rec_len = rr.read_varint()?;
         if rec_len < 0 {
             return Err(WireError::Protocol(
@@ -1262,11 +1540,19 @@ fn decode_record_batch_v2(
         };
 
         let header_count = rec_r.read_varint()?;
-        if header_count < 0 || header_count > 10_000 {
+        if header_count < 0 {
             return Err(WireError::Protocol(format!(
                 "invalid Record v2 header count {header_count}"
             )));
         }
+        if header_count > 10_000 {
+            return Err(WireError::TooManyEntries(format!(
+                "{header_count} headers on one record"
+            )));
+        }
+        budget.charge_overhead(
+            header_count as usize * std::mem::size_of::<(String, Vec<u8>)>(),
+        )?;
         let mut headers = Vec::with_capacity(header_count as usize);
         for _ in 0..header_count {
             let hk_len = rec_r.read_varint()?;
@@ -1304,6 +1590,7 @@ fn decode_legacy_message(
     offset: i64,
     body: &[u8],
     depth: u8,
+    budget: &mut DecodeBudget,
     out: &mut Vec<KafkaRecord>,
 ) -> Result<i64, WireError> {
     let mut r = WireReader::new(body);
@@ -1317,6 +1604,7 @@ fn decode_legacy_message(
     let compression = attributes & 0x07;
     match compression {
         0 => {
+            budget.charge_record(topic)?;
             out.push(KafkaRecord {
                 topic: topic.to_string(),
                 partition,
@@ -1329,14 +1617,13 @@ fn decode_legacy_message(
             Ok(offset.saturating_add(1))
         }
         1..=4 => {
-            let decompressed = match compression {
-                1 => gunzip_bounded(&value)?,
-                2 => snappy_decompress_bounded(&value)?,
-                3 => lz4_frame_decompress_bounded(&value)?,
-                4 => zstd_decompress_bounded(&value)?,
-                _ => unreachable!(),
+            let decompressed = budget.decompress(compression as u8, &value)?;
+            let mut inner = DecodedBatchBuffer {
+                records: Vec::new(),
+                next_offset: None,
             };
-            let inner = decode_records_buffer_with_depth(topic, partition, &decompressed, depth + 1)?;
+            decode_batches(topic, partition, &decompressed, depth + 1, budget, &mut inner)
+                .map_err(|stop| stop.error)?;
             // For magic == 1 compressed wrapper messages, Kafka stores relative
             // inner offsets where the last inner message maps to `offset`.
             if magic == 1 && !inner.records.is_empty() {
@@ -1367,24 +1654,46 @@ const LZ4_FRAME_MAGIC: u32 = 0x184D_2204;
 /// frame headers from allocating excessive memory per batch.
 const MAX_ZSTD_WINDOW_LOG: u32 = 23;
 
-fn gunzip_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
+fn gunzip_bounded(data: &[u8], limit: usize) -> Result<Vec<u8>, WireError> {
     let decoder = MultiGzDecoder::new(data);
-    let mut limited = decoder.take((MAX_DECOMPRESSED_BATCH_BYTES as u64) + 1);
+    let mut limited = decoder.take((limit as u64) + 1);
     let mut out = Vec::new();
-    limited.read_to_end(&mut out)?;
-    if out.len() > MAX_DECOMPRESSED_BATCH_BYTES {
+    limited.read_to_end(&mut out).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidInput
+        | std::io::ErrorKind::InvalidData
+        | std::io::ErrorKind::UnexpectedEof => WireError::Protocol(format!("corrupt gzip data: {e}")),
+        _ => WireError::Io(e),
+    })?;
+    if out.len() > limit {
         return Err(WireError::DecompressedTooLarge);
     }
     Ok(out)
 }
 
-fn zstd_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
+/// zstd reports every failure as text. Only these say that the data is damaged;
+/// the others (an unsupported frame, a window that is too large, no memory) may
+/// come from a good batch.
+fn zstd_error(e: std::io::Error) -> WireError {
+    const DAMAGED: &[&str] = &[
+        "Data corruption detected",
+        "Restored data doesn't match checksum",
+        "Src size is incorrect",
+    ];
+    let text = e.to_string();
+    if e.kind() == std::io::ErrorKind::UnexpectedEof || DAMAGED.iter().any(|d| text.contains(d)) {
+        WireError::Protocol(format!("corrupt zstd data: {text}"))
+    } else {
+        WireError::UnsupportedCompression(format!("zstd: {text}"))
+    }
+}
+
+fn zstd_decompress_bounded(data: &[u8], limit: usize) -> Result<Vec<u8>, WireError> {
     let mut decoder = zstd::stream::read::Decoder::new(data)?;
     decoder.window_log_max(MAX_ZSTD_WINDOW_LOG)?;
-    let mut limited = decoder.take((MAX_DECOMPRESSED_BATCH_BYTES as u64) + 1);
+    let mut limited = decoder.take((limit as u64) + 1);
     let mut out = Vec::new();
-    limited.read_to_end(&mut out)?;
-    if out.len() > MAX_DECOMPRESSED_BATCH_BYTES {
+    limited.read_to_end(&mut out).map_err(zstd_error)?;
+    if out.len() > limit {
         return Err(WireError::DecompressedTooLarge);
     }
     Ok(out)
@@ -1392,8 +1701,8 @@ fn zstd_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
 
 /// Decode both Xerial Kafka Snappy framing (`\x82SNAPPY\x00` + version/compat +
 /// `[i32 chunk_len][snappy_block]` chunks) and raw Snappy blocks, enforcing
-/// [`MAX_DECOMPRESSED_BATCH_BYTES`] BEFORE allocating per-chunk output buffers.
-fn snappy_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
+/// `limit` BEFORE allocating per-chunk output buffers.
+fn snappy_decompress_bounded(data: &[u8], limit: usize) -> Result<Vec<u8>, WireError> {
     let mut decoder = snap::raw::Decoder::new();
     if data.starts_with(XERIAL_SNAPPY_MAGIC) {
         if data.len() < 16 {
@@ -1435,7 +1744,7 @@ fn snappy_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
                 .len()
                 .checked_add(uncompressed_len)
                 .ok_or(WireError::DecompressedTooLarge)?;
-            if new_len > MAX_DECOMPRESSED_BATCH_BYTES {
+            if new_len > limit {
                 return Err(WireError::DecompressedTooLarge);
             }
             let start = out.len();
@@ -1451,7 +1760,7 @@ fn snappy_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
     // Raw Snappy block (non-Xerial producers / legacy frames).
     let uncompressed_len = snap::raw::decompress_len(data)
         .map_err(|e| WireError::Protocol(format!("invalid raw Snappy header: {e}")))?;
-    if uncompressed_len > MAX_DECOMPRESSED_BATCH_BYTES {
+    if uncompressed_len > limit {
         return Err(WireError::DecompressedTooLarge);
     }
     let mut out = vec![0u8; uncompressed_len];
@@ -1577,7 +1886,7 @@ fn xxh32(input: &[u8], seed: u32) -> u32 {
 /// enforcing [`MAX_DECOMPRESSED_BATCH_BYTES`] and bounds checks on every
 /// literal/match offset & length, plus support for the legacy Kafka LZ4 broken
 /// header-checksum quirk (KAFKA-3160).
-fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
+fn lz4_frame_decompress_bounded(data: &[u8], limit: usize) -> Result<Vec<u8>, WireError> {
     if data.is_empty() {
         return Err(WireError::Protocol("empty LZ4 frame".into()));
     }
@@ -1631,13 +1940,13 @@ fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
 
         // FLG layout: [Version(2)][B.Indep(1)][B.Checksum(1)][C.Size(1)][C.Checksum(1)][Reserved(1)][DictID(1)]
         if (flg >> 6) != 0b01 {
-            return Err(WireError::Protocol(format!(
+            return Err(WireError::UnsupportedCompression(format!(
                 "unsupported LZ4 frame version {}",
                 flg >> 6
             )));
         }
         if (flg & 0x02) != 0 {
-            return Err(WireError::Protocol(
+            return Err(WireError::UnsupportedCompression(
                 "LZ4 FLG reserved bit must be zero".into(),
             ));
         }
@@ -1648,14 +1957,14 @@ fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
         let has_dict_id = (flg & 0x01) != 0;
 
         if has_dict_id {
-            return Err(WireError::Protocol(
+            return Err(WireError::UnsupportedCompression(
                 "LZ4 preset dictionary frames are not supported".into(),
             ));
         }
 
         // BD layout: [0][Block MaxSize(3)][0000]
         if (bd & 0x8F) != 0 {
-            return Err(WireError::Protocol(format!(
+            return Err(WireError::UnsupportedCompression(format!(
                 "invalid LZ4 BD reserved bits {bd:#04x}"
             )));
         }
@@ -1665,7 +1974,7 @@ fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
             6 => 1024 * 1024,
             7 => 4 * 1024 * 1024,
             other => {
-                return Err(WireError::Protocol(format!(
+                return Err(WireError::UnsupportedCompression(format!(
                     "invalid LZ4 block max size code {other}"
                 )));
             }
@@ -1677,7 +1986,7 @@ fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
             }
             let sz = u64::from_le_bytes(data[pos..pos + 8].try_into().expect("8 bytes"));
             pos += 8;
-            if sz > MAX_DECOMPRESSED_BATCH_BYTES as u64 {
+            if sz > limit as u64 {
                 return Err(WireError::DecompressedTooLarge);
             }
             Some(sz as usize)
@@ -1747,7 +2056,7 @@ fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
                     .len()
                     .checked_add(block_bytes.len())
                     .ok_or(WireError::DecompressedTooLarge)?;
-                if new_len > MAX_DECOMPRESSED_BATCH_BYTES {
+                if new_len > limit {
                     return Err(WireError::DecompressedTooLarge);
                 }
                 out.extend_from_slice(block_bytes);
@@ -1756,6 +2065,7 @@ fn lz4_frame_decompress_bounded(data: &[u8]) -> Result<Vec<u8>, WireError> {
                     block_bytes,
                     block_independent,
                     frame_out_start,
+                    limit,
                     &mut out,
                 )?;
             }
@@ -1799,6 +2109,7 @@ fn lz4_decompress_block_bounded(
     block: &[u8],
     block_independent: bool,
     frame_out_start: usize,
+    limit: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     let block_out_start = out.len();
@@ -1822,7 +2133,7 @@ fn lz4_decompress_block_bounded(
                 lit_len = lit_len
                     .checked_add(usize::from(extra))
                     .ok_or_else(|| WireError::Protocol("LZ4 literal length overflow".into()))?;
-                if lit_len > MAX_DECOMPRESSED_BATCH_BYTES {
+                if lit_len > limit {
                     return Err(WireError::DecompressedTooLarge);
                 }
                 if extra != 255 {
@@ -1843,7 +2154,7 @@ fn lz4_decompress_block_bounded(
             .len()
             .checked_add(lit_len)
             .ok_or(WireError::DecompressedTooLarge)?;
-        if after_lit > MAX_DECOMPRESSED_BATCH_BYTES {
+        if after_lit > limit {
             return Err(WireError::DecompressedTooLarge);
         }
         out.extend_from_slice(&block[bp..lit_end]);
@@ -1889,7 +2200,7 @@ fn lz4_decompress_block_bounded(
                 match_len = match_len
                     .checked_add(usize::from(extra))
                     .ok_or_else(|| WireError::Protocol("LZ4 match length overflow".into()))?;
-                if match_len > MAX_DECOMPRESSED_BATCH_BYTES {
+                if match_len > limit {
                     return Err(WireError::DecompressedTooLarge);
                 }
                 if extra != 255 {
@@ -1902,7 +2213,7 @@ fn lz4_decompress_block_bounded(
             .len()
             .checked_add(match_len)
             .ok_or(WireError::DecompressedTooLarge)?;
-        if after_match > MAX_DECOMPRESSED_BATCH_BYTES {
+        if after_match > limit {
             return Err(WireError::DecompressedTooLarge);
         }
 
@@ -2404,12 +2715,12 @@ mod tests {
             .compress_vec(raw_records_bytes)
             .unwrap();
         assert!(!raw_snappy.starts_with(XERIAL_SNAPPY_MAGIC));
-        assert_eq!(snappy_decompress_bounded(&raw_snappy).unwrap(), raw_records_bytes);
+        assert_eq!(snappy_decompress_bounded(&raw_snappy, MAX_DECOMPRESSED_BATCH_BYTES).unwrap(), raw_records_bytes);
 
         // Xerial framing round-trip.
         let xerial = snappy_xerial_encode(raw_records_bytes).unwrap();
         assert!(xerial.starts_with(XERIAL_SNAPPY_MAGIC));
-        assert_eq!(snappy_decompress_bounded(&xerial).unwrap(), raw_records_bytes);
+        assert_eq!(snappy_decompress_bounded(&xerial, MAX_DECOMPRESSED_BATCH_BYTES).unwrap(), raw_records_bytes);
 
         // 2. Zip-bomb cap rejection: crafted raw Snappy varint claiming 200 MiB uncompressed.
         let claimed: usize = MAX_DECOMPRESSED_BATCH_BYTES + 1024;
@@ -2421,7 +2732,7 @@ mod tests {
         }
         bomb_raw.push(v as u8);
         assert!(matches!(
-            snappy_decompress_bounded(&bomb_raw),
+            snappy_decompress_bounded(&bomb_raw, MAX_DECOMPRESSED_BATCH_BYTES),
             Err(WireError::DecompressedTooLarge)
         ));
 
@@ -2433,7 +2744,7 @@ mod tests {
         bomb_xerial.extend_from_slice(&(bomb_raw.len() as u32).to_be_bytes());
         bomb_xerial.extend_from_slice(&bomb_raw);
         assert!(matches!(
-            snappy_decompress_bounded(&bomb_xerial),
+            snappy_decompress_bounded(&bomb_xerial, MAX_DECOMPRESSED_BATCH_BYTES),
             Err(WireError::DecompressedTooLarge)
         ));
     }
@@ -2449,13 +2760,13 @@ mod tests {
         let repetitive = b"{\"category\":\"SignInLogs\",\"user\":\"alice@contoso.com\"}\n".repeat(400);
         let encoded = lz4_frame_encode(&repetitive);
         assert!(encoded.len() < repetitive.len() / 5, "expected real LZ4 compression");
-        assert_eq!(lz4_frame_decompress_bounded(&encoded).unwrap(), repetitive);
+        assert_eq!(lz4_frame_decompress_bounded(&encoded, MAX_DECOMPRESSED_BATCH_BYTES).unwrap(), repetitive);
 
         // 2. Legacy Kafka LZ4 broken header checksum (KAFKA-3160: HC hashed magic + descriptor).
         let mut legacy = encoded.clone();
         legacy[6] = ((xxh32(&legacy[0..6], 0) >> 8) & 0xFF) as u8;
         assert_ne!(legacy[6], encoded[6]);
-        assert_eq!(lz4_frame_decompress_bounded(&legacy).unwrap(), repetitive);
+        assert_eq!(lz4_frame_decompress_bounded(&legacy, MAX_DECOMPRESSED_BATCH_BYTES).unwrap(), repetitive);
 
         // 3. Dependent blocks (B.Indep = 0) + overlapping RLE match (offset = 1) + block checksum.
         let mut dep_frame = Vec::new();
@@ -2478,7 +2789,7 @@ mod tests {
         dep_frame.extend_from_slice(&0u32.to_le_bytes()); // EndMark
         let expected_dep = b"ABCDABCDABCDZ";
         dep_frame.extend_from_slice(&xxh32(expected_dep, 0).to_le_bytes());
-        assert_eq!(lz4_frame_decompress_bounded(&dep_frame).unwrap(), expected_dep);
+        assert_eq!(lz4_frame_decompress_bounded(&dep_frame, MAX_DECOMPRESSED_BATCH_BYTES).unwrap(), expected_dep);
 
         // 4. Zip-bomb cap rejection: tiny LZ4 block declaring match_len > 128 MiB rejected immediately!
         let mut bomb_block = vec![0x1Fu8, b'A', 0x01, 0x00]; // 1 literal 'A', offset=1, match_len=19 + ...
@@ -2494,7 +2805,7 @@ mod tests {
         csize_bomb.extend_from_slice(&((MAX_DECOMPRESSED_BATCH_BYTES as u64) + 1).to_le_bytes());
         csize_bomb.push(((xxh32(&csize_bomb[4..14], 0) >> 8) & 0xFF) as u8);
         assert!(matches!(
-            lz4_frame_decompress_bounded(&csize_bomb),
+            lz4_frame_decompress_bounded(&csize_bomb, MAX_DECOMPRESSED_BATCH_BYTES),
             Err(WireError::DecompressedTooLarge)
         ));
 
@@ -2517,7 +2828,7 @@ mod tests {
         }
         rle_bomb.extend_from_slice(&0u32.to_le_bytes());
         assert!(matches!(
-            lz4_frame_decompress_bounded(&rle_bomb),
+            lz4_frame_decompress_bounded(&rle_bomb, MAX_DECOMPRESSED_BATCH_BYTES),
             Err(WireError::DecompressedTooLarge)
         ));
 
@@ -2532,7 +2843,7 @@ mod tests {
         bad_offset.extend_from_slice(&bad_blk);
         bad_offset.extend_from_slice(&0u32.to_le_bytes());
         assert!(matches!(
-            lz4_frame_decompress_bounded(&bad_offset),
+            lz4_frame_decompress_bounded(&bad_offset, MAX_DECOMPRESSED_BATCH_BYTES),
             Err(WireError::Protocol(_))
         ));
     }
@@ -2548,7 +2859,7 @@ mod tests {
         let compressed = enc.finish().unwrap();
         assert!(compressed.len() < 128 * 1024);
         assert!(matches!(
-            zstd_decompress_bounded(&compressed),
+            zstd_decompress_bounded(&compressed, MAX_DECOMPRESSED_BATCH_BYTES),
             Err(WireError::DecompressedTooLarge)
         ));
     }
@@ -2595,5 +2906,192 @@ mod tests {
         assert_eq!(decoded.records[0].timestamp_ms, 1_700_000_123_456);
         assert_eq!(decoded.records[0].key.as_deref(), Some(b"legacy-key".as_slice()));
         assert_eq!(decoded.records[0].value, b"legacy-value");
+    }
+
+    fn batch(base: i64, values: &[Vec<u8>], codec: Compression) -> Vec<u8> {
+        let records: Vec<RecordInput> = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| RecordInput {
+                offset_delta: i as i32,
+                timestamp_delta: 0,
+                key: None,
+                value: value.clone(),
+                headers: Vec::new(),
+            })
+            .collect();
+        encode_record_batch_v2(base, 0, &records, codec).unwrap()
+    }
+
+    #[test]
+    fn response_budget_defers_later_batches_without_an_error() {
+        let one = batch(0, &[vec![b'a'; 6_000]], Compression::Gzip);
+        let two = [
+            batch(0, &[vec![b'b'; 6_000]], Compression::Zstd),
+            batch(1, &[vec![b'c'; 6_000]], Compression::Lz4),
+        ]
+        .concat();
+        let mut budget = DecodeBudget::new(10_000, 10_000);
+
+        let first = decode_partition_records("t", 0, &one, 0, &mut budget);
+        assert_eq!(first.records.len(), 1);
+        assert!(first.failure.is_none());
+
+        // The budget is used up: nothing decoded, no error, no offset to move to.
+        let second = decode_partition_records("t", 1, &two, 0, &mut budget);
+        assert!(second.records.is_empty());
+        assert!(second.next_offset.is_none());
+        assert!(second.failure.is_none());
+
+        // With a fresh budget it gets as far as it can and keeps the rest.
+        let retry =
+            decode_partition_records("t", 1, &two, 0, &mut DecodeBudget::new(10_000, 10_000));
+        assert_eq!(retry.records.len(), 1);
+        assert_eq!(retry.next_offset, Some(1));
+        assert!(retry.failure.is_none());
+    }
+
+    #[test]
+    fn header_bomb_is_refused_even_though_its_bytes_are_few() {
+        let record = RecordInput {
+            offset_delta: 0,
+            timestamp_delta: 0,
+            key: None,
+            value: b"x".to_vec(),
+            headers: vec![(String::new(), Vec::new()); 10_000],
+        };
+        let bomb = encode_record_batch_v2(7, 0, &[record], Compression::Gzip).unwrap();
+        let mut budget = DecodeBudget::new(1_000_000, 100_000);
+        let decoded = decode_partition_records("t", 0, &bomb, 7, &mut budget);
+        let bad = decoded.failure.expect("cannot fit even alone");
+        assert_eq!(bad.error, WireError::RecordOverheadTooLarge.to_string());
+        assert_eq!(bad.kind, DecodeFailureKind::Unusable { skip_to: 8 });
+    }
+
+    #[test]
+    fn large_normal_batches_fit_the_real_limits() {
+        // 120 MiB in one batch, then a million small records in another.
+        let big = batch(0, &[vec![b'a'; 120 * 1024 * 1024]], Compression::Zstd);
+        let many = batch(1, &vec![b"{}".to_vec(); 1_000_000], Compression::Zstd);
+        let decoded = decode_records_buffer("t", 0, &[big, many].concat()).unwrap();
+        assert_eq!(decoded.records.len(), 1_000_001);
+        assert_eq!(decoded.next_offset, Some(1_000_001));
+    }
+
+    #[test]
+    fn bad_batch_after_good_ones_keeps_the_good_ones_then_reports_where_to_skip() {
+        let good = batch(0, &[b"a".to_vec(), b"b".to_vec()], Compression::None);
+        let mut bad = batch(2, &[b"c".to_vec(), b"d".to_vec()], Compression::None);
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        // Offsets 4..9 were compacted away.
+        let after = batch(9, &[b"e".to_vec()], Compression::None);
+
+        let mut budget = DecodeBudget::for_response();
+        let buf = [good, bad.clone(), after.clone()].concat();
+        let decoded = decode_partition_records("t", 0, &buf, 0, &mut budget);
+        assert_eq!(decoded.records.len(), 2);
+        assert_eq!(decoded.next_offset, Some(2));
+        assert!(decoded.failure.is_none());
+
+        let buf = [bad.clone(), after].concat();
+        let decoded = decode_partition_records("t", 0, &buf, 2, &mut budget);
+        assert!(decoded.records.is_empty());
+        let err = decoded.failure.unwrap();
+        assert!(err.error.starts_with("CRC32C mismatch"), "{}", err.error);
+        assert_eq!(
+            err.kind,
+            DecodeFailureKind::Unusable { skip_to: 9 },
+            "the next batch says where the bad one ends"
+        );
+
+        // Alone, its own header has to do. When that is damaged as well, the
+        // smaller of its two counts wins, so that no good data is skipped.
+        assert_eq!(failure_kind(&bad, 2), DecodeFailureKind::Unusable { skip_to: 4 });
+        bad[23..27].copy_from_slice(&900_000i32.to_be_bytes());
+        assert_eq!(failure_kind(&bad, 2), DecodeFailureKind::Unusable { skip_to: 4 });
+        bad[57..61].copy_from_slice(&(-1i32).to_be_bytes());
+        assert_eq!(failure_kind(&bad, 2), DecodeFailureKind::Unusable { skip_to: 3 });
+
+        // A damaged length points into the middle of the next batch: what is
+        // there is not an offset to jump to.
+        let mut wrong_length = batch(2, &[b"c".to_vec(), b"d".to_vec()], Compression::None);
+        let len = i32::from_be_bytes(wrong_length[8..12].try_into().unwrap());
+        wrong_length[8..12].copy_from_slice(&(len + 3).to_be_bytes());
+        let buf = [wrong_length, batch(4, &[b"e".to_vec()], Compression::None)].concat();
+        assert_eq!(failure_kind(&buf, 2), DecodeFailureKind::Unusable { skip_to: 4 });
+    }
+
+    fn failure_kind(buf: &[u8], min_offset: i64) -> DecodeFailureKind {
+        let mut budget = DecodeBudget::for_response();
+        decode_partition_records("t", 0, buf, min_offset, &mut budget)
+            .failure
+            .expect("must fail")
+            .kind
+    }
+
+    /// Give `batch` other bytes from `at` on, and the checksum that fits them.
+    fn patched(mut batch: Vec<u8>, at: usize, bytes: &[u8]) -> Vec<u8> {
+        batch[at..at + bytes.len()].copy_from_slice(bytes);
+        let crc = crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+        batch
+    }
+
+    /// Only proven damage of a whole batch, or a batch over the size limit, may
+    /// be skipped. Everything else could be good logs.
+    #[test]
+    fn only_proven_damage_and_oversized_batches_are_unusable() {
+        let value = b"some log line some log line some log line".to_vec();
+        let whole = |c| batch(5, &[value.clone()], c);
+        let unusable = DecodeFailureKind::Unusable { skip_to: 6 };
+
+        for codec in [Compression::Gzip, Compression::Snappy, Compression::Lz4, Compression::Zstd] {
+            let good = whole(codec);
+            // Right checksum, so the producer sent this damaged data.
+            let end = good.len();
+            let cut = patched(
+                [&good[..8], &((end - 12 - 6) as i32).to_be_bytes(), &good[12..end - 6]].concat(),
+                16,
+                &[2],
+            );
+            assert_eq!(failure_kind(&cut, 5), unusable, "{codec:?}: compressed data ends early");
+        }
+        assert_eq!(
+            failure_kind(&patched(whole(Compression::None), 57, &2_000_000i32.to_be_bytes()), 5),
+            unusable,
+            "too many records"
+        );
+
+        // Attributes: codec 5 does not exist yet. Byte 16: record version 3.
+        let new_codec = patched(whole(Compression::Zstd), 21, &5i16.to_be_bytes());
+        let mut new_version = whole(Compression::None);
+        new_version[16] = 3;
+        // A zstd frame that needs a 64 MiB window: fine data, over our limit.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(26).unwrap();
+        std::io::Write::write_all(&mut enc, &vec![b'a'; 32 * 1024 * 1024]).unwrap();
+        let frame = enc.finish().unwrap();
+        let mut wide_window = whole(Compression::Zstd);
+        wide_window.truncate(61);
+        wide_window.extend_from_slice(&frame);
+        let len = (wide_window.len() - 12) as i32;
+        wide_window[8..12].copy_from_slice(&len.to_be_bytes());
+        let wide_window = patched(wide_window, 16, &[2]);
+        for (name, buf) in [
+            ("codec", new_codec),
+            ("version", new_version),
+            ("window", wide_window),
+        ] {
+            assert_eq!(failure_kind(&buf, 5), DecodeFailureKind::Unreadable, "{name}");
+        }
+        let io = WireError::Io(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
+        assert!(!io.proves_batch_unusable());
+
+        let good = whole(Compression::None);
+        for end in 1..good.len() {
+            let needed = (end >= 12).then_some(good.len());
+            assert_eq!(failure_kind(&good[..end], 5), DecodeFailureKind::CutOff { needed }, "{end}");
+        }
     }
 }

@@ -105,7 +105,8 @@ test('cancelled requests do not send after waiting for refresh', async t => {
 });
 
 test('only authentication and bootstrap routes are anonymous', () => {
-  for (const endpoint of ['/api/auth/login', '/api/auth/refresh', '/api/auth/oidc/providers',
+  for (const endpoint of ['/api/auth/login', '/api/auth/refresh', '/api/auth/invite/preview',
+    '/api/auth/invite/accept', '/api/auth/oidc/providers',
     '/api/auth/oidc/okta/callback', '/api/setup/status', '/api/capabilities', '/api/search/shared/abc']) {
     assert.ok(allowsAnonymousRequest(endpoint), endpoint);
   }

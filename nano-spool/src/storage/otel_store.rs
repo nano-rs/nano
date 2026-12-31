@@ -362,6 +362,10 @@ pub struct OtelGdprPurgeReport {
     pub metric_rows_scanned: u64,
     pub metric_rows_dropped: u64,
     pub metric_rows_redacted: u64,
+    /// Spans and metric points left in place because a match could be someone else (NAN-6332).
+    /// One that is read again in a later pass counts again.
+    #[serde(default)]
+    pub rows_unclear: u64,
     pub local_files_deleted: usize,
     pub remote_objects_deleted: usize,
     pub verified_clean: bool,
@@ -1323,6 +1327,18 @@ pub(crate) fn gdpr_erase_remote_otel_objects_compiled(
     tenant_id: &str,
     compiled: &CompiledGdprRules,
 ) -> Result<OtelGdprPurgeReport> {
+    let before = compiled.unclear_count();
+    let mut report = erase_remote_otel_objects(store, prefix, tenant_id, compiled)?;
+    report.rows_unclear = compiled.unclear_count() - before;
+    Ok(report)
+}
+
+fn erase_remote_otel_objects(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    tenant_id: &str,
+    compiled: &CompiledGdprRules,
+) -> Result<OtelGdprPurgeReport> {
     const MAX_REMOTE_GDPR_PASSES: usize = 4;
 
     let mut report = OtelGdprPurgeReport::default();
@@ -2140,6 +2156,18 @@ impl OtelSpanRecord {
     }
 }
 
+/// v2.7.6 and older logged NaN/Infinity as `null` in the WAL and then refused the frame at replay
+/// (f169). Read `null` as the value the OTLP decoder stores for a non-finite number.
+fn f64_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.0))
+}
+
+/// [`f64_or_null`] for histogram bounds, where a non-finite bound is dropped: a trailing `+Inf`
+/// bound is implied by OTLP's `bucket_counts.len() == explicit_bounds.len() + 1`.
+fn finite_f64s<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<f64>, D::Error> {
+    Ok(Vec::<Option<f64>>::deserialize(d)?.into_iter().flatten().collect())
+}
+
 /// Canonical native OTel metric data point stored in `<data_dir>/otel/metrics/*.ometric`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OtelMetricPoint {
@@ -2151,10 +2179,11 @@ pub struct OtelMetricPoint {
     #[serde(default)]
     pub host_name: Option<String>,
     pub timestamp_ms: i64,
+    #[serde(deserialize_with = "f64_or_null")]
     pub value_f64: f64,
     #[serde(default)]
     pub count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "f64_or_null")]
     pub sum: f64,
     #[serde(default)]
     pub unit: String,
@@ -2169,7 +2198,7 @@ pub struct OtelMetricPoint {
     #[serde(default)]
     pub bucket_counts: Vec<u64>,
     /// Optional histogram explicit bounds.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "finite_f64s")]
     pub explicit_bounds: Vec<f64>,
     /// Server-assigned tenant scope (stamped from `X-Tenant-Id` at ingest; defaults to `"default"`).
     #[serde(default = "default_tenant_id")]
@@ -9114,6 +9143,7 @@ impl OtelStore {
             agg.metric_rows_scanned += sub.metric_rows_scanned;
             agg.metric_rows_dropped += sub.metric_rows_dropped;
             agg.metric_rows_redacted += sub.metric_rows_redacted;
+            agg.rows_unclear += sub.rows_unclear;
             agg.local_files_deleted += sub.local_files_deleted;
             agg.remote_objects_deleted += sub.remote_objects_deleted;
             agg.verified_clean &= sub.verified_clean;
@@ -9128,6 +9158,23 @@ impl OtelStore {
     /// Crate-internal entry point for tenant-scoped native OTel GDPR erasure taking an already
     /// compiled [`CompiledGdprRules`].
     pub(crate) fn gdpr_erase_tenant_compiled(
+        &self,
+        tenant_id: &str,
+        compiled: &CompiledGdprRules,
+    ) -> Result<OtelGdprPurgeReport> {
+        let before = compiled.unclear_count();
+        let mut report = self.erase_tenant_otel(tenant_id, compiled)?;
+        report.rows_unclear = compiled.unclear_count() - before;
+        if report.rows_unclear > 0 {
+            tracing::warn!(
+                rows = report.rows_unclear,
+                "GDPR erasure left possible matches in OTel data because they could be another person; review them by hand"
+            );
+        }
+        Ok(report)
+    }
+
+    fn erase_tenant_otel(
         &self,
         tenant_id: &str,
         compiled: &CompiledGdprRules,
@@ -14947,6 +14994,13 @@ fn normalize_metrics(points: &mut [OtelMetricPoint]) {
         if let Some(h) = pt.host_name.as_mut() {
             clamp_row_string(h);
         }
+        // f169: the WAL is JSON, which has no NaN/Infinity. Same mapping as the OTLP decoder.
+        for v in [&mut pt.value_f64, &mut pt.sum] {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        pt.explicit_bounds.retain(|b| b.is_finite());
         pt.bucket_counts.truncate(MAX_OTEL_ROW_VEC_LEN);
         pt.explicit_bounds.truncate(MAX_OTEL_ROW_VEC_LEN);
     }
@@ -22948,5 +23002,47 @@ mod astra_otel_durability_tests {
                 1
             );
         }
+    }
+
+    /// f169: a histogram whose last bound is `+Inf` (Prometheus style, from Vector native metrics)
+    /// is accepted, so the WAL frame it is logged in must replay. Frames that v2.7.6 wrote hold
+    /// `null` in that place.
+    #[test]
+    fn f169_non_finite_metric_values_replay_after_a_crash() {
+        let point = |name: &str| OtelMetricPoint {
+            metric_name: name.to_string(),
+            metric_type: "histogram".to_string(),
+            service_name: "svc".to_string(),
+            host_name: None,
+            timestamp_ms: BASE_MS,
+            value_f64: f64::NAN,
+            count: 3,
+            sum: f64::INFINITY,
+            unit: String::new(),
+            attributes: Map::new(),
+            resource_attributes: Map::new(),
+            aggregation_temporality: 2,
+            bucket_counts: vec![1, 1, 1],
+            explicit_bounds: vec![0.5, 1.0, f64::INFINITY],
+            tenant_id: "default".to_string(),
+        };
+        let legacy = serde_json::to_string(&point("legacy")).unwrap();
+        assert!(legacy.contains("null"), "{legacy}");
+        let read: OtelMetricPoint = serde_json::from_str(&legacy).unwrap();
+        assert_eq!((read.value_f64, read.sum), (0.0, 0.0));
+        assert_eq!(read.explicit_bounds, [0.5, 1.0]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = OtelStoreConfig {
+            flush_metrics_threshold: 100,
+            flush_interval_secs: 3600,
+            ..OtelStoreConfig::default()
+        };
+        let store = OtelStore::open_with_config(tmp.path(), cfg.clone()).unwrap();
+        assert_eq!(store.ingest_metrics(vec![point("inf"), point("inf2")]).unwrap(), 2);
+        crash_store(store);
+        let store = OtelStore::open_with_config(tmp.path(), cfg).unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.stats().total_metric_points, 2, "acknowledged metrics were lost at replay");
     }
 }

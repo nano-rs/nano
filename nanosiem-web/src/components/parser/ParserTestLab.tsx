@@ -429,7 +429,7 @@ function DiagnosticsView({
           <h3 className="text-[13.5px] font-semibold text-foreground">No diagnostics yet</h3>
           <p className="mt-1 text-[12.5px] leading-relaxed text-muted-foreground">
             Run <span className="font-medium text-foreground">Validate</span> or{' '}
-            <span className="font-medium text-foreground">Fetch events</span> to inspect VRL syntax
+            <span className="font-medium text-foreground">Fetch events</span> to inspect <Term id="vrl">VRL</Term> syntax
             {isOcsf ? ', OCSF compliance, and unmatched event shapes' : ' and parsed outputs'}.
           </p>
         </div>

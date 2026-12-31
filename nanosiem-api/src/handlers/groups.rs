@@ -142,39 +142,99 @@ pub async fn list_groups(
     check_permission(&auth, permissions::GROUPS_VIEW)
         .map_err(|(s, j)| (s, Json(GroupApiError::new(&j.error, &j.message))))?;
 
-    let groups = state.group_repo.list_groups().await.map_err(|e| {
-        let (status, err) = GroupApiError::from_repo_error(&e);
-        (status, Json(err))
-    })?;
+    let accounts = auth.readable_accounts(&state.pool).await.map_err(db_error)?;
+    let groups = state.group_repo.list_groups().await.map_err(repo_error)?;
+    let mut roles = state.group_repo.roles_by_group().await.map_err(repo_error)?;
+    let members = state.group_repo.member_counts(accounts.as_deref()).await.map_err(repo_error)?;
 
-    let total = groups.len() as i64;
-
-    // Get roles and member count for each group
-    let mut groups_with_details = Vec::with_capacity(groups.len());
-    for group in groups {
-        let roles = state
-            .group_repo
-            .get_group_roles(group.id)
-            .await
-            .unwrap_or_default();
-
-        let member_count = state
-            .group_repo
-            .get_member_count(group.id)
-            .await
-            .unwrap_or(0);
-
-        groups_with_details.push(GroupWithDetails {
+    let groups_with_details: Vec<GroupWithDetails> = groups
+        .into_iter()
+        .map(|group| GroupWithDetails {
+            roles: roles.remove(&group.id).unwrap_or_default(),
+            member_count: members.get(&group.id).copied().unwrap_or(0),
             group,
-            roles,
-            member_count,
-        });
-    }
+        })
+        .filter(|g| g.roles.iter().all(|role| auth.may_see_role_name(&role.name)))
+        .collect();
 
+    let total = groups_with_details.len() as i64;
     Ok(Json(GroupListResponse {
         groups: groups_with_details,
         total,
     }))
+}
+
+fn repo_error(e: GroupRepositoryError) -> (StatusCode, Json<GroupApiError>) {
+    let (status, err) = GroupApiError::from_repo_error(&e);
+    (status, Json(err))
+}
+
+fn db_error(e: sqlx::Error) -> (StatusCode, Json<GroupApiError>) {
+    repo_error(GroupRepositoryError::DatabaseError(e))
+}
+
+/// The roles of a group the caller may see. One that carries another tenant's
+/// role is not found for a tenant-limited caller (NAN-6308).
+async fn visible_group_roles(
+    state: &AppState,
+    auth: &AuthContext,
+    group: Uuid,
+) -> Result<Vec<RoleSummary>, (StatusCode, Json<GroupApiError>)> {
+    let roles = state.group_repo.get_group_roles(group).await.map_err(repo_error)?;
+    if roles.iter().all(|role| auth.may_see_role_name(&role.name)) {
+        Ok(roles)
+    } else {
+        Err(repo_error(GroupRepositoryError::NotFound(group)))
+    }
+}
+
+/// NAN-6308: a tenant-limited caller changes only groups that carry its own
+/// tenant's role and no other tenant's. Any other group is shared, or another
+/// tenant's, and changing it would change what other tenants' users can do.
+async fn ensure_own_tenant_group(
+    state: &AppState,
+    auth: &AuthContext,
+    group: Uuid,
+) -> Result<(), (StatusCode, Json<GroupApiError>)> {
+    if !auth.is_limited_to_one_tenant() {
+        return Ok(());
+    }
+    let roles = visible_group_roles(state, auth, group).await?;
+    ensure_own_tenant_roles(auth, roles.iter().map(|r| r.name.as_str()))
+}
+
+fn ensure_own_tenant_roles<'a>(
+    auth: &AuthContext,
+    role_names: impl Iterator<Item = &'a str>,
+) -> Result<(), (StatusCode, Json<GroupApiError>)> {
+    if !auth.is_limited_to_one_tenant() {
+        return Ok(());
+    }
+    let (mut has_own, mut has_other) = (false, false);
+    for name in role_names {
+        has_own |= auth.is_own_tenant_role(name);
+        has_other |= !auth.may_see_role_name(name);
+    }
+    if has_own && !has_other {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(GroupApiError::new(
+            "group_outside_tenant",
+            "You can only create or change groups that belong to your own tenant.",
+        )),
+    ))
+}
+
+async fn visible_member_count(
+    state: &AppState,
+    auth: &AuthContext,
+    group: Uuid,
+) -> Result<i64, (StatusCode, Json<GroupApiError>)> {
+    let accounts = auth.readable_accounts(&state.pool).await.map_err(db_error)?;
+    let counts = state.group_repo.member_counts(accounts.as_deref()).await.map_err(repo_error)?;
+    Ok(counts.get(&group).copied().unwrap_or(0))
 }
 
 /// Get group details
@@ -207,13 +267,9 @@ pub async fn get_group(
         (status, Json(err))
     })?;
 
-    let roles = state
-        .group_repo
-        .get_group_roles(*id)
-        .await
-        .unwrap_or_default();
+    let roles = visible_group_roles(&state, &auth, *id).await?;
 
-    let member_count = state.group_repo.get_member_count(*id).await.unwrap_or(0);
+    let member_count = visible_member_count(&state, &auth, *id).await?;
 
     Ok(Json(GroupWithDetails {
         group,
@@ -259,6 +315,19 @@ pub async fn create_group(
     .await
     .map_err(|g| (g.status, Json(GroupApiError::new(g.code, &g.message))))?;
 
+    if auth.is_limited_to_one_tenant() {
+        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM roles WHERE id = ANY($1)")
+            .bind(&request.role_ids)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| {
+                let (status, err) =
+                    GroupApiError::from_repo_error(&GroupRepositoryError::DatabaseError(e));
+                (status, Json(err))
+            })?;
+        ensure_own_tenant_roles(&auth, names.iter().map(String::as_str))?;
+    }
+
     let group = state
         .group_repo
         .create_group_authorized(&request, grant_stamp)
@@ -272,7 +341,7 @@ pub async fn create_group(
         .group_repo
         .get_group_roles(group.id)
         .await
-        .unwrap_or_default();
+        .map_err(repo_error)?;
 
     let member_count = 0; // New group has no members
 
@@ -324,6 +393,7 @@ pub async fn update_group(
 ) -> Result<Json<GroupWithDetails>, (StatusCode, Json<GroupApiError>)> {
     check_permission(&auth, permissions::GROUPS_EDIT)
         .map_err(|(s, j)| (s, Json(GroupApiError::new(&j.error, &j.message))))?;
+    ensure_own_tenant_group(&state, &auth, *id).await?;
 
     let group = state
         .group_repo
@@ -338,9 +408,9 @@ pub async fn update_group(
         .group_repo
         .get_group_roles(*id)
         .await
-        .unwrap_or_default();
+        .map_err(repo_error)?;
 
-    let member_count = state.group_repo.get_member_count(*id).await.unwrap_or(0);
+    let member_count = visible_member_count(&state, &auth, *id).await?;
 
     // Emit audit event
     state.emit_audit(
@@ -385,6 +455,7 @@ pub async fn delete_group(
 ) -> Result<StatusCode, (StatusCode, Json<GroupApiError>)> {
     check_permission(&auth, permissions::GROUPS_DELETE)
         .map_err(|(s, j)| (s, Json(GroupApiError::new(&j.error, &j.message))))?;
+    ensure_own_tenant_group(&state, &auth, *id).await?;
 
     // NAN-5027 (sweep): deleting a group strips what it confers from every
     // member — the caller must currently hold all of it.
@@ -490,6 +561,7 @@ pub async fn update_group_roles(
 ) -> Result<Json<GroupWithDetails>, (StatusCode, Json<GroupApiError>)> {
     check_permission(&auth, permissions::GROUPS_EDIT)
         .map_err(|(s, j)| (s, Json(GroupApiError::new(&j.error, &j.message))))?;
+    ensure_own_tenant_group(&state, &auth, *id).await?;
 
     // NAN-2121: deny unless the caller holds every permission conferred by the
     // roles it is assigning to the group (groups:edit is not authority to grant
@@ -535,9 +607,9 @@ pub async fn update_group_roles(
         .group_repo
         .get_group_roles(*id)
         .await
-        .unwrap_or_default();
+        .map_err(repo_error)?;
 
-    let member_count = state.group_repo.get_member_count(*id).await.unwrap_or(0);
+    let member_count = visible_member_count(&state, &auth, *id).await?;
 
     // Emit audit event
     state.emit_audit(
@@ -615,10 +687,12 @@ pub async fn get_group_members(
     check_permission(&auth, permissions::GROUPS_VIEW)
         .map_err(|(s, j)| (s, Json(GroupApiError::new(&j.error, &j.message))))?;
 
-    let members = state.group_repo.get_group_members(*id).await.map_err(|e| {
-        let (status, err) = GroupApiError::from_repo_error(&e);
-        (status, Json(err))
-    })?;
+    visible_group_roles(&state, &auth, *id).await?;
+    let accounts = auth.readable_accounts(&state.pool).await.map_err(db_error)?;
+    let mut members = state.group_repo.get_group_members(*id).await.map_err(repo_error)?;
+    if let Some(accounts) = accounts {
+        members.retain(|m| accounts.contains(&m.id));
+    }
 
     let total = members.len() as i64;
     let members: Vec<GroupMemberSummary> = members.into_iter().map(|u| u.into()).collect();

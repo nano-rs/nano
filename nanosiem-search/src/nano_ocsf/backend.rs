@@ -39,7 +39,7 @@ use nano_spool::storage::hot_tail::{
     HotTailConfig, HotTailMirror, HotTailRing,
 };
 use nano_spool::storage::live_store::{
-    decode_prevalence_snapshot_with_index_bytes, PrevalenceSnapshotIndex,
+    decode_prevalence_snapshot_with_index_bytes, PrevalenceIndexedEntry, PrevalenceSnapshotIndex,
 };
 use nano_spool::storage::otel_store::OtelStore;
 use nano_spool::storage::prevalence_disk::{
@@ -127,12 +127,15 @@ use super::prevalence_extract::{
     artifact_type_to_kind, extract_row_prevalence_artifacts, normalize_prevalence_artifact,
     normalize_prevalence_lookup_strict, resolve_artifact_type,
 };
+use super::scoped_prevalence::{ScopedLookup, ScopedPrevalence, SourceCoverage};
 use super::workload_monitor::{
     estimate_preflight_cost, now_epoch_ms, PreflightCostConfig, PreflightCostEstimate,
     ScratchLeaseGuard, ScratchQuotaError, ScratchQuotaManager, SearchProgressTracker,
     VelocityElevationConfig, WorkloadMonitor, WorkloadSnapshot,
 };
 use crate::error::SearchError;
+use nanosiem_core::search::external_executor::hidden_rules_for_scope;
+use nanosiem_core::search::tenant_findings::{self, Findings, Gate};
 use crate::handlers::{
     ExplainRequest, ExplainResponse, FieldInventoryRequest, FieldStatsRequest, FieldStatsResponse,
     FieldValuesRequest, FieldValuesResponse,
@@ -2907,6 +2910,117 @@ pub(crate) struct PinnedMultiVmCatalogView {
     pub(crate) committed_flush_ids: Arc<HashSet<String>>,
     /// Wall-clock Unix ms timestamp when this pinned catalog view was last verified current.
     pub(crate) synced_at_ms: i64,
+}
+
+/// Keep only the segments named in `ids` in a pinned metadata snapshot (NAN-6345).
+pub(crate) fn restrict_to_segments(
+    meta: &mut NanoMetadataSnapshot,
+    pinned: &mut Option<PinnedMultiVmCatalogView>,
+    ids: &HashSet<String>,
+) {
+    meta.hot_segments.retain(|s| ids.contains(&s.segment_id));
+    meta.cold_segments.retain(|c| ids.contains(&c.segment_id));
+    let live = Arc::make_mut(&mut meta.live_metadata_snapshot);
+    live.segments.retain(|s| ids.contains(&s.meta().segment_id));
+    live.cold_segments.retain(|c| ids.contains(&c.segment_id));
+    if let Some(view) = pinned {
+        Arc::make_mut(&mut view.hot_catalog).retain(|r| ids.contains(&r.segment_id));
+    }
+}
+
+/// Newest arrival time in a segment, from the per-stripe `_ingest_time_ms` range in its footer.
+/// Segments written before v2.5.0 have no such range, so that one column is read instead.
+/// `None` when neither says.
+fn segment_max_arrival_ms(reader: &SegmentReader) -> Option<i64> {
+    const COLUMN: &str = "_ingest_time_ms";
+    let mut newest = None;
+    for stripe in 0..reader.stripe_count() {
+        let dir = reader.stripe_dir(stripe)?;
+        let max = match dir.columns.get(COLUMN)?.max_u64 {
+            Some(max) => nano_spool::storage::writer::decode_i64_ordered(max),
+            None => {
+                let batch = reader.read_stripe_columns(stripe, &[COLUMN]).ok()?;
+                (0..dir.row_count as usize)
+                    .map(|row| batch.get_i64(COLUMN, row))
+                    .try_fold(i64::MIN, |max, ms| ms.map(|ms| max.max(ms)))?
+            }
+        };
+        newest = newest.max(Some(max));
+    }
+    newest
+}
+
+/// Rows that arrived since a time, later than a delay after they happened.
+#[derive(Debug, Clone, Copy)]
+pub struct LateRows {
+    pub arrived_since_ms: i64,
+    pub min_delay_ms: i64,
+}
+
+/// Result of [`NanoOcsfBackend::segment_arrival_times`].
+#[derive(Debug, Default)]
+pub struct SegmentArrivals {
+    /// When the newest row arrived. `None` means unknown: assume it is recent.
+    pub newest: HashMap<String, Option<i64>>,
+    /// Segments in the catalog whose file is missing or damaged.
+    pub unreadable: HashSet<String>,
+}
+
+/// Time ranges that really hold events in a segment, split where no event lies for `gap_ms`. At
+/// most `max_ranges`, the closest ones joined, so every event stays inside a range.
+fn occupied_event_ranges(
+    reader: &SegmentReader,
+    gap_ms: i64,
+    max_ranges: usize,
+    only: Option<LateRows>,
+) -> Option<Vec<(i64, i64)>> {
+    use nano_spool::storage::dremel::{COL_EVENT_TIME_MS as EVENT, COL_INGEST_TIME_MS as ARRIVAL};
+    let columns: &[&str] = if only.is_some() { &[EVENT, ARRIVAL] } else { &[EVENT] };
+    let mut times: Vec<i64> = Vec::new();
+    for stripe in 0..reader.stripe_count() {
+        let rows = reader.stripe_dir(stripe)?.row_count as usize;
+        let batch = reader.read_stripe_columns(stripe, columns).ok()?;
+        for row in 0..rows {
+            let event = batch.get_i64(EVENT, row)?;
+            let wanted = match only {
+                Some(late) => {
+                    let arrival = batch.get_i64(ARRIVAL, row)?;
+                    arrival >= late.arrived_since_ms
+                        && arrival.saturating_sub(event) > late.min_delay_ms
+                }
+                None => true,
+            };
+            if wanted {
+                times.push(event);
+            }
+        }
+    }
+    times.sort_unstable();
+    Some(split_event_times(&times, gap_ms, max_ranges))
+}
+
+fn split_event_times(sorted: &[i64], gap_ms: i64, max_ranges: usize) -> Vec<(i64, i64)> {
+    let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+        return Vec::new();
+    };
+    let mut gaps: Vec<(i64, i64)> = sorted
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .filter(|(a, b)| b.saturating_sub(*a) > gap_ms)
+        .collect();
+    if gaps.len() >= max_ranges.max(1) {
+        gaps.sort_unstable_by_key(|(a, b)| std::cmp::Reverse(b.saturating_sub(*a)));
+        gaps.truncate(max_ranges.max(1) - 1);
+        gaps.sort_unstable();
+    }
+    let mut ranges = Vec::with_capacity(gaps.len() + 1);
+    let mut start = first;
+    for (end, next) in gaps {
+        ranges.push((start, end));
+        start = next;
+    }
+    ranges.push((start, last));
+    ranges
 }
 
 struct MultiVmCatalogState {
@@ -6313,6 +6427,8 @@ fn infer_provider_from_uri(uri: &str, fallback: ColdTierProvider) -> ColdTierPro
 /// Stateless `nano-ocsf` search backend mounted onto `SearchState`.
 #[derive(Clone)]
 pub struct NanoOcsfBackend {
+    #[cfg(test)]
+    test_counts: Arc<TestBackendCounts>,
     store: Arc<LiveOcsfStore>,
     scratch_dir: PathBuf,
     _engine_spill_dir: Arc<ScopedTempDir>,
@@ -6332,6 +6448,9 @@ pub struct NanoOcsfBackend {
     /// RAM, zero background tasks, zero HTTP calls).
     hot_tail_mirror: Arc<RwLock<Option<Arc<HotTailMirror>>>>,
     lookup_provider: Arc<RwLock<Option<Arc<dyn LookupTableProvider>>>>,
+    /// Tells detection runs which matches already have an alert (NAN-6342). `None` outside the
+    /// services that run rules.
+    already_alerted: Arc<RwLock<Option<Arc<dyn super::detections::AlreadyAlerted>>>>,
     /// Optional fixed tenant scope applied to all snapshot/catalog/query operations
     /// created via [`Self::for_tenant`] (used by Agent Lane and tenant-isolated callers).
     tenant_filter: Option<String>,
@@ -6668,6 +6787,8 @@ impl NanoOcsfBackend {
             _priority0_engine_spill_dir: Arc::new(p0_engine_spill_dir),
             otel_store: Arc::new(RwLock::new(otel_store)),
             otel_fallback_store: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_counts: Arc::default(),
             engine,
             priority0_engine,
             synced_prevalence_sha: Arc::new(Mutex::new(None)),
@@ -6675,6 +6796,7 @@ impl NanoOcsfBackend {
             multi_vm,
             hot_tail_mirror: Arc::new(RwLock::new(initial_hot_tail_mirror)),
             lookup_provider: Arc::new(RwLock::new(None)),
+            already_alerted: Arc::new(RwLock::new(None)),
             tenant_filter: None,
             allow_identity_enrichment: None,
             default_search_lane: SearchLane::Interactive,
@@ -7266,6 +7388,8 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         tenant_override: Option<&str>,
     ) -> Option<PreflightCostEstimate> {
+        // An estimate of a filter on a rule name would tell whether it matches.
+        let scope = &tenant_findings::without_findings(scope);
         let now_ms = Utc::now().timestamp_millis();
         let (mut start_ms, mut end_ms) = resolve_time_range_ms(Some(&req.time_range), now_ms).ok()?;
         let (parsed, earliest_ms, latest_ms, resolved_dataset, meta_info) =
@@ -8402,6 +8526,14 @@ impl NanoOcsfBackend {
         }
     }
 
+    pub fn set_already_alerted(&self, lookup: Arc<dyn super::detections::AlreadyAlerted>) {
+        *self.already_alerted.write().unwrap_or_else(|e| e.into_inner()) = Some(lookup);
+    }
+
+    pub(crate) fn already_alerted(&self) -> Option<Arc<dyn super::detections::AlreadyAlerted>> {
+        self.already_alerted.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Return the currently configured [`LookupTableProvider`], if any.
     pub fn lookup_provider(&self) -> Option<Arc<dyn LookupTableProvider>> {
         self.lookup_provider
@@ -8717,6 +8849,110 @@ impl NanoOcsfBackend {
         let meta_snap = self.refresh_metadata_snapshot();
         let hot_catalog = self.multi_vm_hot_catalog();
         Ok(self.build_metadata_snapshot(meta_snap, &hot_catalog))
+    }
+
+    /// When the newest row of each named segment arrived (NAN-6320 f126). Reads segment footers
+    /// only. nano writes the arrival time per row, so this stays right when compaction or cold
+    /// tiering moves old rows into a new segment. `None` means unknown: assume it is recent. A
+    /// segment that is gone is left out.
+    pub fn segment_arrival_times(
+        &self,
+        ids: &HashSet<String>,
+    ) -> anyhow::Result<SegmentArrivals> {
+        let (mut meta, mut pinned, _) = self.metadata_snapshot_checked_pinned()?;
+        restrict_to_segments(&mut meta, &mut pinned, ids);
+        let mut out: HashMap<String, Option<i64>> =
+            meta.hot_segments.iter().map(|s| (s.segment_id.clone(), None)).collect();
+        let any_tenant = RbacScope {
+            tenant_id: None,
+            allowed_source_type_ids: None,
+            denied_source_type_ids: Vec::new(),
+            segment_row_masks: None,
+        };
+        let opened = self
+            .resolve_segments_for_query_from_pinned_view(
+                pinned.as_ref(),
+                &meta.live_metadata_snapshot,
+                &any_tenant,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut unreadable: HashSet<String> = out.keys().cloned().collect();
+        for reader in &opened.segments {
+            unreadable.remove(&reader.meta().segment_id);
+            out.insert(reader.meta().segment_id.clone(), segment_max_arrival_ms(reader));
+        }
+        let store = self.effective_cold_store();
+        for cold in &meta.cold_segments {
+            if out.get(&cold.segment_id).is_some_and(Option::is_some) {
+                continue;
+            }
+            let newest = match (&store, cold.segment_format()) {
+                (Some(store), nano_spool::storage::catalog::SegmentFormat::Parquet) => {
+                    nano_spool::query::cold_parquet_gear1::cold_parquet_max_ingest_time_ms(
+                        store.as_ref(),
+                        cold,
+                    )
+                    .inspect(|_| {
+                        unreadable.remove(&cold.segment_id);
+                    })
+                    .unwrap_or_else(|error| {
+                        tracing::debug!(%error, segment_id = %cold.segment_id, "Reading a cold segment's arrival time failed");
+                        unreadable.insert(cold.segment_id.clone());
+                        None
+                    })
+                }
+                _ => None,
+            };
+            out.insert(cold.segment_id.clone(), newest);
+        }
+        out.retain(|id, _| !unreadable.contains(id));
+        Ok(SegmentArrivals { newest: out, unreadable })
+    }
+
+    /// Where the events of these segments lie in time, or only the late ones. A segment that
+    /// cannot be read is left out, and the caller then uses its whole range.
+    pub fn segment_event_time_ranges(
+        &self,
+        ids: &HashSet<String>,
+        gap_ms: i64,
+        max_ranges: usize,
+        only: Option<LateRows>,
+    ) -> anyhow::Result<HashMap<String, Vec<(i64, i64)>>> {
+        let (mut meta, mut pinned, _) = self.metadata_snapshot_checked_pinned()?;
+        restrict_to_segments(&mut meta, &mut pinned, ids);
+        let any_tenant = RbacScope {
+            tenant_id: None,
+            allowed_source_type_ids: None,
+            denied_source_type_ids: Vec::new(),
+            segment_row_masks: None,
+        };
+        let opened = self
+            .resolve_segments_for_query_from_pinned_view(
+                pinned.as_ref(),
+                &meta.live_metadata_snapshot,
+                &any_tenant,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(opened
+            .segments
+            .iter()
+            .filter_map(|reader| {
+                let ranges = occupied_event_ranges(reader, gap_ms, max_ranges, only)?;
+                Some((reader.meta().segment_id.clone(), ranges))
+            })
+            .collect())
     }
 
     /// Checked, atomically paired variant of [`Self::metadata_snapshot`] (`P1-06`, `P1-23`).
@@ -10074,8 +10310,60 @@ impl NanoOcsfBackend {
         .await
     }
 
+    /// Every nPL search goes through here, so this one place decides what a
+    /// caller limited to one tenant may do with findings (NAN-6308).
     #[allow(clippy::too_many_arguments)]
     async fn execute_search_with_cancel_tenant_lanes_progress_inner(
+        self: &Arc<Self>,
+        req: &SearchRequest,
+        scope: &ScopeSet,
+        cancel: Option<Arc<AgentLaneCancelToken>>,
+        tenant_id: Option<&str>,
+        query_lane: QueryLane,
+        lane: SearchLane,
+        progress: Option<Arc<SearchProgressTracker>>,
+        charge_view_memory: bool,
+        effective_timeout_override: Option<StdDuration>,
+        already_classified: bool,
+    ) -> Result<SearchResponse, SearchError> {
+        let gate = findings_gate(scope, req.dataset.as_deref(), &req.query)?;
+        let mut resp = self
+            .execute_search_with_rule_names(
+                req,
+                &gate.scope,
+                cancel,
+                tenant_id,
+                query_lane,
+                lane,
+                progress,
+                charge_view_memory,
+                effective_timeout_override,
+                already_classified,
+            )
+            .await?;
+        match gate.findings {
+            Findings::AsStored | Findings::LeftOut(false) => {}
+            Findings::LeftOut(true) => {
+                resp.warnings.get_or_insert_with(Vec::new).extend(gate.notice());
+            }
+            Findings::Rows => {
+                if let Some(hidden) = hidden_rules_for_scope(scope).await? {
+                    for row in &mut resp.results {
+                        tenant_findings::clean_row(row, &hidden);
+                    }
+                }
+                resp.fields.retain(|field| tenant_findings::is_open_field(&field.name));
+            }
+            Findings::Columns => {
+                let rows = &resp.results;
+                resp.fields.retain(|field| rows.iter().any(|row| row.get(&field.name).is_some()));
+            }
+        }
+        Ok(resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_search_with_rule_names(
         self: &Arc<Self>,
         req: &SearchRequest,
         scope: &ScopeSet,
@@ -10457,18 +10745,22 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         depth: usize,
     ) -> Result<SearchResponse, SearchError> {
-        self.execute_search_sync_with_depth_and_pinned(req, scope, depth, None)
+        self.execute_search_sync_with_depth_and_pinned(req, scope, depth, None, None)
     }
 
     /// Execute a search reusing an ALREADY-PINNED `(LiveStoreSnapshot, PinnedMultiVmCatalogView)`
     /// pair (`P1-23`) so backtest preflight and search execution inspect the exact same atomic
     /// hot+cold publication without re-entering on a fresh view!
+    ///
+    /// Optional `prevalence_reference_ms` anchors `| prevalence *_first_seen` comparisons to a
+    /// historical window end timestamp instead of wall-clock `now()` (NAN-6428).
     pub(crate) fn execute_search_sync_with_depth_and_pinned(
         &self,
         req: &SearchRequest,
         scope: &ScopeSet,
         depth: usize,
         pre_pinned: Option<(Arc<LiveStoreSnapshot>, Option<PinnedMultiVmCatalogView>)>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         let lane = current_active_search_lane().unwrap_or(self.default_search_lane);
         let timeout_override = current_active_search_remaining_timeout();
@@ -10482,6 +10774,7 @@ impl NanoOcsfBackend {
             None,
             timeout_override,
             pre_pinned,
+            prevalence_reference_ms,
         )
     }
 
@@ -10507,6 +10800,7 @@ impl NanoOcsfBackend {
             progress,
             effective_timeout_override,
             None,
+            None,
         )
     }
 
@@ -10522,6 +10816,7 @@ impl NanoOcsfBackend {
         progress: Option<&SearchProgressTracker>,
         effective_timeout_override: Option<StdDuration>,
         pre_pinned: Option<(Arc<LiveStoreSnapshot>, Option<PinnedMultiVmCatalogView>)>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         let cancel = cancel.or(self.default_cancel_token.as_deref());
         if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
@@ -10562,6 +10857,7 @@ impl NanoOcsfBackend {
                     progress,
                     effective_timeout_override,
                     pre_pinned,
+                    prevalence_reference_ms,
                 )
             }
             Err(core_err) => {
@@ -10599,6 +10895,7 @@ impl NanoOcsfBackend {
                     progress,
                     effective_timeout_override,
                     pre_pinned,
+                    prevalence_reference_ms,
                 )
             }
         }
@@ -10670,6 +10967,7 @@ impl NanoOcsfBackend {
             depth,
             cancel,
             None,
+            None,
         )
     }
 
@@ -10687,6 +10985,7 @@ impl NanoOcsfBackend {
         depth: usize,
         cancel: Option<&AgentLaneCancelToken>,
         collected_warnings: Option<&Mutex<Vec<QueryWarningOutput>>>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<Vec<Value>, String> {
         let cancel = cancel.or(self.default_cancel_token.as_deref());
         if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
@@ -10740,6 +11039,7 @@ impl NanoOcsfBackend {
                 inherited_lane,
                 None,
                 inherited_timeout,
+                prevalence_reference_ms,
             )
             .map_err(|e| e.to_string())?;
         if let Some(sink) = collected_warnings {
@@ -10815,6 +11115,7 @@ impl NanoOcsfBackend {
             SearchLane::Interactive,
             None,
             None,
+            None,
         )
     }
 
@@ -10835,6 +11136,7 @@ impl NanoOcsfBackend {
         lane: SearchLane,
         progress: Option<&SearchProgressTracker>,
         effective_timeout_override: Option<StdDuration>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         self.execute_search_input_sync_with_lane(
             req,
@@ -10852,6 +11154,7 @@ impl NanoOcsfBackend {
             progress,
             effective_timeout_override,
             None,
+            prevalence_reference_ms,
         )
     }
 
@@ -10873,6 +11176,7 @@ impl NanoOcsfBackend {
         progress: Option<&SearchProgressTracker>,
         effective_timeout_override: Option<StdDuration>,
         pre_pinned: Option<(Arc<LiveStoreSnapshot>, Option<PinnedMultiVmCatalogView>)>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         let pre_gen = if let Some(ref mvm) = self.multi_vm {
             mvm.generation.load(Ordering::Acquire)
@@ -10895,6 +11199,7 @@ impl NanoOcsfBackend {
             progress,
             effective_timeout_override,
             pre_pinned,
+            prevalence_reference_ms,
         ) {
             Ok(resp) => Ok(resp),
             Err(err)
@@ -10941,6 +11246,7 @@ impl NanoOcsfBackend {
                     progress,
                     retry_timeout,
                     None,
+                    prevalence_reference_ms,
                 )
             }
             Err(err) => Err(err),
@@ -10965,6 +11271,7 @@ impl NanoOcsfBackend {
         progress: Option<&SearchProgressTracker>,
         effective_timeout_override: Option<StdDuration>,
         pre_pinned: Option<(Arc<LiveStoreSnapshot>, Option<PinnedMultiVmCatalogView>)>,
+        prevalence_reference_ms: Option<i64>,
     ) -> Result<SearchResponse, SearchError> {
         if depth > MAX_SUBSEARCH_DEPTH {
             return Err(SearchError::QueryError(format!(
@@ -11052,6 +11359,7 @@ impl NanoOcsfBackend {
                             next_depth,
                             cancel,
                             Some(&sub_warnings),
+                            prevalence_reference_ms,
                         )
                     };
                     let pp_ctx = PostPipeContext {
@@ -11065,6 +11373,7 @@ impl NanoOcsfBackend {
                         } else {
                             None
                         },
+                        prevalence_reference_ms,
                         lookups: None,
                         lookup_provider: lookup_provider.as_deref(),
                         subsearch_runner: Some(&sub_runner),
@@ -11102,7 +11411,7 @@ impl NanoOcsfBackend {
                 if meta.is_risk_rollup_view {
                     let mut eff_req = req.clone();
                     eff_req.time_range = effective_time_range;
-                    return self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel(
+                    return self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel_and_prevalence_ref(
                         &eff_req,
                         &resolved_ast,
                         "risk_rollup",
@@ -11110,13 +11419,14 @@ impl NanoOcsfBackend {
                         depth,
                         rbac.tenant_id.as_deref(),
                         cancel,
+                        prevalence_reference_ms,
                     );
                 }
                 if let Some(ds) = resolved_dataset.as_deref() {
                     if ds.eq_ignore_ascii_case("signals") {
                         let mut eff_req = req.clone();
                         eff_req.time_range = effective_time_range;
-                        return self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel(
+                        return self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel_and_prevalence_ref(
                             &eff_req,
                             &resolved_ast,
                             "signals",
@@ -11124,12 +11434,13 @@ impl NanoOcsfBackend {
                             depth,
                             rbac.tenant_id.as_deref(),
                             cancel,
+                            prevalence_reference_ms,
                         );
                     }
                     if ds.eq_ignore_ascii_case("risk") {
                         let mut eff_req = req.clone();
                         eff_req.time_range = effective_time_range;
-                        return self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel(
+                        return self.execute_signals_or_risk_dataset_sync_for_tenant_with_cancel_and_prevalence_ref(
                             &eff_req,
                             &resolved_ast,
                             "risk",
@@ -11137,6 +11448,7 @@ impl NanoOcsfBackend {
                             depth,
                             rbac.tenant_id.as_deref(),
                             cancel,
+                            prevalence_reference_ms,
                         );
                     }
                     if ds.eq_ignore_ascii_case("spans")
@@ -11147,26 +11459,28 @@ impl NanoOcsfBackend {
                         let mut eff_req = req.clone();
                         eff_req.time_range = effective_time_range;
                         // W10-P0-2: Always pass caller's `rbac.tenant_id` instead of `None`!
-                        return self.execute_otel_spans_dataset_for_tenant_sync_with_cancel(
+                        return self.execute_otel_spans_dataset_for_tenant_sync_with_cancel_and_prevalence_ref(
                             rbac.tenant_id.as_deref(),
                             &eff_req,
                             &resolved_ast,
                             scope,
                             depth,
                             cancel,
+                            prevalence_reference_ms,
                         );
                     }
                     if ds.eq_ignore_ascii_case("metrics") || ds.eq_ignore_ascii_case("metric") {
                         let mut eff_req = req.clone();
                         eff_req.time_range = effective_time_range;
                         // W10-P0-2: Always pass caller's `rbac.tenant_id` instead of `None`!
-                        return self.execute_otel_metrics_dataset_for_tenant_sync_with_cancel(
+                        return self.execute_otel_metrics_dataset_for_tenant_sync_with_cancel_and_prevalence_ref(
                             rbac.tenant_id.as_deref(),
                             &eff_req,
                             &resolved_ast,
                             scope,
                             depth,
                             cancel,
+                            prevalence_reference_ms,
                         );
                     }
                 }
@@ -11185,6 +11499,7 @@ impl NanoOcsfBackend {
                 (had_in_subsearch, compiled)
             }
         };
+        compiled.plan.prevalence_reference_ms = prevalence_reference_ms;
         // Mythos f041 + WS3 P1-8: enforce global-snapshot prevalence scope and emit explicit
         // `PREVALENCE_SKIPPED_SCOPE` / `PREVALENCE_UNAVAILABLE` warnings whenever `| prevalence`
         // runs without a usable `prevalence.snap` instead of silently passing rows unfiltered!
@@ -11683,6 +11998,7 @@ impl NanoOcsfBackend {
                         next_depth,
                         cancel,
                         Some(&sub_warnings),
+                        compiled.plan.prevalence_reference_ms,
                     )
                 };
                 let pp_ctx = PostPipeContext {
@@ -11696,6 +12012,7 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     },
+                    prevalence_reference_ms: compiled.plan.prevalence_reference_ms,
                     lookups: None,
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: Some(&sub_runner),
@@ -11977,6 +12294,7 @@ impl NanoOcsfBackend {
                     next_depth,
                     cancel,
                     Some(&sub_warnings),
+                    compiled.plan.prevalence_reference_ms,
                 )
             };
             let pp_ctx = PostPipeContext {
@@ -11990,6 +12308,7 @@ impl NanoOcsfBackend {
                 } else {
                     None
                 },
+                prevalence_reference_ms: compiled.plan.prevalence_reference_ms,
                 lookups: None,
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
@@ -12221,6 +12540,7 @@ impl NanoOcsfBackend {
                 search: plan.scan_filter.clone(),
                 stages,
             });
+            exec_plan.prevalence_reference_ms = plan.prevalence_reference_ms;
             // Always project canonical `_id` (UUIDv8) on raw event rows so `/api/search/log`
             // can resolve every returned event in 1 range-GET even when `metadata.uid` is absent.
             if slim_rows {
@@ -12329,7 +12649,7 @@ impl NanoOcsfBackend {
                     .map_err(|e| map_nano_execution_error(e, cancel))?;
                 if let Some(fh) = cres.histogram.take() {
                     #[cfg(test)]
-                    TEST_BACKEND_FUSED_SORT_HIST_HITS.fetch_add(1, Ordering::Relaxed);
+                    self.test_counts.fused_sort_hist.fetch_add(1, Ordering::Relaxed);
                     if fh.partial {
                         push_partial_histogram_warning(&mut response_warnings);
                     }
@@ -13331,6 +13651,7 @@ impl NanoOcsfBackend {
                     next_depth,
                     cancel,
                     Some(&sub_warnings),
+                    compiled.plan.prevalence_reference_ms,
                 )
             };
             let pp_ctx = PostPipeContext {
@@ -13344,6 +13665,7 @@ impl NanoOcsfBackend {
                 } else {
                     None
                 },
+                prevalence_reference_ms: compiled.plan.prevalence_reference_ms,
                 lookups: None,
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
@@ -13851,7 +14173,7 @@ impl NanoOcsfBackend {
             }
 
             #[cfg(test)]
-            TEST_BACKEND_WAVE_SEARCH_HITS.fetch_add(1, Ordering::Relaxed);
+            self.test_counts.wave_searches.fetch_add(1, Ordering::Relaxed);
 
             let total_hot_stripes: u64 = wave_live
                 .iter()
@@ -14084,6 +14406,7 @@ impl NanoOcsfBackend {
                         next_depth,
                         cancel,
                         Some(&sub_warnings),
+                        compiled.plan.prevalence_reference_ms,
                     )
                 };
                 let pp_ctx = PostPipeContext {
@@ -14097,6 +14420,7 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     },
+                    prevalence_reference_ms: compiled.plan.prevalence_reference_ms,
                     lookups: None,
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: Some(&sub_runner),
@@ -14224,6 +14548,7 @@ impl NanoOcsfBackend {
                     search: plan.scan_filter.clone(),
                     stages,
                 });
+                exec_plan.prevalence_reference_ms = plan.prevalence_reference_ms;
                 if slim_rows {
                     project_table_view_columns(&mut exec_plan);
                 } else {
@@ -14388,7 +14713,7 @@ impl NanoOcsfBackend {
                 };
                 let hist_res = if let Some(fh) = col_res.histogram.take() {
                     #[cfg(test)]
-                    TEST_BACKEND_FUSED_SORT_HIST_HITS.fetch_add(1, Ordering::Relaxed);
+                    self.test_counts.fused_sort_hist.fetch_add(1, Ordering::Relaxed);
                     if fh.partial {
                         tracing::info!(
                             total_count_lower_bound = fh.total_count,
@@ -14877,7 +15202,7 @@ impl NanoOcsfBackend {
         cancel_token: Option<&AgentLaneCancelToken>,
     ) -> Result<(Vec<HistogramBucket>, u64, LiveSegmentOpenFailures), SearchError> {
         #[cfg(test)]
-        TEST_BACKEND_WAVE_HIST_PASS2_SCANS.fetch_add(1, Ordering::Relaxed);
+        self.test_counts.wave_hist_pass2.fetch_add(1, Ordering::Relaxed);
         let span_ms = choose_histogram_span_ms_from_metas(
             wave_live.iter().map(|s| s.meta()),
             start_ms,
@@ -14961,6 +15286,7 @@ impl NanoOcsfBackend {
         tenant_id: Option<&str>,
         cancel: Option<Arc<AgentLaneCancelToken>>,
     ) -> Result<ExplainResponse, SearchError> {
+        let scope = &findings_gate(scope, req.dataset.as_deref(), &req.query)?.scope;
         req.time_range.validate().map_err(SearchError::from)?;
         let cancel_token = cancel
             .or_else(|| self.default_cancel_token.clone())
@@ -15456,6 +15782,26 @@ impl NanoOcsfBackend {
         time_range: Option<(i64, i64)>,
         source_type: Option<&str>,
     ) -> Result<Option<Value>, SearchError> {
+        let hidden = hidden_rules_for_scope(scope).await?;
+        let mut resp = self
+            .fetch_log_by_id_with_hints_for_tenant_with_rule_names(id, scope, tenant_id, time_range, source_type)
+            .await?;
+        if let Some(hidden) = hidden {
+            if let Some(row) = resp.as_mut() {
+                tenant_findings::clean_row(row, &hidden);
+            }
+        }
+        Ok(resp)
+    }
+
+    async fn fetch_log_by_id_with_hints_for_tenant_with_rule_names(
+        self: &Arc<Self>,
+        id: &str,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        time_range: Option<(i64, i64)>,
+        source_type: Option<&str>,
+    ) -> Result<Option<Value>, SearchError> {
         let Ok(parsed_uuid) = uuid::Uuid::parse_str(id.trim()) else {
             return Ok(None);
         };
@@ -15733,6 +16079,9 @@ impl NanoOcsfBackend {
         tenant_id: Option<&str>,
         cancel: Option<Arc<AgentLaneCancelToken>>,
     ) -> Result<DynamicFieldInventory, SearchError> {
+        let (effective_ds, gate) =
+            field_endpoint_gate(scope, req.dataset.as_deref(), &req.query)?;
+        let scope = &gate.scope;
         let time_range = TimeRangeInput::new(req.start, req.end);
         time_range.validate().map_err(SearchError::from)?;
         let cancel_token = cancel
@@ -15751,7 +16100,6 @@ impl NanoOcsfBackend {
         let this = Arc::clone(self);
         let eff_bucket = req.bucket.unwrap_or(DynamicFieldBucket::Spill);
         let query = req.query.clone();
-        let dataset_req = req.dataset.clone();
         let start_ms = req.start.timestamp_millis();
         let end_ms = req.end.timestamp_millis();
         let scope = scope.clone();
@@ -15769,7 +16117,6 @@ impl NanoOcsfBackend {
             }
             let query_cancel_ctx = make_query_cancel_ctx(Some(cancel_worker.as_ref()));
             let now_ms = Utc::now().timestamp_millis();
-            let effective_ds = resolve_field_endpoint_dataset(&query, dataset_req.as_deref(), now_ms);
             if effective_ds != "logs" {
                 let rows = this.scan_non_log_dataset_rows_for_fields(
                     &effective_ds,
@@ -15783,6 +16130,8 @@ impl NanoOcsfBackend {
                 return Ok(compute_field_inventory_from_json_rows(&rows, eff_bucket));
             }
 
+            // Raw events: never with findings for a caller of one tenant.
+            let scope = tenant_findings::without_findings(&scope);
             let snap = this.refresh_metadata_snapshot();
             let mut rbac = this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
             // R2 bug 3 (NAN-1510 / NAN-5485 contract, as on ClickHouse): the inventory is scoped
@@ -17513,6 +17862,9 @@ impl NanoOcsfBackend {
         tenant_id: Option<&str>,
         cancel: Option<Arc<AgentLaneCancelToken>>,
     ) -> Result<FieldStatsResponse, SearchError> {
+        let (effective_ds, gate) =
+            field_endpoint_gate(scope, req.dataset.as_deref(), &req.query)?;
+        let scope = &gate.scope;
         let time_range = TimeRangeInput::new(req.start, req.end);
         time_range.validate().map_err(SearchError::from)?;
         let cancel_token = cancel
@@ -17524,7 +17876,6 @@ impl NanoOcsfBackend {
             .await?;
         let this = Arc::clone(self);
         let query = req.query.clone();
-        let dataset_req = req.dataset.clone();
         let columns = req.columns.clone();
         let scope = scope.clone();
         let tenant_owned = tenant_id
@@ -17536,6 +17887,8 @@ impl NanoOcsfBackend {
 
         let res = tokio::task::spawn_blocking(move || {
             let _lane_permit = lane_permit;
+            #[cfg(test)]
+            crate::agent_permit_tests::hold_worker(&this, &cancel_worker);
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -17543,7 +17896,6 @@ impl NanoOcsfBackend {
             let now_ms = Utc::now().timestamp_millis();
             let (start_ms, end_ms) = resolve_time_range_ms(Some(&time_range), now_ms)
                 .map_err(SearchError::BadRequest)?;
-            let effective_ds = resolve_field_endpoint_dataset(&query, dataset_req.as_deref(), now_ms);
             if effective_ds != "logs" {
                 let rows = this.scan_non_log_dataset_rows_for_fields(
                     &effective_ds,
@@ -17557,6 +17909,8 @@ impl NanoOcsfBackend {
                 return Ok(compute_field_stats_from_json_rows(&rows, columns.as_deref()));
             }
 
+            // Raw events: never with findings for a caller of one tenant.
+            let scope = tenant_findings::without_findings(&scope);
             let snap = this.refresh_metadata_snapshot();
             let base_filter = build_scan_filter_only(&query, Some(&time_range), now_ms)
                 .map_err(SearchError::ParseError)?;
@@ -18030,6 +18384,10 @@ impl NanoOcsfBackend {
         tenant_id: Option<&str>,
         cancel: Option<Arc<AgentLaneCancelToken>>,
     ) -> Result<FieldValuesResponse, SearchError> {
+        let (effective_ds, gate) =
+            field_endpoint_gate(scope, req.dataset.as_deref(), &req.query)?;
+        tenant_findings::check_field_values(&gate, &req.field)?;
+        let scope = &gate.scope;
         let time_range = TimeRangeInput::new(req.start, req.end);
         time_range.validate().map_err(SearchError::from)?;
         let cancel_token = cancel
@@ -18044,7 +18402,6 @@ impl NanoOcsfBackend {
         let this = Arc::clone(self);
         let field_name = req.field.clone();
         let query = req.query.clone();
-        let dataset_req = req.dataset.clone();
         let limit = req.limit;
         let scope = scope.clone();
         let tenant_owned = tenant_id
@@ -18063,7 +18420,6 @@ impl NanoOcsfBackend {
             let now_ms = Utc::now().timestamp_millis();
             let (start_ms, end_ms) = resolve_time_range_ms(Some(&time_range), now_ms)
                 .map_err(SearchError::BadRequest)?;
-            let effective_ds = resolve_field_endpoint_dataset(&query, dataset_req.as_deref(), now_ms);
             if effective_ds != "logs" {
                 let rows = this.scan_non_log_dataset_rows_for_fields(
                     &effective_ds,
@@ -18077,6 +18433,8 @@ impl NanoOcsfBackend {
                 return Ok(compute_field_values_from_json_rows(&rows, &field_name, limit));
             }
 
+            // Raw events: never with findings for a caller of one tenant.
+            let scope = tenant_findings::without_findings(&scope);
             let snap = this.refresh_metadata_snapshot();
             let base_filter = build_scan_filter_only(&query, Some(&time_range), now_ms)
                 .map_err(SearchError::ParseError)?;
@@ -18280,6 +18638,7 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         tenant_id: Option<&str>,
     ) -> Result<(PrevalenceScatterData, bool), SearchError> {
+        let scope = &tenant_findings::without_findings(scope);
         time_range.validate().map_err(SearchError::from)?;
         let cancel_token = self
             .default_cancel_token
@@ -18571,20 +18930,37 @@ impl NanoOcsfBackend {
                     extract_row_prevalence_artifacts(row, &mut seen);
                 }
 
+                seen.retain(|(kind, _)| tracking.allows_kind(*kind));
+
+                // Being in a readable event makes the ARTIFACT visible, not its all-source record.
+                let scan_rbac =
+                    this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
+                let mut scoped = ScopedPrevalence::new(
+                    this.as_ref(),
+                    &snap,
+                    prev_snap,
+                    &scan_rbac,
+                    &scope,
+                    &tenant_id,
+                    now_ms,
+                );
+                scoped.prepare(seen.iter().cloned())?;
+                truncated |= scoped.truncated();
                 for (kind, val) in seen {
-                    if !tracking.allows_kind(kind) {
+                    let ScopedLookup::Found { record, complete } =
+                        scoped.lookup(kind, &val, i64::MIN)
+                    else {
                         continue;
-                    }
-                    if let Some(rec) = prev_snap.lookup_record_for_tenant(&tenant_id, kind, &val) {
-                        if !push_prevalence_point_with_threshold(
-                            kind,
-                            val,
-                            &rec,
-                            rarity_threshold,
-                            &mut buckets,
-                        ) {
-                            truncated = true;
-                        }
+                    };
+                    if !push_scoped_prevalence_point(
+                        kind,
+                        val,
+                        &record,
+                        complete,
+                        rarity_threshold,
+                        &mut buckets,
+                    ) {
+                        truncated = true;
                     }
                 }
             }
@@ -18662,75 +19038,38 @@ impl NanoOcsfBackend {
                 ));
             }
 
-            // NAN-6090 + P1 #6: When `source_type_ids` attribution is populated on the finalized
-            // `PrevalenceSnapshotIndex`, check hot-RAM entries in `<1 ms` (ZERO segment scans!).
-            // If a restricted-scope caller hits a key that spilled to the `.prev` disk tier
-            // (absent from hot RAM index, present in `prev_snap.active_disk_index()`), lazily
-            // compute `collect_authorized_artifacts_for_snapshot` ONCE per request instead of
-            // silently dropping 100% of disk-tier keys.
-            let prev_index = this.effective_prevalence_index(&snap);
-            let artifact_scope_restricted = !prevalence_snapshot_direct_read_allowed(&scope);
-            let ram_rbac_enabled = artifact_scope_restricted
-                && prev_index
-                    .as_ref()
-                    .is_some_and(|idx| idx.has_source_attribution);
-            let prev_rbac = ram_rbac_enabled.then(|| this.prevalence_rbac_for_scope(&scope, &snap));
-            let has_disk_tier = prev_snap.active_disk_index().is_some();
-            let mut lazy_allowed_artifacts: Option<BTreeSet<(PrevalenceEntityKind, String)>> = None;
-
-            let mut lookup_authorized_record =
-                |kind: PrevalenceEntityKind, norm: &str| -> Result<Option<PrevalenceRecord>, SearchError> {
-                    if !artifact_scope_restricted {
-                        return Ok(prev_snap
-                            .lookup_record_for_tenant(tenant_id, kind, norm)
-                            .filter(|rec| rec.last_seen_ms >= cutoff_ms));
-                    }
-                    if let Some(ref prbac) = prev_rbac {
-                        if let Some(entry) = prev_index
-                            .as_ref()
-                            .and_then(|idx| idx.lookup(tenant_id, kind, norm))
-                        {
-                            if !entry.allows_rbac(prbac) {
-                                return Ok(None);
-                            }
-                            return Ok(prev_snap
-                                .lookup_record_for_tenant(tenant_id, kind, norm)
-                                .filter(|rec| rec.last_seen_ms >= cutoff_ms));
-                        }
-                        // Absent from hot-RAM index: can only exist if spilled to `.prev` disk tier.
-                        if !has_disk_tier {
-                            return Ok(None);
-                        }
-                    }
-                    let Some(rec) = prev_snap
-                        .lookup_record_for_tenant(tenant_id, kind, norm)
-                        .filter(|rec| rec.last_seen_ms >= cutoff_ms)
-                    else {
-                        return Ok(None);
-                    };
-                    let allowed = match lazy_allowed_artifacts.as_ref() {
-                        Some(set) => set,
-                        None => {
-                            let set = this.collect_authorized_artifacts_for_snapshot(
-                                &snap,
-                                &rbac,
-                                &scope,
-                                Some(cutoff_ms),
-                                Some(now.timestamp_millis()),
-                            )?;
-                            lazy_allowed_artifacts.insert(set)
-                        }
-                    };
-                    if allowed.contains(&(kind, norm.to_string())) {
-                        Ok(Some(rec))
-                    } else {
-                        Ok(None)
-                    }
-                };
-
+            // Restricted callers get records computed from their own sources only.
+            let mut scoped = ScopedPrevalence::new(
+                this.as_ref(),
+                &snap,
+                prev_snap,
+                &rbac,
+                &scope,
+                tenant_id,
+                now.timestamp_millis(),
+            );
             let tracking = this.prevalence_tracking();
-            let mut collect_kind = |kind: PrevalenceEntityKind,
-                                    items: Vec<String>|
+            scoped.prepare(
+                [
+                    (PrevalenceEntityKind::FileHash, &hashes),
+                    (PrevalenceEntityKind::Domain, &domains),
+                    (PrevalenceEntityKind::DestIp, &ips),
+                    (PrevalenceEntityKind::RegisteredDomain, &registered_domains),
+                    (PrevalenceEntityKind::SrcIp, &src_ips),
+                    (PrevalenceEntityKind::WebSrcIp, &web_src_ips),
+                    (PrevalenceEntityKind::ProcessName, &processes),
+                    (PrevalenceEntityKind::ParentChildProcess, &parent_child_processes),
+                ]
+                .into_iter()
+                .filter(|(kind, _)| tracking.allows_kind(*kind))
+                .flat_map(|(kind, items)| {
+                    items
+                        .iter()
+                        .map(move |raw| (kind, normalize_prevalence_artifact(kind, raw)))
+                }),
+            )?;
+            let collect_kind = |kind: PrevalenceEntityKind,
+                                items: Vec<String>|
              -> Result<Vec<PrevalenceScatterPoint>, SearchError> {
                 if !tracking.allows_kind(kind) {
                     return Ok(Vec::new());
@@ -18738,16 +19077,16 @@ impl NanoOcsfBackend {
                 let mut points = Vec::with_capacity(items.len());
                 for raw in items {
                     let norm = normalize_prevalence_artifact(kind, &raw);
-                    if norm.is_empty() {
-                        continue;
-                    }
-                    if let Some(rec) = lookup_authorized_record(kind, &norm)? {
-                        points.push(record_to_scatter_point(
+                    if let ScopedLookup::Found { record, complete } =
+                        scoped.lookup(kind, &norm, cutoff_ms)
+                    {
+                        points.push(PrevalenceScatterPoint::from(scoped_record_to_prevalence_data(
                             kind,
                             raw,
-                            &rec,
+                            &record,
+                            complete,
                             rarity_threshold,
-                        ));
+                        )));
                     }
                 }
                 Ok(points)
@@ -18943,80 +19282,13 @@ impl NanoOcsfBackend {
                 return Ok((out, state));
             }
 
-            // NAN-6090 + P1 #6: Use `<1 ms` RAM `source_type_ids` RBAC filtering when populated on
-            // the finalized `PrevalenceSnapshotIndex`, lazily falling back ONCE per request to
-            // `collect_authorized_artifacts_for_snapshot` on `.prev` disk-tier hits (or legacy V1
-            // snapshots without source attribution) so restricted callers keep access to authorized
-            // disk-tier artifacts without ever leaking unauthorized entries.
-            let prev_index = this.effective_prevalence_index(&snap);
-            let artifact_scope_restricted = !prevalence_snapshot_direct_read_allowed(&scope);
-            let ram_rbac_enabled = artifact_scope_restricted
-                && prev_index
-                    .as_ref()
-                    .is_some_and(|idx| idx.has_source_attribution);
-            let prev_rbac = ram_rbac_enabled.then(|| this.prevalence_rbac_for_scope(&scope, &snap));
-            let has_disk_tier = prev_snap.active_disk_index().is_some();
-            let mut lazy_allowed_artifacts: Option<BTreeSet<(PrevalenceEntityKind, String)>> = None;
-
-            let mut lookup_authorized_record =
-                |kind: PrevalenceEntityKind, norm: &str| -> Result<Option<PrevalenceRecord>, SearchError> {
-                    if norm.is_empty() {
-                        return Ok(None);
-                    }
-                    if !artifact_scope_restricted {
-                        return Ok(prev_snap
-                            .lookup_record_for_tenant(tenant_id, kind, norm)
-                            .filter(|r| r.last_seen_ms >= cutoff_ms));
-                    }
-                    if let Some(ref prbac) = prev_rbac {
-                        if let Some(entry) = prev_index
-                            .as_ref()
-                            .and_then(|idx| idx.lookup(tenant_id, kind, norm))
-                        {
-                            if !entry.allows_rbac(prbac) {
-                                return Ok(None);
-                            }
-                            return Ok(prev_snap
-                                .lookup_record_for_tenant(tenant_id, kind, norm)
-                                .filter(|r| r.last_seen_ms >= cutoff_ms));
-                        }
-                        if !has_disk_tier {
-                            return Ok(None);
-                        }
-                    }
-                    let Some(rec) = prev_snap
-                        .lookup_record_for_tenant(tenant_id, kind, norm)
-                        .filter(|r| r.last_seen_ms >= cutoff_ms)
-                    else {
-                        return Ok(None);
-                    };
-                    let allowed = match lazy_allowed_artifacts.as_ref() {
-                        Some(set) => set,
-                        None => {
-                            let set = this.collect_authorized_artifacts_for_snapshot(
-                                &snap,
-                                &rbac,
-                                &scope,
-                                Some(cutoff_ms),
-                                Some(now.timestamp_millis()),
-                            )?;
-                            lazy_allowed_artifacts.insert(set)
-                        }
-                    };
-                    if allowed.contains(&(kind, norm.to_string())) {
-                        Ok(Some(rec))
-                    } else {
-                        Ok(None)
-                    }
-                };
-
             let state = ready_product_state(prev_snap.built_at_ms, now, window_start);
             let tracking = this.prevalence_tracking();
-            let mut results = Vec::with_capacity(artifacts.len());
-            for raw in artifacts {
-                let detected = ArtifactType::detect(&raw);
+            let artifact_scope_restricted = !prevalence_snapshot_direct_read_allowed(&scope);
+            // Every `(kind, normalized value)` to try for one input, best match first.
+            let candidates_for = |raw: &str| -> Vec<(PrevalenceEntityKind, String)> {
+                let detected = ArtifactType::detect(raw);
                 let primary_kind = forced_kind.unwrap_or_else(|| artifact_type_to_kind(detected));
-                let primary_norm = normalize_prevalence_artifact(primary_kind, &raw);
 
                 // P1 #8: When the caller didn't pin a specific kind (`forced_kind.is_none()`),
                 // fall back across overlapping kinds on miss (`DestIp -> SrcIp -> WebSrcIp`,
@@ -19044,7 +19316,7 @@ impl NanoOcsfBackend {
                         ],
                         PrevalenceEntityKind::FileHash
                             if detected == ArtifactType::HashUnknown
-                                && normalize_prevalence_hex_hash(&raw).is_none() =>
+                                && normalize_prevalence_hex_hash(raw).is_none() =>
                         {
                             &[
                                 PrevalenceEntityKind::FileHash,
@@ -19055,36 +19327,79 @@ impl NanoOcsfBackend {
                     }
                 };
 
-                let mut matched: Option<(PrevalenceEntityKind, PrevalenceRecord)> = None;
-                for (idx_cand, &cand_kind) in candidates.iter().enumerate() {
-                    if !tracking.allows_kind(cand_kind) {
-                        continue;
-                    }
-                    let cand_norm = if idx_cand == 0 {
-                        Some(primary_norm.clone())
-                    } else {
-                        normalize_prevalence_lookup_strict(cand_kind, &raw)
-                    };
-                    let Some(norm) = cand_norm.filter(|s| !s.is_empty()) else {
-                        continue;
-                    };
-                    if let Some(rec) = lookup_authorized_record(cand_kind, &norm)? {
-                        matched = Some((cand_kind, rec));
-                        break;
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, kind)| tracking.allows_kind(**kind))
+                    .filter_map(|(i, &kind)| {
+                        let norm = if i == 0 {
+                            Some(normalize_prevalence_artifact(kind, raw))
+                        } else {
+                            normalize_prevalence_lookup_strict(kind, raw)
+                        };
+                        norm.filter(|s| !s.is_empty()).map(|s| (kind, s))
+                    })
+                    // The parent domain is a different artifact. For a restricted caller a hidden
+                    // subdomain must read "not seen", not show its parent's numbers.
+                    .filter(|(kind, norm)| {
+                        !artifact_scope_restricted
+                            || *kind != PrevalenceEntityKind::RegisteredDomain
+                            || *kind == primary_kind
+                            || normalize_prevalence_lookup_strict(PrevalenceEntityKind::Domain, raw)
+                                .as_deref()
+                                == Some(norm.as_str())
+                    })
+                    .collect()
+            };
+
+            // Restricted callers get records computed from their own sources only.
+            let mut scoped = ScopedPrevalence::new(
+                this.as_ref(),
+                &snap,
+                prev_snap,
+                &rbac,
+                &scope,
+                tenant_id,
+                now.timestamp_millis(),
+            );
+            scoped.prepare(artifacts.iter().flat_map(|raw| candidates_for(raw)))?;
+
+            let mut results = Vec::with_capacity(artifacts.len());
+            for raw in artifacts {
+                let mut unknown = false;
+                let mut matched: Option<(PrevalenceEntityKind, PrevalenceRecord, bool)> = None;
+                for (kind, norm) in candidates_for(&raw) {
+                    match scoped.lookup(kind, &norm, cutoff_ms) {
+                        ScopedLookup::Found { record, complete } => {
+                            matched = Some((kind, record, complete));
+                            break;
+                        }
+                        ScopedLookup::Unknown => unknown = true,
+                        ScopedLookup::NotSeen => {}
                     }
                 }
 
-                if let Some((matched_kind, rec)) = matched {
-                    results.push(record_to_prevalence_data(
-                        matched_kind,
+                if let Some((kind, record, complete)) = matched {
+                    results.push(scoped_record_to_prevalence_data(
+                        kind,
                         raw,
-                        &rec,
+                        &record,
+                        complete,
                         rarity_threshold,
                     ));
                 } else {
+                    let primary_kind = forced_kind
+                        .unwrap_or_else(|| artifact_type_to_kind(ArtifactType::detect(&raw)));
+                    let primary_norm = normalize_prevalence_artifact(primary_kind, &raw);
                     let mut miss =
                         PrevalenceData::empty(raw, resolve_artifact_type(primary_kind, &primary_norm));
-                    miss.apply_coverage(&state);
+                    if unknown {
+                        // `null` hosts is the API's "not available", never "zero hosts".
+                        miss.host_count = None;
+                        miss.is_rare = false;
+                    } else {
+                        miss.apply_coverage(&state);
+                    }
                     results.push(miss);
                 }
             }
@@ -19181,51 +19496,24 @@ impl NanoOcsfBackend {
 
             let kind_filter = artifact_type.map(artifact_type_to_kind);
 
-            // NAN-6090: Use the pre-sorted `rare_order`/`recent_order` index AND `<1 ms` RAM
-            // `source_type_ids` RBAC filtering when available (zero full-snapshot clones/sorts and
-            // zero `Head(5_000)` segment scans for ordinary RBAC-scoped analysts!).
-            let prev_index = this.effective_prevalence_index(&snap);
-            let artifact_scope_restricted = !prevalence_snapshot_direct_read_allowed(&scope);
-            let ram_rbac_enabled = artifact_scope_restricted
-                && prev_index
-                    .as_ref()
-                    .is_some_and(|idx| idx.has_source_attribution);
-            let prev_rbac = ram_rbac_enabled.then(|| this.prevalence_rbac_for_scope(&scope, &snap));
-            let allowed_artifacts = if artifact_scope_restricted && !ram_rbac_enabled {
-                Some(this.collect_authorized_artifacts_for_snapshot(
-                    &snap,
-                    &rbac,
-                    &scope,
-                    Some(cutoff_ms),
-                    Some(now.timestamp_millis()),
-                )?)
-            } else {
-                None
-            };
+            let mut scoped = ScopedPrevalence::new(
+                this.as_ref(),
+                &snap,
+                prev_snap,
+                &rbac,
+                &scope,
+                tenant_id,
+                now.timestamp_millis(),
+            );
+            let prev_index = scoped.index().cloned();
 
             let need = offset.saturating_add(limit);
             let mut page: Vec<PrevalenceData> = Vec::with_capacity(limit.min(1024));
             let mut has_more = false;
 
             if let Some(ref idx) = prev_index {
-                let order = if since.is_some() {
-                    &idx.recent_order
-                } else {
-                    &idx.rare_order
-                };
                 let filter_by_tenant = !prev_snap.tenant_entries.is_empty();
-                let mut matched = 0usize;
-                for &entry_i in order {
-                    let entry = &idx.entries[entry_i];
-                    if filter_by_tenant && !entry.tenant_id.as_ref().eq_ignore_ascii_case(tenant_id)
-                    {
-                        continue;
-                    }
-                    if let Some(want) = kind_filter {
-                        if entry.kind != want {
-                            continue;
-                        }
-                    }
+                let entry_selected = |entry: &PrevalenceIndexedEntry| -> bool {
                     let kind_enabled = match entry.kind {
                         PrevalenceEntityKind::FileHash => enable_hash,
                         PrevalenceEntityKind::Domain | PrevalenceEntityKind::RegisteredDomain => {
@@ -19237,46 +19525,93 @@ impl NanoOcsfBackend {
                         PrevalenceEntityKind::ProcessName
                         | PrevalenceEntityKind::ParentChildProcess => true,
                     };
-                    if !kind_enabled {
-                        continue;
-                    }
-                    if let Some(ref prbac) = prev_rbac {
-                        if !entry.allows_rbac(prbac) {
-                            continue;
-                        }
-                    }
-                    if let Some(ref allowed) = allowed_artifacts {
-                        if !allowed.contains(&(entry.kind, entry.value.to_string())) {
-                            continue;
-                        }
-                    }
-                    if rare_only && (entry.record.host_count as u64) >= rarity_threshold {
-                        continue;
-                    }
-                    let in_window = if since.is_some() {
-                        entry.record.first_seen_ms >= cutoff_ms
+                    kind_enabled
+                        && kind_filter.is_none_or(|want| entry.kind == want)
+                        && (!filter_by_tenant
+                            || entry.tenant_id.as_ref().eq_ignore_ascii_case(tenant_id))
+                };
+                let record_selected = |rec: &PrevalenceRecord| -> bool {
+                    let seen_ms = if since.is_some() {
+                        rec.first_seen_ms
                     } else {
-                        entry.record.last_seen_ms >= cutoff_ms
+                        rec.last_seen_ms
                     };
-                    if !in_window {
-                        continue;
-                    }
-                    if matched < offset {
-                        matched += 1;
-                        continue;
-                    }
-                    if matched < need {
-                        page.push(record_to_prevalence_data(
-                            entry.kind,
-                            entry.value.to_string(),
-                            &entry.record,
-                            rarity_threshold,
-                        ));
-                        matched += 1;
+                    seen_ms >= cutoff_ms
+                        && !(rare_only && (rec.host_count as u64) >= rarity_threshold)
+                };
+                // The index's own `recent_order` / `rare_order`, applied to computed records.
+                let compare = |a: (&PrevalenceRecord, &str), b: (&PrevalenceRecord, &str)| {
+                    let by_rarity = a.0.host_count.cmp(&b.0.host_count);
+                    if since.is_some() {
+                        b.0.first_seen_ms
+                            .cmp(&a.0.first_seen_ms)
+                            .then(by_rarity)
+                            .then_with(|| a.1.cmp(b.1))
                     } else {
+                        by_rarity
+                            .then_with(|| b.0.event_count.cmp(&a.0.event_count))
+                            .then_with(|| a.1.cmp(b.1))
+                    }
+                };
+
+                // Artifacts also seen in sources this caller cannot read: list them by the
+                // record computed from readable events. (The all-source `last_seen` is an upper
+                // bound, so anything outside the window can be skipped without a scan.)
+                scoped.prepare_listing(|e| {
+                    entry_selected(e) && e.record.last_seen_ms >= cutoff_ms
+                })?;
+                let mut computed = scoped.computed_for_listing();
+                computed.retain(|(_, _, rec)| record_selected(rec));
+                computed.sort_by(|a, b| compare((&a.2, &a.1), (&b.2, &b.1)));
+                let mut computed = computed.iter().peekable();
+
+                let order = if since.is_some() {
+                    &idx.recent_order
+                } else {
+                    &idx.rare_order
+                };
+                let mut indexed = order
+                    .iter()
+                    .map(|&i| &idx.entries[i])
+                    .filter(|e| {
+                        entry_selected(e)
+                            && record_selected(&e.record)
+                            && scoped.coverage(e) == SourceCoverage::All
+                    })
+                    .peekable();
+
+                // Merge the two sorted streams.
+                let mut matched = 0usize;
+                loop {
+                    let take_computed = match (computed.peek(), indexed.peek()) {
+                        (None, None) => break,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (Some(c), Some(e)) => {
+                            compare((&c.2, &c.1), (&e.record, e.value.as_ref())).is_lt()
+                        }
+                    };
+                    let next = if take_computed {
+                        computed.next().map(|(kind, value, rec)| (*kind, value.as_str(), rec))
+                    } else {
+                        indexed.next().map(|e| (e.kind, e.value.as_ref(), &e.record))
+                    };
+                    let Some((kind, value, rec)) = next else {
+                        break;
+                    };
+                    if matched >= need {
                         has_more = true;
                         break;
                     }
+                    if matched >= offset {
+                        page.push(record_to_prevalence_data(
+                            kind,
+                            value.to_string(),
+                            rec,
+                            rarity_threshold,
+                        ));
+                    }
+                    matched += 1;
                 }
             }
             let state = ready_product_state(prev_snap.built_at_ms, now, window_start);
@@ -19400,16 +19735,28 @@ impl NanoOcsfBackend {
         rbac
     }
 
-    fn collect_authorized_artifacts_for_snapshot(
+    /// Compute prevalence from the events `scope` can read (see [`ScopedPrevalence`]).
+    /// `wanted` limits the scan to events that can mention one of those artifacts.
+    pub(crate) fn scan_scoped_prevalence(
         &self,
         snap: &LiveStoreSnapshot,
         rbac: &RbacScope,
         scope: &ScopeSet,
-        start_ms: Option<i64>,
-        end_ms: Option<i64>,
-    ) -> Result<BTreeSet<(PrevalenceEntityKind, String)>, SearchError> {
-        let artifact_cols = prevalence_scan_artifact_columns();
+        wanted: Option<&BTreeSet<super::scoped_prevalence::ArtifactKey>>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<super::scoped_prevalence::ScopedPrevalenceScan, SearchError> {
+        let scope = &tenant_findings::without_findings(scope);
+        let (start_ms, end_ms) = (Some(start_ms), Some(end_ms));
+        let columns = super::scoped_prevalence::scan_columns(prevalence_scan_artifact_columns());
+        let row_cap = super::prevalence_cutover::configured_rbac_artifact_scan_cap();
+        // Events tiered out to cold Parquet are not read here, so their share is missing.
+        let mut incomplete =
+            self.has_overlapping_cold_for_window(snap, None, start_ms, end_ms, rbac);
         let mut scan_filters = Vec::new();
+        if let Some(wanted) = wanted {
+            scan_filters.push(super::scoped_prevalence::wanted_filter(wanted));
+        }
         if let Some(s) = start_ms {
             scan_filters.push(FilterExpr::Compare {
                 field: "event_time_ms".to_string(),
@@ -19431,7 +19778,7 @@ impl NanoOcsfBackend {
         };
         let plan = optimize_plan(NplPlan {
             search,
-            stages: vec![PipeStage::Table(artifact_cols), PipeStage::Head(5_000)],
+            stages: vec![PipeStage::Table(columns), PipeStage::Head(row_cap)],
         });
         let pre_open_filter = CiCompiledFilter::compile(&plan.scan_filter).ok();
         let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
@@ -19486,6 +19833,7 @@ impl NanoOcsfBackend {
                 None,
                 &mut open_failures,
             )?;
+            incomplete |= open_failures.failed > 0 || scope_2004_failures.failed > 0;
             if open_failures.failed > 0 && open_failures.opened == 0 {
                 return Err(SearchError::InternalError(format!(
                     "Segment storage unavailable: all {} matching segment(s) failed to open during authorized artifact collection",
@@ -19529,11 +19877,11 @@ impl NanoOcsfBackend {
             qres
         };
 
-        let mut seen = BTreeSet::new();
-        for row in &qres.rows {
-            extract_row_prevalence_artifacts(row, &mut seen);
-        }
-        Ok(seen)
+        incomplete |= qres.truncated || qres.rows.len() >= row_cap;
+        Ok(super::scoped_prevalence::ScopedPrevalenceScan::from_rows(
+            &qres.rows,
+            incomplete,
+        ))
     }
 }
 
@@ -19922,6 +20270,20 @@ fn record_to_prevalence_data(
     }
 }
 
+/// [`record_to_prevalence_data`] for a record that may be a lower bound: an artifact is only
+/// called rare when every event the caller can read was counted.
+fn scoped_record_to_prevalence_data(
+    kind: PrevalenceEntityKind,
+    artifact: String,
+    rec: &PrevalenceRecord,
+    complete: bool,
+    rarity_threshold: u64,
+) -> PrevalenceData {
+    let mut data = record_to_prevalence_data(kind, artifact, rec, rarity_threshold);
+    data.is_rare &= complete;
+    data
+}
+
 fn record_to_scatter_point(
     kind: PrevalenceEntityKind,
     artifact: String,
@@ -20048,6 +20410,29 @@ fn push_prevalence_point_with_threshold(
         rec,
         rarity_threshold,
     ));
+    true
+}
+
+/// [`push_prevalence_point_with_threshold`] for a record that may be a lower bound.
+fn push_scoped_prevalence_point(
+    kind: PrevalenceEntityKind,
+    artifact: String,
+    rec: &PrevalenceRecord,
+    complete: bool,
+    rarity_threshold: u64,
+    buckets: &mut ScatterPointBuckets,
+) -> bool {
+    let bucket = buckets.bucket_mut(kind);
+    if bucket.len() >= MAX_PREVALENCE_POINTS_PER_KIND {
+        return false;
+    }
+    bucket.push(PrevalenceScatterPoint::from(scoped_record_to_prevalence_data(
+        kind,
+        artifact,
+        rec,
+        complete,
+        rarity_threshold,
+    )));
     true
 }
 
@@ -20413,15 +20798,20 @@ impl NanoOcsfBackend {
                     priority: None,
                     dataset: Some(dataset.to_string()),
                 };
-                let resp = self.execute_signals_or_risk_dataset_sync_for_tenant(
-                    &req,
-                    &base_only,
-                    dataset,
-                    scope,
-                    0,
-                    eff_tenant,
-                )?;
-                Ok(resp.results)
+                let mut rows = self
+                    .execute_signals_or_risk_dataset_sync_for_tenant(
+                        &req,
+                        &base_only,
+                        dataset,
+                        scope,
+                        0,
+                        eff_tenant,
+                    )?
+                    .results;
+                if tenant_findings::is_limited(scope) {
+                    rows.iter_mut().for_each(tenant_findings::keep_open_fields);
+                }
+                Ok(rows)
             }
             "deviations" => {
                 let now_ms = Utc::now().timestamp_millis();
@@ -20466,12 +20856,53 @@ impl NanoOcsfBackend {
                     SearchLane::Interactive,
                     None,
                     None,
+                    None,
                 )?;
                 Ok(resp.results)
             }
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// What a caller limited to one tenant may do with findings in this query.
+fn findings_gate(
+    scope: &ScopeSet,
+    dataset: Option<&str>,
+    query: &str,
+) -> Result<Gate, SearchError> {
+    if !tenant_findings::is_limited(scope) {
+        return Ok(tenant_findings::gate(scope, None, false, None)?);
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let gate = match preprocess_and_parse_query(query, dataset, now_ms) {
+        Ok((parsed, _, _, dataset, meta)) => tenant_findings::gate(
+            scope,
+            dataset.as_deref(),
+            meta.is_risk_rollup_view,
+            Some(&parsed),
+        ),
+        Err(_) => tenant_findings::gate(scope, dataset, false, None),
+    };
+    Ok(gate?)
+}
+
+/// The dataset a field endpoint reads, and what the caller may do with findings
+/// there. Both come from one place: a different reading of the query here and in
+/// the scan would open raw findings (`class_uid=2004 | risk` did).
+fn field_endpoint_gate(
+    scope: &ScopeSet,
+    dataset: Option<&str>,
+    query: &str,
+) -> Result<(String, Gate), SearchError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let dataset = resolve_field_endpoint_dataset(query, dataset, now_ms);
+    let parsed = tenant_findings::is_limited(scope)
+        .then(|| preprocess_and_parse_query(query, Some(&dataset), now_ms).ok())
+        .flatten();
+    let query = parsed.as_ref().map(|(query, ..)| query);
+    let gate = tenant_findings::gate(scope, Some(&dataset), false, query)?;
+    Ok((dataset, gate))
 }
 
 fn resolve_field_endpoint_dataset(
@@ -21170,12 +21601,15 @@ fn map_nano_search_error_for_lane(
 
 fn map_agentlane_error(err: AgentLaneError) -> nanosiem_core::SearchError {
     match err {
-        AgentLaneError::RateLimited { .. } | AgentLaneError::PoolBusy { .. } => {
+        AgentLaneError::RateLimited { .. }
+        | AgentLaneError::PoolBusy { .. }
+        | AgentLaneError::SqlCheckerBusy => {
             nanosiem_core::SearchError::AdmissionDenied(err.to_string())
         }
         AgentLaneError::SqlRejected(msg) | AgentLaneError::BadRequest(msg) => {
             nanosiem_core::SearchError::SqlValidationError(msg)
         }
+        AgentLaneError::PermissionDenied(msg) => nanosiem_core::SearchError::Forbidden(msg),
         AgentLaneError::QueryTimeout { timeout_secs } => {
             nanosiem_core::SearchError::Timeout(timeout_secs.saturating_mul(1000))
         }
@@ -21540,24 +21974,15 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
                 RawSqlAuditAccess::Hidden => {
                     nanosiem_core::auth::compose_viewer_scope(scope, false)
                         .with_signals_denied(scope.signals_denied())
+                        .with_watch_tenant(scope.watch_tenant().map(str::to_string))
                 }
             };
-            if effective_scope.signals_denied()
-                && matches!(
-                    crate::nano_ocsf::agentlane::sql_references_detection_finding(&request.sql),
-                    Ok(true)
-                )
-            {
-                return Err(nanosiem_core::SearchError::SqlValidationError(
-                    "Permission 'detections:view' is required to query ocsf_detection_finding"
-                        .to_string(),
-                ));
-            }
+            let sql = request.sql.trim().trim_end_matches(';').to_string();
             let offset = request.offset.unwrap_or(0);
             let requested_limit = request.limit.unwrap_or(1_000).clamp(1, 10_000);
             let fetch_limit = requested_limit.saturating_add(offset).min(10_000);
             let sql_req = AgentLaneSqlRequest {
-                sql: request.sql.trim().trim_end_matches(';').to_string(),
+                sql,
                 time_range: Some(request.time_range.clone()),
                 limit: Some(fetch_limit),
             };
@@ -22929,9 +23354,29 @@ impl NanoBackgroundJobs {
     /// - `scope.signals_denied() => entry.signals_denied` (`!scope.signals_denied() || entry.signals_denied`)
     /// - `scope.artifact_deny_set() ⊆ entry.artifact_deny_set`
     fn entry_visible_under_scope(entry: &NanoJobEntry, scope: &ScopeSet) -> bool {
+        // Results are stored with the rule names their caller could read, so a user of one
+        // tenant only gets results of a run with that same reach (NAN-6308).
+        if Self::limited_tenant(scope).is_some()
+            && entry.team_settled_key
+                != Self::team_settled_key(
+                    &entry.job.request,
+                    entry.tenant_id.as_deref(),
+                    scope,
+                    entry.allow_identity_enrichment,
+                )
+        {
+            return false;
+        }
         entry.job.result_visible_under(scope.deny_set())
             && (!scope.signals_denied() || entry.signals_denied)
             && scope.artifact_deny_set().is_subset(&entry.artifact_deny_set)
+    }
+
+    /// The tenant of a caller who may not read every rule name, else `None`.
+    fn limited_tenant(scope: &ScopeSet) -> Option<&str> {
+        scope.watch_tenant().filter(|tenant| {
+            nanosiem_core::auth::RuleReadScope::for_caller(Some(tenant)).is_limited()
+        })
     }
 
     /// Return `true` iff the job exists, has not expired, and its stored results are
@@ -23068,6 +23513,9 @@ impl NanoBackgroundJobs {
         lp_set(&mut h, scope.artifact_deny_set());
         lp(&mut h, &[scope.signals_denied() as u8]);
         lp(&mut h, &[allow_identity_enrichment as u8]);
+        if let Some(tenant) = Self::limited_tenant(scope) {
+            lp(&mut h, tenant.as_bytes());
+        }
         hex::encode(h.finalize())
     }
 
@@ -23110,6 +23558,9 @@ impl NanoBackgroundJobs {
         lp_set(&mut h, scope.artifact_deny_set());
         lp(&mut h, &[scope.signals_denied() as u8]);
         lp(&mut h, &[allow_identity_enrichment as u8]);
+        if let Some(tenant) = Self::limited_tenant(scope) {
+            lp(&mut h, tenant.as_bytes());
+        }
         hex::encode(h.finalize())
     }
 
@@ -24330,6 +24781,7 @@ pub(crate) fn build_post_pipeline_prefix_plan(
         search: plan.scan_filter.clone(),
         stages,
     });
+    exec_plan.prevalence_reference_ms = plan.prevalence_reference_ms;
     apply_post_stage_required_columns(&mut exec_plan, post_stages);
     if exec_plan.select_all_fields && post_stages_have_closed_projection(post_stages) {
         exec_plan.select_all_fields = false;
@@ -24359,12 +24811,16 @@ fn ensure_uuid_id_str_on_ui_row(raw_id: &str, ui_val: &mut Value) {
     }
 }
 
+/// Which search paths one backend took. Per backend, because the tests of this process run at
+/// the same time.
 #[cfg(test)]
-static TEST_BACKEND_FUSED_SORT_HIST_HITS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-static TEST_BACKEND_WAVE_SEARCH_HITS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-static TEST_BACKEND_WAVE_HIST_PASS2_SCANS: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct TestBackendCounts {
+    fused_sort_hist: AtomicU64,
+    wave_searches: AtomicU64,
+    wave_hist_pass2: AtomicU64,
+}
+
 #[cfg(test)]
 static TEST_CLASSIFY_SNAPSHOT_TOUCHES: AtomicU64 = AtomicU64::new(0);
 
@@ -29575,6 +30031,26 @@ mod tests {
             .settled_reuse(&req_ok, owner, Some("t1"), &artifact_narrowed, now)
             .is_none());
 
+        // (c2) NAN-6308: results keep the rule names their caller could read, so a user of
+        //      tenant `t1` shares none with a wider user whose default tenant is `t1`.
+        let one_tenant = ScopeSet::unrestricted().with_watch_tenant(Some("t1".into()));
+        assert!(!bg.is_visible_under(good_id, &one_tenant));
+        assert!(bg
+            .settled_reuse(&req_ok, owner, Some("t1"), &one_tenant, now)
+            .is_none());
+        assert_ne!(
+            NanoBackgroundJobs::identity_hash(&req_ok, owner, Some("t1"), &scope_open, false),
+            NanoBackgroundJobs::identity_hash(&req_ok, owner, Some("t1"), &one_tenant, false),
+        );
+        let own_id =
+            insert_completed(&req_ok, Some("t1"), &one_tenant, 5, end + Duration::minutes(10));
+        assert!(bg.is_visible_under(own_id, &one_tenant));
+        assert_eq!(
+            bg.settled_reuse(&req_ok, owner, Some("t1"), &one_tenant, now)
+                .map(|j| j.id),
+            Some(own_id)
+        );
+
         // (d) Query reading external state (`lookup` / `now()`) MUST NOT hit `settled_reuse`!
         let req_lookup = mk_req("* | lookup threat_intel src_ip OUTPUT score");
         let _lookup_id = insert_completed(
@@ -34707,7 +35183,7 @@ mod ws3_multivm_cold_tier_tests {
 
         // 1. Page-1 UI raw search (`offset: 0, skip_histogram: false`) fires the fused single-pass
         //    `(SortHead + Histogram + TotalCount)` path!
-        let fused_before = TEST_BACKEND_FUSED_SORT_HIST_HITS.load(Ordering::Relaxed);
+        let fused_before = backend.test_counts.fused_sort_hist.load(Ordering::Relaxed);
         let page1_req = SearchRequest {
             query: r#"source_type=edge_firewall activity_name="deny""#.to_string(),
             time_range: tr.clone(),
@@ -34725,7 +35201,7 @@ mod ws3_multivm_cold_tier_tests {
         };
         let p1_resp = backend.execute_search(&page1_req, &scope).await.unwrap();
         assert!(
-            TEST_BACKEND_FUSED_SORT_HIST_HITS.load(Ordering::Relaxed) - fused_before >= 1,
+            backend.test_counts.fused_sort_hist.load(Ordering::Relaxed) - fused_before >= 1,
             "page-1 raw UI search must execute via fused single-pass SortHead + Histogram"
         );
         assert_eq!(p1_resp.results.len(), 10);
@@ -35199,12 +35675,12 @@ mod ws3_multivm_cold_tier_tests {
         assert!(logs_scope.signals_denied());
 
         // 1. Exact `path.nano.rs` failing query: `* | stats count by class_name | sort -count`
-        let waves_before = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let waves_before = backend.test_counts.wave_searches.load(Ordering::Relaxed);
         let mut req = mk_req("* | stats count by class_name | sort -count", &tr);
         req.dataset = Some("logs".to_string());
         let resp = backend.execute_search(&req, &logs_scope).await.unwrap();
         assert!(
-            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before,
+            backend.test_counts.wave_searches.load(Ordering::Relaxed) > waves_before,
             "dataset=logs stats query over 80 segments (incl. 22 c2004) MUST execute in waves, not fall through!"
         );
         let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
@@ -35235,10 +35711,10 @@ mod ws3_multivm_cold_tier_tests {
         let restricted_scope =
             ScopeSet::from_denied(["okta_auth".to_string()].into_iter().collect())
                 .with_signals_denied(true);
-        let waves_before = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let waves_before = backend.test_counts.wave_searches.load(Ordering::Relaxed);
         let resp_r = backend.execute_search(&req, &restricted_scope).await.unwrap();
         assert!(
-            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before,
+            backend.test_counts.wave_searches.load(Ordering::Relaxed) > waves_before,
             "restricted RBAC over 102 segments MUST stay in wave execution"
         );
         let total_r: u64 = resp_r
@@ -35249,16 +35725,16 @@ mod ws3_multivm_cold_tier_tests {
         assert_eq!(total_r, 72, "70 zeek_conn + 2 crowdstrike_alerts");
 
         // 3. Raw `*` search with histogram stays in wave execution!
-        let waves_before = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let waves_before = backend.test_counts.wave_searches.load(Ordering::Relaxed);
         let mut raw_req = mk_req("*", &tr);
         raw_req.dataset = Some("logs".to_string());
         raw_req.skip_histogram = false;
         let raw_resp = backend.execute_search(&raw_req, &logs_scope).await.unwrap();
-        assert!(TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before);
+        assert!(backend.test_counts.wave_searches.load(Ordering::Relaxed) > waves_before);
         assert_eq!(raw_resp.total_count, 82);
 
         // 4. Post-pipeline query (`| streamstats`) executes prefix in waves!
-        let waves_before = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let waves_before = backend.test_counts.wave_searches.load(Ordering::Relaxed);
         let mut post_req = mk_req(
             r#"* | streamstats count as running_n | head 10"#,
             &tr,
@@ -35266,7 +35742,7 @@ mod ws3_multivm_cold_tier_tests {
         post_req.dataset = Some("logs".to_string());
         let post_resp = backend.execute_search(&post_req, &logs_scope).await.unwrap();
         assert!(
-            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before,
+            backend.test_counts.wave_searches.load(Ordering::Relaxed) > waves_before,
             "post-pipeline query over 102 segments MUST execute prefix in waves"
         );
         assert_eq!(post_resp.results.len(), 10);
@@ -36884,6 +37360,7 @@ mod ws3_multivm_cold_tier_tests {
         let mk_dom_row = |id: u64, st: &str, host: &str| {
             let st_id = deterministic_source_type_id(st);
             let ts = now_ms - 60_000;
+            let observer = format!("wks-{id:02}");
             OcsfRecord {
                 id: mint_uuidv8(ts, 4003, st_id, id),
                 event_time_ms: ts,
@@ -36895,7 +37372,7 @@ mod ws3_multivm_cold_tier_tests {
                 wire_bytes: 128,
                 payload: json!({
                     "class_uid": 4003,
-                    "device": { "hostname": "wks-01" },
+                    "device": { "hostname": observer },
                     "query": { "hostname": host }
                 }),
                 matched_rule_ids: Vec::new(),
@@ -36903,7 +37380,10 @@ mod ws3_multivm_cold_tier_tests {
         };
         let (meta_ok, _) = write_segment_atomic_with_sidecar(
             dir.join("seg_ok.seg"),
-            vec![mk_dom_row(1, "windows_sysmon", "disk-allowed.example.net")],
+            vec![
+                mk_dom_row(1, "windows_sysmon", "disk-allowed.example.net"),
+                mk_dom_row(3, "windows_sysmon", "disk-allowed.example.net"),
+            ],
             WriterConfig {
                 segment_id: "seg_ok".into(),
                 tenant_id: "default".into(),
@@ -38932,16 +39412,19 @@ mod ws3_multivm_cold_tier_tests {
         //    scratch directories on the same filesystem (`st_dev`) cleanly under `<= 85%`.
         let cache_sub = dir.join("cache");
         let spill_sub = dir.join("duckdb_spill");
+        // Free space can change while the caps are computed, so compare with the larger of the
+        // readings before and after.
+        let available_before = nano_budget::disk_budget(&cache_sub).map_or(0, |b| b.available_bytes);
         let (cache_cap, scratch_cap) =
             resolve_shared_cache_and_scratch_caps_with(&cache_sub, &spill_sub, |_| None);
         if let Some(budget) = nano_budget::disk_budget(&cache_sub) {
+            let available = budget.available_bytes.max(available_before);
             let max_shared = ((budget.total_bytes as u128 * nano_budget::SHARED_VOLUME_MAX_PCT as u128)
                 / 100) as u64;
             let combined_cap = cache_cap.saturating_add(scratch_cap);
             assert!(
-                combined_cap <= max_shared.min(budget.available_bytes),
-                "P2-7: co-located cache ({cache_cap}) + scratch ({scratch_cap}) = {combined_cap} must stay <= 85% shared budget ({max_shared}) and available ({})",
-                budget.available_bytes
+                combined_cap <= max_shared.min(available),
+                "P2-7: co-located cache ({cache_cap}) + scratch ({scratch_cap}) = {combined_cap} must stay <= 85% shared budget ({max_shared}) and available ({available})"
             );
         }
 
@@ -40084,9 +40567,9 @@ mod ws3_multivm_cold_tier_tests {
         // 1. Explicit `| head 50` with non-pure-meta filter and `skip_histogram = false`:
         //    MUST execute in wave mode, MUST NOT run Pass 2 full histogram scan or fuse full
         //    corpus histogram into Pass 1, and MUST return histogram computed from the 50 rows!
-        let waves_before = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
-        let pass2_before = TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed);
-        let fused_before = TEST_BACKEND_FUSED_SORT_HIST_HITS.load(Ordering::Relaxed);
+        let waves_before = backend.test_counts.wave_searches.load(Ordering::Relaxed);
+        let pass2_before = backend.test_counts.wave_hist_pass2.load(Ordering::Relaxed);
+        let fused_before = backend.test_counts.fused_sort_hist.load(Ordering::Relaxed);
         let head_req = SearchRequest {
             query: r#"class_uid=4001 dst_endpoint.ip="45.33.10.10" | head 50"#.to_string(),
             time_range: tr.clone(),
@@ -40104,16 +40587,16 @@ mod ws3_multivm_cold_tier_tests {
         };
         let head_resp = backend.execute_search(&head_req, &scope).await.unwrap();
         assert!(
-            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before,
+            backend.test_counts.wave_searches.load(Ordering::Relaxed) > waves_before,
             "explicit head query over >64 segments must execute in wave path"
         );
         assert_eq!(
-            TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed),
+            backend.test_counts.wave_hist_pass2.load(Ordering::Relaxed),
             pass2_before,
             "explicit `| head 50` non-pure-meta query must NOT run full-corpus Pass 2 histogram scan"
         );
         assert_eq!(
-            TEST_BACKEND_FUSED_SORT_HIST_HITS.load(Ordering::Relaxed),
+            backend.test_counts.fused_sort_hist.load(Ordering::Relaxed),
             fused_before,
             "explicit `| head 50` non-pure-meta query must NOT fuse full-corpus histogram into Pass 1"
         );
@@ -40130,7 +40613,7 @@ mod ws3_multivm_cold_tier_tests {
         );
 
         // 2. Zero-match scan with `skip_histogram = false` must NOT trigger Pass 2 histogram scan!
-        let pass2_before_zero = TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed);
+        let pass2_before_zero = backend.test_counts.wave_hist_pass2.load(Ordering::Relaxed);
         let zero_req = SearchRequest {
             query: r#"class_uid=4001 dst_endpoint.ip="198.51.100.254""#.to_string(),
             limit: Some(50),
@@ -40145,14 +40628,14 @@ mod ws3_multivm_cold_tier_tests {
             .expect("empty gap-filled histogram must still be returned");
         assert_eq!(zero_hist.iter().map(|b| b.count).sum::<u64>(), 0);
         assert_eq!(
-            TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed),
+            backend.test_counts.wave_hist_pass2.load(Ordering::Relaxed),
             pass2_before_zero,
             "zero-match wave scan must skip redundant Pass 2 histogram scan"
         );
 
         // 3. `| resolve_identity ... | head 20` hoists `Sort + Head(20)` via
         //    `compile_with_runtime_post_stages` and executes cleanly in wave mode!
-        let waves_before_ri = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let waves_before_ri = backend.test_counts.wave_searches.load(Ordering::Relaxed);
         let ri_req = SearchRequest {
             query: "class_uid=4001 | resolve_identity src_endpoint.ip | head 20".to_string(),
             limit: Some(50),
@@ -40160,7 +40643,7 @@ mod ws3_multivm_cold_tier_tests {
         };
         let ri_resp = backend.execute_search(&ri_req, &scope).await.unwrap();
         assert!(
-            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before_ri,
+            backend.test_counts.wave_searches.load(Ordering::Relaxed) > waves_before_ri,
             "`| resolve_identity ... | head 20` must execute cleanly in lazy wave mode"
         );
         assert_eq!(ri_resp.results.len(), 20);

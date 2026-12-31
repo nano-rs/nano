@@ -66,6 +66,7 @@ mod clickhouse_rejection_tests;
 pub use nanosiem_query::query_helpers::settled_reuse;
 pub mod service;
 pub mod streaming;
+pub mod tenant_findings;
 mod types;
 pub mod view_memory;
 

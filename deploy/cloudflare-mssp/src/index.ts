@@ -1,4 +1,7 @@
 import {
+  CLIENT_IP_HEADER,
+  CLIENT_IP_PROOF_HEADER,
+  clientIpProof,
   INTERNAL_DO_SECRET_HEADER,
   MAX_IDEMPOTENCY_KEY_LEN,
   MAX_INGEST_BODY_BYTES,
@@ -72,6 +75,7 @@ import type {
   PersistedContainerConfig,
   PolicyUpdateRequest,
   RegisterEnclaveRequest,
+  WalBatchAuth,
   WatchdogCellSummary,
   WatchdogProbeResult,
 } from "./types.js";
@@ -557,6 +561,7 @@ async function handleDriverAdmin(
             ? Math.floor(body.ai_credits_per_month)
             : oldCfg?.ai_credits_per_month,
         require_customer_mfa: body.require_customer_mfa ?? oldCfg?.require_customer_mfa,
+        ip_allowlist_disabled: oldCfg?.ip_allowlist_disabled,
         wal_flush_port: body.wal_flush_port ?? oldCfg?.wal_flush_port,
         sleep_policy: sleepPolicy,
         edge_public_url: edgePublicUrl || oldCfg?.edge_public_url,
@@ -876,6 +881,33 @@ async function handleDriverAdmin(
     ) {
       return jsonError(400, "invalid_included_ai_enabled", "included_ai_enabled must be a boolean");
     }
+    if (
+      patch.ip_allowlist_disabled !== undefined &&
+      typeof patch.ip_allowlist_disabled !== "boolean"
+    ) {
+      return jsonError(400, "invalid_ip_allowlist_disabled", "ip_allowlist_disabled must be a boolean");
+    }
+    // Records a change of the break-glass switch once the container DO holds it. `complete` is false
+    // when another part of the same policy update failed.
+    const recordIpAllowlistSwitch = async (complete: boolean) => {
+      const disabled = patch.ip_allowlist_disabled;
+      if (disabled === undefined) return;
+      const message = `operator turned the enclave's IP allowlist ${disabled ? "off" : "on"}`;
+      console.warn(`${message}: enclave ${route.enclave_id}`);
+      const sent = await emitEdgeOpsEvents(env, [
+        {
+          event_type: "ip_allowlist_switch_changed",
+          severity: "warn",
+          message,
+          enclave_id: route.enclave_id,
+          enclave_slug: route.slug,
+          details: { ip_allowlist_disabled: disabled, policy_update_complete: complete },
+        },
+      ]);
+      if (!sent) {
+        console.error(`ip_allowlist_switch_changed not delivered to ops telemetry: enclave ${route.enclave_id}`);
+      }
+    };
 
     const nextPlanTier =
       typeof patch.plan_tier === "string" && patch.plan_tier.trim().length > 0
@@ -985,6 +1017,7 @@ async function handleDriverAdmin(
             ? Math.floor(patch.retention_days)
             : oldCfg.retention_days,
         ai_credits_per_month: nextAiCredits ?? oldCfg.ai_credits_per_month,
+        ip_allowlist_disabled: patch.ip_allowlist_disabled ?? oldCfg.ip_allowlist_disabled,
         child_lease_jwt: patch.child_lease_jwt ?? oldCfg.child_lease_jwt,
         parent_license_json: patch.parent_license_json ?? oldCfg.parent_license_json,
       };
@@ -1073,6 +1106,7 @@ async function handleDriverAdmin(
         ]);
         return new Response(regResp.body, { status: regResp.status, headers: regResp.headers });
       }
+      await recordIpAllowlistSwitch(true);
       let updatedRoute = (await regResp.json()) as EnclaveRouteRecord;
       if (validatedConsoleAccess) {
         const accResp = await registryStub(env).fetch(
@@ -1168,6 +1202,7 @@ async function handleDriverAdmin(
                 ? Math.floor(patch.retention_days)
                 : undefined,
             ai_credits_per_month: nextAiCredits,
+            ip_allowlist_disabled: patch.ip_allowlist_disabled,
             child_lease_jwt: patch.child_lease_jwt ?? undefined,
             parent_license_json: patch.parent_license_json ?? undefined,
           }),
@@ -1175,6 +1210,7 @@ async function handleDriverAdmin(
       ),
     ]);
     if (!walResp.ok || !ctrResp.ok) {
+      if (ctrResp.ok) await recordIpAllowlistSwitch(false);
       return jsonError(502, "enclave_do_policy_failed", "failed propagating policy to enclave DOs");
     }
 
@@ -1187,6 +1223,7 @@ async function handleDriverAdmin(
         body: JSON.stringify(registryPolicyPatch),
       },
     );
+    await recordIpAllowlistSwitch(regResp.ok);
     if (!regResp.ok) {
       return new Response(regResp.body, { status: regResp.status, headers: regResp.headers });
     }
@@ -1573,10 +1610,37 @@ async function handleIngest(
     return jsonError(401, "unauthorized", "missing ingest bearer/HEC token");
   }
 
-  const route = await fetchRouteByCustomerId(env, customerId);
-  if (!route) {
+  // Verify real Cloudflare mTLS certificate fields (`certVerified`, `certRevoked === "0"`, `certFingerprintSHA256`)
+  // BEFORE looking up the enclave so revoked/invalid client certs never act as an existence oracle.
+  const mtls = extractVerifiedCloudflareMtlsClient(request);
+  if (mtls.error) {
+    return jsonError(403, "mtls_rejected", mtls.error);
+  }
+
+  const [route, tokenHash] = await Promise.all([
+    fetchRouteByCustomerId(env, customerId),
+    sha256Hex(token),
+  ]);
+  const matchedEdge = route
+    ? await verifyEnclaveIngestCredential(
+        route.active_credentials ?? [],
+        token,
+        mtls.fingerprintSha256,
+        tokenHash,
+      )
+    : null;
+  let matchedApp: { source_type?: string | null; ingest_mode?: string | null } | null = null;
+  if (route && !matchedEdge) {
+    for (const appCred of route.app_credentials ?? []) {
+      if (constantTimeEqual(tokenHash, appCred.token_sha256.toLowerCase())) {
+        matchedApp = appCred;
+      }
+    }
+  }
+  if (!route || (!matchedEdge && !matchedApp)) {
     return jsonError(403, "forbidden", "invalid customer or ingest credential");
   }
+
   if (route.status === "offboarded" || route.status === "offboarding") {
     return jsonError(403, "enclave_offboarded", "enclave has been offboarded");
   }
@@ -1598,34 +1662,21 @@ async function handleIngest(
     }
   }
 
-  // Verify real Cloudflare mTLS certificate fields (`certVerified`, `certRevoked === "0"`, `certFingerprintSHA256`).
-  const mtls = extractVerifiedCloudflareMtlsClient(request);
-  if (mtls.error) {
-    return jsonError(403, "mtls_rejected", mtls.error);
-  }
-
-  const matchedEdge = await verifyEnclaveIngestCredential(
-    route.active_credentials,
-    token,
-    mtls.fingerprintSha256,
-  );
   let matchedAppSourceType: string | null = null;
-  if (!matchedEdge) {
-    const tokenHash = await sha256Hex(token);
-    let matchedApp: { source_type?: string | null; ingest_mode?: string | null } | null = null;
-    for (const appCred of route.app_credentials ?? []) {
-      if (constantTimeEqual(tokenHash, appCred.token_sha256.toLowerCase())) {
-        matchedApp = appCred;
-      }
-    }
-    if (!matchedApp) {
-      return jsonError(403, "forbidden", "invalid ingest credential for this enclave");
-    }
+  if (matchedApp) {
     if (matchedApp.ingest_mode === "direct_ocsf" && endpointPath !== "/v1/direct-ocsf") {
       return jsonError(
         403,
         "ingest_mode_mismatch",
         "direct_ocsf ingest tokens may only post to /v1/direct-ocsf",
+      );
+    }
+    // Same rule as nano-spool: only a direct_ocsf token may send pre-mapped OCSF events.
+    if (endpointPath === "/v1/direct-ocsf" && matchedApp.ingest_mode !== "direct_ocsf") {
+      return jsonError(
+        403,
+        "ingest_mode_mismatch",
+        "this token's ingest_mode is not direct_ocsf; create an ingest token with ingest_mode direct_ocsf and use it for /v1/direct-ocsf",
       );
     }
     if (matchedApp.source_type && matchedApp.source_type.trim().length > 0) {
@@ -1670,7 +1721,18 @@ async function handleIngest(
 
   const contentType = request.headers.get("content-type") ?? "application/x-ndjson";
   const contentEncoding = request.headers.get("content-encoding") ?? "identity";
-  const sourceType = extractSourceType(request.headers) ?? matchedAppSourceType;
+  const declaredSourceType = extractSourceType(request.headers);
+  // A token bound to a source always wins over the sender's header.
+  const sourceType = matchedAppSourceType ?? declaredSourceType;
+  const auth: WalBatchAuth = matchedApp
+    ? { credential: "app", ingest_mode: matchedApp.ingest_mode ?? "standard" }
+    : { credential: "edge" };
+  if (matchedAppSourceType) {
+    auth.bound_source_type = matchedAppSourceType;
+    if (declaredSourceType) {
+      auth.claimed_source_type = declaredSourceType;
+    }
+  }
   const payloadSha256 = await sha256Hex(bodyBytes);
   const batchId =
     rawIdemKey && rawIdemKey.length > 0 ? rawIdemKey : `b-${crypto.randomUUID()}`;
@@ -1692,6 +1754,7 @@ async function handleIngest(
       content_type: contentType,
       content_encoding: contentEncoding,
       source_type: sourceType,
+      auth,
       event_count: eventCount,
       payload_b64: bytesToBase64(bodyBytes),
       payload_sha256: payloadSha256,
@@ -1753,11 +1816,16 @@ async function handleR2UploadBridge(
     return jsonError(401, "unauthorized", "missing R2 bridge token");
   }
   const route = await fetchRouteByCustomerId(env, enclaveId);
-  if (!route || route.enclave_id !== enclaveId || route.status === "offboarded") {
-    return jsonError(403, "forbidden", "enclave not authorized for R2 bridge");
-  }
+  const expectedHash = route?.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
   const providedHash = await sha256Hex(provided);
-  if (!constantTimeEqual(providedHash, route.r2_bridge_token_sha256)) {
+  if (
+    !route ||
+    route.enclave_id !== enclaveId ||
+    route.status === "offboarded" ||
+    route.status === "offboarding" ||
+    !isValidSha256Hex(expectedHash) ||
+    !constantTimeEqual(providedHash, expectedHash)
+  ) {
     return jsonError(403, "forbidden", "invalid R2 bridge credential for this enclave");
   }
 
@@ -1832,8 +1900,13 @@ async function handleEnclaveAppTokenSync(
     return jsonError(401, "unauthorized", "missing X-Nano-Internal-Token");
   }
   const route = await fetchRouteByCustomerId(env, enclaveId, true);
-  if (!route || route.enclave_id !== enclaveId || route.status === "offboarded") {
-    return jsonError(403, "forbidden", "enclave not authorized for token sync");
+  if (
+    !route ||
+    route.enclave_id !== enclaveId ||
+    route.status === "offboarded" ||
+    route.status === "offboarding"
+  ) {
+    return jsonError(403, "forbidden", "invalid enclave internal sync token");
   }
   const verifyResp = await containerStub(env, route.enclave_id, route.container_instance_type).fetch(
     "https://container.internal/__internal/verify-sync-token",
@@ -1954,8 +2027,10 @@ async function handleEnclaveReportEmail(
   const route = enclaveIdHeader
     ? await fetchRouteByCustomerId(env, enclaveIdHeader, true)
     : await fetchRouteBySlug(env, slugHeader!, true);
-  if (!route) {
-    return jsonError(403, "forbidden", "enclave not authorized for report email delivery");
+  const expectedHash = route?.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
+  const providedHash = await sha256Hex(providedToken);
+  if (!route || !isValidSha256Hex(expectedHash) || !constantTimeEqual(providedHash, expectedHash)) {
+    return jsonError(403, "forbidden", "invalid enclave report email credential");
   }
   if (slugHeader && route.slug !== slugHeader) {
     return jsonError(403, "forbidden", "enclave slug mismatch");
@@ -1965,14 +2040,6 @@ async function handleEnclaveReportEmail(
   }
   if (route.status !== "active") {
     return jsonError(403, "enclave_not_active", "enclave must be active to send report emails");
-  }
-  const expectedHash = route.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
-  if (!isValidSha256Hex(expectedHash)) {
-    return jsonError(403, "forbidden", "enclave bridge credential is not configured");
-  }
-  const providedHash = await sha256Hex(providedToken);
-  if (!constantTimeEqual(providedHash, expectedHash)) {
-    return jsonError(403, "forbidden", "invalid enclave report email credential");
   }
 
   const contentLengthRaw = request.headers.get("content-length");
@@ -2106,22 +2173,16 @@ async function handleEnclaveIncludedAi(
 
   // Always bypass isolate route cache so revoked/suspended enclaves or rotated bridge tokens fail closed immediately.
   const route = await fetchRouteByCustomerId(env, enclaveIdHeader, true);
-  if (!route) {
-    return jsonError(403, "forbidden", "enclave not authorized for hosted included AI");
+  const expectedHash = route?.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
+  const providedHash = await sha256Hex(providedToken);
+  if (!route || !isValidSha256Hex(expectedHash) || !constantTimeEqual(providedHash, expectedHash)) {
+    return jsonError(403, "forbidden", "invalid enclave bridge credential");
   }
   if (route.enclave_id !== enclaveIdHeader || route.slug !== slugHeader) {
     return jsonError(403, "forbidden", "enclave identity mismatch");
   }
   if (route.status !== "active") {
     return jsonError(403, "enclave_not_active", "enclave must be active to use hosted included AI");
-  }
-  const expectedHash = route.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
-  if (!isValidSha256Hex(expectedHash)) {
-    return jsonError(403, "forbidden", "enclave bridge credential is not configured");
-  }
-  const providedHash = await sha256Hex(providedToken);
-  if (!constantTimeEqual(providedHash, expectedHash)) {
-    return jsonError(403, "forbidden", "invalid enclave bridge credential");
   }
 
   // Per-enclave kill-switch: MSSP can disable included AI for a single tenant
@@ -2234,6 +2295,18 @@ async function handleEnclaveIncludedAi(
   });
 }
 
+function consoleAccessDenied(): Response {
+  return jsonError(
+    403,
+    "console_access_denied",
+    "console access denied: the enclave does not exist or its access policy does not allow this request",
+    {
+      "cache-control": "no-store",
+      "x-nano-access-blocked": "edge",
+    },
+  );
+}
+
 /**
  * Proxies customer console/API traffic (`/t/<slug>/*`) and internal Control Plane RPCs
  * (`/internal/enclaves/<slug>/*`) strictly to that customer's own `EnclaveContainerDO`.
@@ -2262,17 +2335,6 @@ async function handleEnclaveProxy(
     return jsonError(403, "forbidden_internal_path", "access to internal enclave endpoints is denied");
   }
 
-  const route = await fetchRouteBySlug(env, slug);
-  if (!route) {
-    return jsonError(404, "not_found", `enclave '${slug}' not found`);
-  }
-  if (route.status === "offboarded" || route.status === "offboarding") {
-    return jsonError(403, "enclave_offboarded", "enclave has been offboarded");
-  }
-  if (route.status !== "active" && route.status !== "offboarding_hold") {
-    return jsonError(403, "enclave_inactive", `enclave is not accessible (status: ${route.status})`);
-  }
-
   if (isControlPlaneRpc) {
     const driverToken = request.headers.get("x-nano-edge-driver-token")?.trim() ?? "";
     const configured = env.CF_EDGE_DRIVER_TOKEN?.trim() ?? "";
@@ -2286,12 +2348,26 @@ async function handleEnclaveProxy(
     if (!constantTimeEqual(a, b)) {
       return jsonError(401, "unauthorized", "invalid X-Nano-Edge-Driver-Token");
     }
-  } else {
+  }
+
+  const route = await fetchRouteBySlug(env, slug);
+  if (!route) {
+    return isControlPlaneRpc
+      ? jsonError(404, "not_found", `enclave '${slug}' not found`)
+      : consoleAccessDenied();
+  }
+
+  const reachable = route.status === "active" || route.status === "offboarding_hold";
+  if (!isControlPlaneRpc) {
     // Enforce Private Console Access (IP allowlist / Cloudflare Access Private Tunnel / mTLS)
-    // AT THE EDGE BEFORE waking the customer's Firecracker container ($0 scanner wake cost!).
+    // AT THE EDGE BEFORE waking the customer's Firecracker container ($0 scanner wake cost!)
+    // and BEFORE revealing enclave existence or lifecycle state to unapproved callers.
     const decision = await evaluateConsoleAccess(request, route.console_access);
+    if (!reachable && decision.via === "public_opt_in") {
+      return consoleAccessDenied();
+    }
     if (!decision.allowed) {
-      if (ctx) {
+      if (ctx && reachable) {
         const nowMs = Date.now();
         const prev = lastConsoleDenyTelemetryByEnclave.get(route.enclave_id);
         if (!prev || nowMs - prev.sentAtMs >= CONSOLE_DENY_TELEMETRY_THROTTLE_MS) {
@@ -2317,16 +2393,15 @@ async function handleEnclaveProxy(
           prev.suppressed += 1;
         }
       }
-      return jsonError(
-        403,
-        "console_access_denied",
-        decision.reason ?? "console access denied by enclave private access policy",
-        {
-          "cache-control": "no-store",
-          "x-nano-access-blocked": "edge",
-        },
-      );
+      return consoleAccessDenied();
     }
+  }
+
+  if (route.status === "offboarded" || route.status === "offboarding") {
+    return jsonError(403, "enclave_offboarded", "enclave has been offboarded");
+  }
+  if (!reachable) {
+    return jsonError(403, "enclave_inactive", `enclave is not accessible (status: ${route.status})`);
   }
 
   // Canonicalize bare `/t/<slug>` -> `/t/<slug>/` on interactive GET/HEAD AFTER console access passes
@@ -2352,6 +2427,12 @@ async function handleEnclaveProxy(
   headers.set("x-nano-enclave-slug", route.slug);
   headers.set("x-nano-public-prefix", `/t/${route.slug}`);
   headers.set("x-nano-public-host", url.host);
+  // The enclave's IP allowlist and audit log use this address. Without it the enclave sees a
+  // placeholder, never its own loopback address (which the allowlist always lets in).
+  const clientIp = extractEdgeClientIp(request) ?? "";
+  if (clientIp) headers.set(CLIENT_IP_HEADER, clientIp);
+  const ipProof = await clientIpProof(env.CF_EDGE_DRIVER_TOKEN, route.enclave_id, clientIp);
+  if (ipProof) headers.set(CLIENT_IP_PROOF_HEADER, ipProof);
   if (isControlPlaneRpc) {
     headers.set("x-nano-wait-for-wake", "true");
   }
@@ -2439,19 +2520,28 @@ async function handleEnclaveStaticAsset(
     if (cached) return cached;
   }
 
-  // Prefer the already-awake enclave referenced by same-origin Referer (`/t/<slug>/...`),
-  // falling back to the first active enclave in the registry (all enclaves serve identical
-  // public static `nanosiem-enclave-web` JS/CSS/font bundles).
+  // Prefer the already-awake enclave referenced by a verified same-origin Referer
+  // (`/t/<slug>/...`) ONLY when this caller passes that enclave's console access policy,
+  // falling back to the first active/offboarding_hold enclave in the registry (all enclaves
+  // serve identical public static `nanosiem-enclave-web` JS/CSS/font bundles).
   let route: EnclaveRouteRecord | null = null;
   const referer = request.headers.get("referer");
   if (referer) {
     try {
       const refUrl = new URL(referer);
-      const m = refUrl.pathname.match(/^\/t\/([a-z0-9][a-z0-9-]{0,30}[a-z0-9])(?:\/|$)/);
-      if (m && m[1]) {
-        const candidate = await fetchRouteBySlug(env, m[1]);
-        if (candidate && (candidate.status === "active" || candidate.status === "offboarding_hold")) {
-          route = candidate;
+      if (refUrl.origin === url.origin) {
+        const m = refUrl.pathname.match(/^\/t\/([a-z0-9][a-z0-9-]{0,30}[a-z0-9])(?:\/|$)/);
+        if (m && m[1]) {
+          const candidate = await fetchRouteBySlug(env, m[1]);
+          if (
+            candidate &&
+            (candidate.status === "active" || candidate.status === "offboarding_hold")
+          ) {
+            const decision = await evaluateConsoleAccess(request, candidate.console_access);
+            if (decision.allowed) {
+              route = candidate;
+            }
+          }
         }
       }
     } catch {
@@ -2469,7 +2559,7 @@ async function handleEnclaveStaticAsset(
     }
   }
   if (!route) {
-    return jsonError(404, "not_found", "static assets unavailable");
+    return jsonError(404, "not_found", "asset not found", { "cache-control": "no-store" });
   }
 
   const assetReq = new Request(`https://enclave-container.internal${url.pathname}`, {
@@ -2482,15 +2572,58 @@ async function handleEnclaveStaticAsset(
     },
   });
   const resp = await containerStub(env, route.enclave_id, route.container_instance_type).fetch(assetReq);
-  if (resp.ok && request.method === "GET" && cache && url.pathname.startsWith("/enclave-assets/assets/")) {
-    const toCache = resp.clone();
+  const enclaveState = resp.headers.get("x-nano-enclave-state");
+  if (
+    resp.status === 503 ||
+    enclaveState === "sleeping" ||
+    enclaveState === "waking" ||
+    enclaveState === "initializing"
+  ) {
+    void resp.body?.cancel().catch(() => {});
+    return jsonError(
+      503,
+      "static_assets_unavailable",
+      "static assets temporarily unavailable",
+      { "cache-control": "no-store" },
+    );
+  }
+  if (!resp.ok && resp.status !== 304) {
+    void resp.body?.cancel().catch(() => {});
+    if (resp.status >= 500) {
+      return jsonError(
+        503,
+        "static_assets_unavailable",
+        "static assets temporarily unavailable",
+        { "cache-control": "no-store" },
+      );
+    }
+    return jsonError(404, "not_found", "asset not found", {
+      "cache-control": "no-store",
+    });
+  }
+
+  const cleanHeaders = new Headers(resp.headers);
+  cleanHeaders.delete("x-nano-enclave-state");
+  cleanHeaders.delete("x-nano-wake-ms");
+  const sanitizedResp = new Response(resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: cleanHeaders,
+  });
+  if (
+    sanitizedResp.ok &&
+    request.method === "GET" &&
+    cache &&
+    url.pathname.startsWith("/enclave-assets/assets/")
+  ) {
+    const toCache = sanitizedResp.clone();
     if (ctx) {
       ctx.waitUntil(cache.put(cacheKey, toCache).catch(() => {}));
     } else {
       await cache.put(cacheKey, toCache).catch(() => {});
     }
   }
-  return resp;
+  return sanitizedResp;
 }
 
 export async function handleWorkerFetch(

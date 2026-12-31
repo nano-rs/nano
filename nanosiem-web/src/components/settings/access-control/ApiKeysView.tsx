@@ -447,19 +447,22 @@ function ApiKeyDetail({
  * stored scopes and only logs).
  */
 function OwnerClampNotice({ withheld }: { withheld: string[] }) {
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
   const { toast } = useToast();
+  // The switch belongs to the whole deployment (NAN-6308).
+  const canRead = !user?.tenant_limited;
   const canSwitch = hasPermission('settings:system') && hasPermission('apikeys:edit');
   const [mode, setMode] = useState<ApiKeyOwnerClampMode | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    if (!canRead) return;
     let cancelled = false;
     api.getApiKeyOwnerClamp()
       .then(r => { if (!cancelled) setMode(r.mode); })
       .catch(() => { /* best-effort; the notice still renders */ });
     return () => { cancelled = true; };
-  }, []);
+  }, [canRead]);
 
   const toggle = async () => {
     if (!mode) return;

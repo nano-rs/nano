@@ -17,19 +17,24 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header::CACHE_CONTROL, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, USER_CREATED, USER_DELETED, USER_DISABLED,
-    USER_ENABLED, USER_GROUPS_UPDATED, USER_UNLOCKED, USER_UPDATED,
+    USER_ENABLED, USER_GROUPS_UPDATED, USER_INVITED, USER_INVITE_REGENERATED, USER_UNLOCKED,
+    USER_UPDATED,
 };
 use nanosiem_core::auth::{
-    permissions, CreateUserRequest, PrincipalAction, UpdateUserPreferencesRequest,
-    UpdateUserRequest, UserPreferences, UserRepositoryError, UserWithGroups,
+    build_invite_path, generate_invite_token, hash_token, permissions,
+    resolve_invite_expiry_hours, CreateUserRequest, InviteUserRequest, InviteUserResponse,
+    PrincipalAction, RegenerateInviteRequest, UpdateUserPreferencesRequest, UpdateUserRequest,
+    UserPreferences, UserRepositoryError, UserWithGroups,
 };
 use nanosiem_core::typeid::TypeIdParam;
 
@@ -89,6 +94,31 @@ impl UserApiError {
                 StatusCode::BAD_REQUEST,
                 "reset_token_expired",
                 "Reset token has expired",
+            ),
+            UserRepositoryError::InviteNotPending => (
+                StatusCode::CONFLICT,
+                "invite_not_pending",
+                "This user does not have a pending invite.",
+            ),
+            UserRepositoryError::InviteMustBeAcceptedFirst => (
+                StatusCode::BAD_REQUEST,
+                "invite_must_be_accepted_first",
+                "This user has a pending invite and must accept it to set a password before the account can be activated.",
+            ),
+            UserRepositoryError::InvalidOrExpiredInvite => (
+                StatusCode::BAD_REQUEST,
+                "invalid_or_expired_invite",
+                "This invite link is invalid or has expired.",
+            ),
+            UserRepositoryError::InviteSchemaUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "User invite links are temporarily unavailable while database migrations finish; retry shortly.",
+            ),
+            UserRepositoryError::InvalidDisplayName(msg) => (
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                msg.as_str(),
             ),
             UserRepositoryError::GrantAuthorityChanged => (
                 StatusCode::CONFLICT,
@@ -205,31 +235,31 @@ pub async fn list_users(
     let (limit, offset) =
         nanosiem_api_lib::Pagination::new(query.limit, query.offset).resolved_capped(50, 100);
 
-    let users = state
-        .user_repo
-        .list_users(limit, offset)
-        .await
-        .map_err(|e| {
-            let (status, err) = UserApiError::from_repo_error(&e);
-            (status, Json(err))
-        })?;
-
-    let total = state.user_repo.count_users().await.map_err(|e| {
+    let repo_error = |e: UserRepositoryError| {
         let (status, err) = UserApiError::from_repo_error(&e);
         (status, Json(err))
-    })?;
+    };
+    let (users, total) = match readable_accounts(&state, &auth).await? {
+        None => (
+            state.user_repo.list_users(limit, offset).await.map_err(repo_error)?,
+            state.user_repo.count_users().await.map_err(repo_error)?,
+        ),
+        Some(accounts) => {
+            let page = state.user_repo.list_users_among(&accounts, limit, offset).await;
+            (page.map_err(repo_error)?, accounts.len() as i64)
+        }
+    };
 
     // Get groups for each user
-    let mut users_with_groups = Vec::with_capacity(users.len());
-    for user in users {
-        let groups = state
-            .user_repo
-            .get_user_groups(user.id)
-            .await
-            .unwrap_or_default();
-
-        users_with_groups.push(UserWithGroups { user, groups });
-    }
+    let ids: Vec<Uuid> = users.iter().map(|user| user.id).collect();
+    let mut groups = state.user_repo.groups_by_user(&ids).await.map_err(repo_error)?;
+    let users_with_groups = users
+        .into_iter()
+        .map(|user| {
+            let groups = groups.remove(&user.id).unwrap_or_default();
+            UserWithGroups::new(user, groups)
+        })
+        .collect();
 
     Ok(Json(UserListResponse {
         users: users_with_groups,
@@ -237,6 +267,17 @@ pub async fn list_users(
         limit,
         offset,
     }))
+}
+
+/// The accounts the caller may read, see `AuthContext::readable_accounts`.
+async fn readable_accounts(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<Option<Vec<Uuid>>, (StatusCode, Json<UserApiError>)> {
+    auth.readable_accounts(&state.pool).await.map_err(|e| {
+        let (status, err) = UserApiError::from_repo_error(&UserRepositoryError::DatabaseError(e));
+        (status, Json(err))
+    })
 }
 
 /// Get user details
@@ -264,6 +305,10 @@ pub async fn get_user(
     check_permission(&auth, permissions::USERS_VIEW)
         .map_err(|(s, j)| (s, Json(UserApiError::new(&j.error, &j.message))))?;
 
+    if readable_accounts(&state, &auth).await?.is_some_and(|accounts| !accounts.contains(&*id)) {
+        let (status, err) = UserApiError::from_repo_error(&UserRepositoryError::NotFound(*id));
+        return Err((status, Json(err)));
+    }
     let user = state.user_repo.get_user_by_id(*id).await.map_err(|e| {
         let (status, err) = UserApiError::from_repo_error(&e);
         (status, Json(err))
@@ -275,7 +320,7 @@ pub async fn get_user(
         .await
         .unwrap_or_default();
 
-    Ok(Json(UserWithGroups { user, groups }))
+    Ok(Json(UserWithGroups::new(user, groups)))
 }
 
 /// Create a new user
@@ -307,7 +352,7 @@ pub async fn create_user(
     // privileged groups. Deny unless the caller holds every permission the
     // requested groups transitively confer (prevents creating an Admin-group
     // member).
-    let grant_stamp = crate::handlers::grant_authz::ensure_can_grant_groups(
+    let grant_stamp = crate::handlers::grant_authz::ensure_can_create_account(
         &auth,
         &state.pool,
         permissions::USERS_CREATE,
@@ -329,8 +374,13 @@ pub async fn create_user(
             .user_repo
             .count_users()
             .await
-            .map(|c| c as u32)
-            .unwrap_or(0);
+            .map_err(|e| {
+                tracing::error!(error = %e, "create_user: failed to count users for tier check");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(UserApiError::new("internal_error", "An error occurred")),
+                )
+            })? as u32;
         nanosiem_core::check_limit(
             "team members",
             user_count,
@@ -371,7 +421,325 @@ pub async fn create_user(
             .build(),
     );
 
-    Ok((StatusCode::CREATED, Json(UserWithGroups { user, groups })))
+    Ok((StatusCode::CREATED, Json(UserWithGroups::new(user, groups))))
+}
+
+/// Attach `Cache-Control: no-store` to a JSON response carrying a one-time invite secret.
+fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Validate and normalize email & name fields on an invite request before hitting PostgreSQL.
+/// - Normalizes `email` via `.trim().to_ascii_lowercase()` so case variants
+///   cannot create shadow duplicate accounts against case-insensitive OIDC/SCIM lookups.
+/// - Enforces strict `local@domain` structure (exactly one `@`, non-empty local and
+///   domain, no whitespace, no leading/trailing/consecutive domain dots).
+/// - Rejects NUL and other control characters (`char::is_control`) on both `email` and `name`.
+fn validate_invite_user_input(
+    email: &str,
+    name: &str,
+) -> Result<(String, String), (StatusCode, Json<UserApiError>)> {
+    if email.chars().any(char::is_control) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(UserApiError::new(
+                "validation_error",
+                "A valid email address is required.",
+            )),
+        ));
+    }
+    let email = email.trim().to_ascii_lowercase();
+    let email_valid = !email.is_empty()
+        && email.len() <= 255
+        && !email.contains(char::is_whitespace)
+        && email
+            .split_once('@')
+            .is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && !domain.contains('@')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+                    && !domain.contains("..")
+            });
+    if !email_valid {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(UserApiError::new(
+                "validation_error",
+                "A valid email address is required.",
+            )),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(UserApiError::new(
+                "validation_error",
+                "Display name contains invalid characters.",
+            )),
+        ));
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(UserApiError::new(
+                "validation_error",
+                "A display name is required.",
+            )),
+        ));
+    }
+    Ok((email, name.to_string()))
+}
+
+/// Invite a new local user via a single-use cryptographic link (NAN-6301)
+///
+/// Creates the account in a pending (`disabled`, passwordless) state and returns
+/// a one-time invite link (`invite_path`) and token (`invite_token`) that the
+/// recipient uses on `/invite` to choose their own password. Only the SHA-256
+/// digest of the token is persisted.
+///
+/// POST /api/users/invite
+#[utoipa::path(
+    post,
+    path = "/api/users/invite",
+    tag = "users",
+    request_body = InviteUserRequest,
+    responses(
+        (status = 201, description = "User invited; single-use invite token and path returned once (Cache-Control: no-store)", body = InviteUserResponse),
+        (status = 400, description = "Bad request - validation error or email already exists", body = UserApiError),
+        (status = 403, description = "Forbidden - insufficient permissions, privilege escalation denied, or tier seat limit exceeded", body = UserApiError),
+        (status = 409, description = "Grant authority changed while validating request", body = UserApiError),
+        (status = 503, description = "Service unavailable - invite database migration has not completed yet", body = UserApiError),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn invite_user(
+    State(state): State<AppState>,
+    auth: axum::Extension<AuthContext>,
+    client: axum::Extension<ClientContext>,
+    Json(request): Json<InviteUserRequest>,
+) -> Result<Response, (StatusCode, Json<UserApiError>)> {
+    check_permission(&auth, permissions::USERS_CREATE)
+        .map_err(|(s, j)| (s, Json(UserApiError::new(&j.error, &j.message))))?;
+
+    let (email, name) = validate_invite_user_input(&request.email, &request.name)?;
+    let normalized = InviteUserRequest {
+        email,
+        name,
+        group_ids: request.group_ids,
+        expires_in_hours: request.expires_in_hours,
+    };
+
+    // NAN-2121: deny placing the invited user in any group whose permissions
+    // or data scopes exceed the caller's own authority.
+    let grant_stamp = crate::handlers::grant_authz::ensure_can_create_account(
+        &auth,
+        &state.pool,
+        permissions::USERS_CREATE,
+        &normalized.group_ids,
+    )
+    .await
+    .map_err(|g| (g.status, Json(UserApiError::new(g.code, &g.message))))?;
+
+    // Tier enforcement: check team member limit (identical to POST /api/users)
+    let tier_settings = nanosiem_core::TierSettings::new(state.pool.clone());
+    let tier_limits = tier_settings.get_tier_limits().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(UserApiError::new("tier_error", &e.to_string())),
+        )
+    })?;
+    if tier_limits.is_enforced() {
+        let user_count = state
+            .user_repo
+            .count_users()
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "invite_user: failed to count users for tier check");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(UserApiError::new("internal_error", "An error occurred")),
+                )
+            })? as u32;
+        nanosiem_core::check_limit(
+            "team members",
+            user_count,
+            tier_limits.max_team_members,
+            tier_limits.tier,
+            "Upgrade your plan for more team members.",
+        )
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(UserApiError::new("tier_limit_exceeded", &e.to_string())),
+            )
+        })?;
+    }
+
+    let expires_in_hours = resolve_invite_expiry_hours(normalized.expires_in_hours);
+    let expires_at = Utc::now() + Duration::hours(i64::from(expires_in_hours));
+    let invite_token = generate_invite_token();
+    let token_hash = hash_token(&invite_token);
+    let invite_path = build_invite_path(&nanosiem_api_lib::public_base_path(), &invite_token);
+
+    let user = state
+        .user_repo
+        .create_invited_user_authorized(&normalized, &token_hash, expires_at, grant_stamp)
+        .await
+        .map_err(|e| {
+            let (status, err) = UserApiError::from_repo_error(&e);
+            (status, Json(err))
+        })?;
+
+    let groups = state
+        .user_repo
+        .get_user_groups(user.id)
+        .await
+        .unwrap_or_default();
+
+    // Durable audit event (NEVER log invite_token or invite_token_hash).
+    state
+        .emit_audit_durable(
+            AuditEvent::builder(AuditSource::User, USER_INVITED)
+                .actor(Some(auth.user_id()), None)
+                .api_key(auth.api_key_id, auth.api_key_name.clone())
+                .resource("user", Some(user.id), Some(user.email.clone()))
+                .client_context(&client)
+                .details(serde_json::json!({
+                    "expires_at": expires_at,
+                    "expires_in_hours": expires_in_hours,
+                    "group_count": groups.len(),
+                }))
+                .build(),
+        )
+        .await;
+
+    Ok(no_store_json(
+        StatusCode::CREATED,
+        InviteUserResponse {
+            user: UserWithGroups::new(user, groups.clone()),
+            groups,
+            invite_token,
+            invite_path,
+            expires_at,
+        },
+    ))
+}
+
+/// Regenerate / rotate the single-use invite link for a pending-invite user (NAN-6301)
+///
+/// Immediately invalidates any previous invite link for the user and issues a
+/// fresh single-use link. Refuses with `409 Conflict` (`invite_not_pending`) if
+/// the user is already active, has already accepted an invite, has a local
+/// password set, or is SSO-managed so this endpoint can never be used for
+/// account takeover.
+///
+/// POST /api/users/{id}/invite
+#[utoipa::path(
+    post,
+    path = "/api/users/{id}/invite",
+    tag = "users",
+    params(
+        ("id" = String, Path, description = "User ID")
+    ),
+    request_body(content = Option<RegenerateInviteRequest>, description = "Optional custom expiry in hours (1..=168, default 48)"),
+    responses(
+        (status = 200, description = "New single-use invite link issued (previous link invalidated; Cache-Control: no-store)", body = InviteUserResponse),
+        (status = 403, description = "Forbidden - insufficient permissions or target user's groups exceed caller authority", body = UserApiError),
+        (status = 404, description = "User not found", body = UserApiError),
+        (status = 409, description = "Target user does not have a pending invite (invite_not_pending) or grant authority changed", body = UserApiError),
+        (status = 503, description = "Service unavailable - invite database migration has not completed yet", body = UserApiError),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn regenerate_user_invite(
+    State(state): State<AppState>,
+    auth: axum::Extension<AuthContext>,
+    client: axum::Extension<ClientContext>,
+    Path(id): Path<TypeIdParam>,
+    body: Option<Json<RegenerateInviteRequest>>,
+) -> Result<Response, (StatusCode, Json<UserApiError>)> {
+    check_permission(&auth, permissions::USERS_CREATE)
+        .map_err(|(s, j)| (s, Json(UserApiError::new(&j.error, &j.message))))?;
+
+    let current_group_ids: Vec<Uuid> = state
+        .user_repo
+        .get_user_groups(*id)
+        .await
+        .map_err(|e| {
+            let (status, err) = UserApiError::from_repo_error(&e);
+            (status, Json(err))
+        })?
+        .into_iter()
+        .map(|g| g.id)
+        .collect();
+
+    // Enforce both target-principal coverage AND group-grant authority over the
+    // target user's current groups in one repeatable-read snapshot so a narrow
+    // caller can never rotate an invite link for a higher-privileged user (e.g., Admin).
+    let grant_stamp = crate::handlers::grant_authz::ensure_can_manage_principal(
+        &auth,
+        &state.pool,
+        permissions::USERS_CREATE,
+        *id,
+        Some(&current_group_ids),
+    )
+    .await
+    .map_err(|g| (g.status, Json(UserApiError::new(g.code, &g.message))))?;
+
+    let requested_hours = body.and_then(|Json(r)| r.expires_in_hours);
+    let expires_in_hours = resolve_invite_expiry_hours(requested_hours);
+    let expires_at = Utc::now() + Duration::hours(i64::from(expires_in_hours));
+    let invite_token = generate_invite_token();
+    let token_hash = hash_token(&invite_token);
+    let invite_path = build_invite_path(&nanosiem_api_lib::public_base_path(), &invite_token);
+
+    let user = state
+        .user_repo
+        .regenerate_invite_authorized(*id, &token_hash, expires_at, grant_stamp)
+        .await
+        .map_err(|e| {
+            let (status, err) = UserApiError::from_repo_error(&e);
+            (status, Json(err))
+        })?;
+
+    let groups = state
+        .user_repo
+        .get_user_groups(user.id)
+        .await
+        .unwrap_or_default();
+
+    // Durable audit event (NEVER log invite_token or invite_token_hash).
+    state
+        .emit_audit_durable(
+            AuditEvent::builder(AuditSource::User, USER_INVITE_REGENERATED)
+                .actor(Some(auth.user_id()), None)
+                .api_key(auth.api_key_id, auth.api_key_name.clone())
+                .resource("user", Some(user.id), Some(user.email.clone()))
+                .client_context(&client)
+                .details(serde_json::json!({
+                    "expires_at": expires_at,
+                    "expires_in_hours": expires_in_hours,
+                }))
+                .build(),
+        )
+        .await;
+
+    Ok(no_store_json(
+        StatusCode::OK,
+        InviteUserResponse {
+            user: UserWithGroups::new(user, groups.clone()),
+            groups,
+            invite_token,
+            invite_path,
+            expires_at,
+        },
+    ))
 }
 
 /// Update a user
@@ -537,7 +905,7 @@ pub async fn update_user(
             .build(),
     );
 
-    Ok(Json(UserWithGroups { user, groups }))
+    Ok(Json(UserWithGroups::new(user, groups)))
 }
 
 /// Names (never values) of the profile fields an update request touches.
@@ -772,7 +1140,7 @@ pub async fn update_user_groups(
             .build(),
     );
 
-    Ok(Json(UserWithGroups { user, groups }))
+    Ok(Json(UserWithGroups::new(user, groups)))
 }
 
 /// Unlock a locked user account
@@ -842,7 +1210,7 @@ pub async fn unlock_user(
             .build(),
     );
 
-    Ok(Json(UserWithGroups { user, groups }))
+    Ok(Json(UserWithGroups::new(user, groups)))
 }
 
 /// Disable a user account
@@ -915,7 +1283,7 @@ pub async fn disable_user(
             .build(),
     );
 
-    Ok(Json(UserWithGroups { user, groups }))
+    Ok(Json(UserWithGroups::new(user, groups)))
 }
 
 /// Enable a disabled user account
@@ -985,7 +1353,7 @@ pub async fn enable_user(
             .build(),
     );
 
-    Ok(Json(UserWithGroups { user, groups }))
+    Ok(Json(UserWithGroups::new(user, groups)))
 }
 
 /// NAN-2099: 403 for an API key on interactive preference self-service. An API
@@ -1083,6 +1451,8 @@ pub async fn update_my_preferences(
         list_users,
         get_user,
         create_user,
+        invite_user,
+        regenerate_user_invite,
         update_user,
         delete_user,
         update_user_groups,
@@ -1096,6 +1466,9 @@ pub async fn update_my_preferences(
         UserApiError,
         UserListResponse,
         UpdateUserGroupsRequest,
+        InviteUserRequest,
+        RegenerateInviteRequest,
+        InviteUserResponse,
     )),
     tags(
         (name = "users", description = "User management endpoints")
@@ -1131,6 +1504,129 @@ mod password_policy_tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.error, "internal_error");
         assert!(!body.message.contains("bcrypt"));
+    }
+
+    /// NAN-6301: invite error variants map to their exact HTTP status and codes.
+    #[test]
+    fn invite_repo_errors_map_to_clean_responses() {
+        let (status, body) =
+            UserApiError::from_repo_error(&UserRepositoryError::InviteNotPending);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.error, "invite_not_pending");
+
+        let (status, body) =
+            UserApiError::from_repo_error(&UserRepositoryError::InviteMustBeAcceptedFirst);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, "invite_must_be_accepted_first");
+
+        let (status, body) =
+            UserApiError::from_repo_error(&UserRepositoryError::InvalidOrExpiredInvite);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, "invalid_or_expired_invite");
+
+        let (status, body) =
+            UserApiError::from_repo_error(&UserRepositoryError::InviteSchemaUnavailable);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.error, "service_unavailable");
+
+        let (status, body) = UserApiError::from_repo_error(
+            &UserRepositoryError::InvalidDisplayName("bad name".to_string()),
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, "validation_error");
+    }
+
+    #[test]
+    fn invite_input_validation_normalizes_case_and_rejects_malformed_or_control_chars() {
+        // Mixed-case email normalizes to ASCII lowercase.
+        let (email, name) =
+            validate_invite_user_input("  Alice.Admin@Acme.IO  ", "  Alice  ").unwrap();
+        assert_eq!(email, "alice.admin@acme.io");
+        assert_eq!(name, "Alice");
+
+        // Malformed email shapes must be rejected.
+        for bad_email in [
+            "",
+            "not-an-email",
+            "@acme.io",
+            "alice@",
+            "a@b@c.com",
+            "alice@.acme.io",
+            "alice@acme.io.",
+            "alice@acme..io",
+            "has space@acme.io",
+            "alice\0@acme.io",
+            "alice\n@acme.io",
+            "alice\t@acme.io",
+        ] {
+            assert!(
+                validate_invite_user_input(bad_email, "Alice").is_err(),
+                "email {bad_email:?} must be rejected"
+            );
+        }
+
+        // Blank, oversized, or control/NUL display names must be rejected.
+        let too_long_name = "A".repeat(256);
+        for bad_name in ["", "   ", "Alice\0Bob", "Alice\nBob", "Alice\rBob", &too_long_name] {
+            assert!(
+                validate_invite_user_input("alice@acme.io", bad_name).is_err(),
+                "name {bad_name:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn no_store_json_sets_cache_control_no_store() {
+        let res = no_store_json(StatusCode::CREATED, serde_json::json!({ "ok": true }));
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert_eq!(
+            res.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    /// Source-level security guards for NAN-6301:
+    /// - `invite_user` enforces `USERS_CREATE` + `ensure_can_create_account` + durable audit
+    /// - `regenerate_user_invite` enforces `USERS_CREATE` + `ensure_can_manage_principal`
+    ///   with target's current groups + durable audit
+    /// - neither audit payload includes `invite_token` or `token_hash`
+    #[test]
+    fn invite_handlers_enforce_privilege_guards_and_never_audit_tokens() {
+        let src = include_str!("users.rs");
+        let body_of = |name: &str| -> &str {
+            let start = src
+                .find(&format!("pub async fn {name}("))
+                .unwrap_or_else(|| panic!("handler {name} not found"));
+            let rest = &src[start..];
+            let end = rest[1..]
+                .find("\npub async fn ")
+                .map(|i| i + 1)
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+
+        let invite = body_of("invite_user");
+        assert!(invite.contains("permissions::USERS_CREATE"));
+        assert!(invite.contains("ensure_can_create_account"));
+        assert!(invite.contains("emit_audit_durable"));
+        assert!(invite.contains("USER_INVITED"));
+        let audit_slice = &invite[invite.find("emit_audit_durable").unwrap()..];
+        let audit_end = audit_slice.find(".await;").unwrap();
+        assert!(!audit_slice[..audit_end].contains("invite_token"));
+        assert!(!audit_slice[..audit_end].contains("token_hash"));
+
+        let regen = body_of("regenerate_user_invite");
+        assert!(regen.contains("permissions::USERS_CREATE"));
+        assert!(regen.contains("ensure_can_manage_principal"));
+        assert!(regen.contains("Some(&current_group_ids)"));
+        assert!(regen.contains("emit_audit_durable"));
+        assert!(regen.contains("USER_INVITE_REGENERATED"));
+        let audit_slice = &regen[regen.find("emit_audit_durable").unwrap()..];
+        let audit_end = audit_slice.find(".await;").unwrap();
+        assert!(!audit_slice[..audit_end].contains("invite_token"));
+        assert!(!audit_slice[..audit_end].contains("token_hash"));
     }
 }
 

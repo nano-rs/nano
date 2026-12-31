@@ -540,6 +540,11 @@
       ],
       "edition": "enterprise"
     },
+    "/invite": {
+      "tests": [
+        "tests/ui/test_deep_admin_settings.py::test_users_invite_disable_enable_delete"
+      ]
+    },
     "/login": {
       "tests": [
         "tests/ui/test_login_clean_load.py",
@@ -927,6 +932,13 @@
         "tests/personas/test_platform_admin.py",
         "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_access_control_groups_audit_and_user"
       ]
+    },
+    "/settings/branding": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+      ],
+      "note": "NAN-6356: Workspace Branding & Logo settings page (device-local sanitized logo + org display name for header and escalation exports)"
     },
     "/settings/cases": {
       "smoke": true,

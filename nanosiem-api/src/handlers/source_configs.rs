@@ -917,7 +917,7 @@ pub async fn list_routing_rules(
     request_body = NewRoutingRule,
     responses(
         (status = 200, description = "Routing rule created", body = RoutingRule),
-        (status = 403, description = "Requires source_configs:edit; on a deployed source configuration also source_configs:deploy"),
+        (status = 403, description = "Requires source_configs:edit; on a deployed or quarantined source configuration also source_configs:deploy"),
         (status = 404, description = "Not found"),
         (status = 400, description = "Bad request"),
     ),
@@ -976,7 +976,7 @@ pub struct RulePath {
     request_body = UpdateRoutingRule,
     responses(
         (status = 200, description = "Routing rule updated", body = RoutingRule),
-        (status = 403, description = "Requires source_configs:edit; on a deployed source configuration also source_configs:deploy"),
+        (status = 403, description = "Requires source_configs:edit; on a deployed or quarantined source configuration also source_configs:deploy"),
         (status = 404, description = "Not found"),
     ),
     security(("api_key" = []))
@@ -1023,7 +1023,7 @@ pub async fn update_routing_rule(
     ),
     responses(
         (status = 200, description = "Routing rule deleted"),
-        (status = 403, description = "Requires source_configs:edit; on a deployed source configuration also source_configs:deploy"),
+        (status = 403, description = "Requires source_configs:edit; on a deployed or quarantined source configuration also source_configs:deploy"),
         (status = 404, description = "Not found"),
     ),
     security(("api_key" = []))
@@ -1077,7 +1077,7 @@ pub struct ReorderRulesRequest {
     request_body = ReorderRulesRequest,
     responses(
         (status = 200, description = "Routing rules reordered", body = Vec<RoutingRule>),
-        (status = 403, description = "Requires source_configs:edit; on a deployed source configuration also source_configs:deploy"),
+        (status = 403, description = "Requires source_configs:edit; on a deployed or quarantined source configuration also source_configs:deploy"),
         (status = 404, description = "Not found"),
     ),
     security(("api_key" = []))

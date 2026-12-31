@@ -177,6 +177,8 @@ pub struct RuleVersionResponse {
     pub change_reason: String,
     pub tuning_proposal_id: Option<Uuid>,
     pub reverted_from_version: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_snapshot: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

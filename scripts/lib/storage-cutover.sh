@@ -278,13 +278,16 @@ nano_cutover_compose_files() {
 }
 
 # nano_cutover_dc clickhouse|nanostore <compose args...>
-nano_cutover_dc() {
+nano_cutover_dc() { nano_cutover_dc_stdin "$@" </dev/null; }
+
+# The same, passing this function's stdin on (how secrets reach a command in a container).
+nano_cutover_dc_stdin() {
     local mode="$1"
     shift
     local -a files=()
     local line
     while IFS= read -r line; do files+=("$line"); done < <(nano_cutover_compose_files "$mode")
-    docker compose --env-file .env "${files[@]}" "$@" </dev/null
+    docker compose --env-file .env "${files[@]}" "$@"
 }
 
 # 0 when `svc` is defined in the rendered compose config for `mode`.
@@ -398,8 +401,17 @@ nano_cutover_app_on_nanostore() {
 # POST one request; prints the HTTP code.
 nano_cutover_post() {
     local url="$1" auth="$2" ctype="$3" body="$4"
-    curl -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' -X POST "$url" \
-        -H "Authorization: ${auth}" -H "Content-Type: ${ctype}" --data-binary "$body" </dev/null 2>/dev/null || true
+    nano_cutover_curl_header Authorization "$auth" \
+        | curl -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' -X POST "$url" \
+            -K - -H "Content-Type: ${ctype}" --data-binary "$body" 2>/dev/null || true
+}
+
+# A curl config line (`curl -K -`) carrying a secret header, so the secret goes over stdin and
+# never shows in the process list.
+nano_cutover_curl_header() {
+    local value="${2//[$'\r\n']/}"
+    value="${value//\\/\\\\}"
+    printf 'header = "%s: %s"\n' "$1" "${value//\"/\\\"}"
 }
 
 # Canary: one event through the host ingest port (the senders' path, via nanostore-edge), then
@@ -412,10 +424,8 @@ nano_cutover_canary() {
     port="${NANO_CUTOVER_INGEST_PORT:-8080}"
     printf '%s' "$id"
     before=$(nano_cutover_stats_events)
-    code=$(curl -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' \
-        -X POST "http://127.0.0.1:${port}/ingest" \
-        -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
-        --data "{\"message\":\"${id}\",\"nano_cutover_canary\":\"${id}\"}" </dev/null 2>/dev/null || true)
+    code=$(nano_cutover_post "http://127.0.0.1:${port}/ingest" "Bearer ${token}" application/json \
+        "{\"message\":\"${id}\",\"nano_cutover_canary\":\"${id}\"}")
     if [[ "$code" != 2[0-9][0-9] ]]; then
         printf ' (ingest through port %s answered HTTP %s)' "$port" "${code:-none}"
         return 1
@@ -465,9 +475,9 @@ nano_cutover_canary_verify() {
             now_s=$(date +%s)
             from_iso=$(date -u -d "@$((now_s - 1800))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$((now_s - 1800))" +%Y-%m-%dT%H:%M:%SZ)
             end_iso=$(date -u -d "@$((now_s + 600))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$((now_s + 600))" +%Y-%m-%dT%H:%M:%SZ)
-            out=$(nano_cutover_dc nanostore exec -T nano-spool \
-                curl -sS --max-time 10 -X POST http://nano-search:3002/api/search \
-                -H "X-API-Key: ${key}" -H 'X-Tenant-Id: default' -H 'Content-Type: application/json' \
+            out=$(nano_cutover_curl_header X-API-Key "$key" | nano_cutover_dc_stdin nanostore exec -T nano-spool \
+                curl -sS --max-time 10 -K - -X POST http://nano-search:3002/api/search \
+                -H 'X-Tenant-Id: default' -H 'Content-Type: application/json' \
                 --data "{\"query\":\"${id}\",\"time_range\":{\"start\":\"${from_iso}\",\"end\":\"${end_iso}\"},\"limit\":5,\"skip_histogram\":true,\"skip_field_stats\":true,\"use_cache\":false}" \
                 2>/dev/null || true)
             if [[ "$out" == *"$id"* ]]; then

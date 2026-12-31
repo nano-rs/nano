@@ -3,7 +3,11 @@
 //! Pretty-print implementation for commands.
 
 use super::super::ast::*;
-use super::helpers::{dataset_selector_str, format_duration, npl_name, npl_quoted_literal};
+use super::helpers::{
+    dataset_selector_str, format_duration, npl_call_or_field_only, npl_field_only,
+    npl_field_only_list, npl_name, npl_name_list, npl_quoted_literal, npl_quoted_name, npl_sort_key,
+    npl_wildcard_name, npl_word,
+};
 use super::PrettyPrint;
 
 impl PrettyPrint for Command {
@@ -19,7 +23,7 @@ impl PrettyPrint for Command {
                     .collect::<Vec<_>>()
                     .join(", ");
                 match group_by {
-                    Some(fields) => format!("stats {} by {}", aggs, fields.join(", ")),
+                    Some(fields) => format!("stats {} by {}", aggs, npl_name_list(fields)),
                     None => format!("stats {}", aggs),
                 }
             }
@@ -33,7 +37,7 @@ impl PrettyPrint for Command {
                     .collect::<Vec<_>>()
                     .join(", ");
                 match group_by {
-                    Some(fields) => format!("chart {} by {}", aggs, fields.join(", ")),
+                    Some(fields) => format!("chart {} by {}", aggs, npl_name_list(fields)),
                     None => format!("chart {}", aggs),
                 }
             }
@@ -57,7 +61,7 @@ impl PrettyPrint for Command {
                 }
                 parts.push(aggs);
                 if let Some(fields) = group_by {
-                    parts.push(format!("by {}", fields.join(", ")));
+                    parts.push(format!("by {}", npl_name_list(fields)));
                 }
                 parts.join(" ")
             }
@@ -74,9 +78,9 @@ impl PrettyPrint for Command {
                     .iter()
                     .map(|sf| {
                         if sf.descending {
-                            format!("-{}", sf.field)
+                            format!("-{}", npl_sort_key(&sf.field))
                         } else {
-                            format!("+{}", sf.field)
+                            format!("+{}", npl_sort_key(&sf.field))
                         }
                     })
                     .collect();
@@ -117,7 +121,7 @@ impl PrettyPrint for Command {
                         "timechart {} {} by {}",
                         span_str,
                         aggs,
-                        split_by.join(", ")
+                        npl_name_list(split_by)
                     )
                 };
                 if let Some(n) = limit {
@@ -133,15 +137,17 @@ impl PrettyPrint for Command {
             }
             Command::Table { fields } => {
                 // Handle wildcard efficiently
-                if fields.len() == 1 && fields[0].name == "*" {
+                if fields.len() == 1 && fields[0].name == "*" && fields[0].alias.is_none() {
                     return "table *".to_string();
                 }
 
                 let field_strs = fields
                     .iter()
                     .map(|f| match &f.alias {
-                        Some(alias) => format!("{} as {}", npl_name(&f.name), npl_name(alias)),
-                        None => npl_name(&f.name),
+                        Some(alias) => {
+                            format!("{} as {}", npl_wildcard_name(&f.name), npl_name(alias))
+                        }
+                        None => npl_wildcard_name(&f.name),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -166,16 +172,21 @@ impl PrettyPrint for Command {
             } => {
                 // `<event field> AS <lookup key>` (the parser's grammar).
                 let event = if event_field.is_empty() { key_field } else { event_field };
-                let mut result = format!("lookup {} {}", table_name, event);
+                let mut result = format!("lookup {} {}", npl_name(table_name), npl_field_only(event));
                 if key_field != event {
-                    result.push_str(&format!(" AS {}", key_field));
+                    result.push_str(&format!(" AS {}", npl_field_only(key_field)));
                 }
                 if let Some(fields) = output_fields {
+                    // One field can be listed twice, with and without a new name.
+                    let mut renames: Vec<_> = output_renames.iter().collect();
                     let fields = fields
                         .iter()
-                        .map(|field| match output_renames.iter().find(|r| &r.from == field) {
-                            Some(rename) => format!("{} AS {}", field, rename.to),
-                            None => field.clone(),
+                        .map(|field| match renames.iter().position(|r| &r.from == field) {
+                            Some(i) => {
+                                let to = &renames.remove(i).to;
+                                format!("{} AS {}", npl_name(field), npl_name(to))
+                            }
+                            None => npl_name(field),
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -199,7 +210,7 @@ impl PrettyPrint for Command {
                 format!("eval {}", assigns)
             }
             Command::Dedup { fields, keep_first } => {
-                let mut result = format!("dedup {}", fields.join(", "));
+                let mut result = format!("dedup {}", npl_name_list(fields));
                 if !keep_first {
                     result.push_str(" keeplast=true");
                 }
@@ -228,10 +239,14 @@ impl PrettyPrint for Command {
                     }
                 }
                 if let Some(f) = field {
-                    result.push_str(&format!(" {}", f));
+                    // Alone, these read as an option of `bin`.
+                    let is_option = f.contains('=')
+                        || ["as", "hop", "sliding"].iter().any(|w| f.eq_ignore_ascii_case(w));
+                    let prefix = if is_option { "field=" } else { "" };
+                    result.push_str(&format!(" {prefix}{}", npl_field_only(f)));
                 }
                 if let Some(a) = alias {
-                    result.push_str(&format!(" as {}", a));
+                    result.push_str(&format!(" as {}", npl_field_only(a)));
                 }
                 result
             }
@@ -255,7 +270,7 @@ impl PrettyPrint for Command {
                 match mode {
                     RexMode::Extract => {
                         if let Some(f) = field {
-                            result.push_str(&format!(" field={}", f));
+                            result.push_str(&format!(" field={}", npl_field_only(f)));
                         }
                         result.push(' ');
                         result.push_str(&super::helpers::npl_rex_quoted_literal(pattern));
@@ -272,7 +287,7 @@ impl PrettyPrint for Command {
                         // round-trip, silently (NAN-2241).
                         result.push_str(" mode=sed");
                         if let Some(f) = field {
-                            result.push_str(&format!(" field={}", f));
+                            result.push_str(&format!(" field={}", npl_field_only(f)));
                         }
                         // Pick a delimiter neither half contains so the
                         // `s<d>pat<d>repl<d>` split re-parses exactly
@@ -296,7 +311,7 @@ impl PrettyPrint for Command {
                 let prefix = if *keep { "" } else { "- " };
                 let field_strs = fields
                     .iter()
-                    .map(|f| npl_name(f))
+                    .map(|f| npl_wildcard_name(f))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("fields {}{}", prefix, field_strs)
@@ -309,9 +324,9 @@ impl PrettyPrint for Command {
                 show_percent,
                 inject_bounds,
             } => {
-                let mut result = format!("top limit={} {}", limit, field);
+                let mut result = format!("top limit={} {}", limit, npl_name(field));
                 if !by_fields.is_empty() {
-                    result.push_str(&format!(" by {}", by_fields.join(", ")));
+                    result.push_str(&format!(" by {}", npl_name_list(by_fields)));
                 }
                 // NAN-3329: hosted search re-prints the query (source-scope
                 // rewrite); dropping these flags re-enabled the columns.
@@ -337,9 +352,9 @@ impl PrettyPrint for Command {
                 show_percent,
                 inject_bounds,
             } => {
-                let mut result = format!("rare limit={} {}", limit, field);
+                let mut result = format!("rare limit={} {}", limit, npl_name(field));
                 if !by_fields.is_empty() {
-                    result.push_str(&format!(" by {}", by_fields.join(", ")));
+                    result.push_str(&format!(" by {}", npl_name_list(by_fields)));
                 }
                 // NAN-3329: hosted search re-prints the query (source-scope
                 // rewrite); dropping these flags re-enabled the columns.
@@ -362,7 +377,7 @@ impl PrettyPrint for Command {
                 maxspan,
                 maxevents,
             } => {
-                let mut result = format!("transaction {}", fields.join(", "));
+                let mut result = format!("transaction {}", npl_name_list(fields));
                 // Parenthesize startswith/endswith so the round-trip (NAN-1342) re-parses:
                 // a bare `startswith=login` lets the parser's greedy `search_expr` swallow the
                 // following `endswith=…`/`maxspan=…` params; the `(…)` form is bounded.
@@ -389,12 +404,12 @@ impl PrettyPrint for Command {
             Command::Fillnull { value, fields } => {
                 let mut result = format!("fillnull value={}", npl_quoted_literal(value));
                 if let Some(f) = fields {
-                    result.push_str(&format!(" {}", f.join(", ")));
+                    result.push_str(&format!(" {}", npl_name_list(f)));
                 }
                 result
             }
             Command::Mvexpand { field, limit } => {
-                let mut result = format!("mvexpand {}", field);
+                let mut result = format!("mvexpand {}", npl_field_only(field));
                 if let Some(l) = limit {
                     result.push_str(&format!(" limit={}", l));
                 }
@@ -407,13 +422,13 @@ impl PrettyPrint for Command {
             } => {
                 let mut result = "spath".to_string();
                 if let Some(i) = input {
-                    result.push_str(&format!(" input={}", i));
+                    result.push_str(&format!(" input={}", npl_field_only(i)));
                 }
                 if let Some(o) = output {
-                    result.push_str(&format!(" output={}", o));
+                    result.push_str(&format!(" output={}", npl_field_only(o)));
                 }
                 if let Some(p) = path {
-                    result.push_str(&format!(" path={}", p));
+                    result.push_str(&format!(" path={}", npl_name(p)));
                 }
                 result
             }
@@ -457,7 +472,7 @@ impl PrettyPrint for Command {
                 };
                 result.push_str(&format!(
                     " {} [{}{}]",
-                    fields.join(", "),
+                    npl_field_only_list(fields, ", "),
                     ds_prefix,
                     subsearch.pretty_print()
                 ));
@@ -465,14 +480,23 @@ impl PrettyPrint for Command {
             }
             Command::Format {
                 maxresults,
-                row_sep: _,
-                col_sep: _,
-            } => match maxresults {
-                Some(n) => format!("format maxresults={}", n),
-                None => "format".to_string(),
-            },
+                row_sep,
+                col_sep,
+            } => {
+                let mut result = "format".to_string();
+                if let Some(n) = maxresults {
+                    result.push_str(&format!(" maxresults={}", n));
+                }
+                if row_sep != " OR " {
+                    result.push_str(&format!(" row_sep={}", npl_quoted_literal(row_sep)));
+                }
+                if col_sep != " AND " {
+                    result.push_str(&format!(" col_sep={}", npl_quoted_literal(col_sep)));
+                }
+                result
+            }
             Command::Return { count, fields } => {
-                format!("return {} {}", count, fields.join(", "))
+                format!("return {} {}", count, npl_field_only_list(fields, ", "))
             }
             Command::Risk {
                 score,
@@ -486,7 +510,7 @@ impl PrettyPrint for Command {
                 };
                 let mut result = format!("risk score={}", score_str);
                 if let Some(entity) = entity_field {
-                    result.push_str(&format!(" entity={}", entity));
+                    result.push_str(&format!(" entity={}", npl_field_only(entity)));
                 }
                 if let Some(f) = factor {
                     result.push_str(&format!(" factor={}", f.pretty_print()));
@@ -501,34 +525,29 @@ impl PrettyPrint for Command {
                 time_window,
                 enrich,
             } => {
-                if *enrich {
-                    // Enrichment mode
-                    let mut result = "prevalence enrich=true".to_string();
-                    if let Some(tw) = time_window {
-                        result.push_str(&format!(" window={}", tw.as_str()));
-                    }
-                    result
-                } else {
-                    // Filtering mode with one or more conditions
-                    let mut result = "prevalence".to_string();
-                    for condition in conditions {
-                        result.push_str(&format!(
-                            " {} {}",
-                            condition.field.as_str(),
-                            condition.operator.as_str()
-                        ));
-                        match &condition.threshold {
-                            PrevalenceThreshold::Count(n) => result.push_str(&format!(" {}", n)),
-                            PrevalenceThreshold::Duration(d) => {
-                                result.push_str(&format!(" now() - {}", format_duration(*d)));
-                            }
+                // `prevalence hash_prevalence < 5 enrich=true` filters AND
+                // enriches. Leaving the conditions out returned more rows.
+                let mut result = "prevalence".to_string();
+                for condition in conditions {
+                    result.push_str(&format!(
+                        " {} {}",
+                        condition.field.as_str(),
+                        condition.operator.as_str()
+                    ));
+                    match &condition.threshold {
+                        PrevalenceThreshold::Count(n) => result.push_str(&format!(" {}", n)),
+                        PrevalenceThreshold::Duration(d) => {
+                            result.push_str(&format!(" now() - {}", format_duration(*d)));
                         }
                     }
-                    if let Some(tw) = time_window {
-                        result.push_str(&format!(" window={}", tw.as_str()));
-                    }
-                    result
                 }
+                if *enrich || conditions.is_empty() {
+                    result.push_str(&format!(" enrich={enrich}"));
+                }
+                if let Some(tw) = time_window {
+                    result.push_str(&format!(" window={}", tw.as_str()));
+                }
+                result
             }
             Command::Sample { limit } => {
                 format!("sample {}", limit)
@@ -544,7 +563,7 @@ impl PrettyPrint for Command {
                     .collect::<Vec<_>>()
                     .join(", ");
                 match group_by {
-                    Some(fields) => format!("eventstats {} by {}", agg_str, fields.join(", ")),
+                    Some(fields) => format!("eventstats {} by {}", agg_str, npl_name_list(fields)),
                     None => format!("eventstats {}", agg_str),
                 }
             }
@@ -554,12 +573,21 @@ impl PrettyPrint for Command {
                 conditions,
                 capture_fields,
             } => {
-                let mut parts = vec![format!("sequence by {}", group_by.join(", "))];
+                let mut parts = vec![format!("sequence by {}", npl_name_list(group_by))];
                 if let Some(span) = maxspan {
                     parts.push(format!("maxspan={}s", span.as_secs()));
                 }
                 if !capture_fields.is_empty() {
-                    parts.push(format!("fields({})", capture_fields.join(", ")));
+                    if maxspan.is_none() {
+                        // `by a fields(x)` reads `fields` as another group-by
+                        // name. `maxgap` is parsed and ignored, and it ends the
+                        // group-by list.
+                        parts.push("maxgap=1s".to_string());
+                    }
+                    parts.push(format!(
+                        "fields({})",
+                        npl_field_only_list(capture_fields, ", ")
+                    ));
                 }
                 for condition in conditions {
                     parts.push(format!(
@@ -575,7 +603,7 @@ impl PrettyPrint for Command {
                 steps,
             } => {
                 let mut parts = vec![
-                    format!("funnel by {}", group_by.join(", ")),
+                    format!("funnel by {}", npl_name_list(group_by)),
                     format!("window={}s", window.as_secs()),
                 ];
                 // Parenthesize each step condition (NAN-1342). `step1="action="login""`
@@ -584,7 +612,7 @@ impl PrettyPrint for Command {
                 for (name, condition) in steps {
                     parts.push(format!(
                         "{}=({})",
-                        name,
+                        npl_field_only(name),
                         super::search_expr::print_search_expr(condition, true)
                     ));
                 }
@@ -600,9 +628,9 @@ impl PrettyPrint for Command {
                 // aggregation expression like `count()` or `sum(bytes)`, which the parser's
                 // `field=` branch rejects (it expects a plain name). The bare form is matched
                 // by the agg-first and bare-field branches, which accept both.
-                let mut parts = vec![format!("anomaly {}", field)];
+                let mut parts = vec![format!("anomaly {}", npl_call_or_field_only(field))];
                 if !by_fields.is_empty() {
-                    parts.push(format!("by {}", by_fields.join(", ")));
+                    parts.push(format!("by {}", npl_field_only_list(by_fields, ", ")));
                 }
                 parts.push(format!("threshold={}", threshold));
                 if *method != AnomalyMethod::ZScore {
@@ -627,7 +655,7 @@ impl PrettyPrint for Command {
                     parts.push(format!("format={}", format.as_str()));
                 }
                 if let Some(key) = key_field {
-                    parts.push(format!("key={}", key));
+                    parts.push(format!("key={}", npl_field_only(key)));
                 }
                 if *timeout_secs != 30 {
                     parts.push(format!("timeout={}", timeout_secs));
@@ -653,7 +681,7 @@ impl PrettyPrint for Command {
                 // `parent=` produces invalid nPL (`tree parent= child=…`) that fails the
                 // round-trip re-parse (NAN-1342); emit the positional form instead.
                 if parent_field.is_empty() {
-                    let mut parts = vec![format!("tree {}", child_field)];
+                    let mut parts = vec![format!("tree {}", npl_field_only(child_field))];
                     if let Some(root) = root_filter {
                         parts.push(format!("root={}", npl_quoted_literal(root)));
                     }
@@ -661,15 +689,15 @@ impl PrettyPrint for Command {
                 }
                 let mut parts = vec![
                     "tree".to_string(),
-                    format!("parent={}", parent_field),
-                    format!("child={}", child_field),
-                    format!("label={}", label_field),
+                    format!("parent={}", npl_field_only(parent_field)),
+                    format!("child={}", npl_field_only(child_field)),
+                    format!("label={}", npl_field_only(label_field)),
                 ];
                 if let Some(detail) = detail_field {
-                    parts.push(format!("detail={}", detail));
+                    parts.push(format!("detail={}", npl_field_only(detail)));
                 }
                 if let Some(prevalence) = prevalence_field {
-                    parts.push(format!("prevalence={}", prevalence));
+                    parts.push(format!("prevalence={}", npl_field_only(prevalence)));
                 }
                 if let Some(root) = root_filter {
                     parts.push(format!("root={}", npl_quoted_literal(root)));
@@ -678,8 +706,13 @@ impl PrettyPrint for Command {
             }
             Command::ResolveIdentity { field, max_age } => {
                 let mut parts = vec!["resolve_identity".to_string()];
-                if field != "src_ip" {
-                    parts.push(format!("field={}", field));
+                if super::helpers::is_plain_field_name(field) {
+                    if field != "src_ip" {
+                        parts.push(format!("field={}", field));
+                    }
+                } else {
+                    // Only the positional form takes a quoted name.
+                    parts.push(npl_quoted_name(field));
                 }
                 let default_max_age = std::time::Duration::from_secs(24 * 3600);
                 if *max_age != default_max_age {
@@ -699,7 +732,7 @@ impl PrettyPrint for Command {
             } => {
                 let mut parts = vec!["asset".to_string()];
                 if let Some(field) = identifier_field {
-                    parts.push(format!("field={}", field));
+                    parts.push(format!("field={}", npl_field_only(field)));
                 }
                 if let Some(sects) = sections {
                     let section_names: Vec<&str> = sects.iter().map(|s| s.as_str()).collect();
@@ -754,7 +787,7 @@ impl PrettyPrint for Command {
                     parts.push(format!("seed={}", seed_type.as_str()));
                 }
                 if let Some(field) = entity_field {
-                    parts.push(format!("entity={}", field));
+                    parts.push(format!("entity={}", npl_field_only(field)));
                 }
                 if *max_hops != 4 {
                     parts.push(format!("maxhops={}", max_hops));
@@ -769,21 +802,21 @@ impl PrettyPrint for Command {
                 parts.join(" ")
             }
             Command::Ai { prompt, max_rows } => {
-                let mut parts = vec![format!(r#"ai prompt="{}""#, prompt)];
+                let mut parts = vec![format!("ai prompt={}", npl_quoted_literal(prompt))];
                 if *max_rows != 100 {
                     parts.push(format!("max_rows={}", max_rows));
                 }
                 parts.join(" ")
             }
             Command::Output { destination } => {
-                format!("output {}", destination)
+                format!("output {}", npl_field_only(destination))
             }
             Command::Services => "services".to_string(),
-            Command::Service { name } => format!("service {}", name),
-            Command::Trace { trace_id } => format!("trace {}", trace_id),
+            Command::Service { name } => format!("service {}", npl_word(name)),
+            Command::Trace { trace_id } => format!("trace {}", npl_word(trace_id)),
             Command::Metric { name, service } => match service {
-                Some(svc) => format!("metric {} service={}", name, svc),
-                None => format!("metric {}", name),
+                Some(svc) => format!("metric {} service={}", npl_word(name), npl_word(svc)),
+                None => format!("metric {}", npl_word(name)),
             },
             // NAN-1580: bare `retro` or `retro by <axis>`.
             Command::Retro { axis } => match axis {
@@ -799,14 +832,14 @@ impl PrettyPrint for Command {
             } => {
                 let mut parts = vec!["baseline".to_string()];
                 if let (Some(t), Some(v)) = (entity_type, entity_value) {
-                    parts.push(format!("{}={}", t, npl_quoted_literal(v)));
+                    parts.push(format!("{}={}", npl_field_only(t), npl_quoted_literal(v)));
                 }
                 let default_window = std::time::Duration::from_secs(7 * 24 * 3600);
                 if *window != default_window {
                     parts.push(format!("window={}", format_duration(*window)));
                 }
                 if let Some(d) = dims {
-                    parts.push(format!("dims={}", d.join(",")));
+                    parts.push(format!("dims={}", npl_field_only_list(d, ",")));
                 }
                 parts.join(" ")
             }

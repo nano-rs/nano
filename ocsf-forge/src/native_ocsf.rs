@@ -379,7 +379,7 @@ mod tests {
         let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile native OCSF VRL");
         for unseen_op in ["tenant.delete_key", "alert.triage", "billing.export_csv"] {
             let unseen = ops_platform_audit_sample(unseen_op, 1797866999000);
-            let out = execute_vrl_on_sample(&compiled.program, &unseen).expect("exec unseen op");
+            let out = execute_vrl_on_sample(&compiled, &unseen).expect("exec unseen op");
             assert_eq!(out["class_uid"], json!(6003));
             assert_eq!(out["api"]["operation"], json!(unseen_op));
             assert_eq!(out["metadata"]["log_source"], json!("ops_platform_audit"));
@@ -404,7 +404,7 @@ mod tests {
             "metadata": { "version": "1.9.0", "product": { "name": "Nano Platform", "vendor_name": "Nano" } }
         })
         .to_string();
-        let auth_out = execute_vrl_on_sample(&compiled.program, &auth_native).expect("exec 3002");
+        let auth_out = execute_vrl_on_sample(&compiled, &auth_native).expect("exec 3002");
         assert_eq!(auth_out["class_uid"], json!(3002));
         assert_eq!(auth_out["user"]["name"], json!("alice@nano.rs"));
     }
@@ -524,7 +524,7 @@ mod tests {
 
         let compiled = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile upgraded v2");
         for raw in std::iter::once(&golden_sample).chain(drifted.iter()) {
-            let out = execute_vrl_on_sample(&compiled.program, raw).expect("exec v2");
+            let out = execute_vrl_on_sample(&compiled, raw).expect("exec v2");
             assert_eq!(out["class_uid"], json!(6003));
         }
     }
@@ -550,7 +550,7 @@ mod tests {
         );
         let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile ops_cf_workers");
         for raw in &samples {
-            let out = execute_vrl_on_sample(&compiled.program, raw).expect("exec worker trace");
+            let out = execute_vrl_on_sample(&compiled, raw).expect("exec worker trace");
             assert_eq!(out["class_uid"], json!(6002), "got output: {out}");
             assert_eq!(out["application"]["name"], json!("nano-dogfood-edge-relay"));
             assert!(out["time"].as_i64().is_some_and(|t| t > 1_700_000_000_000));
@@ -637,7 +637,7 @@ mod tests {
             repair.artifact.verification.errors
         );
         let upgraded = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile upgraded");
-        let out0 = execute_vrl_on_sample(&upgraded.program, &samples[0]).expect("exec upgraded");
+        let out0 = execute_vrl_on_sample(&upgraded, &samples[0]).expect("exec upgraded");
         assert_eq!(out0["class_uid"], json!(6002));
     }
 
@@ -698,7 +698,7 @@ mod tests {
         );
         let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile gcp stdout");
         for raw in &samples {
-            let out = execute_vrl_on_sample(&compiled.program, raw).expect("exec gcp stdout");
+            let out = execute_vrl_on_sample(&compiled, raw).expect("exec gcp stdout");
             assert_eq!(out["class_uid"], json!(6002), "got output: {out}");
         }
     }
@@ -922,7 +922,7 @@ mod tests {
             "api": {"operation": "secret.export"}
         })
         .to_string();
-        let out = execute_vrl_on_sample(&compiled.program, &malicious).expect("exec malicious");
+        let out = execute_vrl_on_sample(&compiled, &malicious).expect("exec malicious");
         assert_eq!(out["class_uid"], json!(6003));
         assert_eq!(out["activity_id"], json!(99), "non-integer activity_id must default to 99");
         assert_eq!(out["severity_id"], json!(1), "non-integer severity_id must default to 1");
@@ -957,7 +957,7 @@ mod tests {
             "metadata": {"version": "1.9.0"}
         })
         .to_string();
-        let out_ts = execute_vrl_on_sample(&compiled.program, &small_ts).expect("exec small_ts");
+        let out_ts = execute_vrl_on_sample(&compiled, &small_ts).expect("exec small_ts");
         assert!(
             out_ts["time"].as_i64().unwrap_or(0) > 1_700_000_000_000,
             "bogus small int time=5 must fall back to now(), got {:?}",
@@ -978,7 +978,7 @@ mod tests {
                 "metadata": {"version": "1.10.0"}
             })
             .to_string();
-            let out_bad = execute_vrl_on_sample(&compiled.program, &bad).expect("exec bad_uid");
+            let out_bad = execute_vrl_on_sample(&compiled, &bad).expect("exec bad_uid");
             assert_eq!(
                 out_bad["class_uid"],
                 json!(0),
@@ -1004,8 +1004,9 @@ mod tests {
         };
         let tz = vrl::compiler::TimeZone::Named(chrono_tz::UTC);
         let mut runtime = vrl::compiler::runtime::Runtime::default();
+        let program = compiled.into_program().expect("generated program");
         runtime
-            .resolve(&mut target, &compiled.program, &tz)
+            .resolve(&mut target, &program, &tz)
             .expect("resolve pre-parsed root OCSF with prose .message");
         let root_json: Value = serde_json::to_value(&target.value).expect("to json");
         assert_eq!(root_json["class_uid"], json!(6003));
@@ -1171,7 +1172,7 @@ mod tests {
         let compiled = compile_vrl_safe(&vrl).expect("vrl compile");
         // Sample has `eventType` (populates `application.type`) but omits `scriptName` (null `application.name` & `uid`).
         let sample = json!({"eventType": "scheduled"}).to_string();
-        let out = execute_vrl_on_sample(&compiled.program, &sample).expect("exec partial 6002");
+        let out = execute_vrl_on_sample(&compiled, &sample).expect("exec partial 6002");
         assert_eq!(out["class_uid"], json!(6002));
         assert_eq!(out["application"]["type"], json!("scheduled"));
         assert_eq!(
@@ -1364,7 +1365,7 @@ mod tests {
 
         let compiled = compile_vrl_safe(&repair.artifact.parser_vrl).expect("compile upgraded v2");
         for raw in [&golden_sample, &drifted_sample, &system_cron_no_ip, &xff_and_profiles] {
-            let out = execute_vrl_on_sample(&compiled.program, raw).expect("exec v2");
+            let out = execute_vrl_on_sample(&compiled, raw).expect("exec v2");
             let val = contract.validate_event(&out);
             assert!(
                 val.valid && val.errors.is_empty(),
@@ -1379,12 +1380,12 @@ mod tests {
             assert!(out.pointer("/unmapped/_nano_replay").is_none());
             assert!(out.pointer("/unmapped/parse_fallback").is_none());
         }
-        let sys_out = execute_vrl_on_sample(&compiled.program, &system_cron_no_ip).expect("exec sys");
+        let sys_out = execute_vrl_on_sample(&compiled, &system_cron_no_ip).expect("exec sys");
         assert_eq!(sys_out["type_uid"], json!(600399));
         assert_eq!(sys_out["severity_id"], json!(1));
         assert_eq!(sys_out["src_endpoint"]["svc_name"], json!("nano-main"));
         assert_eq!(sys_out["resources"][0]["name"], json!("cloudflare_mssp_cell"));
-        let xff_out = execute_vrl_on_sample(&compiled.program, &xff_and_profiles).expect("exec xff");
+        let xff_out = execute_vrl_on_sample(&compiled, &xff_and_profiles).expect("exec xff");
         assert_eq!(xff_out["src_endpoint"]["ip"], json!("192.0.2.159"));
         assert!(xff_out.pointer("/actor/user/email_addr").is_none());
         assert_eq!(xff_out["actor"]["user"]["name"], json!("unknown"));
@@ -1417,7 +1418,7 @@ mod tests {
         let compiled = compile_vrl_safe(&vrl).expect("safe compile 1.10.0");
 
         // P1-1: class 2004 allows status_id 0..=6 | 99; status_id=4 MUST be preserved, 7 deleted.
-        let out_2004 = execute_vrl_on_sample(&compiled.program, &finding_2004_ok).unwrap();
+        let out_2004 = execute_vrl_on_sample(&compiled, &finding_2004_ok).unwrap();
         assert_eq!(out_2004["status_id"], json!(4), "2004 status_id=4 (Resolved) must be preserved");
 
         let finding_2004_bad = json!({
@@ -1427,7 +1428,7 @@ mod tests {
             "metadata": {"product": {"name": "SecProd"}, "version": "1.10.0"}
         })
         .to_string();
-        let out_2004_bad = execute_vrl_on_sample(&compiled.program, &finding_2004_bad).unwrap();
+        let out_2004_bad = execute_vrl_on_sample(&compiled, &finding_2004_bad).unwrap();
         assert!(out_2004_bad.get("status_id").is_none(), "2004 status_id=7 must be deleted");
 
         // P1-1: class 2005 (Incident Finding) allows 0..=5 | 99; status_id=5 preserved, 6 deleted.
@@ -1438,7 +1439,7 @@ mod tests {
             "metadata": {"product": {"name": "SecProd"}, "version": "1.10.0"}
         })
         .to_string();
-        let out_2005 = execute_vrl_on_sample(&compiled.program, &incident_2005_ok).unwrap();
+        let out_2005 = execute_vrl_on_sample(&compiled, &incident_2005_ok).unwrap();
         assert_eq!(out_2005["status_id"], json!(5), "2005 status_id=5 must be preserved");
 
         let incident_2005_bad = json!({
@@ -1448,7 +1449,7 @@ mod tests {
             "metadata": {"product": {"name": "SecProd"}, "version": "1.10.0"}
         })
         .to_string();
-        let out_2005_bad = execute_vrl_on_sample(&compiled.program, &incident_2005_bad).unwrap();
+        let out_2005_bad = execute_vrl_on_sample(&compiled, &incident_2005_bad).unwrap();
         assert!(out_2005_bad.get("status_id").is_none(), "2005 status_id=6 must be deleted");
 
         // P2-1, P2-2, P3-1, P3-3: hex IPv4-mapped IPv6, SIIT, dotted ::ffff:, activity_id > 99,
@@ -1475,7 +1476,7 @@ mod tests {
             }
         })
         .to_string();
-        let out_edge = execute_vrl_on_sample(&compiled.program, &edge_6003).unwrap();
+        let out_edge = execute_vrl_on_sample(&compiled, &edge_6003).unwrap();
         assert_eq!(out_edge["activity_id"], json!(99), "activity_id > 99 must coerce to 99");
         assert_eq!(out_edge["type_uid"], json!(600399));
         assert!(out_edge.get("status_id").is_none(), "6003 status_id=3 must be deleted");
@@ -1518,7 +1519,7 @@ mod tests {
             "OCSF 1.9.0 native passthrough must only reference contract.valid_profiles()"
         );
         let comp19 = compile_vrl_safe(&vrl19).expect("safe compile 1.9.0");
-        let out19 = execute_vrl_on_sample(&comp19.program, &ev19).unwrap();
+        let out19 = execute_vrl_on_sample(&comp19, &ev19).unwrap();
         let profs19 = out19["metadata"]["profiles"].as_array().unwrap();
         assert!(profs19.contains(&json!("cloud")));
         assert!(!profs19.contains(&json!("physical_site")), "1.9.0 must strip unknown physical_site profile");

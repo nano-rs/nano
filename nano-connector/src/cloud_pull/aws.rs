@@ -76,7 +76,7 @@ const DEFAULT_FDR_REGION: &str = "us-west-2";
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-fn cloud_pull_poison_max_attempts() -> u32 {
+pub(crate) fn cloud_pull_poison_max_attempts() -> u32 {
     std::env::var("NANO_CLOUD_PULL_POISON_MAX_ATTEMPTS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -2149,6 +2149,57 @@ impl std::io::Write for StreamingLineAccumulator {
     }
 }
 
+/// Decompressed bytes allowed per compressed byte once a streamed gzip object is
+/// past the flat cap. Repetitive logs reach about 100; gzip tops out near 1000.
+const MAX_GZIP_STREAM_RATIO: u64 = 200;
+
+/// Gzip decoder for streamed objects. These are meant to be large, so a flat cap
+/// would refuse real logs. The limit grows with the compressed bytes read, so a
+/// small object cannot unpack into days of ingest.
+struct CappedGzipLines {
+    decoder: MultiGzDecoder<StreamingLineAccumulator>,
+    compressed_bytes: u64,
+    /// Always allowed, whatever the ratio.
+    flat_cap: u64,
+}
+
+impl CappedGzipLines {
+    fn new(lines: StreamingLineAccumulator, flat_cap: u64) -> Self {
+        Self {
+            decoder: MultiGzDecoder::new(lines),
+            compressed_bytes: 0,
+            flat_cap,
+        }
+    }
+
+    fn lines(&mut self) -> &mut StreamingLineAccumulator {
+        self.decoder.get_mut()
+    }
+
+    /// Feed one small compressed slice. The check runs after it, so the overshoot
+    /// is at most that slice's own expansion.
+    fn push(&mut self, slice: &[u8], obj: &S3ObjectRef) -> Result<(), AwsError> {
+        self.decoder.write_all(slice).map_err(|e| {
+            AwsError::Parse(format!(
+                "gzip stream decode failed for s3://{}/{}: {e}",
+                obj.bucket, obj.key
+            ))
+        })?;
+        self.compressed_bytes += slice.len() as u64;
+        let unpacked = self.decoder.get_ref().stream_pos;
+        let cap = self
+            .flat_cap
+            .max(self.compressed_bytes.saturating_mul(MAX_GZIP_STREAM_RATIO));
+        if unpacked > cap {
+            return Err(AwsError::Oversize(format!(
+                "s3://{}/{} unpacks to more than {MAX_GZIP_STREAM_RATIO} times its compressed size and exceeds cap ({cap} bytes)",
+                obj.bucket, obj.key
+            )));
+        }
+        Ok(())
+    }
+}
+
 async fn load_s3_resume_offset(
     checkpoints: Option<&(Uuid, Arc<dyn CheckpointStore>)>,
     resume_offsets: &Mutex<HashMap<String, u64>>,
@@ -2575,17 +2626,15 @@ async fn process_single_s3_object(
             && initial_buf[1] == 0x8b);
 
     if is_gzip_stream {
-        let mut decoder = MultiGzDecoder::new(StreamingLineAccumulator::new(0, resume_offset, 0));
+        let mut decoder = CappedGzipLines::new(
+            StreamingLineAccumulator::new(0, resume_offset, 0),
+            cfg.max_decompressed_bytes as u64,
+        );
         // Feed initial buffer in small 16 KiB compressed slices so high-ratio gzip
         // streams never expand unboundedly in RAM before draining HEC batches.
         for slice in initial_buf.chunks(16 * 1024) {
-            decoder.write_all(slice).map_err(|e| {
-                AwsError::Parse(format!(
-                    "gzip stream decode failed for s3://{}/{}: {e}",
-                    obj.bucket, obj.key
-                ))
-            })?;
-            while let Some((lines, end_off)) = decoder.get_mut().take_batch(
+            decoder.push(slice, obj)?;
+            while let Some((lines, end_off)) = decoder.lines().take_batch(
                 DEFAULT_STREAM_CHUNK_LINES,
                 DEFAULT_STREAM_CHUNK_BYTES,
                 false,
@@ -2611,13 +2660,8 @@ async fn process_single_s3_object(
                     break;
                 };
                 for slice in chunk.chunks(16 * 1024) {
-                    decoder.write_all(slice).map_err(|e| {
-                        AwsError::Parse(format!(
-                            "gzip stream decode failed for s3://{}/{}: {e}",
-                            obj.bucket, obj.key
-                        ))
-                    })?;
-                    while let Some((lines, end_off)) = decoder.get_mut().take_batch(
+                    decoder.push(slice, obj)?;
+                    while let Some((lines, end_off)) = decoder.lines().take_batch(
                         DEFAULT_STREAM_CHUNK_LINES,
                         DEFAULT_STREAM_CHUNK_BYTES,
                         false,
@@ -2637,7 +2681,7 @@ async fn process_single_s3_object(
             }
         }
 
-        let mut acc = decoder.finish().map_err(|e| {
+        let mut acc = decoder.decoder.finish().map_err(|e| {
             AwsError::Parse(format!(
                 "gzip stream finish failed for s3://{}/{}: {e}",
                 obj.bucket, obj.key
@@ -6467,5 +6511,51 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn streamed_gzip_bomb_is_cut_off_and_large_logs_are_not() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        fn unpack(plain: &[u8], flat_cap: u64) -> (Result<(), AwsError>, u64) {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+            gz.write_all(plain).unwrap();
+            let gz = gz.finish().unwrap();
+            let obj = S3ObjectRef {
+                bucket: "b".into(),
+                key: "k.gz".into(),
+                event_name: None,
+                region: None,
+                event_time: None,
+            };
+            let mut lines = CappedGzipLines::new(StreamingLineAccumulator::new(0, 0, 0), flat_cap);
+            let mut result = Ok(());
+            for slice in gz.chunks(1024) {
+                result = lines.push(slice, &obj);
+                if result.is_err() {
+                    break;
+                }
+                while lines.lines().take_batch(500, 1 << 20, false).is_some() {}
+            }
+            (result, lines.lines().stream_pos)
+        }
+
+        let flat_cap = 1024 * 1024;
+        let bomb = [vec![b'a'; 1023], vec![b'\n']].concat().repeat(32 * 1024);
+        let (result, unpacked) = unpack(&bomb, flat_cap);
+        let err = result.unwrap_err();
+        assert!(matches!(&err, AwsError::Oversize(m) if m.contains("exceeds cap")), "{err}");
+        assert!(is_deterministic_aws_poison(&err));
+        assert!(unpacked < bomb.len() as u64 / 4, "stopped early, at {unpacked}");
+
+        // Far past the flat cap, at an ordinary ratio.
+        let logs: String = (0..200_000u64)
+            .map(|i| format!("{{\"seq\":{i},\"id\":\"{:x}\"}}\n", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        assert!(logs.len() as u64 > 4 * flat_cap);
+        assert!(unpack(logs.as_bytes(), flat_cap).0.is_ok());
+        // Under the flat cap any ratio is fine.
+        assert!(unpack(&bomb, bomb.len() as u64).0.is_ok());
     }
 }

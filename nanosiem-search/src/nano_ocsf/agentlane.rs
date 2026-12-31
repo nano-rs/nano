@@ -48,6 +48,9 @@ use nano_spool::storage::entity_directory::{
 use nano_spool::storage::live_store::read_stripe_records;
 use nano_spool::storage::{LiveStoreSnapshot, SegmentReader};
 use nano_spool::types::{OcsfRecord, RbacScope};
+use nanosiem_core::auth::segment_visibility::{
+    visible_segment, SegmentHeader, VisibleCoverage, VisibleSegment,
+};
 use nanosiem_core::auth::ScopeSet;
 use nanosiem_core::search::QueryWarningOutput;
 use nanosiem_core::{SearchRequest, SearchResponse, TimeRangeInput};
@@ -1194,8 +1197,16 @@ pub enum AgentLaneError {
     )]
     PoolBusy { max_concurrent: usize },
 
+    /// The one SQL checker is in use. Nothing is wrong with the query.
+    #[error("The SQL checker is busy with other queries. Send the same query again in a few seconds.")]
+    SqlCheckerBusy,
+
     #[error("Agent Lane SQL rejected: {0}")]
     SqlRejected(String),
+
+    /// The query is fine, but reads a view this caller has no permission for.
+    #[error("{0}")]
+    PermissionDenied(String),
 
     #[error("Agent Lane query timed out after {timeout_secs}s")]
     QueryTimeout { timeout_secs: u64 },
@@ -1294,6 +1305,10 @@ pub struct LiveTimeCoverage {
     pub max_event_time_ms: Option<i64>,
     pub min_time: Option<String>,
     pub max_time: Option<String>,
+    /// Some readable rows sit in data blocks shared with sources the caller may not read: the
+    /// time range leaves those blocks out and the row count is a minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Live active `source_type` summary built strictly from `nanostore` segment headers.
@@ -1305,6 +1320,10 @@ pub struct LiveSourceTypeInfo {
     pub class_uids: Vec<u32>,
     pub min_time: Option<String>,
     pub max_time: Option<String>,
+    /// Some readable rows sit in data blocks shared with sources the caller may not read: the
+    /// time range leaves those blocks out and the row count is a minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Live active OCSF `1.10.0` class summary built strictly from `nanostore` segment headers.
@@ -1317,6 +1336,10 @@ pub struct LiveOcsfClassInfo {
     pub segment_count: usize,
     pub ocsf_versions: Vec<String>,
     pub key_fields: Vec<String>,
+    /// Some readable rows sit in data blocks shared with sources the caller may not read: the
+    /// time range leaves those blocks out and the row count is a minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// DuckDB materialized view descriptor advertised to external agents.
@@ -1326,6 +1349,10 @@ pub struct AgentLaneViewInfo {
     pub class_uid: Option<u32>,
     pub description: String,
     pub row_count: u64,
+    /// Some readable rows sit in data blocks shared with sources the caller may not read: the
+    /// time range leaves those blocks out and the row count is a minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Column catalog entry for DuckDB OCSF `1.10.0` views.
@@ -1563,73 +1590,6 @@ const FORBIDDEN_KEYWORDS: &[&str] = &[
     "TABLE",
 ];
 
-/// Prohibited file/URL/external/system/introspection functions (matched case-insensitively on `NAME(`
-/// or bare identifiers in FROM/JOIN).
-const FORBIDDEN_FUNCTIONS: &[&str] = &[
-    "read_csv",
-    "read_csv_auto",
-    "read_parquet",
-    "parquet_scan",
-    "parquet_metadata",
-    "parquet_schema",
-    "parquet_file_metadata",
-    "parquet_kv_metadata",
-    "read_json",
-    "read_json_auto",
-    "read_json_objects",
-    "read_json_objects_auto",
-    "read_ndjson",
-    "read_ndjson_auto",
-    "read_ndjson_objects",
-    "read_text",
-    "read_blob",
-    "read_xlsx",
-    "sniff_csv",
-    "glob",
-    "iceberg_scan",
-    "iceberg_metadata",
-    "iceberg_snapshots",
-    "delta_scan",
-    "sqlite_scan",
-    "sqlite_attach",
-    "postgres_scan",
-    "postgres_query",
-    "mysql_scan",
-    "mysql_query",
-    "odbc_scan",
-    "httpfs",
-    "http_get",
-    "http_post",
-    "http_put",
-    "http_head",
-    "s3",
-    "url",
-    "remote",
-    "file",
-    "hdfs",
-    "azure",
-    "gcs",
-    "current_setting",
-    "getenv",
-    "version",
-    "platform",
-    "sleep",
-    "pg_sleep",
-    "pg_read_file",
-    "pg_read_binary_file",
-    "ocsf_stream_arrow",
-    "duckdb_settings",
-    "duckdb_secrets",
-    "duckdb_memory",
-    "duckdb_databases",
-    "duckdb_tables",
-    "duckdb_views",
-    "duckdb_functions",
-    "test_all_types",
-    "test_vector_types",
-    "which_secret",
-];
-
 const FORBIDDEN_SCHEMAS: &[&str] = &[
     "system",
     "information_schema",
@@ -1824,234 +1784,974 @@ fn tokenize_sql_strict(sql: &str) -> Result<Vec<SqlToken>, AgentLaneError> {
     Ok(tokens)
 }
 
-fn is_forbidden_function_name(name_lower: &str) -> bool {
-    if FORBIDDEN_FUNCTIONS.contains(&name_lower) {
-        return true;
-    }
-    name_lower.starts_with("duckdb_")
-        || name_lower.starts_with("pragma_")
-        || name_lower.starts_with("read_")
-        || name_lower.starts_with("http_")
-        || name_lower.starts_with("parquet_")
-        || name_lower.starts_with("iceberg_")
-        || name_lower.starts_with("sqlite_")
-        || name_lower.starts_with("postgres_")
-        || name_lower.starts_with("mysql_")
-        || name_lower.ends_with("_scan")
-        || name_lower.ends_with("_attach")
-        || name_lower.contains("httpfs")
-}
-
 fn is_allowed_view_name(name_lower: &str) -> bool {
     OCSF_VIEWS.iter().any(|v| v.name == name_lower)
         || ENTITY_DIRECTORY_VIEWS.iter().any(|v| v.name == name_lower)
 }
 
-/// Extract CTE names declared in a leading `WITH [RECURSIVE] cte1 AS (...), cte2 AS (...) SELECT ...`.
-fn extract_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
-    let mut ctes = BTreeSet::new();
-    let Some(SqlToken::Word(first)) = tokens.first() else {
-        return ctes;
+/// The relations a query may name at one point: the common table expressions in scope there.
+type CteScope = BTreeSet<String>;
+
+/// Where in the tree a node sits.
+#[derive(Clone, Copy)]
+struct SqlPlace<'a> {
+    ctes: &'a CteScope,
+    /// Lambdas around this node.
+    lambdas: usize,
+    /// The direct argument of `unnest()`, which hands a list on in small batches.
+    in_unnest: bool,
+    /// Names the select lists around this node give to their own expressions. A column with such
+    /// a name may stand for a fixed value that DuckDB computes while it plans the query.
+    aliases: &'a BTreeSet<String>,
+    /// The child that is a lambda. Any other `a -> b` reads a JSON path.
+    lambda: Option<&'a Value>,
+}
+
+/// What a query was found to read and to build.
+#[derive(Default)]
+struct SqlFindings {
+    /// The OCSF / entity-directory views it reads.
+    views: BTreeSet<String>,
+    /// Characters per row that `repeat`, `lpad`, `rpad` and field widths may add.
+    text: f64,
+    /// Values that all its series may build, those in `unnest()` and the others.
+    unnested: f64,
+    listed: f64,
+}
+
+/// Lambdas nested deeper take memory that DuckDB does not count against its limit.
+const MAX_LAMBDA_DEPTH: usize = 4;
+/// `a.b.c…`: DuckDB resolves struct fields with one level of recursion per part.
+const MAX_COLUMN_REF_PARTS: usize = 64;
+/// Functions that take a lambda after their list.
+const LAMBDA_FUNCTIONS: [&str; 8] = [
+    "apply", "array_apply", "array_filter", "array_transform", "filter", "list_apply",
+    "list_filter", "list_transform",
+];
+/// Functions whose second argument is a JSON path to read.
+const JSON_PATH_FUNCTIONS: [&str; 10] = [
+    "->>", "json_array_length", "json_exists", "json_extract", "json_extract_path",
+    "json_extract_path_text", "json_extract_string", "json_keys", "json_type", "json_value",
+];
+/// Functions whose arguments [`check_sql_function`] reads by position.
+const SIZED_FUNCTIONS: [&str; 12] = [
+    "aggregate", "array_aggr", "array_aggregate", "format", "generate_series", "list_aggr",
+    "list_aggregate", "lpad", "printf", "range", "repeat", "rpad",
+];
+/// Names DuckDB runs as functions when no column has the name.
+const VALUE_NAMES: [&str; 11] = [
+    "current_catalog", "current_date", "current_role", "current_schema", "current_time",
+    "current_timestamp", "current_user", "localtime", "localtimestamp", "session_user", "user",
+];
+/// Most characters a query may add to a row with `repeat`, `lpad`, `rpad` and field widths. Two
+/// threads each build this for 2,048 rows at a time.
+const MAX_ADDED_TEXT: f64 = 20_000.0;
+/// Stands for the length of a stored list or text, which is in memory already: enough room for
+/// `len(x) - 1` or `len(x) * 2`.
+const TYPICAL_LENGTH: f64 = 500.0;
+/// Most values the series of a query may build where each row can hold its own list.
+const MAX_LISTED_SERIES: f64 = 2_000.0;
+/// Most values the constant series inside `unnest()` may build. DuckDB spends about 20 µs on each
+/// while it plans the query, where a timeout cannot stop it.
+const MAX_SERIES: f64 = 100_000.0;
+
+/// Check every relation, function and type in `sql` on the tree DuckDB itself builds, and return
+/// the OCSF / entity-directory views it reads.
+///
+/// A name counts as a CTE only where DuckDB would resolve it to that CTE: after its definition,
+/// or inside it on the recursive side of `WITH RECURSIVE ... UNION`. Anywhere else the same name
+/// means a table of the catalog.
+fn check_sql_relations(sql: &str) -> Result<BTreeSet<String>, AgentLaneError> {
+    check_sql_relations_on(nano_spool::query::sql_ast::process_parser(), sql)
+}
+
+fn check_sql_relations_on(
+    parser: &nano_spool::query::sql_ast::SqlParser,
+    sql: &str,
+) -> Result<BTreeSet<String>, AgentLaneError> {
+    let checked = parser.with_select_tree(sql, check_sql_tree);
+    checked.map_err(sql_tree_error)?
+}
+
+fn sql_tree_error(e: nano_spool::query::sql_ast::SqlTreeError) -> AgentLaneError {
+    use nano_spool::query::sql_ast::SqlTreeError;
+    match e {
+        SqlTreeError::Busy => AgentLaneError::SqlCheckerBusy,
+        SqlTreeError::Failed(_) => AgentLaneError::Internal(e.to_string()),
+        SqlTreeError::Invalid(_) => {
+            AgentLaneError::SqlRejected(format!("Could not parse SQL: {e}"))
+        }
+        SqlTreeError::TooLarge { .. }
+        | SqlTreeError::TooDeep
+        | SqlTreeError::TooLong { .. }
+        | SqlTreeError::TooSlow { .. } => {
+            AgentLaneError::SqlRejected(format!("SQL refused: {e}"))
+        }
+    }
+}
+
+/// Check the whole tree of a query and return the views it reads.
+fn check_sql_tree(tree: &Value) -> Result<BTreeSet<String>, AgentLaneError> {
+    let mut found = SqlFindings::default();
+    let top = SqlPlace {
+        ctes: &CteScope::new(),
+        lambdas: 0,
+        in_unnest: false,
+        aliases: &BTreeSet::new(),
+        lambda: None,
     };
-    if !first.eq_ignore_ascii_case("WITH") {
-        return ctes;
-    }
-    let mut i = 1usize;
-    if matches!(tokens.get(i), Some(SqlToken::Word(w)) if w.eq_ignore_ascii_case("RECURSIVE")) {
-        i += 1;
-    }
-    while i < tokens.len() {
-        let name = match tokens.get(i) {
-            Some(SqlToken::Word(w)) | Some(SqlToken::QuotedIdent(w)) => w.to_ascii_lowercase(),
-            _ => break,
-        };
-        i += 1;
-        // Optional column list `cte(col1, col2)`
-        if matches!(tokens.get(i), Some(SqlToken::LParen)) {
-            let mut depth = 0usize;
-            while i < tokens.len() {
-                match tokens[i] {
-                    SqlToken::LParen => depth += 1,
-                    SqlToken::RParen => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
+    check_sql_node(tree, top, &mut found).map(|()| found.views)
+}
+
+/// Check one node and then every child it has. Children are never skipped by name, so a clause
+/// this code does not know is still searched for tables and functions.
+fn check_sql_node<'a>(
+    node: &'a Value,
+    place: SqlPlace<'a>,
+    found: &mut SqlFindings,
+) -> Result<(), AgentLaneError> {
+    let obj = match node {
+        Value::Array(items) => {
+            return items
+                .iter()
+                .try_for_each(|item| check_sql_node(item, place, found));
+        }
+        Value::Object(obj) => obj,
+        _ => return Ok(()),
+    };
+    let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default();
+
+    // CTEs of this node. Each sees the ones before it; the rest of the node sees all of them.
+    let mut own_ctes: Option<CteScope> = None;
+    if let Some(cte_map) = obj.get("cte_map").and_then(Value::as_object) {
+        for (key, child) in cte_map {
+            if key != "map" {
+                check_sql_node(child, place, found)?;
             }
         }
-        // Expect `AS`
-        if !matches!(tokens.get(i), Some(SqlToken::Word(w)) if w.eq_ignore_ascii_case("AS")) {
-            break;
-        }
-        i += 1;
-        // Optional `[NOT] MATERIALIZED`
-        if matches!(tokens.get(i), Some(SqlToken::Word(w)) if w.eq_ignore_ascii_case("NOT")) {
-            i += 1;
-        }
-        if matches!(tokens.get(i), Some(SqlToken::Word(w)) if w.eq_ignore_ascii_case("MATERIALIZED")) {
-            i += 1;
-        }
-        // Expect `(` ... `)` body
-        if !matches!(tokens.get(i), Some(SqlToken::LParen)) {
-            break;
-        }
-        ctes.insert(name);
-        let mut depth = 0usize;
-        while i < tokens.len() {
-            match tokens[i] {
-                SqlToken::LParen => depth += 1,
-                SqlToken::RParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        i += 1;
-                        break;
+        match cte_map.get("map") {
+            Some(Value::Array(entries)) => {
+                for cte in entries {
+                    let ctes = own_ctes.get_or_insert_with(|| place.ctes.clone());
+                    check_sql_node(cte, SqlPlace { ctes, ..place }, found)?;
+                    if let Some(name) = cte.get("key").and_then(Value::as_str) {
+                        ctes.insert(name.to_ascii_lowercase());
                     }
                 }
-                _ => {}
             }
-            i += 1;
+            Some(other) => check_sql_node(other, place, found)?,
+            None => {}
         }
-        // Another CTE follows if `,`
-        if matches!(tokens.get(i), Some(SqlToken::Comma)) {
-            i += 1;
+    }
+
+    let kind = text("type");
+    match kind {
+        "BASE_TABLE" => check_base_table(obj, place.ctes, &mut found.views)?,
+        "TABLE_FUNCTION" => {
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("function_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            return Err(AgentLaneError::SqlRejected(format!(
+                "Table function `{name}()` is not allowed in FROM/JOIN; query materialized OCSF views instead"
+            )));
+        }
+        // Reads a query runs over rows; everything else that can stand in their place would
+        // change data, describe the catalog or is never produced by a plain SELECT.
+        "PIVOT" | "SHOW_REF" | "CTE" | "COLUMN_DATA" | "DELIM_GET" | "BOUND_TABLE_REF"
+        | "INVALID" | "BOUND_SUBQUERY_NODE" | "STATEMENT_NODE" | "UPDATE_QUERY_NODE"
+        | "DELETE_QUERY_NODE" | "INSERT_QUERY_NODE" | "MERGE_QUERY_NODE" | "COPY_QUERY_NODE" => {
+            return Err(AgentLaneError::SqlRejected(format!(
+                "`{kind}` is not allowed in read-only Agent Lane SQL"
+            )));
+        }
+        _ => {}
+    }
+    if obj.contains_key("function_name") {
+        check_sql_function(obj, place, found)?;
+    }
+    if obj.contains_key("type_name") {
+        check_sql_type(obj)?;
+    }
+    if let Some(parts) = obj.get("column_names").and_then(Value::as_array) {
+        check_sql_column_ref(parts)?;
+    }
+
+    if kind == "LAMBDA"
+        && text("syntax_type") == "SINGLE_ARROW"
+        && !place.lambda.is_some_and(|lambda| std::ptr::eq(lambda, node))
+    {
+        check_json_path(obj.get("expr").unwrap_or(&Value::Null), place.aliases, "->")?;
+    }
+
+    // Names only part of the node can see: the table a CTE node or a recursive union builds.
+    let ctes = own_ctes.as_ref().unwrap_or(place.ctes);
+    let with_own = matches!(kind, "RECURSIVE_CTE_NODE" | "CTE_NODE").then(|| {
+        let mut all = ctes.clone();
+        all.insert(text("cte_name").to_ascii_lowercase());
+        all
+    });
+    let with_own = with_own.as_ref().unwrap_or(ctes);
+    let unnests = text("function_name").eq_ignore_ascii_case("unnest");
+    let own_aliases: Vec<String> = obj
+        .get("select_list")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|item| text_of(item, "alias").to_ascii_lowercase())
+        .filter(|alias| !alias.is_empty())
+        .collect();
+    let with_aliases = (!own_aliases.is_empty()).then(|| {
+        let mut all = place.aliases.clone();
+        all.extend(own_aliases);
+        all
+    });
+    let aliases = with_aliases.as_ref().unwrap_or(place.aliases);
+    let lambda = if kind == "STAR" {
+        obj.get("expr")
+    } else if LAMBDA_FUNCTIONS.contains(&text("function_name").to_ascii_lowercase().as_str()) {
+        // `list_filter(items, x -> …)` or `items.list_filter(x -> …)`.
+        call_args(node).nth(usize::from(method_object(node).is_none()))
+    } else {
+        place.lambda.filter(|_| kind.is_empty())
+    };
+    for (key, child) in obj {
+        if key == "cte_map" {
             continue;
         }
-        break;
-    }
-    ctes
-}
-
-fn validate_relation_target(
-    tokens: &[SqlToken],
-    target_idx: usize,
-    clause_label: &str,
-    cte_names: &BTreeSet<String>,
-) -> Result<(), AgentLaneError> {
-    let Some(next_tok) = tokens.get(target_idx) else {
-        return Err(AgentLaneError::SqlRejected(format!(
-            "Missing table or view name after `{clause_label}`"
-        )));
-    };
-    match next_tok {
-        // Subquery `(SELECT ...)` — validated recursively by the same token scan
-        SqlToken::LParen => Ok(()),
-        // String literal replacement scan like `FROM '/etc/passwd'` or `FROM ocsf_events, 'a.parquet'`
-        SqlToken::StringLit => Err(AgentLaneError::SqlRejected(
-            "Direct file or URL path scans in FROM/JOIN are forbidden".to_string(),
-        )),
-        SqlToken::Word(target) | SqlToken::QuotedIdent(target) => {
-            let target_lower = target.to_ascii_lowercase();
-            // Table function in FROM/JOIN (e.g. `FROM read_parquet(...)`, `FROM range(...)`)
-            if matches!(tokens.get(target_idx + 1), Some(SqlToken::LParen)) {
-                return Err(AgentLaneError::SqlRejected(format!(
-                    "Table function `{target}()` is not allowed in FROM/JOIN; query materialized OCSF views instead"
-                )));
-            }
-            if target.contains('/')
-                || target.contains('\\')
-                || target.contains("://")
-                || target_lower.ends_with(".parquet")
-                || target_lower.ends_with(".csv")
-                || target_lower.ends_with(".json")
-                || target_lower.ends_with(".db")
-            {
-                return Err(AgentLaneError::SqlRejected(format!(
-                    "File path `{target}` is forbidden in FROM/JOIN"
-                )));
-            }
-            if matches!(tokens.get(target_idx + 1), Some(SqlToken::Dot)) {
-                return Err(AgentLaneError::SqlRejected(format!(
-                    "Cross-schema table reference `{target}.*` is forbidden; query OCSF views directly (e.g. `ocsf_events`, `ocsf_process_activity`)"
-                )));
-            }
-            if !cte_names.contains(&target_lower) && !is_allowed_view_name(&target_lower) {
-                return Err(AgentLaneError::SqlRejected(format!(
-                    "Unknown or disallowed table `{target}`; query materialized OCSF 1.10.0 views (`ocsf_events`, `ocsf_process_activity`, `ocsf_network_activity`, `ocsf_http_activity`, `ocsf_dns_activity`, `ocsf_authentication`, `ocsf_api_activity`, `ocsf_detection_finding`)"
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(AgentLaneError::SqlRejected(format!(
-            "Invalid relation target after `{clause_label}`"
-        ))),
-    }
-}
-
-fn is_from_clause_terminator(word_upper: &str) -> bool {
-    matches!(
-        word_upper,
-        "WHERE"
-            | "GROUP"
-            | "HAVING"
-            | "ORDER"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "INTERSECT"
-            | "EXCEPT"
-            | "WINDOW"
-            | "QUALIFY"
-            | "FETCH"
-            | "FOR"
-    )
-}
-
-/// Context-sensitive FROM-clause terminator check (`W10-P2-2`):
-/// NEVER pop `from_depth_stack` when a terminator keyword (such as `OFFSET`, `LIMIT`, `ORDER`,
-/// `WINDOW`, `FOR`) appears as a qualified column (`a.offset`), table alias (`AS offset` or bare
-/// alias immediately before `,`), or expression operand inside `JOIN ... ON a.offset = b.offset`!
-fn is_from_clause_terminator_at(tokens: &[SqlToken], idx: usize, word_upper: &str) -> bool {
-    if !is_from_clause_terminator(word_upper) {
-        return false;
-    }
-    // A comma immediately after the keyword means it cannot be starting a trailing clause
-    // (e.g., `FROM ocsf_events AS offset, evil_table` or `ON a.offset = b.offset, evil_table`).
-    if matches!(tokens.get(idx + 1), Some(SqlToken::Comma)) {
-        return false;
-    }
-    if idx > 0 {
-        match &tokens[idx - 1] {
-            SqlToken::Dot | SqlToken::Other(_) | SqlToken::LParen | SqlToken::Comma => {
-                return false;
-            }
-            SqlToken::Word(prev) => {
-                let prev_up = prev.to_ascii_uppercase();
-                if matches!(
-                    prev_up.as_str(),
-                    "AS" | "ON"
-                        | "AND"
-                        | "OR"
-                        | "NOT"
-                        | "IS"
-                        | "IN"
-                        | "LIKE"
-                        | "ILIKE"
-                        | "BETWEEN"
-                        | "CASE"
-                        | "WHEN"
-                        | "THEN"
-                        | "ELSE"
-                        | "USING"
-                        | "BY"
-                ) {
-                    return false;
-                }
-            }
+        // The `arguments` list and the wrapper around each argument sit between a call and its
+        // arguments; both are nodes without a type.
+        let in_unnest = (unnests && key == "arguments") || (place.in_unnest && kind.is_empty());
+        let mut inner = SqlPlace { ctes, in_unnest, aliases, lambda, ..place };
+        match (kind, key.as_str()) {
+            ("RECURSIVE_CTE_NODE", "right") => inner.ctes = with_own,
+            // `query` defines the table; everything else in the node may use it.
+            ("CTE_NODE", other) if other != "query" => inner.ctes = with_own,
+            ("LAMBDA", "expr") => inner.lambdas += 1,
             _ => {}
         }
+        if inner.lambdas > MAX_LAMBDA_DEPTH {
+            return Err(AgentLaneError::SqlRejected(format!(
+                "More than {MAX_LAMBDA_DEPTH} lambdas inside each other are not allowed"
+            )));
+        }
+        check_sql_node(child, inner, found)?;
     }
-    true
+    Ok(())
+}
+
+/// Whether a node's `qualified_name` holds anything but `name` itself. A shape we do not know
+/// counts as qualified.
+fn has_qualifier(obj: &Map<String, Value>, name: &str) -> bool {
+    let non_empty = |key: &str| {
+        obj.get(key)
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    };
+    if ["schema", "catalog", "schema_name", "catalog_name"]
+        .iter()
+        .any(|key| non_empty(key))
+    {
+        return true;
+    }
+    // `path` is `[catalog, schema…, name]`, with empty parts where the query names none.
+    match obj.get("qualified_name") {
+        None | Some(Value::Null) => false,
+        Some(q) => !q.get("path").and_then(Value::as_array).is_some_and(|path| {
+            path.split_last().is_some_and(|(last, qualifiers)| {
+                last.as_str() == Some(name) && qualifiers.iter().all(|p| p.as_str() == Some(""))
+            })
+        }),
+    }
+}
+
+fn check_sql_function(
+    call: &Map<String, Value>,
+    place: SqlPlace<'_>,
+    found: &mut SqlFindings,
+) -> Result<(), AgentLaneError> {
+    use nano_spool::query::sql_functions::{review_function, FunctionReview};
+    let reject = |why: String| Err(AgentLaneError::SqlRejected(why));
+    let name = call
+        .get("function_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let shown: String = name.chars().take(80).collect();
+    if review_function(name) != FunctionReview::Allowed {
+        return reject(format!(
+            "Function `{shown}()` is not allowed in read-only Agent Lane SQL"
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    let reads_arguments = JSON_PATH_FUNCTIONS.contains(&lower.as_str())
+        || SIZED_FUNCTIONS.contains(&lower.as_str());
+    if has_qualifier(call, name) {
+        // `value.lower()` is `lower(value)`: the object is a column, or a schema we refuse.
+        match simple_method_object(call, name) {
+            Some(object) if !reads_arguments => check_sql_column_ref(&[Value::from(object)])?,
+            Some(object) => {
+                return reject(format!(
+                    "Write the value inside the call: `{shown}({object}, …)`, not `{object}.{shown}(…)`"
+                ))
+            }
+            None => {
+                return reject(format!(
+                    "Call `{shown}()` by its plain name: `{shown}(value)`, not `schema.{shown}(…)`"
+                ))
+            }
+        }
+    }
+    if call.get("export_state").is_some_and(|v| v != &Value::Bool(false)) {
+        return reject(format!("`{shown}() EXPORT_STATE` is not allowed in Agent Lane SQL"));
+    }
+
+    let arguments = call.get("arguments").and_then(Value::as_array);
+    // `repeat(count := 5, string := 'ab')` has no fixed order.
+    if reads_arguments && arguments.into_iter().flatten().any(|arg| !text_of(arg, "name").is_empty()) {
+        return reject(format!(
+            "Give the arguments of `{shown}()` in their usual order, without `name :=`"
+        ));
+    }
+    let args: Vec<&Value> = arguments
+        .into_iter()
+        .flatten()
+        .map(|arg| arg.get("expression").unwrap_or(arg))
+        .collect();
+    if JSON_PATH_FUNCTIONS.contains(&lower.as_str()) {
+        for path in args.iter().skip(1) {
+            check_json_path(path, place.aliases, &shown)?;
+        }
+    }
+    let literal = |i: usize, kind: &str| {
+        args.get(i)
+            .and_then(|arg| arg.get("literal"))
+            .filter(|lit| lit.get("kind").and_then(Value::as_str) == Some(kind))
+            .and_then(|lit| lit.get("text"))
+            .and_then(Value::as_str)
+    };
+    // A lambda runs once per item of a list.
+    let runs = TYPICAL_LENGTH.powi(place.lambdas as i32);
+    match lower.as_str() {
+        // The second argument names another function.
+        "list_aggr" | "list_aggregate" | "aggregate" | "array_aggr" | "array_aggregate" => {
+            let inner = literal(1, "STRING");
+            if inner.map(review_function) != Some(FunctionReview::Allowed) {
+                return reject(format!(
+                    "`{shown}()` needs the name of an allowed aggregate as text, for example `{shown}(items, 'sum')`"
+                ));
+            }
+        }
+        // DuckDB builds the text and lists of about 2,000 rows at a time outside its memory
+        // limit, so their size must be known here.
+        "repeat" | "lpad" | "rpad" => {
+            // A negative count adds nothing.
+            let times = args.get(1).and_then(|arg| series_bound(arg, Side::Upper));
+            let size = if name.eq_ignore_ascii_case("repeat") {
+                times.zip(literal(0, "STRING")).map(|(n, text)| n * text.len() as f64)
+            } else {
+                times
+            };
+            if !add_within(&mut found.text, size.map(|n| runs * n), MAX_ADDED_TEXT) {
+                return reject(format!(
+                    "`{shown}()` needs a fixed length, and `repeat()` a fixed text: for example `repeat('*', 20)` or `repeat('*', least(count(*), 50))`. All of them in a query can add at most {MAX_ADDED_TEXT} characters"
+                ));
+            }
+        }
+        "range" | "generate_series" => {
+            let (start, end, step) = match args[..] {
+                [end] => (None, end, None),
+                [start, end] => (Some(start), end, None),
+                [start, end, step] => (Some(start), end, Some(step)),
+                _ => return reject(format!("`{shown}()` takes one to three arguments")),
+            };
+            // An end below the start builds nothing, unless the step can be negative.
+            let grows = step.is_none_or(|step| literal_number(step).is_some_and(|n| n > 0.0));
+            let end_side = if grows { Side::Upper } else { Side::Both };
+            let numbers = || {
+                let start = start.map_or(Some(0.0), |start| series_bound(start, Side::Both))?;
+                Some(start + series_bound(end, end_side)?)
+            };
+            let values = match (start, step) {
+                (Some(start), Some(step)) => match interval_seconds(step) {
+                    Some(step) => time_series_len(start, end, step).or_else(|| {
+                        // Only the data can tell: a step of a minute keeps ordinary ranges small.
+                        let from_data = |bound: &Value| {
+                            time_span(bound).is_some() || reads_rows(bound, place.aliases)
+                        };
+                        let step_fits = step.abs() >= 60.0;
+                        (step_fits && from_data(start) && from_data(end)).then_some(0.0)
+                    }),
+                    None => numbers().zip(literal_number(step)).map(|(n, step)| n / step.abs()),
+                },
+                _ => numbers(),
+            };
+            // `unnest` hands out one constant list bit by bit. Anywhere else, or with bounds that
+            // differ by row, about 2,000 rows can each hold their own list.
+            let one_list = place.in_unnest && args.iter().all(|arg| is_constant(arg));
+            let (total, limit) = if one_list {
+                (&mut found.unnested, MAX_SERIES)
+            } else {
+                (&mut found.listed, MAX_LISTED_SERIES)
+            };
+            if !add_within(total, values.map(|n| runs * n), limit) {
+                return reject(format!(
+                    "`{shown}()` would build too many values, or the query does not say how many. With fixed bounds inside `unnest()` a query can build {MAX_SERIES}, elsewhere {MAX_LISTED_SERIES}. For numbers, use plain numbers, `len(items)` or `least(value, 1000)` as bounds. For times, any step above zero works between fixed times such as `TIMESTAMP '2026-01-31 08:00:00'` or from `now()::TIMESTAMP - INTERVAL '10 minutes'` to `now()::TIMESTAMP`; between times read from data the step must be a minute or more"
+                ));
+            }
+        }
+        "format" | "printf" => {
+            let widths = literal(0, "STRING").and_then(|text| field_widths(text, lower == "printf"));
+            if !add_within(&mut found.text, widths.map(|n| runs * n), MAX_ADDED_TEXT) {
+                return reject(format!(
+                    "`{shown}()` needs a fixed format text that uses each numbered placeholder once, for example `{{0}} {{1}}`, and has no width from another argument. Its field widths can add at most {MAX_ADDED_TEXT} characters"
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The number a literal holds, with any casts around it.
+fn literal_number(expr: &Value) -> Option<f64> {
+    let kind = expr.pointer("/literal/kind").and_then(Value::as_str);
+    match (text_of(expr, "type"), kind) {
+        ("OPERATOR_CAST", _) => literal_number(expr.get("child")?),
+        (_, Some("INTEGER" | "NUMERIC")) => expr.pointer("/literal/text")?.as_str()?.parse().ok(),
+        _ => None,
+    }
+}
+
+fn text_of<'a>(node: &'a Value, key: &str) -> &'a str {
+    node.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The arguments of a function call node.
+fn call_args(call: &Value) -> impl Iterator<Item = &Value> {
+    let args = call.get("arguments").and_then(Value::as_array);
+    args.into_iter().flatten().map(|arg| arg.get("expression").unwrap_or(arg))
+}
+
+/// The name of the function `expr` calls in the ordinary way, else an empty text. In
+/// `x."+"(5)` the column is the first argument, so the listed ones are not in their usual places.
+fn called_name(expr: &Value) -> String {
+    match method_object(expr) {
+        None => text_of(expr, "function_name").to_ascii_lowercase(),
+        Some(_) => String::new(),
+    }
+}
+
+/// What stands before the name in `object.name()`.
+fn method_object(expr: &Value) -> Option<&str> {
+    let path = expr.pointer("/qualified_name/path")?.as_array()?;
+    let (_, before) = path.split_last()?;
+    before.iter().filter_map(Value::as_str).find(|part| !part.is_empty())
+}
+
+/// The column in `column.name()`, or `None` when the name may belong to a schema.
+fn simple_method_object<'a>(call: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    let path = call.get("qualified_name")?.get("path")?.as_array()?;
+    match &path[..] {
+        [object, last] if last.as_str() == Some(name) => object
+            .as_str()
+            .filter(|o| !o.is_empty() && !nano_spool::query::sql_functions::is_database_or_schema(o)),
+        _ => None,
+    }
+}
+
+/// Add to a running total and say whether it is still within `limit`. The one place where limits
+/// are compared: an unknown, infinite or negative amount and "not a number" are never within.
+fn add_within(total: &mut f64, amount: Option<f64>, limit: f64) -> bool {
+    match amount {
+        Some(amount) if amount.is_finite() && amount >= 0.0 => {
+            *total += amount;
+            *total <= limit
+        }
+        _ => false,
+    }
+}
+
+/// Which way a number must be limited.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    /// It may be far below zero.
+    Upper,
+    Both,
+}
+
+/// How far from zero the value of `expr` can be, or `None` when the query does not say.
+fn series_bound(expr: &Value, side: Side) -> Option<f64> {
+    if let Some(number) = literal_number(expr) {
+        return Some(number.abs());
+    }
+    if text_of(expr, "type") == "OPERATOR_CAST" {
+        return series_bound(expr.get("child")?, side);
+    }
+    let args: Vec<&Value> = call_args(expr).collect();
+    match (called_name(expr).as_str(), &args[..]) {
+        ("+", args) => args.iter().map(|arg| series_bound(arg, side)).sum(),
+        ("-", [a, b]) => Some(series_bound(a, side)? + series_bound(b, Side::Both)?),
+        ("-" | "abs", [only]) => series_bound(only, Side::Both),
+        ("*", args) => args.iter().map(|arg| series_bound(arg, Side::Both)).product(),
+        // One limited value limits the result from above only.
+        ("least", args) if side == Side::Upper => {
+            args.iter().filter_map(|arg| series_bound(arg, side)).reduce(f64::min)
+        }
+        ("least", args) => args
+            .iter()
+            .map(|arg| series_bound(arg, side))
+            .try_fold(0.0, |most: f64, bound| Some(most.max(bound?))),
+        ("ceil" | "floor" | "trunc", [first, ..]) => series_bound(first, side),
+        ("len" | "length" | "array_length", _) => Some(TYPICAL_LENGTH),
+        _ => None,
+    }
+}
+
+/// The column names of a reference, or the object of a method call.
+fn read_name(expr: &Value) -> Option<&str> {
+    match expr.get("column_names").and_then(Value::as_array) {
+        Some(parts) => parts.first().and_then(Value::as_str),
+        None => method_object(expr),
+    }
+}
+
+fn is_value_name(name: &str) -> bool {
+    VALUE_NAMES.iter().any(|value| name.eq_ignore_ascii_case(value))
+}
+
+/// Whether `expr` has the same value in every row: it reads no column and no subquery.
+fn is_constant(expr: &Value) -> bool {
+    match expr {
+        Value::Array(items) => items.iter().all(is_constant),
+        Value::Object(obj) => match read_name(expr) {
+            // `user` may be a column, so only the names of the clock count.
+            Some(name) if !is_value_name(name) || name.eq_ignore_ascii_case("user") => false,
+            _ => {
+                !matches!(text_of(expr, "class"), "SUBQUERY" | "LAMBDA_REF")
+                    && obj.values().all(is_constant)
+            }
+        },
+        _ => true,
+    }
+}
+
+/// Whether the value of `expr` certainly comes from rows, so DuckDB cannot know it while it plans
+/// the query. A column that shares its name with an expression of the select list may be fixed.
+fn reads_rows(expr: &Value, aliases: &BTreeSet<String>) -> bool {
+    match expr {
+        Value::Array(items) => items.iter().any(|item| reads_rows(item, aliases)),
+        Value::Object(obj) => match read_name(expr) {
+            Some(name) if !is_value_name(name) && !aliases.contains(&name.to_ascii_lowercase()) => true,
+            _ => {
+                text_of(expr, "class") == "SUBQUERY"
+                    || obj.values().any(|child| reads_rows(child, aliases))
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Refuse JSON paths that search every level (`$.**`, `$..name`): DuckDB recurses once per level
+/// of the document, without a limit, and a deep document ends the process.
+///
+/// A path from the rows is safe, because DuckDB refuses every wildcard in it when the query runs.
+/// A fixed path that is computed (`'$.*' || '*'`) is not: DuckDB computes it first.
+fn check_json_path(
+    path: &Value,
+    aliases: &BTreeSet<String>,
+    function: &str,
+) -> Result<(), AgentLaneError> {
+    let reject = |why: &str| Err(AgentLaneError::SqlRejected(format!("`{function}`: {why}")));
+    if text_of(path, "type") == "OPERATOR_CAST" {
+        return check_json_path(path.get("child").unwrap_or(&Value::Null), aliases, function);
+    }
+    if let Some(text) = path.pointer("/literal/text").and_then(Value::as_str) {
+        if text.contains("**") || text.contains("..") {
+            return reject(
+                "a JSON path with `**` or `..` is not allowed. Name the levels, for example `$.process.name` or `$.items[*].name`",
+            );
+        }
+        return Ok(());
+    }
+    if called_name(path) == "list_value" {
+        return call_args(path).try_for_each(|item| check_json_path(item, aliases, function));
+    }
+    if reads_rows(path, aliases) {
+        return Ok(());
+    }
+    reject("write the JSON path as one fixed text, for example `'$.process.name'`, or read it from a column that is not named in the same SELECT")
+}
+
+/// Seconds in the unit of an interval or of `date_trunc`, written in singular or plural.
+fn unit_seconds(unit: &str) -> Option<f64> {
+    let unit = unit.to_ascii_lowercase();
+    Some(match unit.strip_suffix('s').unwrap_or(&unit) {
+        "microsecond" => 1e-6,
+        "millisecond" => 1e-3,
+        "second" => 1.0,
+        "minute" => 60.0,
+        "hour" => 3_600.0,
+        "day" => 86_400.0,
+        "week" => 7.0 * 86_400.0,
+        "month" => 30.0 * 86_400.0,
+        "quarter" => 91.0 * 86_400.0,
+        "year" => 365.0 * 86_400.0,
+        _ => return None,
+    })
+}
+
+/// The length in seconds of a fixed `INTERVAL`.
+fn interval_seconds(expr: &Value) -> Option<f64> {
+    read_interval(expr).filter(|seconds| seconds.is_finite())
+}
+
+fn read_interval(expr: &Value) -> Option<f64> {
+    // `INTERVAL '1 hour 30 minutes'` is a cast of the text.
+    if text_of(expr, "type") == "OPERATOR_CAST" {
+        let text = expr.pointer("/child/literal/text")?.as_str()?;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() || words.len() % 2 != 0 {
+            return None;
+        }
+        return words
+            .chunks(2)
+            .map(|pair| Some(pair[0].parse::<f64>().ok()? * unit_seconds(pair[1])?))
+            .sum();
+    }
+    // `INTERVAL 1 HOUR` is `to_hours(CAST(trunc(CAST(1 AS DOUBLE)) AS BIGINT))`.
+    let unit = unit_seconds(called_name(expr).strip_prefix("to_")?)?;
+    let mut amount = call_args(expr).next()?;
+    loop {
+        if let Some(text) = amount.pointer("/literal/text").and_then(Value::as_str) {
+            return Some(text.trim().parse::<f64>().ok()? * unit);
+        }
+        amount = match text_of(amount, "type") {
+            "OPERATOR_CAST" => amount.get("child")?,
+            _ if called_name(amount) == "trunc" => call_args(amount).next()?,
+            _ => return None,
+        };
+    }
+}
+
+/// The earliest and latest time an expression can stand for, in Unix seconds.
+#[derive(Clone, Copy)]
+struct TimeSpan {
+    earliest: f64,
+    latest: f64,
+}
+
+/// The time `expr` stands for, or `None` when only the data can tell.
+fn time_span(expr: &Value) -> Option<TimeSpan> {
+    let name = match expr.get("column_names").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([only]) if only.as_str()?.eq_ignore_ascii_case("current_timestamp") => {
+            "current_timestamp".to_string()
+        }
+        Some(_) => return None,
+        None => called_name(expr),
+    };
+    match name.as_str() {
+        "now" | "current_timestamp" | "get_current_timestamp" | "transaction_timestamp" => {
+            let now = Utc::now().timestamp() as f64;
+            return Some(TimeSpan { earliest: now, latest: now });
+        }
+        "date_trunc" | "datetrunc" => {
+            let mut args = call_args(expr);
+            let unit = args.next()?.pointer("/literal/text")?.as_str()?;
+            let mut span = time_span(args.next()?)?;
+            span.earliest -= unit_seconds(unit)? * 1.1;
+            return Some(span);
+        }
+        "+" | "-" => {
+            let args: Vec<&Value> = call_args(expr).collect();
+            let [time, interval] = args[..] else { return None };
+            let mut span = time_span(time)?;
+            let shift = interval_seconds(interval)?;
+            let shift = if name == "-" { -shift } else { shift };
+            span.earliest += shift;
+            span.latest += shift;
+            return Some(span);
+        }
+        _ => {}
+    }
+    if text_of(expr, "type") != "OPERATOR_CAST" {
+        return None;
+    }
+    let to = expr.pointer("/type_expr/type_name").and_then(Value::as_str)?.to_ascii_lowercase();
+    let is_date = to == "date";
+    if !is_date && !to.starts_with("timestamp") && to != "datetime" {
+        return None;
+    }
+    let child = expr.get("child")?;
+    let mut span = match child.pointer("/literal/text").and_then(Value::as_str) {
+        Some(text) => {
+            let at = parse_time_text(text)?;
+            TimeSpan { earliest: at, latest: at }
+        }
+        None => time_span(child)?,
+    };
+    if is_date {
+        span.earliest -= 86_400.0;
+    }
+    Some(span)
+}
+
+fn parse_time_text(text: &str) -> Option<f64> {
+    use chrono::{NaiveDate, NaiveDateTime};
+    let text = text.trim();
+    if let Ok(at) = DateTime::parse_from_rfc3339(text) {
+        return Some(at.timestamp_micros() as f64 / 1e6);
+    }
+    let naive = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+        .or_else(|| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0))?;
+    Some(naive.and_utc().timestamp_micros() as f64 / 1e6)
+}
+
+/// The most values a time series can have, or `None` when only the data can tell.
+fn time_series_len(start: &Value, end: &Value, step_seconds: f64) -> Option<f64> {
+    let (start, end) = (time_span(start)?, time_span(end)?);
+    let seconds = (end.latest - start.earliest).abs().max((end.earliest - start.latest).abs());
+    Some(seconds / step_seconds.abs())
+}
+
+/// The characters that the fields of a `format` or `printf` text can add. `None` when a width
+/// comes from another argument (`{:{}}`, `%*d`) or a numbered argument is used twice, which copies
+/// a value of any size.
+fn field_widths(format: &str, printf: bool) -> Option<f64> {
+    let bytes = format.as_bytes();
+    let mut used = BTreeSet::new();
+    let mut total = 0.0;
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        at += 1;
+        if b != if printf { b'%' } else { b'{' } {
+            continue;
+        }
+        if bytes.get(at) == Some(&b) {
+            at += 1;
+            continue;
+        }
+        let rest = &format.get(at..)?;
+        let (argument, spec) = if printf {
+            // `%[number$][flags][width][.precision]type`
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || " +-#0.*$'".contains(c)))
+                .unwrap_or(rest.len());
+            at += end;
+            rest[..end].split_once('$').unwrap_or(("", &rest[..end]))
+        } else {
+            // `{[number][:[fill]align flags width.precision type]}`
+            let head = rest.find([':', '}']).unwrap_or(rest.len());
+            at += head;
+            let argument = &rest[..head];
+            if !rest[head..].starts_with(':') {
+                (argument, "")
+            } else {
+                let mut spec = &rest[head + 1..];
+                let mut chars = spec.chars();
+                if let (Some(fill), Some('<' | '>' | '^' | '=')) = (chars.next(), chars.next()) {
+                    spec = &spec[fill.len_utf8()..];
+                }
+                let end = spec.find('}').unwrap_or(spec.len());
+                at = format.len() - spec.len() + end;
+                (argument, &spec[..end])
+            }
+        };
+        if spec.contains(['*', '$', '{']) {
+            return None;
+        }
+        if !argument.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if !argument.is_empty() && !used.insert(argument.trim_start_matches('0').to_string()) {
+            return None;
+        }
+        for digits in spec.split(|c: char| !c.is_ascii_digit()).filter(|digits| !digits.is_empty()) {
+            total += digits.parse::<f64>().ok()?;
+        }
+    }
+    Some(total)
+}
+
+fn check_sql_type(ty: &Map<String, Value>) -> Result<(), AgentLaneError> {
+    let name = ty.get("type_name").and_then(Value::as_str).unwrap_or_default();
+    if has_qualifier(ty, name) || !nano_spool::query::sql_functions::is_allowed_type(name) {
+        let shown: String = name.chars().take(80).collect();
+        return Err(AgentLaneError::SqlRejected(format!(
+            "Type `{shown}` is not allowed in read-only Agent Lane SQL"
+        )));
+    }
+    Ok(())
+}
+
+fn check_sql_column_ref(parts: &[Value]) -> Result<(), AgentLaneError> {
+    if parts.len() > MAX_COLUMN_REF_PARTS {
+        return Err(AgentLaneError::SqlRejected(format!(
+            "A column name with more than {MAX_COLUMN_REF_PARTS} parts is not allowed"
+        )));
+    }
+    // DuckDB runs these as functions when no column has the name. `user` is one of them too, but
+    // people have columns and aliases of that name. Where it is the function, it is only the
+    // fixed text `duckdb`, the name of the one user every DuckDB has.
+    if let [only] = parts {
+        let name = only.as_str().unwrap_or_default();
+        if ["current_catalog", "current_schema", "current_role", "current_user", "session_user"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+            return Err(AgentLaneError::SqlRejected(format!(
+                "Function `{name}` is not allowed in read-only Agent Lane SQL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_base_table(
+    table: &Map<String, Value>,
+    scope: &CteScope,
+    views: &mut BTreeSet<String>,
+) -> Result<(), AgentLaneError> {
+    let text = |key: &str| table.get(key).and_then(Value::as_str).unwrap_or_default();
+    let name = text("table_name");
+    let lower = name.to_ascii_lowercase();
+    let qualified = has_qualifier(table, name);
+    if qualified {
+        return Err(AgentLaneError::SqlRejected(format!(
+            "Cross-schema table reference to `{name}` is forbidden; query OCSF views directly (e.g. `ocsf_events`, `ocsf_process_activity`)"
+        )));
+    }
+    if table.get("at_clause").is_some_and(|at| !at.is_null()) {
+        return Err(AgentLaneError::SqlRejected(format!(
+            "`{name} AT (...)` is not allowed; set the time range of the request or filter on event_time_ms"
+        )));
+    }
+    if scope.contains(&lower) {
+        return Ok(());
+    }
+    if is_allowed_view_name(&lower) {
+        views.insert(lower);
+        return Ok(());
+    }
+    if name.contains(['/', '\\', '.', ':', '*']) {
+        return Err(AgentLaneError::SqlRejected(
+            "Direct file or URL path scans in FROM/JOIN are forbidden".to_string(),
+        ));
+    }
+    Err(AgentLaneError::SqlRejected(format!(
+        "Unknown or disallowed table `{name}`; query materialized OCSF 1.10.0 views (`ocsf_events`, `ocsf_process_activity`, `ocsf_network_activity`, `ocsf_http_activity`, `ocsf_dns_activity`, `ocsf_authentication`, `ocsf_api_activity`, `ocsf_detection_finding`)"
+    )))
+}
+
+/// A query that passed every check, with the views it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedAgentLaneSql {
+    /// The query without a trailing semicolon.
+    sql: String,
+    /// The OCSF and entity-directory views it reads.
+    views: BTreeSet<String>,
+}
+
+impl ValidatedAgentLaneSql {
+    /// Check `sql`, or return the result of an earlier check of the same text.
+    ///
+    /// A request asks several questions about one query (allowed? which views? which classes?) in
+    /// different layers. The answer depends on the text alone, so it is kept for a few queries
+    /// and one request parses its SQL once.
+    ///
+    /// Blocks while other queries are being checked. Async code calls [`Self::check`].
+    pub fn parse(sql: &str) -> Result<Arc<Self>, AgentLaneError> {
+        if let Some(known) = Self::known(sql) {
+            return Ok(known);
+        }
+        let clean = clean_agentlane_sql(sql)?;
+        let views = check_sql_relations(&clean)?;
+        Ok(Self::remember(sql, Self { sql: clean, views }))
+    }
+
+    fn remember(sql: &str, checked: Self) -> Arc<Self> {
+        const KEEP: usize = 32;
+        let checked = Arc::new(checked);
+        if sql.len() <= MAX_SQL_LENGTH_BYTES {
+            let mut recent = Self::recent();
+            if !recent.iter().any(|(text, _)| text == sql) {
+                recent.truncate(KEEP - 1);
+                recent.push_front((sql.to_string(), Arc::clone(&checked)));
+            }
+        }
+        checked
+    }
+
+    /// [`Self::parse`] without blocking the async worker. Dropping it leaves the queue.
+    ///
+    /// Call it only after the caller's rate limit and concurrency limit, as
+    /// [`AgentLaneExecutor::execute_sql_with_quota_and_enrichment_access`] does.
+    async fn check(sql: &str) -> Result<Arc<Self>, AgentLaneError> {
+        if let Some(known) = Self::known(sql) {
+            return Ok(known);
+        }
+        let clean = clean_agentlane_sql(sql)?;
+        let views = nano_spool::query::sql_ast::process_parser()
+            .select_tree(&clean, check_sql_tree)
+            .await
+            .map_err(sql_tree_error)??;
+        Ok(Self::remember(sql, Self { sql: clean, views }))
+    }
+
+    /// Results of recent checks, newest first.
+    fn recent() -> std::sync::MutexGuard<'static, VecDeque<(String, Arc<Self>)>> {
+        static RECENT: Mutex<VecDeque<(String, Arc<ValidatedAgentLaneSql>)>> =
+            Mutex::new(VecDeque::new());
+        RECENT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn known(sql: &str) -> Option<Arc<Self>> {
+        if sql.len() > MAX_SQL_LENGTH_BYTES {
+            return None;
+        }
+        Self::recent()
+            .iter()
+            .find(|(text, _)| text == sql)
+            .map(|(_, known)| Arc::clone(known))
+    }
+
+    /// Whether it reads the view that needs `detections:view`.
+    pub fn reads_detection_findings(&self) -> bool {
+        self.views.contains("ocsf_detection_finding")
+    }
+
+    /// Whether it reads the lease view, and whether it reads the sensor view. Both need
+    /// `enrichments:view`.
+    pub fn reads_entity_directory(&self) -> (bool, bool) {
+        (
+            self.views.contains(ENTITY_DIRECTORY_LEASES_VIEW),
+            self.views.contains(ENTITY_DIRECTORY_SENSORS_VIEW),
+        )
+    }
+
+    /// The OCSF classes it needs (P1-11), so other segments are never opened: `None` for all of
+    /// them (`ocsf_events`), an empty set for a query such as `SELECT 1`.
+    fn class_uids(&self) -> Option<BTreeSet<u32>> {
+        if self.views.contains("ocsf_events") {
+            return None;
+        }
+        Some(
+            OCSF_VIEWS
+                .iter()
+                .filter(|v| self.views.contains(v.name))
+                .filter_map(|v| v.class_uid)
+                .collect(),
+        )
+    }
 }
 
 /// Strictly validate an Agent Lane DuckDB SQL query as a single read-only `SELECT` (or `WITH ... SELECT`)
 /// over materialized OCSF `1.10.0` views. Returns a clean SQL string with any single trailing semicolon
 /// stripped.
 pub fn validate_agentlane_sql(sql: &str) -> Result<String, AgentLaneError> {
+    ValidatedAgentLaneSql::parse(sql).map(|checked| checked.sql.clone())
+}
+
+/// Everything that can be checked without DuckDB's parser. Returns the query without its semicolon.
+fn clean_agentlane_sql(sql: &str) -> Result<String, AgentLaneError> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err(AgentLaneError::SqlRejected(
@@ -2060,7 +2760,8 @@ pub fn validate_agentlane_sql(sql: &str) -> Result<String, AgentLaneError> {
     }
     if trimmed.len() > MAX_SQL_LENGTH_BYTES {
         return Err(AgentLaneError::SqlRejected(format!(
-            "SQL query exceeds maximum length of {MAX_SQL_LENGTH_BYTES} bytes"
+            "SQL query has {} bytes; it exceeds maximum length of {MAX_SQL_LENGTH_BYTES} bytes. Use fewer values in IN lists, or split it into several queries",
+            trimmed.len()
         )));
     }
     if trimmed.contains('\0') {
@@ -2145,14 +2846,6 @@ pub fn validate_agentlane_sql(sql: &str) -> Result<String, AgentLaneError> {
                         "Extension/function `httpfs` is forbidden in Agent Lane SQL".to_string(),
                     ));
                 }
-                // Reject forbidden function calls `NAME(`
-                if matches!(tokens.get(idx + 1), Some(SqlToken::LParen))
-                    && is_forbidden_function_name(&lower)
-                {
-                    return Err(AgentLaneError::SqlRejected(format!(
-                        "Function `{w}()` is forbidden in the read-only Agent Lane sandbox"
-                    )));
-                }
                 // Reject forbidden system schemas (`system.*`, `information_schema.*`, `pg_catalog.*`)
                 if FORBIDDEN_SCHEMAS.contains(&lower.as_str())
                     && matches!(tokens.get(idx + 1), Some(SqlToken::Dot))
@@ -2182,13 +2875,6 @@ pub fn validate_agentlane_sql(sql: &str) -> Result<String, AgentLaneError> {
             }
             SqlToken::QuotedIdent(ident) => {
                 let lower = ident.to_ascii_lowercase();
-                if matches!(tokens.get(idx + 1), Some(SqlToken::LParen))
-                    && is_forbidden_function_name(&lower)
-                {
-                    return Err(AgentLaneError::SqlRejected(format!(
-                        "Function `{ident}()` is forbidden in the read-only Agent Lane sandbox"
-                    )));
-                }
                 if FORBIDDEN_SCHEMAS.contains(&lower.as_str())
                     && matches!(tokens.get(idx + 1), Some(SqlToken::Dot))
                 {
@@ -2211,190 +2897,43 @@ pub fn validate_agentlane_sql(sql: &str) -> Result<String, AgentLaneError> {
         ));
     }
 
-    // Validate every `FROM` / `JOIN` (including comma-join `FROM a, b`) relation target:
-    // - Reject DuckDB string replacement scans (`FROM '/etc/passwd'`, `FROM ocsf_events, 'file.parquet'`)
-    // - Reject schema-qualified targets (`foo.bar`) and table functions (`range(...)`, `read_parquet(...)`)
-    // - Require every table identifier to be either a CTE declared in this query or an allowlisted OCSF view!
-    let cte_names = extract_cte_names(&tokens);
-    let mut paren_stack: Vec<bool> = Vec::new(); // true when inside EXTRACT/SUBSTRING/TRIM(...)
-    let mut from_depth_stack: Vec<usize> = Vec::new(); // paren depth of active FROM clauses
-    for idx in 0..tokens.len() {
-        let cur_depth = paren_stack.len();
-        match &tokens[idx] {
-            SqlToken::LParen => {
-                let is_extract_like = idx > 0
-                    && matches!(
-                        &tokens[idx - 1],
-                        SqlToken::Word(w)
-                            if w.eq_ignore_ascii_case("EXTRACT")
-                                || w.eq_ignore_ascii_case("SUBSTRING")
-                                || w.eq_ignore_ascii_case("TRIM")
-                    );
-                paren_stack.push(is_extract_like);
-            }
-            SqlToken::RParen => {
-                // Closing a subquery closes any FROM clause active at its inner depth.
-                while from_depth_stack.last().is_some_and(|&d| d >= cur_depth) {
-                    from_depth_stack.pop();
-                }
-                paren_stack.pop();
-            }
-            SqlToken::Comma => {
-                if from_depth_stack.last() == Some(&cur_depth) {
-                    validate_relation_target(&tokens, idx + 1, "FROM ,", &cte_names)?;
-                }
-            }
-            SqlToken::Word(w) => {
-                let upper = w.to_ascii_uppercase();
-                if from_depth_stack.last() == Some(&cur_depth)
-                    && is_from_clause_terminator_at(&tokens, idx, &upper)
-                {
-                    from_depth_stack.pop();
-                }
-                if upper == "FROM" {
-                    // Ignore `FROM` inside `EXTRACT(HOUR FROM ts)` / `SUBSTRING(s FROM 1 FOR 3)` / `TRIM(BOTH 'x' FROM s)`
-                    if paren_stack.last().copied().unwrap_or(false) {
-                        continue;
-                    }
-                    validate_relation_target(&tokens, idx + 1, "FROM", &cte_names)?;
-                    if from_depth_stack.last() != Some(&cur_depth) {
-                        from_depth_stack.push(cur_depth);
-                    }
-                } else if upper == "JOIN" {
-                    validate_relation_target(&tokens, idx + 1, "JOIN", &cte_names)?;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let cleaned = if had_trailing_semi {
+    Ok(if had_trailing_semi {
         trimmed.trim_end_matches(';').trim().to_string()
     } else {
         trimmed.to_string()
-    };
-    Ok(cleaned)
+    })
 }
 
-/// Extract all allowlisted OCSF view names referenced in `FROM`/`JOIN` (including comma-joins)
-/// of a validated SQL query.
-fn extract_referenced_ocsf_views(tokens: &[SqlToken]) -> BTreeSet<String> {
-    let cte_names = extract_cte_names(tokens);
-    let mut views = BTreeSet::new();
-    let mut paren_stack: Vec<bool> = Vec::new();
-    let mut from_depth_stack: Vec<usize> = Vec::new();
+/// The scope raw SQL runs under. SQL can take a rule name apart, so relabeling
+/// the answer would not hide the rules a tenant user may not see: that user's
+/// SQL reads no findings at all (NAN-6308).
+pub fn sql_scope(scope: ScopeSet) -> ScopeSet {
+    let one_tenant = nanosiem_core::auth::RuleReadScope::for_caller(scope.watch_tenant()).is_limited();
+    let denied = scope.signals_denied() || one_tenant;
+    scope.with_signals_denied(denied)
+}
 
-    let mut record_target = |target_idx: usize| {
-        if let Some(SqlToken::Word(target) | SqlToken::QuotedIdent(target)) = tokens.get(target_idx)
-        {
-            let lower = target.to_ascii_lowercase();
-            if !cte_names.contains(&lower) && is_allowed_view_name(&lower) {
-                views.insert(lower);
-            }
-        }
-    };
-
-    for idx in 0..tokens.len() {
-        let cur_depth = paren_stack.len();
-        match &tokens[idx] {
-            SqlToken::LParen => {
-                let is_extract_like = idx > 0
-                    && matches!(
-                        &tokens[idx - 1],
-                        SqlToken::Word(w)
-                            if w.eq_ignore_ascii_case("EXTRACT")
-                                || w.eq_ignore_ascii_case("SUBSTRING")
-                                || w.eq_ignore_ascii_case("TRIM")
-                    );
-                paren_stack.push(is_extract_like);
-            }
-            SqlToken::RParen => {
-                while from_depth_stack.last().is_some_and(|&d| d >= cur_depth) {
-                    from_depth_stack.pop();
-                }
-                paren_stack.pop();
-            }
-            SqlToken::Comma => {
-                if from_depth_stack.last() == Some(&cur_depth) {
-                    record_target(idx + 1);
-                }
-            }
-            SqlToken::Word(w) => {
-                let upper = w.to_ascii_uppercase();
-                if from_depth_stack.last() == Some(&cur_depth)
-                    && is_from_clause_terminator_at(tokens, idx, &upper)
-                {
-                    from_depth_stack.pop();
-                }
-                if upper == "FROM" {
-                    if paren_stack.last().copied().unwrap_or(false) {
-                        continue;
-                    }
-                    record_target(idx + 1);
-                    if from_depth_stack.last() != Some(&cur_depth) {
-                        from_depth_stack.push(cur_depth);
-                    }
-                } else if upper == "JOIN" {
-                    record_target(idx + 1);
-                }
-            }
-            _ => {}
-        }
+/// Why `scope` may not name `ocsf_detection_finding` in SQL. One text for every route.
+pub fn findings_sql_refusal(scope: &ScopeSet) -> &'static str {
+    if nanosiem_core::auth::RuleReadScope::for_caller(scope.watch_tenant()).is_limited() {
+        "SQL on ocsf_detection_finding is not available to users of one tenant. \
+         Search dataset=signals instead"
+    } else {
+        "Permission 'detections:view' is required to query ocsf_detection_finding"
     }
-    views
 }
 
 /// Returns `true` when `sql` explicitly references the `ocsf_detection_finding` view (`class_uid = 2004`).
 /// Used by `/api/agentlane/sql` to enforce `detections:view` fail-closed (P0-9).
 pub fn sql_references_detection_finding(sql: &str) -> Result<bool, AgentLaneError> {
-    let cleaned = validate_agentlane_sql(sql)?;
-    let tokens = tokenize_sql_strict(&cleaned)?;
-    let views = extract_referenced_ocsf_views(&tokens);
-    Ok(views.contains("ocsf_detection_finding"))
+    Ok(ValidatedAgentLaneSql::parse(sql)?.reads_detection_findings())
 }
 
 /// Returns `true` when `sql` references `entity_directory_leases` or `entity_directory_sensors`.
 /// Used to enforce `enrichments:view` fail-closed before touching `EntityDirectorySnapshot`.
 pub fn sql_references_entity_directory(sql: &str) -> Result<bool, AgentLaneError> {
-    let cleaned = validate_agentlane_sql(sql)?;
-    let (leases, sensors) = referenced_entity_directory_views(&cleaned);
+    let (leases, sensors) = ValidatedAgentLaneSql::parse(sql)?.reads_entity_directory();
     Ok(leases || sensors)
-}
-
-fn referenced_entity_directory_views(validated_sql: &str) -> (bool, bool) {
-    let Ok(tokens) = tokenize_sql_strict(validated_sql) else {
-        return (false, false);
-    };
-    let views = extract_referenced_ocsf_views(&tokens);
-    (
-        views.contains(ENTITY_DIRECTORY_LEASES_VIEW),
-        views.contains(ENTITY_DIRECTORY_SENSORS_VIEW),
-    )
-}
-
-/// Derive the exact set of OCSF `class_uid`s required by a validated Agent Lane SQL query (P1-11).
-///
-/// - Returns `None` when the unified `ocsf_events` view is referenced (all classes eligible).
-/// - Returns `Some(set)` when only class-specific `ocsf_*` views are referenced (or empty set
-///   for constant queries like `SELECT 1`), enabling segment pre-pruning across hot & cold storage
-///   before hitting `quota.max_scan_rows`!
-fn referenced_class_uids_for_sql(validated_sql: &str) -> Option<BTreeSet<u32>> {
-    let tokens = tokenize_sql_strict(validated_sql).ok()?;
-    let views = extract_referenced_ocsf_views(&tokens);
-    if views.contains("ocsf_events") {
-        return None;
-    }
-    let mut classes = BTreeSet::new();
-    for view_name in views {
-        if let Some(cid) = OCSF_VIEWS
-            .iter()
-            .find(|v| v.name == view_name)
-            .and_then(|v| v.class_uid)
-        {
-            classes.insert(cid);
-        }
-    }
-    Some(classes)
 }
 
 // ============================================================================
@@ -2562,6 +3101,15 @@ pub(crate) fn is_truncation_warning_code(code: &str) -> bool {
             | "COLD_RESULTS_TRUNCATED"
             | "JOIN_SUBSEARCH_TRUNCATED"
     ) || code.contains("TRUNCATED")
+}
+
+/// Aborts a task when the request waiting for it ends, for whatever reason.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Capture the caller's task-local security & isolation context (`request_actor`, `query_class`,
@@ -2983,6 +3531,117 @@ impl AgentLaneExecutor {
         }
     }
 
+    /// Check the SQL of a caller that is within its rate limit, and that the caller may read the
+    /// views it names. Every way to run SQL goes through here.
+    ///
+    /// One caller has one query at the checker at a time, so the others wait for at most one of
+    /// its queries, however many it sends.
+    async fn check_sql(
+        &self,
+        principal_id: &str,
+        sql: &str,
+        scope: &ScopeSet,
+        allow_entity_directory: bool,
+    ) -> Result<Arc<ValidatedAgentLaneSql>, AgentLaneError> {
+        let checked = match ValidatedAgentLaneSql::known(sql) {
+            Some(known) => Ok(known),
+            None => {
+                let turns = self.principal_semaphore(&format!("sql-check:{principal_id}"), 1);
+                match tokio::time::timeout(Duration::from_secs(2), turns.acquire_owned()).await {
+                    Ok(_turn) => ValidatedAgentLaneSql::check(sql).await,
+                    Err(_) => Err(AgentLaneError::SqlCheckerBusy),
+                }
+            }
+        };
+        let allowed = checked.and_then(|checked| {
+            let missing = if scope.signals_denied() && checked.reads_detection_findings() {
+                findings_sql_refusal(scope)
+            } else if !allow_entity_directory && checked.reads_entity_directory() != (false, false) {
+                "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
+            } else {
+                return Ok(checked);
+            };
+            Err(AgentLaneError::PermissionDenied(missing.to_string()))
+        });
+        if let Err(e) = &allowed {
+            let counter = match e {
+                AgentLaneError::SqlCheckerBusy => &self.rejected_busy,
+                _ => &self.rejected_sql,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
+    }
+
+    /// Run any other query of an agent credential under the limits of
+    /// [`Self::execute_npl_search_response`]: rate limit, concurrency and timeout per principal.
+    /// The caller caps the rows it asks for with [`Self::quota`].
+    ///
+    /// `query` gets the token that tells its work to stop. The slot and `also_held` are free again
+    /// only when that work has ended (see [`run_to_its_end`]).
+    pub(crate) async fn run_within_limits<T, P, Fut>(
+        &self,
+        principal_id: &str,
+        also_held: P,
+        query: impl FnOnce(Arc<AgentLaneCancelToken>) -> Fut,
+    ) -> Result<T, crate::error::SearchError>
+    where
+        T: Send + 'static,
+        P: Send + 'static,
+        Fut: std::future::Future<Output = Result<T, crate::error::SearchError>> + Send + 'static,
+    {
+        let permit = self
+            .acquire_budget(principal_id, &self.quota)
+            .map_err(|e| crate::handlers::search::agentlane_search_error(e, false))?;
+        let cancel = Arc::new(AgentLaneCancelToken::new());
+        let work = query(Arc::clone(&cancel));
+        self.run_to_its_end((permit, also_held), cancel, work).await
+    }
+
+    /// Run `work` in its own task, which holds `permits` until the work has ended.
+    ///
+    /// Blocking work cannot be stopped from outside. When the caller goes away or the quota's
+    /// time is up, `cancel` tells it to stop, and the permits stay taken until it did. So a caller
+    /// that reconnects cannot pile up work.
+    pub(crate) async fn run_to_its_end<T, P>(
+        &self,
+        permits: P,
+        cancel: Arc<AgentLaneCancelToken>,
+        work: impl std::future::Future<Output = Result<T, crate::error::SearchError>> + Send + 'static,
+    ) -> Result<T, crate::error::SearchError>
+    where
+        T: Send + 'static,
+        P: Send + 'static,
+    {
+        let limit_error = |e| crate::handlers::search::agentlane_search_error(e, false);
+        let timeout_secs = self.quota.timeout_secs.max(1);
+        let mut stop_when_dropped = crate::nano_ocsf::CancelTokenDropGuard::new(Some(cancel));
+        // The memory budget of the request's view covers the work too.
+        let view_memory = nanosiem_core::search::view_memory::current();
+        let mut handle = tokio::spawn(inherit_agentlane_task_locals(async move {
+            let _permits = permits;
+            match view_memory {
+                Some(ledger) => nanosiem_core::search::view_memory::scope(ledger, work).await,
+                None => work.await,
+            }
+        }));
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), &mut handle).await {
+            Ok(done) => {
+                stop_when_dropped.disarm();
+                done.unwrap_or_else(|join_err| {
+                    Err(limit_error(AgentLaneError::Internal(format!(
+                        "Agent Lane worker failed: {join_err}"
+                    ))))
+                })
+            }
+            Err(_) => {
+                drop(stop_when_dropped);
+                self.timed_out.fetch_add(1, Ordering::Relaxed);
+                Err(limit_error(AgentLaneError::QueryTimeout { timeout_secs }))
+            }
+        }
+    }
+
     /// Execute a strictly read-only DuckDB SQL query over materialized OCSF `1.10.0` views
     /// backed by `nanostore` segments inside an isolated locked-down DuckDB sandbox.
     ///
@@ -3024,7 +3683,8 @@ impl AgentLaneExecutor {
     }
 
     /// Execute a strictly read-only DuckDB SQL query with explicit `enrichments:view` gating
-    /// for `entity_directory_leases` and `entity_directory_sensors`.
+    /// for `entity_directory_leases` and `entity_directory_sensors`. `detections:view` comes from
+    /// `scope`. A missing permission is [`AgentLaneError::PermissionDenied`] for every caller.
     pub async fn execute_sql_with_quota_and_enrichment_access(
         &self,
         backend: &Arc<NanoOcsfBackend>,
@@ -3034,34 +3694,12 @@ impl AgentLaneExecutor {
         quota_override: Option<&AgentLaneQuota>,
         allow_entity_directory: bool,
     ) -> Result<AgentLaneSqlResponse, AgentLaneError> {
-        let validated_sql = match validate_agentlane_sql(&req.sql) {
-            Ok(s) => s,
-            Err(e) => {
-                self.rejected_sql.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-        };
-
-        let (needs_ed_leases, needs_ed_sensors) =
-            referenced_entity_directory_views(&validated_sql);
-        if !allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
-            self.rejected_sql.fetch_add(1, Ordering::Relaxed);
-            return Err(AgentLaneError::SqlRejected(
-                "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
-                    .to_string(),
-            ));
-        }
-
+        // Every SQL route and internal caller ends here, so none can forget it.
+        let scope = &sql_scope(scope.clone());
         if let Some(ref tr) = req.time_range {
             tr.validate()
                 .map_err(|e| AgentLaneError::BadRequest(e.to_string()))?;
         }
-
-        let gdpr_ctx = if allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
-            crate::load_gdpr_redaction_context(backend.tenant_filter()).await
-        } else {
-            None
-        };
 
         let eff_quota = quota_override
             .unwrap_or(&self.quota)
@@ -3069,6 +3707,9 @@ impl AgentLaneExecutor {
             .clamped_to_container_sizing();
         let permit = self.acquire_budget(principal_id, &eff_quota)?;
         let started = Instant::now();
+        let validated = self
+            .check_sql(principal_id, &req.sql, scope, allow_entity_directory)
+            .await?;
 
         let effective_limit = req
             .limit
@@ -3146,22 +3787,23 @@ impl AgentLaneExecutor {
         let permit_slot = Arc::new(Mutex::new(Some(permit)));
         let worker_permit_release = PermitSlotRelease(Arc::clone(&permit_slot));
         let worker_cancel = Arc::clone(&cancel);
+        let runtime = tokio::runtime::Handle::current();
         let mut handle = tokio::task::spawn_blocking(move || {
             let _permit_guard = worker_permit_release;
             let _lane_permit = lane_permit;
             let materialized = materialize_agentlane_records_sync(
                 &backend_clone,
-                &validated_sql,
+                &validated,
                 time_range.as_ref(),
                 &scope_clone,
                 &quota,
                 &worker_cancel,
                 allow_entity_directory,
-                gdpr_ctx.as_ref(),
+                TenantErasures::from_cache(runtime),
             )?;
             execute_materialized_duckdb_sql_sync(
                 &backend_clone,
-                &validated_sql,
+                &validated.sql,
                 materialized,
                 &quota,
                 effective_limit,
@@ -3318,8 +3960,92 @@ struct MaterializedAgentLaneRecords {
     warnings: Vec<QueryWarningOutput>,
     entity_dir_leases: Vec<ExportedIdentityLease>,
     entity_dir_sensors: Vec<ExportedSensorBinding>,
+    /// Erasure rules of every tenant whose rows are in the tables.
+    erasures: Vec<nanosiem_core::search::external_executor::GdprRedactor>,
 }
 
+/// Erasure rules of one tenant, and the salt to compare hash-only rules with.
+type ErasureRules = (
+    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
+    Option<String>,
+);
+
+/// GDPR erasures by the tenant a row is STORED under.
+///
+/// The segment decides the tenant. A tenant name inside the event was written by its sender and
+/// must not choose which rules apply. Rules are loaded when the first row of a tenant shows up,
+/// so a caller without a tenant gets each tenant's own erasures.
+struct TenantErasures {
+    /// `None` when the tenant's rules cannot be read right now.
+    load: Box<dyn Fn(&str) -> Option<ErasureRules> + Send>,
+    by_tenant: HashMap<String, Option<nanosiem_core::search::external_executor::GdprRedactor>>,
+}
+
+impl TenantErasures {
+    fn new(load: impl Fn(&str) -> Option<ErasureRules> + Send + 'static) -> Self {
+        Self {
+            load: Box::new(load),
+            by_tenant: HashMap::new(),
+        }
+    }
+
+    /// Rules from the process-wide cache. Call on a blocking thread of `runtime`.
+    fn from_cache(runtime: tokio::runtime::Handle) -> Self {
+        use nanosiem_core::search::external_executor::global_gdpr_redaction_cache;
+        Self::new(move |tenant| {
+            runtime.block_on(global_gdpr_redaction_cache().try_tombstones_for_tenant(tenant))
+        })
+    }
+
+    /// The rules of the tenant a row is stored under, or `None` when they are unknown and its
+    /// rows must stay out of the query.
+    fn rules(&mut self, stored_tenant: &str) -> Option<&nanosiem_core::search::external_executor::GdprRedactor> {
+        let tenant =
+            nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(stored_tenant);
+        let load = &self.load;
+        self.by_tenant
+            .entry(tenant)
+            .or_insert_with_key(|tenant| {
+                load(tenant).map(|(tombstones, salt)| nanosiem_core::search::external_executor::GdprRedactor::new(&tombstones, salt.as_deref()))
+            })
+            .as_ref()
+    }
+
+    /// Remove erased subjects from an event before it becomes a SQL row. `false`: leave the event
+    /// out.
+    fn clean(&mut self, stored_tenant: &str, payload: &mut Value) -> bool {
+        let Some(redactor) = self.rules(stored_tenant) else {
+            return false;
+        };
+        if !redactor.is_empty() {
+            nanosiem_core::search::external_executor::redact_json(payload, redactor);
+        }
+        true
+    }
+
+    fn some_unavailable(&self) -> bool {
+        self.by_tenant.values().any(Option::is_none)
+    }
+
+    /// The rules of every tenant met so far that has any.
+    fn into_applied(self) -> Vec<nanosiem_core::search::external_executor::GdprRedactor> {
+        self.by_tenant
+            .into_values()
+            .flatten()
+            .filter(|redactor| !redactor.is_empty())
+            .collect()
+    }
+}
+
+/// Whether the column name `text` has to be hidden: the wide question, a column is no record.
+fn hides_column_name(text: &str, applied: &[nanosiem_core::search::external_executor::GdprRedactor]) -> bool {
+    applied.iter().any(|redactor| {
+        nanosiem_core::search::external_executor::redact_object_key(text, redactor).is_some()
+    })
+}
+
+/// Tenant, its rules, and the salt: what tests pass in place of the process-wide cache.
+#[cfg(test)]
 type GdprRedactionContext = (
     String,
     Vec<nanosiem_core::search::external_executor::GdprTombstone>,
@@ -3362,9 +4088,43 @@ fn execute_sandboxed_duckdb_sql_sync_with_options(
     allow_entity_directory: bool,
     gdpr_ctx: Option<&GdprRedactionContext>,
 ) -> Result<SqlExecOutput, AgentLaneError> {
-    let (needs_ed_leases, needs_ed_sensors) = referenced_entity_directory_views(validated_sql);
+    let rules = gdpr_ctx.cloned();
+    let erasures = TenantErasures::new(move |tenant| {
+        Some(match &rules {
+            Some((of, tombstones, salt)) if of == tenant => (tombstones.clone(), salt.clone()),
+            _ => (Vec::new(), None),
+        })
+    });
+    execute_sandboxed_duckdb_sql_sync_with_erasures(
+        backend,
+        validated_sql,
+        time_range,
+        scope,
+        quota,
+        effective_limit,
+        cancel,
+        allow_entity_directory,
+        erasures,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn execute_sandboxed_duckdb_sql_sync_with_erasures(
+    backend: &NanoOcsfBackend,
+    validated_sql: &str,
+    time_range: Option<&TimeRangeInput>,
+    scope: &ScopeSet,
+    quota: &AgentLaneQuota,
+    effective_limit: usize,
+    cancel: &AgentLaneCancelToken,
+    allow_entity_directory: bool,
+    erasures: TenantErasures,
+) -> Result<SqlExecOutput, AgentLaneError> {
+    let validated = ValidatedAgentLaneSql::parse(validated_sql)?;
+    let (needs_ed_leases, needs_ed_sensors) = validated.reads_entity_directory();
     if !allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
-        return Err(AgentLaneError::SqlRejected(
+        return Err(AgentLaneError::PermissionDenied(
             "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
                 .to_string(),
         ));
@@ -3381,13 +4141,13 @@ fn execute_sandboxed_duckdb_sql_sync_with_options(
         .map_err(|_| AgentLaneError::QueryTimeout { timeout_secs })?;
     let materialized = materialize_agentlane_records_sync(
         backend,
-        validated_sql,
+        &validated,
         time_range,
         scope,
         &quota,
         cancel,
         allow_entity_directory,
-        gdpr_ctx,
+        erasures,
     )?;
     execute_materialized_duckdb_sql_sync(
         backend,
@@ -3400,16 +4160,36 @@ fn execute_sandboxed_duckdb_sql_sync_with_options(
     )
 }
 
+/// Move the fields of `unproven` that `payload` holds to `extra`, and stop looking for more once
+/// `extra` is full.
+fn prove_columns(unproven: &mut Vec<&str>, extra: &mut BTreeSet<String>, payload: &Value) {
+    if extra.len() >= MAX_EXTRA_DYNAMIC_COLUMNS {
+        unproven.clear();
+    }
+    unproven.retain(|col| {
+        if extra.len() >= MAX_EXTRA_DYNAMIC_COLUMNS {
+            return false;
+        }
+        let seen = lookup_nested_json(payload, col).is_some_and(|v| !v.is_null());
+        if seen {
+            extra.insert((*col).to_string());
+        }
+        !seen
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_agentlane_records_sync(
     backend: &NanoOcsfBackend,
-    validated_sql: &str,
+    validated: &ValidatedAgentLaneSql,
     time_range: Option<&TimeRangeInput>,
     scope: &ScopeSet,
     quota: &AgentLaneQuota,
     cancel: &AgentLaneCancelToken,
     allow_entity_directory: bool,
-    gdpr_ctx: Option<&GdprRedactionContext>,
+    // Erased subjects are removed from the rows BEFORE SQL runs. Redacting only the result
+    // cannot work: `md5(col)`, `substr(col, 1, 3)` or `count(DISTINCT col)` still tell.
+    mut erasures: TenantErasures,
 ) -> Result<MaterializedAgentLaneRecords, AgentLaneError> {
     let timeout_secs = quota.timeout_secs.max(1);
     let check_cancelled = || -> Result<(), AgentLaneError> {
@@ -3437,7 +4217,7 @@ fn materialize_agentlane_records_sync(
         });
     }
     let rbac = backend.scope_set_to_rbac_for_snapshot(scope, &snap);
-    let referenced_classes = referenced_class_uids_for_sql(validated_sql);
+    let referenced_classes = validated.class_uids();
 
     let now_ms = Utc::now().timestamp_millis();
     let (start_ms, end_ms) =
@@ -3575,13 +4355,31 @@ fn materialize_agentlane_records_sync(
             }
             break;
         }
+        if erasures.rules(&seg.meta().tenant_id).is_none() {
+            continue;
+        }
         segments_scanned += 1;
-        for col in seg.scalar_columns() {
-            if !canonical_names.contains(col.as_str())
-                && !is_internal_segment_col(col)
-                && extra_cols.len() < MAX_EXTRA_DYNAMIC_COLUMNS
-            {
-                extra_cols.insert(col.clone());
+        // A segment's field list covers all its sources. If the caller may not read every row, a
+        // field name counts only once it shows up in a row they can read: otherwise `SELECT *`
+        // would list the fields of a source they are not allowed to know about.
+        let mut unproven_cols: Vec<&str> = seg
+            .scalar_columns()
+            .iter()
+            .map(String::as_str)
+            .filter(|col| {
+                !canonical_names.contains(col)
+                    && !is_internal_segment_col(col)
+                    && !extra_cols.contains(*col)
+            })
+            .collect();
+        let whole_segment_readable = seg.meta().source_type_ids.iter().all(|&id| rbac.allows(id))
+            && !(scope.is_restricted()
+                && (seg.meta().class_uid == 2004 || seg.meta().source_type_ids.is_empty()));
+        if whole_segment_readable {
+            for col in unproven_cols.drain(..) {
+                if extra_cols.len() < MAX_EXTRA_DYNAMIC_COLUMNS {
+                    extra_cols.insert(col.to_string());
+                }
             }
         }
         for s_idx in 0..seg.stripe_count() {
@@ -3593,7 +4391,7 @@ fn materialize_agentlane_records_sync(
             let stripe_records = read_stripe_records(seg, s_idx).map_err(|e| {
                 AgentLaneError::QueryFailed(format!("Failed reading nano/spool segment stripe: {e}"))
             })?;
-            for (rec_idx, rec) in stripe_records.into_iter().enumerate() {
+            for (rec_idx, mut rec) in stripe_records.into_iter().enumerate() {
                 if rec_idx & 1023 == 0 {
                     check_cancelled()?;
                 }
@@ -3629,7 +4427,10 @@ fn materialize_agentlane_records_sync(
                     break;
                 }
                 accumulated_wire_bytes = accumulated_wire_bytes.saturating_add(rec_bytes);
-                records.push(rec);
+                prove_columns(&mut unproven_cols, &mut extra_cols, &rec.payload);
+                if erasures.clean(&seg.meta().tenant_id, &mut rec.payload) {
+                    records.push(rec);
+                }
             }
         }
     }
@@ -3709,7 +4510,7 @@ fn materialize_agentlane_records_sync(
                                 return Ok(true);
                             }
                         }
-                        let payload: Value = serde_json::from_str(&crow.ocsf_json)
+                        let mut payload: Value = serde_json::from_str(&crow.ocsf_json)
                             .unwrap_or_else(|_| Value::Object(Map::new()));
                         if crow.class_uid == 2004 {
                             if scope.signals_denied() {
@@ -3735,6 +4536,9 @@ fn materialize_agentlane_records_sync(
                             return Ok(false);
                         }
                         accumulated_wire_bytes = accumulated_wire_bytes.saturating_add(rec_bytes);
+                        if !erasures.clean(&crow.tenant_id, &mut payload) {
+                            return Ok(true);
+                        }
                         let id_bytes = uuid::Uuid::parse_str(crow.id.trim())
                             .map(|u| *u.as_bytes())
                             .unwrap_or([0u8; 16]);
@@ -3783,7 +4587,7 @@ fn materialize_agentlane_records_sync(
 
     let mut entity_dir_leases: Vec<ExportedIdentityLease> = Vec::new();
     let mut entity_dir_sensors: Vec<ExportedSensorBinding> = Vec::new();
-    let (needs_ed_leases, needs_ed_sensors) = referenced_entity_directory_views(validated_sql);
+    let (needs_ed_leases, needs_ed_sensors) = validated.reads_entity_directory();
     if allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
         if let Some(ed) = snap.entity_directory.as_deref() {
             let eff_tenant = backend
@@ -3798,11 +4602,14 @@ fn materialize_agentlane_records_sync(
                 }
                 !scope.deny_set().contains(&lc)
             };
-            let hits_tombstone = |v: &str| -> bool {
-                if let Some((_, tombstones, salt)) = gdpr_ctx {
-                    super::pipes::value_matches_gdpr_tombstone(v, tombstones, salt.as_deref())
-                } else {
-                    false
+            // Unknown rules match everything, so the views stay empty. The whole row goes, so only
+            // a certain match counts.
+            let redactor = erasures.rules(eff_tenant);
+            let hits_tombstone = |v: &str| redactor.is_none_or(|redactor| redactor.names_subject(v));
+            // The rows that stay are masked before SQL can read them.
+            let mask = |v: &mut String| {
+                if let Some(redactor) = redactor {
+                    redactor.mask_in_place(v);
                 }
             };
             // P3-9: Share one `quota.max_scan_rows` budget across event rows + directory views
@@ -3824,18 +4631,21 @@ fn materialize_agentlane_records_sync(
                 // Fable R2-6: Drop the ENTIRE lease row whenever any identity field matches a
                 // GDPR Art. 17 tombstone (matching `cutover.rs` and `/api/identity/resolve`) so
                 // an erased subject's IP-to-host binding is never leaked in SQL views.
-                if gdpr_ctx.is_some() {
-                    exported.retain(|l| {
-                        !(hits_tombstone(&l.ip)
-                            || hits_tombstone(&l.hostname)
-                            || hits_tombstone(&l.user))
-                    });
-                }
+                exported.retain(|l| {
+                    !(hits_tombstone(&l.ip)
+                        || hits_tombstone(&l.hostname)
+                        || hits_tombstone(&l.user))
+                });
                 if exported.len() > remaining_scan_rows {
                     exported.truncate(remaining_scan_rows);
                     scan_capped = true;
                 }
                 remaining_scan_rows = remaining_scan_rows.saturating_sub(exported.len());
+                for lease in &mut exported {
+                    mask(&mut lease.ip);
+                    mask(&mut lease.hostname);
+                    mask(&mut lease.user);
+                }
                 entity_dir_leases = exported;
             }
             if needs_ed_sensors {
@@ -3844,24 +4654,43 @@ fn materialize_agentlane_records_sync(
                 // Fable R2-6: Drop the ENTIRE sensor row whenever any identity field matches a
                 // GDPR Art. 17 tombstone so sensor-to-host bindings of an erased subject are
                 // completely omitted from SQL views.
-                if gdpr_ctx.is_some() {
-                    sensors.retain(|s| {
-                        !(hits_tombstone(&s.sensor_id)
-                            || hits_tombstone(&s.hostname)
-                            || s.fqdn.as_deref().is_some_and(&hits_tombstone))
-                    });
-                }
+                sensors.retain(|s| {
+                    !(hits_tombstone(&s.sensor_id)
+                        || hits_tombstone(&s.hostname)
+                        || s.fqdn.as_deref().is_some_and(&hits_tombstone))
+                });
                 if sensors.len() > remaining_scan_rows {
                     sensors.truncate(remaining_scan_rows);
                     scan_capped = true;
+                }
+                for sensor in &mut sensors {
+                    mask(&mut sensor.sensor_id);
+                    mask(&mut sensor.hostname);
+                    sensor.fqdn.iter_mut().for_each(mask);
                 }
                 entity_dir_sensors = sensors;
             }
         }
     }
 
-    let extra_col_list: Vec<String> = extra_cols.into_iter().collect();
+    if erasures.some_unavailable() {
+        warnings.push(QueryWarningOutput {
+            severity: "warning".to_string(),
+            code: "PARTIAL_RESULTS_DEGRADED".to_string(),
+            message: "Some rows were left out because the list of erased people (GDPR) for them could not be read"
+                .to_string(),
+            suggestion: Some("Check that PostgreSQL is reachable, then run the query again".to_string()),
+            impact: Some("Results are incomplete".to_string()),
+        });
+    }
+    let erasures = erasures.into_applied();
+    // A field name can be the erased value itself (`unmapped.jane@example.com`).
+    let extra_col_list: Vec<String> = extra_cols
+        .into_iter()
+        .filter(|col| !hides_column_name(col, &erasures))
+        .collect();
     Ok(MaterializedAgentLaneRecords {
+        erasures,
         records,
         extra_col_list,
         segments_scanned,
@@ -3897,6 +4726,7 @@ fn execute_materialized_duckdb_sql_sync(
         mut warnings,
         entity_dir_leases,
         entity_dir_sensors,
+        erasures,
     } = materialized;
     let rows_scanned = records
         .len()
@@ -4053,7 +4883,14 @@ fn execute_materialized_duckdb_sql_sync(
     let partial = warnings
         .iter()
         .any(|w| is_degraded_warning_code(&w.code));
-    let (columns, rows) = record_batches_to_rows_limited(&batches, effective_limit);
+    let (columns, mut rows) = record_batches_to_rows_limited(&batches, effective_limit);
+    // SQL can join the pieces of an erased value again (`first || '.' || last`). A result row no
+    // longer says which tenant it came from, so the rules of all of them apply.
+    for redactor in &erasures {
+        for value in rows.iter_mut().flat_map(BTreeMap::values_mut) {
+            nanosiem_core::search::external_executor::redact_json(value, redactor);
+        }
+    }
     let row_count = rows.len();
 
     Ok(SqlExecOutput {
@@ -4499,163 +5336,49 @@ fn build_live_schema_for_backend(
     now: DateTime<Utc>,
     allow_entity_directory: bool,
 ) -> AgentLaneLiveSchema {
-    let meta_snap = backend.refresh_metadata_snapshot();
-    let rbac = backend.scope_set_to_rbac_for_snapshot(scope, &meta_snap);
-    let remote_catalog = backend.multi_vm_hot_catalog();
-    if remote_catalog.is_empty() {
-        return build_live_schema_from_snapshot(
-            &meta_snap,
-            &rbac,
-            scope,
-            quota,
-            now,
-            allow_entity_directory,
-        );
-    }
+    let snap = backend.refresh_metadata_snapshot();
+    let rbac = backend.scope_set_to_rbac_for_snapshot(scope, &snap);
+    let mut inventory = LiveInventory::default();
+    inventory.add_snapshot(&snap, &rbac, scope);
 
-    // Start from local-only segments + cold segments (0 remote `.seg` reads!), then merge
-    // lightweight Multi-VM hot catalog metadata and bounded per-class column samples.
-    let mut base = build_live_schema_from_snapshot(
-        &meta_snap,
-        &rbac,
-        scope,
-        quota,
-        now,
-        allow_entity_directory,
-    );
-    let local_ids: BTreeSet<String> = meta_snap
+    // Lightweight Multi-VM hot catalog metadata (0 remote `.seg` reads) plus at most one newest
+    // fully readable remote segment per class to sample its field names.
+    let local_ids: BTreeSet<&str> = snap
         .segments
         .iter()
-        .map(|s| s.meta().segment_id.clone())
+        .map(|s| s.meta().segment_id.as_str())
         .collect();
-
-    struct SourceAcc {
-        row_count: u64,
-        segment_count: usize,
-        class_uids: BTreeSet<u32>,
-        min_ms: Option<i64>,
-        max_ms: Option<i64>,
-    }
-    struct ClassAcc {
-        row_count: u64,
-        segment_count: usize,
-        versions: BTreeSet<String>,
-    }
-
-    let mut source_map: BTreeMap<String, SourceAcc> = BTreeMap::new();
-    for st in base.active_source_types {
-        source_map.insert(
-            st.source_type,
-            SourceAcc {
-                row_count: st.row_count,
-                segment_count: st.segment_count,
-                class_uids: st.class_uids.into_iter().collect(),
-                min_ms: st
-                    .min_time
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.timestamp_millis()),
-                max_ms: st
-                    .max_time
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.timestamp_millis()),
-            },
-        );
-    }
-    let mut class_map: BTreeMap<u32, ClassAcc> = BTreeMap::new();
-    for cls in base.active_classes {
-        class_map.insert(
-            cls.class_uid,
-            ClassAcc {
-                row_count: cls.row_count,
-                segment_count: cls.segment_count,
-                versions: cls.ocsf_versions.into_iter().collect(),
-            },
-        );
-    }
-
-    let mut total_segments = base.total_segments;
-    let mut total_rows = base.total_rows;
-    let mut global_min = base.time_coverage.min_event_time_ms;
-    let mut global_max = base.time_coverage.max_event_time_ms;
-
-    // Pick at most 1 newest RBAC-allowed remote segment per distinct class_uid for dynamic column sampling.
+    let remote_catalog = backend.multi_vm_hot_catalog();
     let mut newest_sample_by_class: BTreeMap<u32, &nano_spool::storage::CatalogSegmentRecord> =
         BTreeMap::new();
-
     for rec in &remote_catalog {
-        if local_ids.contains(&rec.segment_id) {
+        if local_ids.contains(rec.segment_id.as_str()) || !rec.allows_rbac(&rbac) {
             continue;
         }
         if rec.class_uid == 2004 && (scope.signals_denied() || scope.is_restricted()) {
             // Fail closed without fetching remote 2004 segment stripes on schema discovery.
             continue;
         }
-        if !rec.allows_rbac(&rbac) {
+        let Some(visible) = visible_segment(
+            SegmentHeader {
+                row_count: rec.row_count,
+                source_type_ids: &rec.source_type_ids,
+                source_type_counts: &rec.source_type_counts,
+                shared_with_other_tenants: rbac.tenant_id.is_some() && rec.tenant_ids.len() > 1,
+            },
+            rbac.is_source_restricted(),
+            |id| rbac.allows(id),
+        ) else {
             continue;
-        }
-        let allowed_ids: Vec<u16> = rec
-            .source_type_ids
-            .iter()
-            .copied()
-            .filter(|&id| rbac.allows(id))
-            .collect();
-        if allowed_ids.is_empty() && (rbac.is_source_restricted() || rec.row_count == 0) {
-            continue;
-        }
-
-        let per_src = if allowed_ids.is_empty() {
-            rec.row_count
-        } else {
-            (rec.row_count / allowed_ids.len() as u64).max(1)
         };
-        for stid in &allowed_ids {
-            let name = rec
-                .source_type_names
-                .get(stid)
-                .cloned()
-                .unwrap_or_else(|| format!("source_type_{stid}"));
-            let acc = source_map.entry(name).or_insert_with(|| SourceAcc {
-                row_count: 0,
-                segment_count: 0,
-                class_uids: BTreeSet::new(),
-                min_ms: None,
-                max_ms: None,
-            });
-            acc.row_count = acc.row_count.saturating_add(per_src);
-            acc.segment_count += 1;
-            acc.class_uids.insert(rec.class_uid);
-            acc.min_ms = Some(
-                acc.min_ms
-                    .map_or(rec.min_event_time_ms, |m| m.min(rec.min_event_time_ms)),
-            );
-            acc.max_ms = Some(
-                acc.max_ms
-                    .map_or(rec.max_event_time_ms, |m| m.max(rec.max_event_time_ms)),
-            );
-        }
-
-        total_segments += 1;
-        total_rows = total_rows.saturating_add(rec.row_count);
-        global_min = Some(
-            global_min.map_or(rec.min_event_time_ms, |m| m.min(rec.min_event_time_ms)),
+        inventory.add_segment(
+            rec.class_uid,
+            rec.ocsf_version.as_str(),
+            &visible,
+            &rec.source_type_names,
+            (rec.min_event_time_ms, rec.max_event_time_ms),
         );
-        global_max = Some(
-            global_max.map_or(rec.max_event_time_ms, |m| m.max(rec.max_event_time_ms)),
-        );
-
-        let c_acc = class_map.entry(rec.class_uid).or_insert_with(|| ClassAcc {
-            row_count: 0,
-            segment_count: 0,
-            versions: BTreeSet::new(),
-        });
-        c_acc.row_count = c_acc.row_count.saturating_add(rec.row_count);
-        c_acc.segment_count += 1;
-        c_acc.versions.insert(rec.ocsf_version.as_str().to_string());
-
-        // Only sample dynamic columns from segments containing zero denied sources (fail-closed!).
-        if !rec.source_type_ids.iter().any(|&id| !rbac.allows(id)) {
+        if visible.complete {
             newest_sample_by_class
                 .entry(rec.class_uid)
                 .and_modify(|prev| {
@@ -4666,115 +5389,295 @@ fn build_live_schema_for_backend(
                 .or_insert(rec);
         }
     }
-
-    let base_col_names: Vec<String> = base
-        .promoted_columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
-    let base_col_set: BTreeSet<&str> = base_col_names.iter().map(String::as_str).collect();
-    let mut dynamic_cols: BTreeSet<String> = BTreeSet::new();
     for (_, rec) in newest_sample_by_class.into_iter().take(16) {
-        if dynamic_cols.len() >= 256 {
+        if inventory.dynamic_cols.len() >= LiveInventory::MAX_DYNAMIC_COLS {
             break;
         }
         if let Some(reader) = backend.open_remote_catalog_segment(rec) {
-            for col in reader.scalar_columns() {
-                if !is_internal_segment_col(col)
-                    && !base_col_set.contains(col.as_str())
-                    && dynamic_cols.len() < 256
-                {
-                    dynamic_cols.insert(col.clone());
-                }
+            inventory.add_columns(reader.scalar_columns());
+        }
+    }
+
+    inventory.into_schema(&snap, &rbac, scope, quota, now, allow_entity_directory)
+}
+
+/// What one caller may know about the stored events: the only source of the counts, times and
+/// field names in the live schema.
+#[derive(Default)]
+struct LiveInventory {
+    sources: BTreeMap<String, (VisibleCoverage, BTreeSet<u32>)>,
+    classes: BTreeMap<u32, (VisibleCoverage, BTreeSet<String>)>,
+    total: VisibleCoverage,
+    dynamic_cols: BTreeSet<String>,
+}
+
+impl LiveInventory {
+    const MAX_DYNAMIC_COLS: usize = 256;
+
+    fn add_columns(&mut self, cols: &[String]) {
+        for col in cols {
+            if self.dynamic_cols.len() >= Self::MAX_DYNAMIC_COLS {
+                break;
+            }
+            if !is_internal_segment_col(col) {
+                self.dynamic_cols.insert(col.clone());
             }
         }
     }
-    let dynamic_raw: Vec<String> = dynamic_cols.into_iter().collect();
-    let dynamic_duckdb_names =
-        nano_spool::query::gear2_duckdb::disambiguate_duckdb_column_names_with_reserved(
-            &dynamic_raw,
-            &base_col_names,
-        );
-    for col in dynamic_duckdb_names {
-        base.promoted_columns.push(AgentLaneColumnSpec {
-            name: col,
-            duckdb_type: "VARCHAR".to_string(),
-            category: "Live Segment Field".to_string(),
-            description: "Observed scalar OCSF column in active nano/spool segments".to_string(),
-        });
+
+    fn add_segment(
+        &mut self,
+        class_uid: u32,
+        ocsf_version: &str,
+        visible: &VisibleSegment,
+        names: &BTreeMap<u16, String>,
+        time_range: (i64, i64),
+    ) {
+        let range = visible.complete.then_some(time_range);
+        for &(id, rows) in &visible.sources {
+            let name = names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("source_type_{id}"));
+            let (coverage, classes) = self.sources.entry(name).or_default();
+            coverage.add(rows, range, 1);
+            classes.insert(class_uid);
+        }
+        self.total.add(visible.rows, range, 1);
+        let (coverage, versions) = self.classes.entry(class_uid).or_default();
+        coverage.add(visible.rows, range, 1);
+        versions.insert(ocsf_version.to_string());
     }
 
-    let active_source_types: Vec<LiveSourceTypeInfo> = source_map
-        .into_iter()
-        .map(|(source_type, acc)| LiveSourceTypeInfo {
-            source_type,
-            row_count: acc.row_count,
-            segment_count: acc.segment_count,
-            class_uids: acc.class_uids.into_iter().collect(),
-            min_time: acc.min_ms.map(format_epoch_ms_rfc3339),
-            max_time: acc.max_ms.map(format_epoch_ms_rfc3339),
-        })
-        .collect();
-
-    let active_classes: Vec<LiveOcsfClassInfo> = class_map
-        .iter()
-        .map(|(&class_uid, acc)| {
-            let (class_name, view_name, key_fields) = ocsf_class_metadata(class_uid);
-            LiveOcsfClassInfo {
-                class_uid,
-                class_name: class_name.to_string(),
-                view_name: view_name.to_string(),
-                row_count: acc.row_count,
-                segment_count: acc.segment_count,
-                ocsf_versions: acc.versions.iter().cloned().collect(),
-                key_fields: key_fields.iter().map(|s| (*s).to_string()).collect(),
+    fn add_snapshot(&mut self, snap: &LiveStoreSnapshot, rbac: &RbacScope, scope: &ScopeSet) {
+        for seg in &snap.segments {
+            let meta = seg.meta();
+            if scope.signals_denied() && meta.class_uid == 2004 {
+                continue;
             }
-        })
-        .collect();
-
-    let mut views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
-        .iter()
-        .filter(|v| !(scope.signals_denied() && v.class_uid == Some(2004)))
-        .map(|v| {
-            let row_count = match v.class_uid {
-                None => total_rows,
-                Some(cid) => class_map.get(&cid).map_or(0, |a| a.row_count),
+            if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
+                continue;
+            }
+            let time_range = (meta.min_event_time_ms, meta.max_event_time_ms);
+            // P0-9: for restricted callers, count ONLY origin-visible `class_uid = 2004` findings
+            // via columnar provenance classification (0 `OcsfRecord` allocations).
+            if meta.class_uid == 2004 && scope.is_restricted() {
+                let rows = seg
+                    .open()
+                    .ok()
+                    .and_then(|reader| {
+                        super::adapter::count_visible_2004_rows_reader(
+                            &reader, rbac, scope, true, None,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .unwrap_or(0);
+                if rows == 0 {
+                    continue;
+                }
+                let visible = VisibleSegment {
+                    sources: vec![(0, Some(rows))],
+                    rows: Some(rows),
+                    complete: rows == meta.row_count,
+                };
+                let name = BTreeMap::from([(0u16, "detection_finding".to_string())]);
+                self.add_segment(
+                    2004,
+                    meta.ocsf_version.as_str(),
+                    &visible,
+                    &name,
+                    time_range,
+                );
+                if visible.complete {
+                    self.add_columns(&seg.schema().scalar_columns);
+                }
+                continue;
+            }
+            let Some(visible) = visible_segment(
+                SegmentHeader {
+                    row_count: meta.row_count,
+                    source_type_ids: &meta.source_type_ids,
+                    source_type_counts: &meta.source_type_counts,
+                    shared_with_other_tenants: false,
+                },
+                rbac.is_source_restricted(),
+                |id| rbac.allows(id),
+            ) else {
+                continue;
             };
-            AgentLaneViewInfo {
-                name: v.name.to_string(),
-                class_uid: v.class_uid,
-                description: v.description.to_string(),
-                row_count,
+            self.add_segment(
+                meta.class_uid,
+                meta.ocsf_version.as_str(),
+                &visible,
+                &meta.source_type_names,
+                time_range,
+            );
+            if visible.complete {
+                self.add_columns(&seg.schema().scalar_columns);
             }
-        })
-        .collect();
-    if allow_entity_directory {
-        append_entity_directory_view_infos(&mut views, &meta_snap, &rbac, scope, now.timestamp_millis());
+        }
+
+        // P1-11: Also include RBAC-permitted cold Parquet segments in live schema coverage!
+        let (allowed_cold, _) = prune_cold_segments(&snap.cold_segments, None, (None, None), rbac);
+        for cref in allowed_cold {
+            if cref.class_uid == 2004 && (scope.signals_denied() || scope.is_restricted()) {
+                // Fail closed: skip cold 2004 header stats when caller lacks detections:view or is
+                // source-restricted (cannot verify row-level origin provenance from headers alone).
+                continue;
+            }
+            let Some(visible) = visible_segment(
+                SegmentHeader {
+                    row_count: cref.row_count,
+                    source_type_ids: &cref.source_type_ids,
+                    source_type_counts: &cref.source_type_counts,
+                    shared_with_other_tenants: rbac.tenant_id.is_some() && cref.tenant_ids.len() > 1,
+                },
+                rbac.is_source_restricted(),
+                |id| rbac.allows(id),
+            ) else {
+                continue;
+            };
+            self.add_segment(
+                cref.class_uid,
+                cref.ocsf_version.as_str(),
+                &visible,
+                &cref.source_type_names,
+                (cref.min_event_time_ms, cref.max_event_time_ms),
+            );
+        }
     }
 
-    let time_coverage = LiveTimeCoverage {
-        min_event_time_ms: global_min,
-        max_event_time_ms: global_max,
-        min_time: global_min.map(format_epoch_ms_rfc3339),
-        max_time: global_max.map(format_epoch_ms_rfc3339),
-    };
-    let skill_pack = build_ocsf_1_10_skill_pack_with_enrichment_access(
-        &active_source_types,
-        &active_classes,
-        &time_coverage,
-        quota,
-        allow_entity_directory,
-    );
+    fn into_schema(
+        self,
+        snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        scope: &ScopeSet,
+        quota: &AgentLaneQuota,
+        now: DateTime<Utc>,
+        allow_entity_directory: bool,
+    ) -> AgentLaneLiveSchema {
+        let active_source_types: Vec<LiveSourceTypeInfo> = self
+            .sources
+            .into_iter()
+            .map(|(source_type, (acc, class_uids))| LiveSourceTypeInfo {
+                source_type,
+                row_count: acc.rows,
+                segment_count: acc.segments,
+                class_uids: class_uids.into_iter().collect(),
+                min_time: acc.min_ms.map(format_epoch_ms_rfc3339),
+                max_time: acc.max_ms.map(format_epoch_ms_rfc3339),
+                incomplete: acc.incomplete,
+            })
+            .collect();
 
-    base.total_segments = total_segments;
-    base.total_rows = total_rows;
-    base.store_generation = meta_snap.generation;
-    base.time_coverage = time_coverage;
-    base.active_source_types = active_source_types;
-    base.active_classes = active_classes;
-    base.views = views;
-    base.skill_pack = skill_pack;
-    base
+        let active_classes: Vec<LiveOcsfClassInfo> = self
+            .classes
+            .iter()
+            .map(|(&class_uid, (acc, versions))| {
+                let (class_name, view_name, key_fields) = ocsf_class_metadata(class_uid);
+                LiveOcsfClassInfo {
+                    class_uid,
+                    class_name: class_name.to_string(),
+                    view_name: view_name.to_string(),
+                    row_count: acc.rows,
+                    segment_count: acc.segments,
+                    ocsf_versions: versions.iter().cloned().collect(),
+                    key_fields: key_fields.iter().map(|s| (*s).to_string()).collect(),
+                    incomplete: acc.incomplete,
+                }
+            })
+            .collect();
+
+        let mut views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
+            .iter()
+            .filter(|v| !(scope.signals_denied() && v.class_uid == Some(2004)))
+            .map(|v| {
+                let (row_count, incomplete) = match v.class_uid {
+                    None => (self.total.rows, self.total.incomplete),
+                    Some(cid) => self
+                        .classes
+                        .get(&cid)
+                        .map_or((0, false), |(acc, _)| (acc.rows, acc.incomplete)),
+                };
+                AgentLaneViewInfo {
+                    name: v.name.to_string(),
+                    class_uid: v.class_uid,
+                    description: v.description.to_string(),
+                    row_count,
+                    incomplete,
+                }
+            })
+            .collect();
+        if allow_entity_directory {
+            append_entity_directory_view_infos(&mut views, snap, rbac, scope, now.timestamp_millis());
+        }
+
+        let mut seen_cols = BTreeSet::new();
+        let mut promoted_columns: Vec<AgentLaneColumnSpec> = CANONICAL_PROMOTED_COLUMNS
+            .iter()
+            .map(|c| {
+                seen_cols.insert(c.name.to_string());
+                AgentLaneColumnSpec {
+                    name: c.name.to_string(),
+                    duckdb_type: c.kind.duckdb_type().to_string(),
+                    category: c.category.to_string(),
+                    description: c.description.to_string(),
+                }
+            })
+            .collect();
+        let dynamic_raw: Vec<String> = self
+            .dynamic_cols
+            .into_iter()
+            .filter(|col| !seen_cols.contains(col))
+            .collect();
+        for col in plan_extra_ocsf_columns(&dynamic_raw) {
+            promoted_columns.push(AgentLaneColumnSpec {
+                name: col.duckdb_name,
+                duckdb_type: "VARCHAR".to_string(),
+                category: "Live Segment Field".to_string(),
+                description: "Observed scalar OCSF column in active nano/spool segments".to_string(),
+            });
+        }
+
+        let time_coverage = LiveTimeCoverage {
+            min_event_time_ms: self.total.min_ms,
+            max_event_time_ms: self.total.max_ms,
+            min_time: self.total.min_ms.map(format_epoch_ms_rfc3339),
+            max_time: self.total.max_ms.map(format_epoch_ms_rfc3339),
+            incomplete: self.total.incomplete,
+        };
+
+        let skill_pack = build_ocsf_1_10_skill_pack_with_enrichment_access(
+            &active_source_types,
+            &active_classes,
+            &time_coverage,
+            quota,
+            allow_entity_directory,
+        );
+
+        AgentLaneLiveSchema {
+            format: AGENTLANE_SCHEMA_FORMAT.to_string(),
+            storage_backend: "nanostore".to_string(),
+            ocsf_version: AGENTLANE_OCSF_VERSION.to_string(),
+            generated_at: now,
+            endpoints: AgentLaneEndpoints {
+                npl: "/api/agentlane/npl".to_string(),
+                sql: "/api/agentlane/sql".to_string(),
+                schema: "/api/agentlane/schema".to_string(),
+            },
+            total_segments: self.total.segments,
+            total_rows: self.total.rows,
+            store_generation: snap.generation,
+            time_coverage,
+            active_source_types,
+            active_classes,
+            views,
+            promoted_columns,
+            quota: quota.clone(),
+            skill_pack,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -4884,402 +5787,8 @@ fn append_entity_directory_view_infos(
             class_uid: v.class_uid,
             description: v.description.to_string(),
             row_count,
+            incomplete: false,
         });
-    }
-}
-
-fn build_live_schema_from_snapshot(
-    snap: &LiveStoreSnapshot,
-    rbac: &RbacScope,
-    scope: &ScopeSet,
-    quota: &AgentLaneQuota,
-    now: DateTime<Utc>,
-    allow_entity_directory: bool,
-) -> AgentLaneLiveSchema {
-    struct SourceAcc {
-        row_count: u64,
-        segment_count: usize,
-        class_uids: BTreeSet<u32>,
-        min_ms: Option<i64>,
-        max_ms: Option<i64>,
-    }
-    struct ClassAcc {
-        row_count: u64,
-        segment_count: usize,
-        versions: BTreeSet<String>,
-    }
-
-    let mut source_map: BTreeMap<String, SourceAcc> = BTreeMap::new();
-    let mut class_map: BTreeMap<u32, ClassAcc> = BTreeMap::new();
-    let mut live_dynamic_cols: BTreeSet<String> = BTreeSet::new();
-    let mut total_segments = 0usize;
-    let mut total_rows = 0u64;
-    let mut global_min: Option<i64> = None;
-    let mut global_max: Option<i64> = None;
-
-    for seg in &snap.segments {
-        let meta = seg.meta();
-        if scope.signals_denied() && meta.class_uid == 2004 {
-            continue;
-        }
-        if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
-            continue;
-        }
-        let mut seg_allowed_rows = 0u64;
-        let mut seg_has_allowed = false;
-
-        // P0-9: for restricted callers, count ONLY origin-visible `class_uid = 2004` findings
-        // via columnar provenance classification (0 `OcsfRecord` allocations, ~1–5 MiB peak!).
-        if meta.class_uid == 2004 && scope.is_restricted() {
-            if let Ok(reader) = seg.open() {
-                let visible_count = super::adapter::count_visible_2004_rows_reader(
-                    &reader, &rbac, scope, true, None,
-                )
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-                if visible_count > 0 {
-                    seg_has_allowed = true;
-                    seg_allowed_rows = visible_count;
-                    let acc = source_map
-                        .entry("detection_finding".to_string())
-                        .or_insert_with(|| SourceAcc {
-                            row_count: 0,
-                            segment_count: 0,
-                            class_uids: BTreeSet::new(),
-                            min_ms: None,
-                            max_ms: None,
-                        });
-                    acc.row_count = acc.row_count.saturating_add(visible_count);
-                    acc.segment_count += 1;
-                    acc.class_uids.insert(2004);
-                    acc.min_ms = Some(
-                        acc.min_ms
-                            .map_or(meta.min_event_time_ms, |m| m.min(meta.min_event_time_ms)),
-                    );
-                    acc.max_ms = Some(
-                        acc.max_ms
-                            .map_or(meta.max_event_time_ms, |m| m.max(meta.max_event_time_ms)),
-                    );
-                }
-            }
-        } else if !meta.source_type_counts.is_empty() {
-            for (&stid, &cnt) in &meta.source_type_counts {
-                if !rbac.allows(stid) {
-                    continue;
-                }
-                seg_has_allowed = true;
-                seg_allowed_rows = seg_allowed_rows.saturating_add(cnt);
-                let name = meta
-                    .source_type_names
-                    .get(&stid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("source_type_{stid}"));
-                let acc = source_map.entry(name).or_insert_with(|| SourceAcc {
-                    row_count: 0,
-                    segment_count: 0,
-                    class_uids: BTreeSet::new(),
-                    min_ms: None,
-                    max_ms: None,
-                });
-                acc.row_count = acc.row_count.saturating_add(cnt);
-                acc.segment_count += 1;
-                acc.class_uids.insert(meta.class_uid);
-                acc.min_ms = Some(
-                    acc.min_ms
-                        .map_or(meta.min_event_time_ms, |m| m.min(meta.min_event_time_ms)),
-                );
-                acc.max_ms = Some(
-                    acc.max_ms
-                        .map_or(meta.max_event_time_ms, |m| m.max(meta.max_event_time_ms)),
-                );
-            }
-        } else {
-            // Fallback when a segment only recorded `source_type_ids`
-            let allowed_ids: Vec<u16> = meta
-                .source_type_ids
-                .iter()
-                .copied()
-                .filter(|&id| rbac.allows(id))
-                .collect();
-            if !allowed_ids.is_empty() || (!rbac.is_source_restricted() && meta.row_count > 0) {
-                seg_has_allowed = true;
-                seg_allowed_rows = meta.row_count;
-                let per_src = if allowed_ids.is_empty() {
-                    meta.row_count
-                } else {
-                    (meta.row_count / allowed_ids.len() as u64).max(1)
-                };
-                for stid in allowed_ids {
-                    let name = meta
-                        .source_type_names
-                        .get(&stid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("source_type_{stid}"));
-                    let acc = source_map.entry(name).or_insert_with(|| SourceAcc {
-                        row_count: 0,
-                        segment_count: 0,
-                        class_uids: BTreeSet::new(),
-                        min_ms: None,
-                        max_ms: None,
-                    });
-                    acc.row_count = acc.row_count.saturating_add(per_src);
-                    acc.segment_count += 1;
-                    acc.class_uids.insert(meta.class_uid);
-                    acc.min_ms = Some(
-                        acc.min_ms
-                            .map_or(meta.min_event_time_ms, |m| m.min(meta.min_event_time_ms)),
-                    );
-                    acc.max_ms = Some(
-                        acc.max_ms
-                            .map_or(meta.max_event_time_ms, |m| m.max(meta.max_event_time_ms)),
-                    );
-                }
-            }
-        }
-
-        if !seg_has_allowed {
-            continue;
-        }
-
-        total_segments += 1;
-        total_rows = total_rows.saturating_add(seg_allowed_rows);
-        global_min = Some(
-            global_min.map_or(meta.min_event_time_ms, |m| m.min(meta.min_event_time_ms)),
-        );
-        global_max = Some(
-            global_max.map_or(meta.max_event_time_ms, |m| m.max(meta.max_event_time_ms)),
-        );
-
-        let c_acc = class_map.entry(meta.class_uid).or_insert_with(|| ClassAcc {
-            row_count: 0,
-            segment_count: 0,
-            versions: BTreeSet::new(),
-        });
-        c_acc.row_count = c_acc.row_count.saturating_add(seg_allowed_rows);
-        c_acc.segment_count += 1;
-        c_acc.versions.insert(meta.ocsf_version.as_str().to_string());
-
-        for col in &seg.schema().scalar_columns {
-            if !is_internal_segment_col(col) && live_dynamic_cols.len() < 256 {
-                live_dynamic_cols.insert(col.clone());
-            }
-        }
-    }
-
-    // P1-11: Also include RBAC-permitted cold Parquet segments in live schema coverage!
-    let (allowed_cold, _) = prune_cold_segments(&snap.cold_segments, None, (None, None), rbac);
-    for cref in allowed_cold {
-        if cref.class_uid == 2004 && (scope.signals_denied() || scope.is_restricted()) {
-            // Fail closed: skip cold 2004 header stats when caller lacks detections:view or is
-            // source-restricted (cannot verify row-level origin provenance from headers alone).
-            continue;
-        }
-        let mut cref_allowed_rows = 0u64;
-        let mut cref_has_allowed = false;
-        if !cref.source_type_counts.is_empty() {
-            for (&stid, &cnt) in &cref.source_type_counts {
-                if !rbac.allows(stid) {
-                    continue;
-                }
-                cref_has_allowed = true;
-                cref_allowed_rows = cref_allowed_rows.saturating_add(cnt);
-                let name = cref
-                    .source_type_names
-                    .get(&stid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("source_type_{stid}"));
-                let acc = source_map.entry(name).or_insert_with(|| SourceAcc {
-                    row_count: 0,
-                    segment_count: 0,
-                    class_uids: BTreeSet::new(),
-                    min_ms: None,
-                    max_ms: None,
-                });
-                acc.row_count = acc.row_count.saturating_add(cnt);
-                acc.segment_count += 1;
-                acc.class_uids.insert(cref.class_uid);
-                acc.min_ms = Some(
-                    acc.min_ms
-                        .map_or(cref.min_event_time_ms, |m| m.min(cref.min_event_time_ms)),
-                );
-                acc.max_ms = Some(
-                    acc.max_ms
-                        .map_or(cref.max_event_time_ms, |m| m.max(cref.max_event_time_ms)),
-                );
-            }
-        } else {
-            let allowed_ids: Vec<u16> = cref
-                .source_type_ids
-                .iter()
-                .copied()
-                .filter(|&id| rbac.allows(id))
-                .collect();
-            if !allowed_ids.is_empty() || (!rbac.is_source_restricted() && cref.row_count > 0) {
-                cref_has_allowed = true;
-                cref_allowed_rows = cref.row_count;
-                let per_src = if allowed_ids.is_empty() {
-                    cref.row_count
-                } else {
-                    (cref.row_count / allowed_ids.len() as u64).max(1)
-                };
-                for stid in allowed_ids {
-                    let name = cref
-                        .source_type_names
-                        .get(&stid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("source_type_{stid}"));
-                    let acc = source_map.entry(name).or_insert_with(|| SourceAcc {
-                        row_count: 0,
-                        segment_count: 0,
-                        class_uids: BTreeSet::new(),
-                        min_ms: None,
-                        max_ms: None,
-                    });
-                    acc.row_count = acc.row_count.saturating_add(per_src);
-                    acc.segment_count += 1;
-                    acc.class_uids.insert(cref.class_uid);
-                    acc.min_ms = Some(
-                        acc.min_ms
-                            .map_or(cref.min_event_time_ms, |m| m.min(cref.min_event_time_ms)),
-                    );
-                    acc.max_ms = Some(
-                        acc.max_ms
-                            .map_or(cref.max_event_time_ms, |m| m.max(cref.max_event_time_ms)),
-                    );
-                }
-            }
-        }
-        if !cref_has_allowed {
-            continue;
-        }
-        total_segments += 1;
-        total_rows = total_rows.saturating_add(cref_allowed_rows);
-        global_min = Some(
-            global_min.map_or(cref.min_event_time_ms, |m| m.min(cref.min_event_time_ms)),
-        );
-        global_max = Some(
-            global_max.map_or(cref.max_event_time_ms, |m| m.max(cref.max_event_time_ms)),
-        );
-        let c_acc = class_map.entry(cref.class_uid).or_insert_with(|| ClassAcc {
-            row_count: 0,
-            segment_count: 0,
-            versions: BTreeSet::new(),
-        });
-        c_acc.row_count = c_acc.row_count.saturating_add(cref_allowed_rows);
-        c_acc.segment_count += 1;
-        c_acc.versions.insert(cref.ocsf_version.as_str().to_string());
-    }
-
-    let active_source_types: Vec<LiveSourceTypeInfo> = source_map
-        .into_iter()
-        .map(|(source_type, acc)| LiveSourceTypeInfo {
-            source_type,
-            row_count: acc.row_count,
-            segment_count: acc.segment_count,
-            class_uids: acc.class_uids.into_iter().collect(),
-            min_time: acc.min_ms.map(format_epoch_ms_rfc3339),
-            max_time: acc.max_ms.map(format_epoch_ms_rfc3339),
-        })
-        .collect();
-
-    let active_classes: Vec<LiveOcsfClassInfo> = class_map
-        .iter()
-        .map(|(&class_uid, acc)| {
-            let (class_name, view_name, key_fields) = ocsf_class_metadata(class_uid);
-            LiveOcsfClassInfo {
-                class_uid,
-                class_name: class_name.to_string(),
-                view_name: view_name.to_string(),
-                row_count: acc.row_count,
-                segment_count: acc.segment_count,
-                ocsf_versions: acc.versions.iter().cloned().collect(),
-                key_fields: key_fields.iter().map(|s| (*s).to_string()).collect(),
-            }
-        })
-        .collect();
-
-    let mut views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
-        .iter()
-        .filter(|v| !(scope.signals_denied() && v.class_uid == Some(2004)))
-        .map(|v| {
-            let row_count = match v.class_uid {
-                None => total_rows,
-                Some(cid) => class_map.get(&cid).map_or(0, |a| a.row_count),
-            };
-            AgentLaneViewInfo {
-                name: v.name.to_string(),
-                class_uid: v.class_uid,
-                description: v.description.to_string(),
-                row_count,
-            }
-        })
-        .collect();
-    if allow_entity_directory {
-        append_entity_directory_view_infos(&mut views, snap, rbac, scope, now.timestamp_millis());
-    }
-
-    let mut seen_cols = BTreeSet::new();
-    let mut promoted_columns: Vec<AgentLaneColumnSpec> = CANONICAL_PROMOTED_COLUMNS
-        .iter()
-        .map(|c| {
-            seen_cols.insert(c.name.to_string());
-            AgentLaneColumnSpec {
-                name: c.name.to_string(),
-                duckdb_type: c.kind.duckdb_type().to_string(),
-                category: c.category.to_string(),
-                description: c.description.to_string(),
-            }
-        })
-        .collect();
-    let dynamic_raw: Vec<String> = live_dynamic_cols
-        .into_iter()
-        .filter(|col| !seen_cols.contains(col))
-        .collect();
-    for col in plan_extra_ocsf_columns(&dynamic_raw) {
-        promoted_columns.push(AgentLaneColumnSpec {
-            name: col.duckdb_name,
-            duckdb_type: "VARCHAR".to_string(),
-            category: "Live Segment Field".to_string(),
-            description: "Observed scalar OCSF column in active nano/spool segments".to_string(),
-        });
-    }
-
-    let time_coverage = LiveTimeCoverage {
-        min_event_time_ms: global_min,
-        max_event_time_ms: global_max,
-        min_time: global_min.map(format_epoch_ms_rfc3339),
-        max_time: global_max.map(format_epoch_ms_rfc3339),
-    };
-
-    let skill_pack = build_ocsf_1_10_skill_pack_with_enrichment_access(
-        &active_source_types,
-        &active_classes,
-        &time_coverage,
-        quota,
-        allow_entity_directory,
-    );
-
-    AgentLaneLiveSchema {
-        format: AGENTLANE_SCHEMA_FORMAT.to_string(),
-        storage_backend: "nanostore".to_string(),
-        ocsf_version: AGENTLANE_OCSF_VERSION.to_string(),
-        generated_at: now,
-        endpoints: AgentLaneEndpoints {
-            npl: "/api/agentlane/npl".to_string(),
-            sql: "/api/agentlane/sql".to_string(),
-            schema: "/api/agentlane/schema".to_string(),
-        },
-        total_segments,
-        total_rows,
-        store_generation: snap.generation,
-        time_coverage,
-        active_source_types,
-        active_classes,
-        views,
-        promoted_columns,
-        quota: quota.clone(),
-        skill_pack,
     }
 }
 
@@ -5328,7 +5837,13 @@ pub fn build_ocsf_1_10_skill_pack_with_enrichment_access(
 
     md.push_str("## Live Store Coverage\n\n");
     if let (Some(min_t), Some(max_t)) = (&time_coverage.min_time, &time_coverage.max_time) {
-        md.push_str(&format!("- **Time window**: `{min_t}` .. `{max_t}`\n"));
+        md.push_str(&format!("- **Time window**: `{min_t}` .. `{max_t}`"));
+        if time_coverage.incomplete {
+            md.push_str(" (events outside this range may exist)");
+        }
+        md.push('\n');
+    } else if time_coverage.incomplete {
+        md.push_str("- **Time window**: not available\n");
     } else {
         md.push_str("- **Time window**: no events indexed yet\n");
     }
@@ -5349,9 +5864,9 @@ pub fn build_ocsf_1_10_skill_pack_with_enrichment_access(
         for st in active_source_types.iter().take(25) {
             let classes: Vec<String> = st.class_uids.iter().map(ToString::to_string).collect();
             md.push_str(&format!(
-                "- `{}` — {} events ({} segments, classes: [{}])\n",
+                "- `{}` — {} ({} segments, classes: [{}])\n",
                 st.source_type,
-                st.row_count,
+                VisibleCoverage::events_text(st.row_count, st.incomplete),
                 st.segment_count,
                 classes.join(", ")
             ));
@@ -5365,11 +5880,11 @@ pub fn build_ocsf_1_10_skill_pack_with_enrichment_access(
     } else {
         for cls in active_classes {
             md.push_str(&format!(
-                "- `class_uid={}` (**{}**) -> view `{}` ({} events) — key fields: `{}`\n",
+                "- `class_uid={}` (**{}**) -> view `{}` ({}) — key fields: `{}`\n",
                 cls.class_uid,
                 cls.class_name,
                 cls.view_name,
-                cls.row_count,
+                VisibleCoverage::events_text(cls.row_count, cls.incomplete),
                 cls.key_fields.join("`, `")
             ));
         }
@@ -5385,7 +5900,8 @@ pub fn build_ocsf_1_10_skill_pack_with_enrichment_access(
     } else {
         md.push_str("4. **Read-only SQL sandbox**: Single `SELECT` or `WITH ... SELECT` only against materialized `ocsf_*` views. No DDL/DML, no `;` multi-statements, no comments, no file/URL table functions (`read_parquet`, `read_csv`, `httpfs`). Always pass `time_range` and `LIMIT`.\n");
     }
-    md.push_str("5. **Unpromoted fields**: Extract arbitrary nested OCSF attributes via `json_extract_string(raw_event_json, '$.path.to.field')`.\n\n");
+    md.push_str("5. **Functions**: Common scalar, aggregate, window, date, regex, JSON, list, and map functions work. Write plain calls (`lower(x)`, not `x.lower()` or `main.lower(x)`). Functions that read files, settings, or the catalog are refused, and the error names the function. Write lambdas as `lambda x: upper(x)`, and recent times as `now()::TIMESTAMP - INTERVAL '10 minutes'`.\n");
+    md.push_str("6. **Unpromoted fields**: Extract arbitrary nested OCSF attributes via `json_extract_string(raw_event_json, '$.path.to.field')`.\n\n");
 
     if allow_entity_directory {
         md.push_str("### Entity Directory Views (`enrichments:view`)\n\n");
@@ -5659,6 +6175,49 @@ mod tests {
         (dir, backend, now_ms)
     }
 
+    /// NAN-6307: the source filter must only take rows away. `error* in(…)=0`
+    /// lost its word when the filter was added, and returned other rows.
+    #[tokio::test]
+    async fn a_source_filter_never_adds_rows() {
+        let (dir, backend, _now_ms) = write_test_store("scope_adds_no_rows");
+        let exec = AgentLaneExecutor::new(AgentLaneQuota::custom(2, 60, 1000, 30, 128));
+        let deny = std::collections::BTreeSet::from(["audit".to_string()]);
+        let mut extra = Vec::new();
+        for query in [
+            "powershell* in(status_id, 2)=false",
+            "powershell* in(status_id, 2, 7)=0",
+            "nosuchword* in(status_id, 200)=false",
+            "nosuchword* in(status_id, 200)=0",
+            "nosuchword- in(status_id, 200)=false",
+            "nosuchword* NOT in(status_id, 200)=true",
+            "nosuchword* OR in(status_id, 200)=true",
+        ] {
+            let scoped = nanosiem_core::search::query_processing::enforce_source_scope(query, &deny)
+                .expect("scoped");
+            let mut found = Vec::new();
+            for text in [query, scoped.as_str()] {
+                let request = AgentLaneNplRequest {
+                    query: text.to_string(),
+                    time_range: None,
+                    limit: None,
+                    dataset: None,
+                };
+                let rows = exec
+                    .execute_npl(&backend, "token-1", &request, &ScopeSet::unrestricted())
+                    .await
+                    .unwrap_or_else(|e| panic!("{text}: {e:?}"))
+                    .results;
+                found.push(rows.iter().map(|r| r.to_string()).collect::<std::collections::BTreeSet<_>>());
+            }
+            println!("{query}: {} rows, {} as {scoped}", found[0].len(), found[1].len());
+            if !found[1].is_subset(&found[0]) {
+                extra.push(scoped);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(extra.is_empty(), "these return rows the query does not: {extra:#?}");
+    }
+
     #[test]
     fn sql_sandbox_rejects_ddl_dml_external_functions_and_injections() {
         let forbidden_queries = [
@@ -5713,6 +6272,1275 @@ mod tests {
         }
     }
 
+    /// One segment holding `rows` of (source, payload), as ingest writes them.
+    fn one_segment_backend(prefix: &str, rows: Vec<(&str, Value)>) -> (PathBuf, Arc<NanoOcsfBackend>) {
+        let dir = make_temp_dir(prefix);
+        let now_ms = Utc::now().timestamp_millis();
+        let records = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (source, payload))| {
+                let ts = now_ms - 60_000 - 3_600_000 * i as i64;
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 1007, 1, i as u64 + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: now_ms,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: deterministic_source_type_id(source),
+                    source_type: source.to_string(),
+                    wire_bytes: payload.to_string().len(),
+                    payload,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        // Before the file exists: opening a manifest adopts segment files it finds.
+        let coord = ManifestCoordinator::open(&dir).expect("open manifest");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("one.seg"),
+            records,
+            WriterConfig {
+                segment_id: "one".into(),
+                ..Default::default()
+            },
+        )
+        .expect("write segment");
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "one.seg".into(), "l0"), None)
+            .expect("commit segment");
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).expect("open backend"));
+        (dir, backend)
+    }
+
+    fn mixed_source_rows() -> Vec<(&'static str, Value)> {
+        // Two rows: ingest gives a vendor field its own column from the second row on.
+        let mut rows = vec![("edr_process_ocsf", json!({
+            "class_uid": 1007, "process": { "name": "curl" }, "unmapped": { "edr_tag": "a" }
+        })); 2];
+        rows.extend((0..8).map(|_| ("hr_payroll", json!({
+            "class_uid": 1007, "process": { "name": "payroll" }, "unmapped": { "salary_band": "7" }
+        }))));
+        rows
+    }
+
+    /// f262 + f234: a segment shared with a denied source tells a restricted caller nothing about
+    /// that source: no field names, no rows, no time range.
+    #[test]
+    fn f262_f234_denied_source_in_a_shared_segment_leaves_no_trace() {
+        let (dir, backend) = one_segment_backend("f262", mixed_source_rows());
+        let quota = AgentLaneQuota::default();
+        let restricted = ScopeSet::from_denied(std::iter::once("hr_payroll".to_string()).collect());
+        let columns = |scope: &ScopeSet| {
+            execute_sandboxed_duckdb_sql_sync(
+                &backend,
+                "SELECT * FROM ocsf_events",
+                None,
+                scope,
+                &quota,
+                50,
+                &AgentLaneCancelToken::new(),
+            )
+            .expect("select star")
+            .columns
+        };
+        let admin_cols = columns(&ScopeSet::unrestricted());
+        assert!(admin_cols.iter().any(|c| c == "unmapped.salary_band"), "{admin_cols:?}");
+        let cols = columns(&restricted);
+        assert!(!cols.iter().any(|c| c.contains("salary_band")), "{cols:?}");
+        assert!(cols.iter().any(|c| c == "unmapped.edr_tag"), "own fields stay: {cols:?}");
+
+        let schema = |scope: &ScopeSet| {
+            build_live_schema_for_backend(&backend, scope, &quota, Utc::now(), false)
+        };
+        let admin = schema(&ScopeSet::unrestricted());
+        assert_eq!(admin.total_rows, 10);
+        assert!(!admin.time_coverage.incomplete && admin.time_coverage.min_time.is_some());
+        assert!(!serde_json::to_string(&admin).unwrap().contains("incomplete"));
+        let own = schema(&restricted);
+        assert_eq!(own.total_rows, 2);
+        assert_eq!(own.active_source_types.len(), 1);
+        assert_eq!(own.active_source_types[0].row_count, 2);
+        assert_eq!(own.active_source_types[0].min_time, None);
+        assert!(own.active_source_types[0].incomplete);
+        assert!(own.time_coverage.incomplete && own.time_coverage.min_time.is_none());
+        let text = serde_json::to_string(&own).unwrap();
+        assert!(!text.contains("salary_band") && !text.contains("hr_payroll"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// f127: SQL sees an erased subject only as the placeholder, so no function of the value
+    /// (hash, prefix, length, comparison) can bring it back.
+    #[test]
+    fn f127_erased_subjects_are_gone_before_sql_runs() {
+        let (dir, backend) = one_segment_backend(
+            "f127",
+            vec![
+                ("edr_process_ocsf", json!({
+                    "class_uid": 1007,
+                    "message": "logon by erased.person",
+                    "actor": { "user": { "name": "erased.person" } }
+                })),
+                ("edr_process_ocsf", json!({
+                    "class_uid": 1007,
+                    "message": "logon by kept.person",
+                    "actor": { "user": { "name": "kept.person" } }
+                })),
+            ],
+        );
+        let gdpr: GdprRedactionContext = (
+            "default".to_string(),
+            vec![nanosiem_core::search::external_executor::GdprTombstone {
+                tenant_id: "default".to_string(),
+                subject_identifier: "erased.person".to_string(),
+                subject_hash: None,
+                subject_type: "username".to_string(),
+                request_id: uuid::Uuid::now_v7(),
+            }],
+            None,
+        );
+        let hits = |predicate: &str| {
+            let out = execute_sandboxed_duckdb_sql_sync_with_options(
+                &backend,
+                &format!("SELECT count(*) AS n FROM ocsf_events WHERE {predicate}"),
+                None,
+                &ScopeSet::unrestricted(),
+                &AgentLaneQuota::default(),
+                10,
+                &AgentLaneCancelToken::new(),
+                false,
+                Some(&gdpr),
+            )
+            .expect("sql");
+            out.rows[0]["n"].clone()
+        };
+        for who in ["erased", "kept"] {
+            let expected = json!(i32::from(who == "kept"));
+            for predicate in [
+                format!("\"actor.user.name\" = '{who}.person'"),
+                format!("md5(\"actor.user.name\") = md5('{who}.person')"),
+                format!("reverse(\"actor.user.name\") = 'nosrep.{}'", who.chars().rev().collect::<String>()),
+                format!("substr(message, 10, 4) = '{}'", &who[..4]),
+                format!("contains(raw_event_json, '{who}')"),
+            ] {
+                assert_eq!(hits(&predicate), expected, "{predicate}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f165_relation_check_follows_duckdb_name_resolution() {
+        for bypass in [
+            // The name means the CTE only after its definition, so the body reads the catalog.
+            "WITH duckdb_tables AS (SELECT * FROM duckdb_tables) SELECT * FROM duckdb_tables",
+            "WITH sqlite_master AS (SELECT * FROM sqlite_master) SELECT * FROM sqlite_master",
+            "WITH RECURSIVE pg_class AS (SELECT * FROM pg_class) SELECT * FROM pg_class",
+            "WITH RECURSIVE t AS (SELECT * FROM t UNION ALL SELECT * FROM t) SELECT * FROM t",
+            "WITH a AS (SELECT * FROM pg_tables), pg_tables AS (SELECT 1) SELECT * FROM a",
+            // A CTE of a subquery is not visible outside it.
+            "SELECT * FROM (WITH pg_tables AS (SELECT 1 AS x) SELECT * FROM pg_tables) q, pg_tables",
+            // First relation inside a parenthesized join.
+            "SELECT * FROM (sqlite_master CROSS JOIN ocsf_events)",
+            "SELECT * FROM ((duckdb_columns) JOIN ocsf_events ON true)",
+            "SELECT * FROM (\"/etc/passwd\" CROSS JOIN ocsf_events)",
+            "SELECT (SELECT count(*) FROM (pg_tables CROSS JOIN ocsf_events)) AS n",
+            // Functions and other relation forms.
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT * FROM query_table('ocsf_events')",
+            "SELECT * FROM json_execute_serialized_sql('{}')",
+            "SELECT * FROM ocsf_events, LATERAL (SELECT * FROM duckdb_functions()) f",
+            "SELECT 'temp_directory'.current_setting()",
+            "SELECT main.\"getenv\"('HOME')",
+            "SELECT * FROM main.ocsf_events",
+            "SELECT * FROM temp.ocsf_events",
+            "SELECT * FROM memory.main.ocsf_events",
+            "FROM ocsf_events",
+        ] {
+            assert!(
+                matches!(validate_agentlane_sql(bypass), Err(AgentLaneError::SqlRejected(_))),
+                "must be rejected: {bypass}"
+            );
+        }
+        for normal in [
+            "WITH ocsf_events AS (SELECT * FROM ocsf_events WHERE class_uid = 1007) SELECT count(*) FROM ocsf_events",
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t",
+            "WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT * FROM b JOIN a USING (x)",
+            "SELECT * FROM (WITH q AS (SELECT * FROM ocsf_events) SELECT * FROM q) LIMIT 5",
+            "SELECT * FROM (ocsf_process_activity p JOIN ocsf_authentication a ON p.source_type = a.source_type)",
+            "SELECT count(*) FROM ocsf_events WHERE \"user.name\" IS DISTINCT FROM \"actor.user.name\"",
+            "SELECT count(*) FROM ocsf_events WHERE \"user.name\" IS NOT DISTINCT FROM 'jdoe'",
+            "SELECT substring(source_type FROM 1 FOR 3), trim(BOTH ' ' FROM source_type) FROM ocsf_events",
+            "SELECT source_type, count(*) FILTER (WHERE status_id = 2) FROM ocsf_events GROUP BY ALL HAVING count(*) > 1",
+            "SELECT *, row_number() OVER (PARTITION BY source_type ORDER BY event_time_ms) AS rn FROM ocsf_events QUALIFY rn = 1",
+            "SELECT * EXCLUDE (raw_event_json) FROM ocsf_events UNION ALL BY NAME SELECT * EXCLUDE (raw_event_json) FROM ocsf_events",
+            "SELECT json_extract_string(raw_event_json, '$.a.b')::VARCHAR AS b FROM ocsf_events WHERE event_time_ms BETWEEN 1 AND 2",
+            "SELECT e.source_type, (SELECT max(event_time_ms) FROM ocsf_authentication a WHERE a.source_type = e.source_type) FROM ocsf_events e",
+            "SELECT list_transform([1, 2], x -> x + 1), CASE WHEN 1 IN (SELECT class_uid FROM ocsf_events) THEN 1 ELSE 0 END",
+            "SELECT v.x FROM (VALUES (1), (2)) v(x)",
+        ] {
+            let checked = validate_agentlane_sql(normal);
+            assert!(checked.is_ok(), "must be allowed: {normal}: {checked:?}");
+        }
+    }
+
+    fn rejection(sql: &str) -> String {
+        match validate_agentlane_sql(sql) {
+            // A syntax error would prove nothing about the guard.
+            Err(AgentLaneError::SqlRejected(reason)) if !reason.contains("Could not parse") => reason,
+            other => panic!("must be rejected: {sql}: {other:?}"),
+        }
+    }
+
+    /// Only reviewed functions run, whatever way they are written. The error names the function.
+    #[test]
+    fn unreviewed_functions_are_refused_by_name() {
+        for (call, name) in [
+            ("json_serialize_sql(repeat('(', 50000) || '1')", "json_serialize_sql"),
+            ("json_serialize_plan('SELECT 1')", "json_serialize_plan"),
+            ("json_deserialize_sql('{}')", "json_deserialize_sql"),
+            ("sleep_ms(60000)", "sleep_ms"),
+            ("pg_get_viewdef(1)", "pg_get_viewdef"),
+            ("PG_Get_ViewDef(1)", "pg_get_viewdef"),
+            ("\"pg_get_viewdef\"(1)", "pg_get_viewdef"),
+            ("current_database()", "current_database"),
+            ("current_schemas(true)", "current_schemas"),
+            ("current_setting('memory_limit')", "current_setting"),
+            ("current_query()", "current_query"),
+            ("getenv('HOME')", "getenv"),
+            ("version()", "version"),
+            ("txid_current()", "txid_current"),
+            ("nextval('s')", "nextval"),
+            ("getvariable('v')", "getvariable"),
+            ("read_text('/etc/passwd')", "read_text"),
+            ("no_such_function(1)", "no_such_function"),
+            // Reached through another function, a lambda, a window or a filter.
+            ("list_transform([1], x -> sleep_ms(x))", "sleep_ms"),
+            ("list_filter([1, 2], a -> a > pg_backend_pid())", "pg_backend_pid"),
+            // One row is enough to double a text 40 times, outside DuckDB's memory limit.
+            ("list_reduce(['a', 'b'], lambda a, b: a || a)", "list_reduce"),
+            ("array_reduce(['a', 'b'], lambda a, b: a || a)", "array_reduce"),
+            ("reduce(['a', 'b'], lambda a, b: a || a)", "reduce"),
+            ("coalesce(NULL, current_setting('threads'))", "current_setting"),
+            ("sum(1) OVER (ORDER BY sleep_ms(1))", "sleep_ms"),
+            ("count(*) FILTER (WHERE current_schema() = 'main')", "current_schema"),
+            ("CASE WHEN true THEN getenv('HOME') END", "getenv"),
+        ] {
+            let reason = rejection(&format!("SELECT {call} AS x"));
+            assert!(reason.contains(name), "{call}: {reason}");
+        }
+        for sql in [
+            // A name with a schema or catalog, and the method form of a call.
+            "SELECT main.lower('A')",
+            "SELECT system.main.lower('A')",
+            "SELECT pg_catalog.pg_get_viewdef(1)",
+            "SELECT memory.lower('A')",
+            "SELECT memory.main.lower('A')",
+            "SELECT e.source_type.lower() FROM ocsf_events e",
+            "SELECT source_type.getenv() FROM ocsf_events",
+            "SELECT current_user.lower()",
+            "SELECT source_type.repeat(5) FROM ocsf_events",
+            "SELECT source_type.json_extract('$.a') FROM ocsf_events",
+            // Functions written as something else.
+            "SELECT current_schema",
+            "SELECT current_catalog",
+            "SELECT current_user",
+            "SELECT list_aggr([1], 'variant_group_array')",
+            "SELECT list_aggregate([1], source_type) FROM ocsf_events",
+            "SELECT count(*) EXPORT_STATE FROM ocsf_events",
+            "SELECT '{}'::variant",
+            "SELECT CAST('POINT(1 1)' AS GEOMETRY)",
+            "SELECT TRY_CAST([source_type] AS VARIANT[]) FROM ocsf_events",
+            // Hidden where a tree walk may not look.
+            "SELECT * FROM ocsf_events AT (VERSION => (SELECT sleep_ms(1)))",
+            "SELECT * FROM ocsf_events AT (TIMESTAMP => TIMESTAMP '2026-01-01')",
+            "WITH q AS MATERIALIZED (SELECT sleep_ms(1) AS x) SELECT * FROM q",
+            "WITH q AS NOT MATERIALIZED (SELECT * FROM duckdb_settings()) SELECT * FROM q",
+            "WITH RECURSIVE t(a) USING KEY (a) AS (SELECT 1 UNION SELECT sleep_ms(1) FROM t) SELECT * FROM t",
+            "SELECT 1 LIMIT (SELECT sleep_ms(1))",
+            "SELECT 1 OFFSET (SELECT sleep_ms(1))",
+            "SELECT 1 ORDER BY (SELECT sleep_ms(1))",
+            "SELECT DISTINCT ON (sleep_ms(1)) 1",
+            "SELECT count(*) FROM ocsf_events GROUP BY sleep_ms(1)",
+            "SELECT count(*) FROM ocsf_events GROUP BY CUBE (sleep_ms(1))",
+            "SELECT count(*) FROM ocsf_events HAVING sleep_ms(1) > 0",
+            "SELECT 1 FROM ocsf_events QUALIFY row_number() OVER (ORDER BY sleep_ms(1)) = 1",
+            "SELECT * FROM ocsf_events a JOIN ocsf_events b ON sleep_ms(1) = 1",
+            "SELECT * FROM ocsf_events TABLESAMPLE 10% WHERE sleep_ms(1) = 1",
+            "SELECT * REPLACE (sleep_ms(1) AS source_type) FROM ocsf_events",
+            "SELECT COLUMNS(c -> getenv(c) = '') FROM ocsf_events",
+            "SELECT * FROM (VALUES (sleep_ms(1))) v",
+            "SELECT * FROM (SELECT 1 UNION ALL SELECT sleep_ms(1))",
+            "SELECT 1 WHERE EXISTS (SELECT sleep_ms(1))",
+            "SELECT sum(1) OVER w WINDOW w AS (PARTITION BY sleep_ms(1))",
+            "SELECT * FROM glob('/etc/*')",
+            "SELECT * FROM read_csv_auto('/etc/passwd')",
+            "SELECT * FROM '/etc/passwd'",
+            "SELECT * FROM pragma_table_info('ocsf_events')",
+        ] {
+            rejection(sql);
+        }
+    }
+
+    /// Calls whose size comes from their arguments: DuckDB's memory limit does not cover them.
+    #[test]
+    fn functions_that_grow_memory_are_bounded() {
+        for sql in [
+            "SELECT repeat('a', 1000000000)",
+            "SELECT repeat(repeat('a', 10000), 10000)",
+            "SELECT repeat('a', class_uid) FROM ocsf_events",
+            "SELECT lpad('a', 1000000000, 'b')",
+            "SELECT rpad('a', class_uid * 100000, 'b') FROM ocsf_events",
+            "SELECT * FROM range(1000000000000)",
+            "SELECT range(0, 1000000000)",
+            "SELECT * FROM generate_series(1, 100000000)",
+            "SELECT range(0, 100000 * 2000)",
+            "SELECT range(-1000000000, 0)",
+            "SELECT range(0, 1000000000::BIGINT)",
+            "SELECT range(0, '1000000000'::BIGINT)",
+            "SELECT range(0, len(message) * 1000) FROM ocsf_events",
+            "SELECT range(0, event_time_ms) FROM ocsf_events",
+            "SELECT range(0, (SELECT max(event_time_ms) FROM ocsf_events))",
+            "SELECT range(0, 100000, 0.0001)",
+            "SELECT generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02', INTERVAL '1 millisecond')",
+            "SELECT generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-03', INTERVAL 1 SECOND)",
+            "SELECT generate_series(TIMESTAMP '2020-01-01', now(), INTERVAL 1 MINUTE)",
+            "SELECT generate_series(now()::TIMESTAMP - INTERVAL '10 minutes', now()::TIMESTAMP, INTERVAL '1 microsecond')",
+            "SELECT generate_series(epoch_ms(min(event_time_ms)), epoch_ms(max(event_time_ms)), INTERVAL 10 SECOND) FROM ocsf_events",
+            "SELECT generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02', INTERVAL '1 hour' / 1000000)",
+            "SELECT generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02', INTERVAL (0.001) HOUR)",
+            "SELECT format('{:1000000000d}', 1)",
+            "SELECT format('{:{}d}', 1, 1000000000)",
+            "SELECT printf('%1000000000d', 1)",
+            "SELECT repeat(message, 100) FROM ocsf_events",
+            "SELECT unnest(range(0, 60000)), unnest(range(0, 60000))",
+            "SELECT list_transform(range(0, 1000), lambda x: range(0, 1000))",
+            "SELECT list_transform(range(0, 1000), lambda x: repeat('a', 1000))",
+            "SELECT list_transform(range(0, 10000), lambda x: message || x) FROM ocsf_events",
+            "SELECT unnest(list_transform(range(0, 10000), lambda x: message || x)) FROM ocsf_events",
+            "SELECT unnest(range(0, least(event_time_ms, 10000))) FROM ocsf_events",
+            "SELECT printf('%*d', 1000000000, 1)",
+            "SELECT printf(source_type, 1) FROM ocsf_events",
+            // Not a number, infinity and a step of zero.
+            "SELECT unnest(range(0, 1e999::BIGINT))",
+            "SELECT repeat('a', 1e999::BIGINT)",
+            "SELECT unnest(range(0, 1e999 * 0))",
+            "SELECT unnest(range(0, 10, 0))",
+            "SELECT unnest(range(0, 0, 0))",
+            "SELECT unnest(generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02', INTERVAL 'nan hours'))",
+            "SELECT unnest(generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02', INTERVAL 'inf hours'))",
+            "SELECT unnest(generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02', INTERVAL '0 hours'))",
+            "SELECT unnest(generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-01', INTERVAL 0 HOUR))",
+            "SELECT generate_series(epoch_ms(min(event_time_ms)), epoch_ms(max(event_time_ms)), INTERVAL 'inf hours') FROM ocsf_events",
+            // Fixed times this code cannot read are not times from the data.
+            "SELECT generate_series(epoch_ms(0), epoch_ms(4102444800000), INTERVAL 1 MINUTE)",
+            "SELECT generate_series(make_timestamp(1900, 1, 1, 0, 0, 0.0), now()::TIMESTAMP, INTERVAL 1 MINUTE)",
+            "SELECT generate_series(strptime('1900', '%Y'), now()::TIMESTAMP, INTERVAL 1 MINUTE)",
+            "SELECT TIMESTAMP '1900-01-01' AS now, unnest(generate_series(now, now()::TIMESTAMP, INTERVAL 1 SECOND))",
+            "SELECT unnest(range(0, least(user, 50000))) FROM (SELECT class_uid AS user FROM ocsf_events)",
+            "SELECT TIMESTAMP '1900-01-01' AS a, generate_series(a, now()::TIMESTAMP, INTERVAL 1 MINUTE)",
+            // `least` limits a value from above only.
+            "SELECT unnest(range(least(-1000000000, 10), 0))",
+            "SELECT unnest(range(0, least(-1000000000, 10), -1))",
+            "SELECT unnest(range(0, 0 - least(-1000000000, 10)))",
+            "SELECT repeat('a', abs(least(-1000000000, 10)))",
+            // One argument, many copies.
+            "SELECT printf('%1$s%1$s', message) FROM ocsf_events",
+            "SELECT printf('%1$s%01$s', message) FROM ocsf_events",
+            "SELECT format('{0}{0}', message) FROM ocsf_events",
+            "SELECT format('{:}<1000000000}', message) FROM ocsf_events",
+            // Names change the order, and an object is an argument too.
+            "SELECT repeat(count := 1000000000, string := 'a')",
+            "SELECT unnest(range(0, class_uid.\"+\"(5))) FROM ocsf_events",
+            "SELECT array_resize([1], 1000000000)",
+            "SELECT list_resize([1], 1000000000)",
+        ] {
+            rejection(sql);
+        }
+        let nested = (0..12).fold("1".to_string(), |inner, i| {
+            format!("list_transform([1], x{i} -> {inner})")
+        });
+        rejection(&format!("SELECT {nested}"));
+        rejection(&format!("SELECT {}", vec!["a"; 500].join(".")));
+    }
+
+    /// `**` and `..` recurse once per level of the document. DuckDB does that for every path it
+    /// knows while it plans the query, however the path is written.
+    #[test]
+    fn recursive_json_paths_are_refused() {
+        for path in [
+            "'$.**'", "'$**'", "'$.a.**.b'", "'$..a'", "'$..*'", "'$..[0]'", "'x\".**.\"y'",
+            "'$.**'::VARCHAR", "['$.a', '$.**']", "'$.*' || '*'", "concat('$.*', '*')",
+            "'$.**' COLLATE NOCASE", "'$.*' || left(user, 0) || '*'",
+            "'$.*' || left(current_date::VARCHAR, 0) || '*'",
+            "json_extract_string('{\"p\":\"$.**\"}', 'p')", "CASE WHEN true THEN '$.**' END",
+        ] {
+            for sql in [
+                format!("SELECT json_extract(raw_event_json, {path}) FROM ocsf_events"),
+                format!("SELECT json_extract_string(raw_event_json, {path}) FROM ocsf_events"),
+                format!("SELECT json_keys(raw_event_json, {path}) FROM ocsf_events"),
+                format!("SELECT raw_event_json::JSON ->> ({path}) FROM ocsf_events"),
+                format!("SELECT raw_event_json::JSON -> ({path}) FROM ocsf_events"),
+                format!("SELECT {path} AS p, json_extract(raw_event_json, p) FROM ocsf_events"),
+                format!("SELECT list_transform([raw_event_json::JSON -> ({path})], lambda x: x) FROM ocsf_events"),
+            ] {
+                rejection(&sql);
+            }
+        }
+        rejection("SELECT json_extract(path := '$.**', json := raw_event_json) FROM ocsf_events");
+        rejection("SELECT json_merge_patch_diff(raw_event_json, raw_event_json) FROM ocsf_events");
+        for sql in [
+            "SELECT json_extract(raw_event_json, '$.process.*') FROM ocsf_events",
+            "SELECT json_extract(raw_event_json, '$.items[*].name') FROM ocsf_events",
+            "SELECT json_extract(raw_event_json, ['$.a', '$.b']) FROM ocsf_events",
+            "SELECT raw_event_json::JSON -> 'a' -> 0 ->> '$.b' FROM ocsf_events",
+            "SELECT k, json_extract(raw_event_json, '$.' || k) FROM (SELECT raw_event_json, unnest(json_keys(raw_event_json)) AS k FROM ocsf_events)",
+            "SELECT list_transform([1], lambda x: 1 + 2), list_transform([1], x -> 1 + 2)",
+            "SELECT COLUMNS(c -> c LIKE '%name') FROM ocsf_events",
+        ] {
+            let checked = validate_agentlane_sql(sql);
+            assert!(checked.is_ok(), "{sql}: {checked:?}");
+        }
+    }
+
+    #[test]
+    fn field_widths_are_read_like_duckdb_reads_them() {
+        for (format, printf, widths) in [
+            ("CVE-2026-31337 host=%s", true, Some(0.0)),
+            ("since 20260101: %s", true, Some(0.0)),
+            ("%-10s|%5.2f|%%99999|%05d", true, Some(22.0)),
+            ("%1$10s %2$s", true, Some(10.0)),
+            ("100% done", true, Some(0.0)),
+            ("%*d", true, None),
+            ("%.*f", true, None),
+            ("%1$s %1$s", true, None),
+            ("%2$s %02$s", true, None),
+            ("Alert on port 54321: {}", false, Some(0.0)),
+            ("{:>10} {{99999}} {:,}", false, Some(10.0)),
+            ("{0:<5} {1:.3f}", false, Some(8.0)),
+            ("{:}<70000}", false, Some(70_000.0)),
+            ("{:é>7}", false, Some(7.0)),
+            ("{0} {0}", false, None),
+            ("{:{}}", false, None),
+            ("{:.{}}", false, None),
+        ] {
+            assert_eq!(field_widths(format, printf), widths, "{format}");
+        }
+    }
+
+    /// The total stays usable after an amount that does not count.
+    #[test]
+    fn only_real_amounts_are_within_a_limit() {
+        for bad in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(-1.0)] {
+            assert!(!add_within(&mut 0.0, bad, 10.0), "{bad:?}");
+        }
+        let mut total = 0.0;
+        assert!(add_within(&mut total, Some(10.0), 10.0));
+        assert!(!add_within(&mut total, Some(0.5), 10.0));
+    }
+
+    /// Text that could exhaust a parser's stack is refused before it is parsed.
+    #[test]
+    fn deep_sql_is_refused_and_the_guard_keeps_working() {
+        for deep in [
+            format!("SELECT {}1{}", "(".repeat(50_000), ")".repeat(50_000)),
+            format!("SELECT {}1{}", "[".repeat(50_000), "]".repeat(50_000)),
+            format!("SELECT {}1", "NOT ".repeat(50_000)),
+            format!("SELECT {}1", "- ".repeat(50_000)),
+            format!("SELECT 1{}", " + 1".repeat(50_000)),
+            format!("SELECT {}1{}", "CASE WHEN true THEN ".repeat(5_000), " END".repeat(5_000)),
+            format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(5_000)),
+        ] {
+            assert!(validate_agentlane_sql(&deep).is_err(), "{}", &deep[..40]);
+            validate_agentlane_sql("SELECT count(*) FROM ocsf_events").expect("still works");
+        }
+        // Short enough for the length limit, so the depth guard has to stop them.
+        for (open, close) in [
+            ("(", ")"), ("[", "]"), ("{'a':", "}"), ("NOT ", ""), ("- ", ""), ("abs(", ")"),
+            ("(SELECT ", ")"), ("CASE WHEN true THEN ", " END"), ("EXISTS (SELECT 1 WHERE ", ")"),
+        ] {
+            let levels = (MAX_SQL_LENGTH_BYTES - 100) / (open.len() + close.len());
+            let body = format!("{}1{}", open.repeat(levels), close.repeat(levels));
+            for deep in [format!("SELECT {body}"), format!("SELECT E'\\'' || {body} || E'\\''")] {
+                assert!(deep.len() <= MAX_SQL_LENGTH_BYTES);
+                let started = std::time::Instant::now();
+                assert!(validate_agentlane_sql(&deep).is_err(), "{open}");
+                assert!(started.elapsed() < std::time::Duration::from_secs(5), "{open}");
+                validate_agentlane_sql("SELECT count(*) FROM ocsf_events").expect("still works");
+            }
+        }
+    }
+
+    /// Queries analysts and agents write every day. They run, not only pass the guard.
+    #[test]
+    fn realistic_analyst_queries_run() {
+        let process = |cmd: &str, user: &str, host: &str| {
+            json!({
+                "class_uid": 1007, "activity_id": 1, "severity_id": 3,
+                "message": format!("process {cmd}"),
+                "device": { "hostname": host },
+                "actor": { "user": { "name": user }, "process": { "name": "explorer.exe" } },
+                "process": { "name": "powershell.exe", "cmd_line": cmd, "pid": 41 },
+                "src_endpoint": { "ip": "10.1.6.176" },
+                "dst_endpoint": { "ip": "203.0.113.9", "port": 443 },
+                "tags": ["a", "b"]
+            })
+        };
+        let (dir, backend) = one_segment_backend(
+            "analyst",
+            vec![
+                ("edr_process_ocsf", process("powershell -enc SQBFAFgA", "jdoe", "ws-1")),
+                ("edr_process_ocsf", process("powershell -nop -w hidden", "asmith", "ws-2")),
+                ("edr_process_ocsf", process("whoami /all", "jdoe", "ws-1")),
+                ("windows_sysmon", process("net user /domain", "svc_backup", "dc-1")),
+            ],
+        );
+        let long_or = (0..150)
+            .map(|i| format!("\"src_endpoint.ip\" = '10.0.0.{i}'"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let long_and = (0..150)
+            .map(|i| format!("\"process.name\" <> 'tool{i}.exe'"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let many_unions = (0..60)
+            .map(|i| format!("SELECT {i} AS rule, count(*) AS n FROM ocsf_events WHERE severity_id > {}", i % 6))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let long_in = (0..1_500).map(|i| format!("'h{i}'")).collect::<Vec<_>>().join(", ");
+        let long_case = (0..100).map(|i| format!("WHEN \"process.pid\" = {i} THEN 'p{i}'")).collect::<Vec<_>>().join(" ");
+        let mut queries = vec![
+            format!("SELECT count(*) FROM ocsf_events WHERE {long_or}"),
+            format!("SELECT count(*) FROM ocsf_events WHERE {long_and}"),
+            many_unions,
+            format!("SELECT count(*) FROM ocsf_events WHERE \"device.hostname\" NOT IN ({long_in})"),
+            format!("SELECT CASE {long_case} ELSE 'other' END AS p FROM ocsf_events"),
+        ];
+        queries.extend([
+            r#"SELECT "device.hostname", count(*) AS n FROM ocsf_process_activity GROUP BY 1 ORDER BY n DESC LIMIT 10"#,
+            r#"SELECT DISTINCT "actor.user.name" FROM ocsf_events WHERE "process.cmd_line" ILIKE '%-enc%'"#,
+            r#"SELECT * FROM ocsf_events WHERE regexp_matches("process.cmd_line", '(?i)powershell.*(enc|hidden)') LIMIT 5"#,
+            r#"SELECT regexp_extract("process.cmd_line", '-enc\s+(\S+)', 1) AS payload FROM ocsf_events"#,
+            r#"SELECT from_base64('SQBFAFgA')::VARCHAR AS decoded"#,
+            r#"SELECT "actor.user.name", count(DISTINCT "device.hostname") AS hosts FROM ocsf_events GROUP BY 1 HAVING count(DISTINCT "device.hostname") >= 1"#,
+            r#"SELECT date_trunc('hour', epoch_ms(event_time_ms)) AS hour, count(*) AS n FROM ocsf_events GROUP BY hour ORDER BY hour"#,
+            r#"SELECT time_bucket(INTERVAL '15 minutes', epoch_ms(event_time_ms)) AS slot, count(*) FROM ocsf_events GROUP BY slot"#,
+            r#"SELECT strftime(epoch_ms(event_time_ms), '%Y-%m-%d %H:%M') AS at, extract('dow' FROM epoch_ms(event_time_ms)) AS dow FROM ocsf_events"#,
+            r#"SELECT count(*) FROM ocsf_events WHERE epoch_ms(event_time_ms) > now()::TIMESTAMP - INTERVAL 7 DAY"#,
+            r#"SELECT date_diff('minute', min(epoch_ms(event_time_ms)), max(epoch_ms(event_time_ms))) AS span FROM ocsf_events"#,
+            r#"SELECT *, lag(event_time_ms) OVER (PARTITION BY "actor.user.name" ORDER BY event_time_ms) AS previous FROM ocsf_events"#,
+            r#"SELECT "actor.user.name", rank() OVER (ORDER BY count(*) DESC) AS place FROM ocsf_events GROUP BY 1"#,
+            r#"SELECT "device.hostname", count(*) OVER w AS running FROM ocsf_events WINDOW w AS (ORDER BY event_time_ms ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"#,
+            r#"SELECT * FROM ocsf_events QUALIFY row_number() OVER (PARTITION BY "actor.user.name" ORDER BY event_time_ms DESC) = 1"#,
+            r#"WITH enc AS (SELECT * FROM ocsf_events WHERE "process.cmd_line" LIKE '%-enc%'), users AS (SELECT DISTINCT "actor.user.name" AS u FROM enc) SELECT e."process.cmd_line" FROM ocsf_events e JOIN users ON e."actor.user.name" = users.u"#,
+            r#"SELECT a."device.hostname", b."device.hostname" FROM ocsf_events a JOIN ocsf_events b ON a."actor.user.name" = b."actor.user.name" AND a.event_time_ms < b.event_time_ms"#,
+            r#"SELECT p."actor.user.name", count(a.event_time_ms) FROM ocsf_process_activity p LEFT JOIN ocsf_authentication a ON a."user.name" = p."actor.user.name" GROUP BY 1"#,
+            r#"SELECT a.event_time_ms FROM ocsf_events a ASOF JOIN ocsf_events b ON a."device.hostname" = b."device.hostname" AND a.event_time_ms >= b.event_time_ms"#,
+            r#"SELECT "actor.user.name" FROM ocsf_events e WHERE EXISTS (SELECT 1 FROM ocsf_events x WHERE x."actor.user.name" = e."actor.user.name" AND x."process.cmd_line" LIKE 'whoami%')"#,
+            r#"SELECT json_extract_string(raw_event_json, '$.process.cmd_line') AS cmd FROM ocsf_events"#,
+            r#"SELECT raw_event_json::JSON ->> '$.device.hostname' AS host, raw_event_json::JSON -> 'process' ->> 'name' AS process FROM ocsf_events"#,
+            r#"SELECT json_keys(raw_event_json, '$.process') AS keys, json_array_length(raw_event_json, '$.tags') AS tags FROM ocsf_events"#,
+            r#"SELECT unnest(CAST(json_extract(raw_event_json, '$.tags') AS VARCHAR[])) AS tag FROM ocsf_events"#,
+            r#"SELECT p.name, p['pid'] FROM (SELECT CAST(json_extract(raw_event_json, '$.process') AS STRUCT(cmd_line VARCHAR, name VARCHAR, pid BIGINT)) AS p FROM ocsf_events)"#,
+            r#"SELECT {'user': "actor.user.name", 'host': "device.hostname"} AS who FROM ocsf_events"#,
+            r#"SELECT m['jdoe'] FROM (SELECT map_from_entries(list(("actor.user.name", "device.hostname"))) AS m FROM ocsf_events GROUP BY event_time_ms)"#,
+            r#"SELECT MAP {'a': 1}['a'] AS one, struct_pack(x := 1).x AS x, [1, 2, 3][1:2] AS part"#,
+            r#"SELECT list_filter(string_split("process.cmd_line", ' '), lambda x: starts_with(x, '-')) AS flags FROM ocsf_events"#,
+            r#"SELECT list_transform(list_distinct(list("device.hostname")), lambda h: upper(h)) AS hosts FROM ocsf_events"#,
+            r#"SELECT [upper(x) FOR x IN string_split("process.cmd_line", ' ') IF length(x) > 2] AS words FROM ocsf_events"#,
+            r#"SELECT string_agg("process.name", ', ' ORDER BY event_time_ms) AS chain, arg_max("process.cmd_line", event_time_ms) AS last FROM ocsf_events GROUP BY "device.hostname""#,
+            r#"SELECT approx_count_distinct("device.hostname"), quantile_cont(length("process.cmd_line"), 0.95), median("process.pid"), stddev("process.pid") FROM ocsf_events"#,
+            r#"SELECT round(avg(length("process.cmd_line")), 2) AS size, sum(CASE WHEN severity_id >= 3 THEN 1 ELSE 0 END) AS high FROM ocsf_events"#,
+            r#"SELECT "device.hostname", source_type, count(*) FROM ocsf_events GROUP BY GROUPING SETS (("device.hostname"), (source_type), ())"#,
+            r#"SELECT "device.hostname", count(*) FILTER (WHERE source_type = 'windows_sysmon') AS sysmon, count(*) FILTER (WHERE source_type <> 'windows_sysmon') AS other FROM ocsf_events GROUP BY 1"#,
+            r#"SELECT coalesce("user.name", "actor.user.name", 'unknown') AS account, nullif("device.hostname", '') AS host FROM ocsf_events"#,
+            r#"SELECT split_part("src_endpoint.ip", '.', 1) || '.' || split_part("src_endpoint.ip", '.', 2) AS net, count(*) FROM ocsf_events GROUP BY net"#,
+            r#"SELECT md5("process.cmd_line") AS m, sha256("process.cmd_line") AS s, levenshtein("process.name", 'powershel1.exe') AS distance FROM ocsf_events"#,
+            r#"SELECT COLUMNS('.*hostname') FROM ocsf_events"#,
+            r#"SELECT * EXCLUDE (raw_event_json) REPLACE (upper(source_type) AS source_type) FROM ocsf_events"#,
+            r#"WITH RECURSIVE hours(h) AS (SELECT 0 UNION ALL SELECT h + 1 FROM hours WHERE h < 23) SELECT h, count(event_time_ms) FROM hours LEFT JOIN ocsf_events ON hour(epoch_ms(event_time_ms)) = h GROUP BY h"#,
+            "SELECT unnest(range(0, len(message) - 1)) AS i FROM ocsf_events",
+            "SELECT unnest(range(0, least(class_uid, 1000))) AS i FROM ocsf_events",
+            "SELECT unnest(range(10, -10, -2)) AS i",
+            "SELECT count(*) FROM (SELECT unnest(range(0, 50000)) AS i)",
+            "SELECT list_transform(range(0, 24), lambda h: h * 2) AS hours",
+            "SELECT list_transform([1, 255], lambda b: lpad(hex(b), 2, '0')) AS bytes",
+            r#"SELECT "process.name", repeat('*', least(count(*), 50)) AS bar FROM ocsf_events GROUP BY 1"#,
+            r#"SELECT rpad("process.name", 30, ' ') || lpad(CAST(count(*) AS VARCHAR), 8, ' ') AS line FROM ocsf_events GROUP BY "process.name""#,
+            "SELECT unnest(generate_series(now()::TIMESTAMP - INTERVAL '1 day', now()::TIMESTAMP, INTERVAL '1 hour')) AS h",
+            "SELECT unnest(generate_series(DATE '2026-01-01', DATE '2026-02-01', INTERVAL 1 DAY)) AS d",
+            "SELECT unnest(generate_series(now()::TIMESTAMP - INTERVAL 1 HOUR, now()::TIMESTAMP, to_minutes(5))) AS m",
+            "SELECT unnest(generate_series(now()::TIMESTAMP - INTERVAL '10 minutes', now()::TIMESTAMP, INTERVAL '1 second')) AS s",
+            "SELECT unnest(generate_series(now()::TIMESTAMP - INTERVAL 10 MINUTE, now()::TIMESTAMP, INTERVAL 10 SECOND)) AS s",
+            "SELECT unnest(generate_series(TIMESTAMP '2026-01-01 10:00:00', TIMESTAMP '2026-01-01 10:10:00', INTERVAL '1 second')) AS s",
+            "SELECT unnest(generate_series(date_trunc('minute', now()::TIMESTAMP) - INTERVAL '10 minutes', now()::TIMESTAMP, INTERVAL '10 seconds')) AS s",
+            "SELECT unnest(range(CAST(now() AS TIMESTAMP) - INTERVAL 1 MINUTE, CAST(now() AS TIMESTAMP), INTERVAL 500 MILLISECONDS)) AS s",
+            "SELECT unnest(generate_series(epoch_ms(min(event_time_ms)), epoch_ms(max(event_time_ms)), INTERVAL 1 MINUTE)) AS m FROM ocsf_events",
+            r#"SELECT r.day, count(e.event_time_ms) FROM (SELECT unnest(range(0, 7)) AS day) r LEFT JOIN ocsf_events e ON e.class_uid = r.day GROUP BY 1"#,
+            r#"SELECT "actor.user.name" FROM ocsf_events WHERE "process.name" = 'powershell.exe' INTERSECT SELECT "actor.user.name" FROM ocsf_events WHERE "process.cmd_line" LIKE 'whoami%'"#,
+            r#"SELECT printf('%s@%s', "actor.user.name", "device.hostname") AS who, format('{:>10}', "process.name") AS name, repeat('*', 5) AS bar FROM ocsf_events"#,
+            r#"SELECT TRY_CAST("dst_endpoint.port" AS INTEGER) BETWEEN 1 AND 1024 AS low_port, typeof(severity_id) FROM ocsf_events"#,
+            // Calls written after the column, and `user` as a name.
+            r#"SELECT "process.name".lower() AS name, "actor.user.name".upper().substr(1, 3) AS who FROM ocsf_events"#,
+            r#"SELECT "process.cmd_line".string_split(' ').list_filter(lambda x: x <> '') AS words FROM ocsf_events"#,
+            r#"SELECT user, count(*) FROM (SELECT "actor.user.name" AS user FROM ocsf_events) GROUP BY user"#,
+            r#"SELECT "actor.user.name" AS user, count(*) AS n FROM ocsf_events GROUP BY user ORDER BY user"#,
+            // Alert texts.
+            r#"SELECT printf('CVE-2026-31337 host=%s', "device.hostname") FROM ocsf_events"#,
+            r#"SELECT format('Alert on port 54321: {}', "src_endpoint.ip") FROM ocsf_events"#,
+            r#"SELECT printf('since 20260101: %s', message) FROM ocsf_events"#,
+            r#"SELECT printf('%-20s %5d', "process.name", count(*)) AS line FROM ocsf_events GROUP BY "process.name""#,
+            r#"SELECT format('{1} on {0}', "device.hostname", "actor.user.name") AS text FROM ocsf_events"#,
+            // Dashboards.
+            r#"SELECT time_bucket(INTERVAL '1 hour', epoch_ms(event_time_ms)) AS bucket, severity_id, count(*) AS n FROM ocsf_events WHERE event_time_ms >= epoch_ms(TIMESTAMP '2026-01-01 00:00:00') GROUP BY ALL ORDER BY bucket"#,
+            r#"SELECT count(*) AS total, count(DISTINCT "device.hostname") AS hosts, count(DISTINCT "actor.user.name") AS users FROM ocsf_events"#,
+            r#"WITH hours AS (SELECT unnest(generate_series(date_trunc('hour', now()::TIMESTAMP) - INTERVAL 1 DAY, now()::TIMESTAMP, INTERVAL 1 HOUR)) AS h) SELECT h, count(e.event_time_ms) AS n FROM hours LEFT JOIN ocsf_events e ON date_trunc('hour', epoch_ms(e.event_time_ms)) = h GROUP BY h ORDER BY h"#,
+            r#"SELECT "process.name", count(*) AS n, round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS percent FROM ocsf_events GROUP BY 1 ORDER BY n DESC LIMIT 20"#,
+            r#"SELECT dayname(epoch_ms(event_time_ms)) AS day, hour(epoch_ms(event_time_ms)) AS hour, count(*) AS n FROM ocsf_events GROUP BY ALL"#,
+            r#"SELECT "dst_endpoint.port", count(*) FROM ocsf_network_activity WHERE "dst_endpoint.port" IN (22, 3389, 445) GROUP BY 1"#,
+            // Hunts.
+            r#"SELECT "user.name", "src_endpoint.ip", count(*) FILTER (WHERE status_id = 2) AS failed, count(*) FILTER (WHERE status_id = 1) AS ok FROM ocsf_authentication GROUP BY ALL HAVING count(*) FILTER (WHERE status_id = 2) >= 10 AND count(*) FILTER (WHERE status_id = 1) > 0"#,
+            r#"WITH s AS (SELECT "actor.user.name" AS u, event_time_ms, lag(event_time_ms) OVER (PARTITION BY "actor.user.name" ORDER BY event_time_ms) AS p FROM ocsf_events), n AS (SELECT *, sum(CASE WHEN p IS NULL OR event_time_ms - p > 1800000 THEN 1 ELSE 0 END) OVER (PARTITION BY u ORDER BY event_time_ms) AS session FROM s) SELECT u, session, count(*) AS events, max(event_time_ms) - min(event_time_ms) AS length FROM n GROUP BY ALL"#,
+            r#"SELECT "query.hostname", length("query.hostname") AS size, "src_endpoint.ip" FROM ocsf_dns_activity WHERE length("query.hostname") > 50 ORDER BY size DESC LIMIT 50"#,
+            r#"SELECT "src_endpoint.ip", "dst_endpoint.ip", stddev(gap) / avg(gap) AS jitter FROM (SELECT "src_endpoint.ip", "dst_endpoint.ip", event_time_ms - lag(event_time_ms) OVER (PARTITION BY "src_endpoint.ip", "dst_endpoint.ip" ORDER BY event_time_ms) AS gap FROM ocsf_network_activity) GROUP BY 1, 2 HAVING count(gap) > 20"#,
+            r#"SELECT "process.name", count(DISTINCT "device.hostname") AS hosts FROM ocsf_process_activity GROUP BY 1 HAVING count(DISTINCT "device.hostname") = 1"#,
+            r#"SELECT k, count(*) FROM (SELECT unnest(json_keys(raw_event_json)) AS k FROM ocsf_events) GROUP BY k ORDER BY k"#,
+            r#"SELECT k, json_extract_string(j, '$.' || k) AS v FROM (SELECT raw_event_json AS j, unnest(json_keys(raw_event_json)) AS k FROM ocsf_events) WHERE k = 'message'"#,
+            r#"SELECT * FROM ocsf_events WHERE json_extract_string(raw_event_json, '$.device.hostname') IN ('ws-1', 'ws-2') AND epoch_ms(event_time_ms) BETWEEN DATE'2026-01-01' AND now()::TIMESTAMP ORDER BY event_time_ms DESC LIMIT 100"#,
+            r#"SELECT bar(count(*), 0, 10, 20) AS chart, mode("process.name") AS usual, entropy("process.name") AS spread FROM ocsf_events"#,
+        ].map(str::to_string));
+        assert!(queries.len() >= 90);
+        // Every server size: 256 MiB, up to 2 GiB, and more.
+        for memory in [256, 512, 1_024, 2_048, 16_384] {
+            let parser = nano_spool::query::sql_ast::SqlParser::for_memory(memory);
+            for sql in &queries {
+                let checked = check_sql_relations_on(&parser, sql);
+                assert!(checked.is_ok(), "{memory} MiB: {}: {checked:?}", &sql[..sql.len().min(200)]);
+            }
+        }
+        let failed: Vec<String> = queries
+            .iter()
+            .filter_map(|sql| {
+                execute_sandboxed_duckdb_sql_sync(
+                    &backend,
+                    sql,
+                    None,
+                    &ScopeSet::unrestricted(),
+                    &AgentLaneQuota::default(),
+                    1_000,
+                    &AgentLaneCancelToken::new(),
+                )
+                .err()
+                .map(|e| format!("{}\n   {e}", &sql[..sql.len().min(200)]))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The SQL this repo gives to people and models as examples passes its own guard and runs.
+    #[test]
+    fn documented_sql_examples_pass_the_guard() {
+        let coverage = LiveTimeCoverage {
+            min_event_time_ms: None,
+            max_event_time_ms: None,
+            min_time: None,
+            max_time: None,
+            incomplete: false,
+        };
+        let pack = build_ocsf_1_10_skill_pack(&[], &[], &coverage, &AgentLaneQuota::default());
+        let mut examples: Vec<String> = pack
+            .examples
+            .into_iter()
+            .filter(|example| example.mode == "sql")
+            .map(|example| example.query)
+            .collect();
+        assert!(examples.len() >= 4);
+        // Shapes the hunt agent's prompt teaches.
+        examples.extend(
+            [
+                "LOWER(\"actor.user.name\")",
+                "COUNT(DISTINCT \"device.hostname\")",
+                "COUNT(*) FILTER (WHERE status_id = 2)",
+                "DATE_TRUNC('hour', CAST(timestamp AS TIMESTAMP))",
+                "AVG(LENGTH(\"query.hostname\"))",
+                "ARG_MIN(id, timestamp)",
+                // The function list of the advanced SQL prompt.
+                "date_diff('hour', TRY_CAST(timestamp AS TIMESTAMP), now()::TIMESTAMP)",
+                "quantile_cont(severity_id, 0.95)",
+                "list(source_type)",
+                "string_agg(source_type, ', ')",
+                "unnest([1, 2])",
+            ]
+            .map(|call| format!("SELECT {call} AS x FROM ocsf_events")),
+        );
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (file, at_least) in [
+            ("skills/nano-agentlane/SKILL.md", 3),
+            ("nanosiem-melod/src/melod/query_prompts/advanced_sql.rs", 2),
+        ] {
+            // The open source tree may leave these out.
+            let Ok(text) = std::fs::read_to_string(repo.join(file)) else {
+                continue;
+            };
+            // That file also holds the prompt for ClickHouse, which has its own SQL.
+            let text = text.split_once("## DuckDB SQL Features").map_or(text.as_str(), |(_, duckdb)| duckdb);
+            let text = text.replace("{{logs_table}}", "ocsf_events");
+            let before = examples.len();
+            examples.extend(
+                text.split("```sql\n")
+                    .skip(1)
+                    .filter_map(|rest| rest.split("```").next())
+                    .filter(|sql| sql.contains("FROM ocsf_events") || sql.contains("FROM ocsf_process_activity") || sql.contains("FROM ocsf_detection_finding"))
+                    .filter(|sql| !sql.contains("toStartOf") && !sql.contains("JSONExtract"))
+                    .map(str::to_string),
+            );
+            assert!(examples.len() - before >= at_least, "{file}");
+        }
+        // Also with the smallest parser budget a container can get.
+        let smallest = nano_spool::query::sql_ast::SqlParser::for_memory(256);
+        for sql in &examples {
+            let checked = validate_agentlane_sql(sql);
+            assert!(checked.is_ok(), "{sql}: {checked:?}");
+            let checked = check_sql_relations_on(&smallest, sql.trim().trim_end_matches(';'));
+            assert!(checked.is_ok(), "{sql}: {checked:?}");
+        }
+        let (dir, backend) = one_segment_backend(
+            "examples",
+            vec![("edr_process_ocsf", json!({ "class_uid": 1007, "message": "example" }))],
+        );
+        for sql in &examples {
+            let ran = execute_sandboxed_duckdb_sql_sync(
+                &backend,
+                sql.trim().trim_end_matches(';'),
+                None,
+                &ScopeSet::unrestricted(),
+                &AgentLaneQuota::default(),
+                100,
+                &AgentLaneCancelToken::new(),
+            );
+            assert!(ran.is_ok(), "{sql}: {:?}", ran.err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let longest = examples.iter().map(String::len).max();
+        println!("{} documented examples, longest {longest:?} bytes", examples.len());
+    }
+
+    /// The SQL text nano's own compiler makes from an nPL query. nano runs it without the guard;
+    /// here it stands for the size of a real query.
+    fn generated_sql(npl: &str) -> Option<String> {
+        use nano_spool::query::gear2_duckdb::{compile_stages_to_duckdb_sql, filter_expr_to_duckdb_sql};
+        let now = Utc::now();
+        let range = TimeRangeInput::new(now - ChronoDuration::hours(1), now);
+        let compiled = super::super::adapter::compile_core_query_with_dataset(
+            npl,
+            None,
+            Some(&range),
+            now.timestamp_millis(),
+        )
+        .ok()?;
+        let mut columns: BTreeSet<String> = compiled.plan.required_columns.clone();
+        columns.insert("event_time_ms".to_string());
+        let columns: Vec<String> = columns.into_iter().collect();
+        let filter = filter_expr_to_duckdb_sql(&compiled.plan.scan_filter).ok()?;
+        let stages = compile_stages_to_duckdb_sql("_hits", &columns, &compiled.plan.stages).ok()?;
+        let list = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+        Some(format!(
+            "SELECT * FROM (SELECT {list} FROM _scan WHERE {filter}) AS _hits_source, ({}) AS result",
+            stages.trim_end_matches(';')
+        ))
+    }
+
+    /// The memory for checking a query is smallest on a 256 MiB container (4 MiB) and grows to
+    /// 6 MiB at 512 MiB. Normal work fits the smallest one.
+    ///
+    /// `NANO_QUERY_CORPUS` names a file with one JSON object per line (`name`, `npl` or `sql`) to
+    /// check content that lives in other repositories too.
+    #[test]
+    fn normal_queries_fit_the_smallest_parser_budget() {
+        use nano_spool::query::sql_ast::SqlParser;
+        let smallest = SqlParser::for_memory(256);
+        let tree_bytes = |sql: &str| {
+            smallest.with_select_tree(sql, |tree| serde_json::to_string(tree).unwrap().len())
+        };
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut content: Vec<(String, String)> = Vec::new();
+        if let Ok(rules) = std::fs::read_to_string(repo.join("benchmarks/public/detections/rules.json")) {
+            let rules: Value = serde_json::from_str(&rules).unwrap();
+            for rule in rules["rules"].as_array().unwrap() {
+                let text = |key: &str| rule[key].as_str().unwrap().to_string();
+                content.push((text("name"), text("query")));
+            }
+            assert!(content.len() >= 100);
+        }
+        let mut written: Vec<(String, String)> = Vec::new();
+        if let Ok(file) = std::env::var("NANO_QUERY_CORPUS") {
+            for line in std::fs::read_to_string(file).unwrap().lines() {
+                let item: Value = serde_json::from_str(line).unwrap();
+                let name = item["name"].as_str().unwrap().to_string();
+                match (item["npl"].as_str(), item["sql"].as_str()) {
+                    (Some(npl), _) => content.push((name, npl.to_string())),
+                    (_, Some(sql)) => written.push((name, sql.to_string())),
+                    _ => panic!("{line}"),
+                }
+            }
+        }
+        let total = content.len();
+        let mut skipped = Vec::new();
+        let mut compiled = BTreeSet::new();
+        for (name, npl) in content {
+            match generated_sql(&npl) {
+                Some(sql) => {
+                    compiled.insert(name.clone());
+                    written.push((name, sql));
+                }
+                None => skipped.push(name),
+            }
+        }
+        written.sort_by_key(|(_, sql)| std::cmp::Reverse(sql.len()));
+        let mut sizes = Vec::new();
+        let mut over = Vec::new();
+        for (name, sql) in &written {
+            match tree_bytes(sql) {
+                Ok(tree) => sizes.push((tree, sql.len(), name)),
+                // nano runs the SQL it compiles without this guard, so this is only a measure.
+                Err(_) if compiled.contains(name) => over.push((sql.len(), name)),
+                Err(e) => panic!("{name}: {e} ({} bytes)\n{sql}", sql.len()),
+            }
+        }
+        sizes.sort_by_key(|(tree, _, _)| std::cmp::Reverse(*tree));
+        println!("{} of {total} nPL queries compiled; skipped: {skipped:?}", total - skipped.len());
+        println!("tree over 4 MiB: {} compiled queries, the smallest {:?}", over.len(), over.iter().min());
+        for memory in [1_024, 16_384] {
+            let parser = SqlParser::for_memory(memory);
+            let refused = written.iter().filter(|(_, sql)| parser.with_select_tree(sql, |_| ()).is_err());
+            println!("refused with {memory} MiB of memory: {} compiled queries", refused.count());
+        }
+        let fitting = sizes.iter().filter(|(_, text, _)| *text <= MAX_SQL_LENGTH_BYTES);
+        println!("tree of the largest within the text limit: {:?}", fitting.max_by_key(|(tree, ..)| *tree));
+        for (tree, text, name) in sizes.iter().take(10) {
+            println!("tree {tree:>7}  sql {text:>6}  {name}");
+        }
+
+        let ips = |n: usize| {
+            let list = (0..n)
+                .map(|i| format!("'10.{}.{}.{}'", i / 62_500, i / 250 % 250, i % 250))
+                .collect::<Vec<_>>();
+            format!("SELECT count(*) FROM ocsf_events WHERE \"src_endpoint.ip\" IN ({})", list.join(", "))
+        };
+        let hashes = |n: usize| {
+            let list = (0..n).map(|i| format!("'{i:064x}'")).collect::<Vec<_>>();
+            format!("SELECT count(*) FROM ocsf_events WHERE \"file.hashes.sha256\" IN ({})", list.join(", "))
+        };
+        let ors = |n: usize| {
+            let terms = (0..n)
+                .map(|i| format!("lower(\"process.cmd_line\") LIKE '%tool{i}%'"))
+                .collect::<Vec<_>>();
+            format!("SELECT count(*) FROM ocsf_process_activity WHERE {}", terms.join(" OR "))
+        };
+        let columns = |n: usize| {
+            let list = (0..n).map(|i| format!("\"user.name\" AS c{i}")).collect::<Vec<_>>();
+            format!("SELECT {} FROM ocsf_events", list.join(", "))
+        };
+        for (what, sql) in [("1,000 addresses", ips(1_000)), ("200 OR terms", ors(200))] {
+            let accepted = check_sql_relations_on(&smallest, &sql);
+            assert!(accepted.is_ok(), "{what}: {accepted:?}");
+            println!("{what}: sql {}, tree {}", sql.len(), tree_bytes(&sql).unwrap());
+        }
+        let shapes: [(&str, &dyn Fn(usize) -> String); 4] =
+            [("addresses", &ips), ("hashes", &hashes), ("OR terms", &ors), ("columns", &columns)];
+        for (what, build) in shapes {
+            for memory in [256, 1_024, 16_384] {
+                let parser = SqlParser::for_memory(memory);
+                let fits = |n: usize| {
+                    let sql = build(n);
+                    sql.len() <= MAX_SQL_LENGTH_BYTES && check_sql_relations_on(&parser, &sql).is_ok()
+                };
+                let (mut low, mut high) = (1, 5_000);
+                while high - low > 1 {
+                    let middle = (low + high) / 2;
+                    if fits(middle) { low = middle } else { high = middle }
+                }
+                println!("{memory} MiB of memory: up to {low} {what}, sql {} bytes", build(low).len());
+            }
+        }
+        // More text than any query may have, whatever the memory: refused with advice.
+        let refused = validate_agentlane_sql(&ips(10_000)).unwrap_err().to_string();
+        assert!(refused.contains("32768 bytes") && refused.contains("IN lists"), "{refused}");
+    }
+
+    /// "Too large" and "busy" are told apart all the way to the API error.
+    #[test]
+    fn refusals_say_what_to_do() {
+        use nano_spool::query::sql_ast::SqlParser;
+        let small = SqlParser::for_memory(256);
+        let dense = format!("SELECT {}", vec!["[[1]]"; 500].join(","));
+        let refused = check_sql_relations_on(&small, &dense).unwrap_err();
+        assert!(matches!(refused, AgentLaneError::SqlRejected(_)));
+        assert!(refused.to_string().contains("split it into several queries"), "{refused}");
+
+        let busy = AgentLaneError::SqlCheckerBusy;
+        assert!(busy.to_string().contains("again in a few seconds"));
+        let busy = crate::handlers::search::agentlane_search_error(busy, false);
+        assert!(matches!(busy, crate::error::SearchError::AdmissionDenied(_)), "{busy:?}");
+    }
+
+    /// Several requests at once share the one parser, and all of them succeed.
+    #[tokio::test]
+    async fn many_different_queries_at_once_are_all_checked() {
+        let checks = (0..64).map(|i| async move {
+            let list = (0..500).map(|n| format!("'10.9.{i}.{n}'")).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT count(*) FROM ocsf_events WHERE \"src_endpoint.ip\" IN ({list})");
+            ValidatedAgentLaneSql::check(&sql).await.map(|_| ())
+        });
+        for result in futures::future::join_all(checks).await {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    /// `user` may be a column. Without one it is a fixed word that says nothing about nano.
+    #[test]
+    fn bare_user_is_only_a_static_name() {
+        let (dir, backend) = one_segment_backend(
+            "bare_user",
+            vec![("edr_process_ocsf", json!({ "class_uid": 1007, "message": "m", "actor": { "user": { "name": "jdoe" } } }))],
+        );
+        for (sql, expected) in [
+            ("SELECT user AS v FROM ocsf_events", "duckdb"),
+            ("SELECT v FROM (SELECT user AS v FROM (SELECT \"actor.user.name\" AS user FROM ocsf_events))", "jdoe"),
+        ] {
+            let out = execute_sandboxed_duckdb_sql_sync(
+                &backend,
+                sql,
+                None,
+                &ScopeSet::unrestricted(),
+                &AgentLaneQuota::default(),
+                10,
+                &AgentLaneCancelToken::new(),
+            )
+            .expect(sql);
+            assert_eq!(out.rows[0]["v"], json!(expected), "{sql}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rate limit counts refused SQL, and a caller over it never reaches the checker.
+    /// Permissions are checked for every way in, with one text.
+    #[tokio::test]
+    async fn limits_come_before_the_checker_and_permissions_after_it() {
+        let (dir, backend) = one_segment_backend(
+            "order",
+            vec![("edr_process_ocsf", json!({ "class_uid": 1007, "message": "m" }))],
+        );
+        let exec = AgentLaneExecutor::new(AgentLaneQuota {
+            max_queries_per_minute: 3,
+            ..AgentLaneQuota::default()
+        });
+        let run = |who: &'static str, sql: &str, scope: ScopeSet| {
+            let req = AgentLaneSqlRequest { sql: sql.to_string(), time_range: None, limit: None };
+            let (exec, backend) = (&exec, &backend);
+            async move { exec.execute_sql(backend, who, &req, &scope).await }
+        };
+        for i in 0..3 {
+            let refused = run("a", &format!("SELECT getenv('{i}')"), ScopeSet::unrestricted()).await;
+            assert!(matches!(refused, Err(AgentLaneError::SqlRejected(_))), "{refused:?}");
+        }
+        let limited = run("a", "SELECT getenv('4')", ScopeSet::unrestricted()).await;
+        assert!(matches!(limited, Err(AgentLaneError::RateLimited { .. })), "{limited:?}");
+        assert_eq!(exec.stats().rejected_sql, 3);
+        assert_eq!(exec.stats().active_queries, 0);
+
+        let no_detections = ScopeSet::unrestricted().with_signals_denied(true);
+        for (scope, sql, text) in [
+            (
+                no_detections,
+                "SELECT count(*) FROM ocsf_detection_finding",
+                "Permission 'detections:view' is required to query ocsf_detection_finding",
+            ),
+            (
+                ScopeSet::unrestricted(),
+                "SELECT count(*) FROM entity_directory_leases",
+                "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors",
+            ),
+        ] {
+            match run("b", sql, scope).await {
+                Err(e @ AgentLaneError::PermissionDenied(_)) => assert_eq!(e.to_string(), text),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        assert!(run("b", "SELECT count(*) FROM ocsf_events", ScopeSet::unrestricted()).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One caller who keeps sending the largest refused queries does not make others wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_queries_of_one_caller_do_not_slow_the_others() {
+        let exec = Arc::new(AgentLaneExecutor::with_global_concurrency(
+            AgentLaneQuota { max_concurrent_queries: 16, ..AgentLaneQuota::default() },
+            32,
+        ));
+        let check = move |who: &'static str, sql: String| {
+            let exec = Arc::clone(&exec);
+            async move { exec.check_sql(who, &sql, &ScopeSet::unrestricted(), false).await }
+        };
+        let flood: Vec<_> = (0..12)
+            .map(|sender| {
+                let check = check.clone();
+                tokio::spawn(async move {
+                    for i in 0.. {
+                        let _ = check("noisy", format!("SELECT {}{sender}{i}", "a,".repeat(4_990))).await;
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for i in 0..4 {
+            let started = Instant::now();
+            let checked = check("quiet", format!("SELECT {i} FROM ocsf_events")).await;
+            assert!(checked.is_ok(), "{checked:?} after {:?}", started.elapsed());
+        }
+        for one in flood {
+            one.abort();
+        }
+    }
+
+    /// One request asks several questions about its SQL; the parser runs once.
+    #[test]
+    fn sql_is_parsed_once_per_request() {
+        let sql = "SELECT count(*) AS parsed_once FROM ocsf_dns_activity";
+        let first = ValidatedAgentLaneSql::parse(sql).unwrap();
+        validate_agentlane_sql(sql).unwrap();
+        assert!(!sql_references_detection_finding(sql).unwrap());
+        assert!(!sql_references_entity_directory(sql).unwrap());
+        assert!(Arc::ptr_eq(&first, &ValidatedAgentLaneSql::parse(sql).unwrap()));
+    }
+
+    #[test]
+    fn column_search_stops_at_the_limit() {
+        let names: Vec<String> = (0..MAX_EXTRA_DYNAMIC_COLUMNS + 50).map(|i| format!("f{i}")).collect();
+        let payload = Value::Object(names.iter().map(|n| (n.clone(), json!(1))).collect());
+        let mut unproven: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut extra = BTreeSet::new();
+        prove_columns(&mut unproven, &mut extra, &payload);
+        assert_eq!(extra.len(), MAX_EXTRA_DYNAMIC_COLUMNS);
+        assert!(unproven.is_empty(), "later events are not searched");
+
+        let mut unproven = vec!["f1", "missing"];
+        let mut extra = BTreeSet::new();
+        prove_columns(&mut unproven, &mut extra, &payload);
+        assert_eq!(unproven, ["missing"]);
+    }
+
+    fn erase(tenant: &str, subject: &str) -> ErasureRules {
+        (
+            vec![nanosiem_core::search::external_executor::GdprTombstone {
+                tenant_id: tenant.to_string(),
+                subject_identifier: subject.to_string(),
+                subject_hash: None,
+                subject_type: "username".to_string(),
+                request_id: uuid::Uuid::now_v7(),
+            }],
+            None,
+        )
+    }
+
+    /// A store with one hot segment per tenant and one of tenant `cold` in cold storage.
+    fn three_tenant_backend(prefix: &str) -> (PathBuf, Arc<NanoOcsfBackend>) {
+        use nano_spool::storage::{
+            run_cold_tier_cycle_coordinated, ColdTierConfig, ColdTierFormat, ColdTierOptions,
+            LiveOcsfStore, TIER_L2,
+        };
+        let dir = make_temp_dir(prefix);
+        let now_ms = Utc::now().timestamp_millis();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        for (seq, (tenant, tier, age_ms)) in
+            [("acme", "l0", 60_000), ("globex", "l0", 90_000), ("cold", TIER_L2, 10 * 86_400_000)]
+                .into_iter()
+                .enumerate()
+        {
+            let ts = now_ms - age_ms;
+            // Each event claims to belong to another tenant.
+            let payload = json!({
+                "class_uid": 1007,
+                "tenant_id": "default",
+                "metadata": { "tenant_uid": "default" },
+                "message": format!("logon by {tenant}.person"),
+                "actor": { "user": { "name": format!("{tenant}.person") } },
+                "unmapped": { format!("{tenant}.person"): "seen" }
+            });
+            let name = format!("{tenant}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &dir.join(&name),
+                vec![OcsfRecord {
+                    id: mint_uuidv8(ts, 1007, 1, seq as u64 + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: deterministic_source_type_id("edr_process_ocsf"),
+                    source_type: "edr_process_ocsf".to_string(),
+                    wire_bytes: 200,
+                    payload,
+                    matched_rule_ids: Vec::new(),
+                }],
+                WriterConfig {
+                    segment_id: tenant.into(),
+                    tenant_id: tenant.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, name, tier), None)
+                .unwrap();
+        }
+        let cfg = ColdTierConfig::local(&dir.join("bucket"), 7, 90).with_format(ColdTierFormat::Parquet);
+        std::fs::create_dir_all(dir.join("bucket")).unwrap();
+        let bucket = cfg.build_object_store().unwrap().unwrap();
+        let moved = run_cold_tier_cycle_coordinated(
+            &coord,
+            &cfg,
+            bucket.as_ref(),
+            &ColdTierOptions::from_config(&cfg, 0),
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(moved.segments_tiered, 1);
+        let store = Arc::new(LiveOcsfStore::open_with_cold_tier(&dir, cfg).unwrap());
+        (dir, Arc::new(NanoOcsfBackend::from_store(store)))
+    }
+
+    fn run_with_erasures(
+        backend: &NanoOcsfBackend,
+        sql: &str,
+        rules: impl Fn(&str) -> Option<ErasureRules> + Send + 'static,
+    ) -> SqlExecOutput {
+        execute_sandboxed_duckdb_sql_sync_with_erasures(
+            backend,
+            sql,
+            None,
+            &ScopeSet::unrestricted(),
+            &AgentLaneQuota::default(),
+            100,
+            &AgentLaneCancelToken::new(),
+            false,
+            TenantErasures::new(rules),
+        )
+        .expect("sql")
+    }
+
+    /// A caller without a tenant gets each tenant's own erasures, chosen by where the event is
+    /// stored and not by a tenant name inside it, in hot and cold storage.
+    #[test]
+    fn erasures_follow_the_stored_tenant() {
+        let (dir, backend) = three_tenant_backend("erase");
+        let own_rules = |tenant: &str| Some(erase(tenant, &format!("{tenant}.person")));
+        for sql in [
+            "SELECT * FROM ocsf_events",
+            "SELECT \"actor.user.name\" AS u, message, raw_event_json FROM ocsf_events",
+            "SELECT upper(\"actor.user.name\") AS u, reverse(message) AS m FROM ocsf_events",
+            "SELECT json_keys(raw_event_json, '$.unmapped') AS k FROM ocsf_events",
+            // Put together again from pieces after the event was cleaned.
+            "SELECT split_part(message, ' ', 3) || '' AS u FROM ocsf_events",
+        ] {
+            let out = run_with_erasures(&backend, sql, own_rules);
+            assert_eq!(out.rows.len(), 3, "{sql}");
+            let shown = serde_json::to_string(&out.rows).unwrap().to_lowercase();
+            for tenant in ["acme", "globex", "cold"] {
+                let name = format!("{tenant}.person");
+                let reversed: String = name.chars().rev().collect();
+                assert!(!shown.contains(&name) && !shown.contains(&reversed), "{sql}: {shown}");
+            }
+        }
+        // SQL sees no trace of the name either.
+        for predicate in [
+            "\"actor.user.name\" LIKE '%.person'",
+            "contains(raw_event_json, 'person')",
+            "md5(\"actor.user.name\") IN (md5('acme.person'), md5('globex.person'), md5('cold.person'))",
+        ] {
+            let sql = format!("SELECT count(*) AS n FROM ocsf_events WHERE {predicate}");
+            assert_eq!(run_with_erasures(&backend, &sql, own_rules).rows[0]["n"], json!(0), "{predicate}");
+        }
+        // One tenant's rule does not touch the events of another before SQL runs.
+        let out = run_with_erasures(
+            &backend,
+            "SELECT count(*) AS n FROM ocsf_events WHERE \"actor.user.name\" = 'globex.person'",
+            |_| Some(erase("acme", "acme.person")),
+        );
+        assert_eq!(out.rows[0]["n"], json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows whose erasures cannot be read stay out, and the answer says that it is partial.
+    #[test]
+    fn unknown_erasures_keep_that_tenants_rows_out() {
+        let (dir, backend) = three_tenant_backend("erase_down");
+        for down in ["acme", "globex", "cold"] {
+            let out = run_with_erasures(
+                &backend,
+                "SELECT \"actor.user.name\" AS u FROM ocsf_events",
+                move |tenant| (tenant != down).then(|| (Vec::new(), None)),
+            );
+            assert_eq!(out.rows.len(), 2, "{down}");
+            assert!(!serde_json::to_string(&out.rows).unwrap().contains(down));
+            assert!(
+                out.warnings.iter().any(|w| w.code == "PARTIAL_RESULTS_DEGRADED"),
+                "{down}: {:?}",
+                out.warnings
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// f262 for cold storage: a cold segment that holds several tenants gives a tenant-bound
+    /// caller no numbers from its header.
+    #[test]
+    fn f262_cold_segment_shared_between_tenants_shows_no_numbers() {
+        let (dir, backend) = three_tenant_backend("cold_shared");
+        let mut snap = backend.store().snapshot().as_ref().clone();
+        let mut cold = snap.cold_segments[0].clone();
+        let total_rows = |snap: &LiveStoreSnapshot, tenant: Option<&str>| {
+            let rbac = RbacScope { tenant_id: tenant.map(str::to_string), ..Default::default() };
+            let mut inventory = LiveInventory::default();
+            inventory.add_snapshot(snap, &rbac, &ScopeSet::unrestricted());
+            inventory.total.rows
+        };
+        snap.segments = Vec::new();
+        cold.row_count = 700;
+        cold.source_type_counts = cold.source_type_counts.keys().map(|k| (k.clone(), 700)).collect();
+        cold.tenant_ids = vec!["cold".to_string()];
+        snap.cold_segments = vec![cold.clone()];
+        assert_eq!(total_rows(&snap, Some("cold")), 700);
+        cold.tenant_ids.push("acme".to_string());
+        snap.cold_segments = vec![cold];
+        assert_eq!(total_rows(&snap, Some("cold")), 0);
+        assert_eq!(total_rows(&snap, None), 700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// f165: a CTE named like a protected view must not hide that its body reads the real one.
+    #[test]
+    fn f165_cte_name_cannot_hide_a_protected_view() {
+        assert!(sql_references_detection_finding(
+            "WITH ocsf_detection_finding AS (SELECT * FROM ocsf_detection_finding) SELECT * FROM ocsf_detection_finding"
+        )
+        .unwrap());
+        assert!(sql_references_entity_directory(
+            "WITH entity_directory_leases AS (SELECT * FROM entity_directory_leases) SELECT * FROM entity_directory_leases"
+        )
+        .unwrap());
+        assert!(sql_references_entity_directory(
+            "SELECT * FROM (entity_directory_sensors CROSS JOIN ocsf_events)"
+        )
+        .unwrap());
+        // A CTE that only borrows the name reads nothing protected.
+        assert!(!sql_references_detection_finding(
+            "WITH ocsf_detection_finding AS (SELECT 1 AS x) SELECT * FROM ocsf_detection_finding"
+        )
+        .unwrap());
+    }
+
     #[test]
     fn sql_sandbox_allows_legitimate_readonly_selects_and_ctes() {
         let allowed_queries = [
@@ -5741,7 +7569,7 @@ mod tests {
     #[tokio::test]
     async fn duckdb_sql_executes_analytical_queries_and_enforces_rbac_and_max_rows() {
         let (dir, backend, _now_ms) = write_test_store("duckdb_analytics");
-        let exec = AgentLaneExecutor::new(AgentLaneQuota::custom(2, 60, 2, 30, 128));
+        let exec = AgentLaneExecutor::new(AgentLaneQuota::custom(2, 60, 2, 120, 128));
 
         // 1. GROUP BY on `ocsf_process_activity` view
         let resp = exec
@@ -5842,7 +7670,7 @@ mod tests {
         let (dir, backend, _now_ms) = write_test_store("quotas");
 
         // 1. Per-token QPM rate limiter (2 queries/min per token)
-        let qpm_exec = AgentLaneExecutor::new(AgentLaneQuota::custom(4, 2, 100, 30, 128));
+        let qpm_exec = AgentLaneExecutor::new(AgentLaneQuota::custom(4, 2, 100, 120, 128));
         for _ in 0..2 {
             qpm_exec
                 .execute_sql(
@@ -5889,7 +7717,7 @@ mod tests {
             .expect("token-beta has its own QPM window");
 
         // 2. Semaphore saturation returns PoolBusy (503) while normal NanoOcsfBackend search still runs!
-        let sem_exec = Arc::new(AgentLaneExecutor::new(AgentLaneQuota::custom(1, 60, 100, 30, 128)));
+        let sem_exec = Arc::new(AgentLaneExecutor::new(AgentLaneQuota::custom(1, 60, 100, 120, 128)));
         let held_permit = Arc::clone(&sem_exec.semaphore)
             .try_acquire_owned()
             .expect("acquire single slot");
@@ -6289,7 +8117,7 @@ mod tests {
         let backend = Arc::new(NanoOcsfBackend::from_store(store));
 
         // Executor with tiny `max_scan_rows = 10` and `max_queries_per_minute = 2`
-        let mut quota = AgentLaneQuota::custom(2, 2, 100, 30, 128);
+        let mut quota = AgentLaneQuota::custom(2, 2, 100, 120, 128);
         quota.max_scan_rows = 10;
         let exec = AgentLaneExecutor::with_global_concurrency(quota, 4);
 
@@ -6335,6 +8163,10 @@ mod tests {
             sql_references_detection_finding("SELECT * FROM ocsf_detection_finding").unwrap(),
             true
         );
+        // NAN-6308: a user of one tenant runs SQL under the same rule.
+        let one_tenant = ScopeSet::unrestricted().with_watch_tenant(Some("acme".into()));
+        assert!(sql_scope(one_tenant).signals_denied());
+        assert!(!sql_scope(ScopeSet::unrestricted()).signals_denied());
         let no_sig_scope = ScopeSet::unrestricted().with_signals_denied(true);
         let no_sig_resp = exec
             .execute_sql(
@@ -6442,7 +8274,8 @@ mod tests {
         let quota = AgentLaneQuota {
             max_concurrent_queries: 1,
             max_queries_per_minute: 30,
-            timeout_secs: 5,
+            // Not under test: a real query below must finish on a busy host.
+            timeout_secs: 120,
             ..AgentLaneQuota::default()
         };
         let pre_cancelled = AgentLaneCancelToken::new();
@@ -6582,11 +8415,18 @@ mod tests {
         );
         assert!(
             sql_references_detection_finding(
-                "SELECT * FROM ocsf_events AS offset, ocsf_detection_finding"
+                "SELECT * FROM ocsf_events AS \"offset\", ocsf_detection_finding"
             )
             .unwrap(),
-            "ocsf_detection_finding after AS offset, ... must be detected"
+            "ocsf_detection_finding after AS \"offset\", ... must be detected"
         );
+        // Without quotes DuckDB has no such alias: refused as a syntax error, so it never runs.
+        assert!(matches!(
+            sql_references_detection_finding(
+                "SELECT * FROM ocsf_events AS offset, ocsf_detection_finding"
+            ),
+            Err(AgentLaneError::SqlRejected(_))
+        ));
 
         // 3. Legitimate `JOIN ... ON a.offset = b.offset WHERE ... LIMIT 10 OFFSET 5` remains allowed!
         assert!(
@@ -7253,7 +9093,7 @@ mod hunt_entity_column_tests {
             false,
             None,
         );
-        assert!(matches!(denied, Err(AgentLaneError::SqlRejected(_))));
+        assert!(matches!(denied, Err(AgentLaneError::PermissionDenied(_))));
 
         // 2. RBAC filters out denied source `hr_secret_edr` AND GDPR redacts erased PII before DuckDB!
         let restricted = ScopeSet::from_denied(["hr_secret_edr".to_string()].into_iter().collect());
@@ -7270,6 +9110,14 @@ mod hunt_entity_column_tests {
                 nanosiem_core::search::external_executor::GdprTombstone {
                     tenant_id: "default".to_string(),
                     subject_identifier: "alice.erased".to_string(),
+                    subject_hash: None,
+                    subject_type: "username".to_string(),
+                    request_id: uuid::Uuid::nil(),
+                },
+                // NAN-6331: `wkstn-bob` only has this name in it, so its rows stay, masked.
+                nanosiem_core::search::external_executor::GdprTombstone {
+                    tenant_id: "default".to_string(),
+                    subject_identifier: "wkstn".to_string(),
                     subject_hash: None,
                     subject_type: "username".to_string(),
                     request_id: uuid::Uuid::nil(),
@@ -7346,7 +9194,7 @@ mod hunt_entity_column_tests {
         );
         assert_eq!(
             sout.rows[0].get("hostname").and_then(Value::as_str),
-            Some("wkstn-bob")
+            Some("[REDACTED:GDPR]-bob")
         );
 
         // 4. Schema fails closed by default (P1-1 / P3-8) and documents both views in
@@ -7528,11 +9376,11 @@ mod hunt_entity_column_tests {
         // P1-1: default `execute_sql` and `execute_sql_with_quota` MUST fail closed!
         assert!(matches!(
             exec.execute_sql(&backend_a, "u1", &req, &ScopeSet::unrestricted()).await,
-            Err(AgentLaneError::SqlRejected(ref m)) if m.contains("enrichments:view")
+            Err(AgentLaneError::PermissionDenied(ref m)) if m.contains("enrichments:view")
         ));
         assert!(matches!(
             exec.execute_sql_with_quota(&backend_a, "u1", &req, &ScopeSet::unrestricted(), None).await,
-            Err(AgentLaneError::SqlRejected(ref m)) if m.contains("enrichments:view")
+            Err(AgentLaneError::PermissionDenied(ref m)) if m.contains("enrichments:view")
         ));
         // Explicit `allow_entity_directory = true` succeeds and returns tenant_a rows only.
         let allowed_resp = exec
@@ -7978,5 +9826,37 @@ mod hunt_entity_column_tests {
         assert_eq!(seen_actor, Some(actor_id));
         assert_eq!(seen_tenant.as_deref(), Some("tenant-acme"));
         assert_eq!(seen_class, QueryClass::Agent);
+    }
+
+    /// NAN-6289: `OCSF_VIEWS` (unified `ocsf_events` + per-class `(name, class_uid)` views)
+    /// must stay in exact parity with `nanosiem_core::query::sql_to_npl::{OCSF_EVENTS_ALIASES, OCSF_CLASS_VIEWS}`
+    /// so SQL-to-nPL conversions and implicit `class_uid` filters can never drift from DuckDB view DDL.
+    #[test]
+    fn ocsf_views_match_sql_to_npl_class_uids() {
+        use nanosiem_core::query::sql_to_npl::{OCSF_CLASS_VIEWS, OCSF_EVENTS_ALIASES};
+
+        let unified: BTreeSet<&str> = OCSF_VIEWS
+            .iter()
+            .filter(|v| v.class_uid.is_none())
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(unified, BTreeSet::from(["ocsf_events"]));
+        assert!(OCSF_EVENTS_ALIASES.contains(&"ocsf_events"));
+
+        let catalog_class_views: BTreeSet<(&str, u32)> = OCSF_VIEWS
+            .iter()
+            .filter_map(|v| v.class_uid.map(|uid| (v.name, uid)))
+            .collect();
+        let sql_to_npl_class_views: BTreeSet<(&str, u32)> =
+            OCSF_CLASS_VIEWS.iter().copied().collect();
+        assert_eq!(
+            catalog_class_views.len(),
+            OCSF_CLASS_VIEWS.len(),
+            "duplicate entries in OCSF_CLASS_VIEWS"
+        );
+        assert_eq!(
+            catalog_class_views, sql_to_npl_class_views,
+            "OCSF_VIEWS (name, class_uid) drifted from sql_to_npl::OCSF_CLASS_VIEWS"
+        );
     }
 }

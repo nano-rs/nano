@@ -7,6 +7,7 @@
  * and the unified user directory.
  */
 
+import { pathSegment } from './path-segment';
 import type {
   IdentityProviderSummary,
   CreateIdentityProviderRequest,
@@ -34,7 +35,7 @@ export class IdentityApi {
   }
 
   async getProvider(id: string): Promise<IdentityProviderSummary> {
-    return this.request(`/api/settings/identity-providers/${id}`);
+    return this.request(`/api/settings/identity-providers/${pathSegment(id)}`);
   }
 
   async createProvider(
@@ -50,7 +51,7 @@ export class IdentityApi {
     id: string,
     request: UpdateIdentityProviderRequest,
   ): Promise<IdentityProviderSummary> {
-    return this.request(`/api/settings/identity-providers/${id}`, {
+    return this.request(`/api/settings/identity-providers/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
@@ -59,7 +60,7 @@ export class IdentityApi {
   async deleteProvider(
     id: string,
   ): Promise<{ success: boolean; message: string }> {
-    return this.request(`/api/settings/identity-providers/${id}`, {
+    return this.request(`/api/settings/identity-providers/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -68,7 +69,7 @@ export class IdentityApi {
     id: string,
     credentials: Record<string, unknown>,
   ): Promise<{ success: boolean; message: string }> {
-    return this.request(`/api/settings/identity-providers/${id}/credentials`, {
+    return this.request(`/api/settings/identity-providers/${pathSegment(id)}/credentials`, {
       method: 'POST',
       body: JSON.stringify({ credentials }),
     });
@@ -76,14 +77,14 @@ export class IdentityApi {
 
   async testConnection(id: string): Promise<IdentityConnectionTestResponse> {
     return this.request(
-      `/api/settings/identity-providers/${id}/test`,
+      `/api/settings/identity-providers/${pathSegment(id)}/test`,
       { method: 'POST' },
     );
   }
 
   async triggerSync(id: string): Promise<IdentitySyncTriggerResponse> {
     return this.request(
-      `/api/settings/identity-providers/${id}/sync`,
+      `/api/settings/identity-providers/${pathSegment(id)}/sync`,
       { method: 'POST' },
     );
   }

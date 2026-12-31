@@ -1,6 +1,6 @@
 name: windows_event_xml_ocsf
 display_name: Windows Event Log (XML, OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses Windows Event Log records in NATIVE XML (WEF, EVTX export, wevtutil)
   into complete OCSF 1.10.0 records. This is the XML-wire-format sibling of the
@@ -110,7 +110,6 @@ parser_vrl: |
       }
 
       # ---- EventData/Data[@Name] -> flat map ----
-      ed = {}
       eds = object(event.EventData) ?? {}
       data_items = eds.Data
       items_array = []
@@ -119,29 +118,29 @@ parser_vrl: |
       } else if is_object(data_items) {
           items_array = [data_items]
       }
-      for_each(items_array) -> |_idx, item| {
+      data_pairs = map_values(items_array) -> |item| {
+          pair = { "k": null, "v": null }
           if is_object(item) {
               io = object!(item)
               dname = string(io."@Name") ?? ""
               if dname != "" {
                   dval = io.text
-                  if dval != null {
-                      ed = set!(ed, [dname], dval)
-                  } else {
-                      ed = set!(ed, [dname], "")
-                  }
+                  if dval == null { dval = "" }
+                  pair = { "k": dname, "v": dval }
               }
           }
+          pair
       }
       # UserData (1102 audit-log-cleared and friends) -> same flat map
       ud = object(event.UserData) ?? {}
-      for_each(ud) -> |_key, child| {
-          if is_object(child) {
-              for_each(object!(child)) -> |fname, fval| {
-                  if !starts_with(fname, "@") { ed = set!(ed, [fname], fval) }
-              }
-          }
+      user_pairs = map_values(values(ud)) -> |child| {
+          co = object(child) ?? {}
+          co = filter(co) -> |fname, _fval| { !starts_with(fname, "@") }
+          map_values(zip(keys(co), values(co))) -> |kv| { { "k": kv[0], "v": kv[1] } }
       }
+      # Built in one step: a null key is skipped, a repeated name keeps the last value.
+      ed_pairs = map_values(flatten([data_pairs, user_pairs])) -> |kv| { [kv.k, kv.v] }
+      ed = object_from_array(ed_pairs)
 
       # ---- common actors / targets ----
       subj_user = downcase(string(ed.SubjectUserName) ?? "")
@@ -556,6 +555,12 @@ parser_vrl: |
           ocsf.activity_name = "Unknown"
           ocsf.status_id = 1
           ocsf.status = "Success"
+          # An unread event with the Audit Failure keyword, or one that talks about a
+          # failure or a block, does not say Success.
+          if match(raw_log, r'<Keywords>0x[0-9A-Fa-f]*[13579bdfBDF][0-9A-Fa-f]{13}</Keywords>') || match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+              ocsf.status_id = 0
+              ocsf.status = "Unknown"
+          }
           wants_host_profile = false
           if subj_user != "" { um = set!(um, ["actor_name"], subj_user) }
           if subj_sid != "" { um = set!(um, ["actor_id"], subj_sid) }
@@ -610,3 +615,41 @@ samples:
     expect:
       class_uid: 3002
       activity_id: 1
+  - raw: "<Event><System><EventID>9999</EventID></System><EventData><Data Name=\"note\">the request was blocked</Data></EventData></Event>"
+    hostile: true
+    expect:
+      status_id: 0
+  - raw: "<Event><System><EventID>9999</EventID></System><EventData><Data Name=\"note\">the request is ready</Data></EventData></Event>"
+    hostile: true
+    expect:
+      status_id: 1
+  # NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+  - raw: "<Event><System><Provider Name=\"X\"/><EventID>9999</EventID><Keywords>0x8010000000000000</Keywords></System><EventData><Data Name=\"a\">ok</Data></EventData></Event>"
+    expect:
+      class_uid: 0
+      status_id: 0
+  - raw: "<Event><System><Provider Name=\"X\"/><EventID>9999</EventID><Keywords>0x8030000000000000</Keywords></System><EventData><Data Name=\"a\">ok</Data></EventData></Event>"
+    expect:
+      class_uid: 0
+      status_id: 0
+  - raw: "<Event><System><Provider Name=\"X\"/><EventID>9999</EventID><Keywords>0x8020000000000000</Keywords></System><EventData><Data Name=\"a\">ok</Data></EventData></Event>"
+    expect:
+      class_uid: 0
+      status_id: 1
+      severity_id: 1
+  # NAN-6313: a word in a quoted value, and keywords with low bits set.
+  - raw: "<Event><System><Provider Name=\"Test\"/><EventID>9999</EventID><Keywords>0x8010000000000001</Keywords><TimeCreated SystemTime=\"2026-08-18T12:00:00Z\"/><EventRecordID>1</EventRecordID><Channel>Security</Channel><Computer>h</Computer></System><EventData><Data Name=\"Note\">ok</Data></EventData></Event>"
+    expect:
+      class_uid: 0
+      status_id: 0
+      severity_id: 1
+  - raw: "<Event><System><Provider Name=\"Test\"/><EventID>9999</EventID><Keywords>0x8010000000000040</Keywords><TimeCreated SystemTime=\"2026-08-18T12:00:00Z\"/><EventRecordID>1</EventRecordID><Channel>Security</Channel><Computer>h</Computer></System><EventData><Data Name=\"Note\">ok</Data></EventData></Event>"
+    expect:
+      class_uid: 0
+      status_id: 0
+      severity_id: 1
+  - raw: "<Event><System><Provider Name=\"Test\"/><EventID>9999</EventID><Keywords>0x8020000000000001</Keywords><TimeCreated SystemTime=\"2026-08-18T12:00:00Z\"/><EventRecordID>1</EventRecordID><Channel>Security</Channel><Computer>h</Computer></System><EventData><Data Name=\"Note\">ok</Data></EventData></Event>"
+    expect:
+      class_uid: 0
+      status_id: 1
+      severity_id: 1

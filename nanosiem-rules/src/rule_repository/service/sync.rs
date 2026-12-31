@@ -633,15 +633,23 @@ impl RuleRepositoryService {
         Ok(updated)
     }
 
-    /// Get count of rules with upstream changes across all repos
-    pub async fn count_upstream_changes(&self) -> Result<i64, RuleRepositoryError> {
+    /// Get count of rules with upstream changes across all repos, limited to
+    /// `visible` when set (`RuleReadScope::visible_rule_ids`).
+    pub async fn count_upstream_changes(
+        &self,
+        visible: Option<&[Uuid]>,
+    ) -> Result<i64, RuleRepositoryError> {
         let imports = self
             .imports_repository
             .list_with_upstream_changes()
             .await
             .map_err(|e| RuleRepositoryError::from_repo_error(e))?;
 
-        Ok(imports.len() as i64)
+        let count = imports
+            .iter()
+            .filter(|i| visible.is_none_or(|v| v.contains(&i.detection_rule_id)))
+            .count();
+        Ok(count as i64)
     }
 
     /// Get diff between imported detection rule and current upstream rule

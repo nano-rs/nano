@@ -2703,20 +2703,6 @@ impl SearchService {
     }
 }
 
-/// Escape an arbitrary log-derived string for inclusion inside an nPL double-quoted literal.
-fn escape_npl_quoted(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\r' | '\n' | '\0' => {}
-            '\\' => out.push_str(r"\\"),
-            '"' => out.push_str(r#"\""#),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 /// Build an nPL entity filter expression for [`ExternalSearchExecutor`] baseline queries.
 fn baseline_entity_npl_filter(
     entity_type: &str,
@@ -2725,67 +2711,30 @@ fn baseline_entity_npl_filter(
     agg_aligned: bool,
     is_ocsf: bool,
 ) -> Option<String> {
-    let escaped = escape_npl_quoted(entity_value.trim());
-    if escaped.is_empty() {
+    let entity_value = entity_value.trim();
+    if entity_value.is_empty() {
         return None;
     }
-    if is_ocsf {
-        match entity_type {
-            "host" => {
-                if source_side_only {
-                    Some(format!(
-                        r#"(device.hostname="{escaped}" OR src_endpoint.hostname="{escaped}")"#
-                    ))
-                } else {
-                    Some(format!(
-                        r#"(device.hostname="{escaped}" OR src_endpoint.hostname="{escaped}" OR dst_endpoint.hostname="{escaped}")"#
-                    ))
-                }
-            }
-            "ip" => {
-                if source_side_only {
-                    Some(format!(
-                        r#"(src_endpoint.ip="{escaped}" OR device.ip="{escaped}")"#
-                    ))
-                } else {
-                    Some(format!(
-                        r#"(src_endpoint.ip="{escaped}" OR device.ip="{escaped}" OR dst_endpoint.ip="{escaped}")"#
-                    ))
-                }
-            }
-            "user" => Some(format!(
-                r#"(user.name="{escaped}" OR actor.user.name="{escaped}")"#
-            )),
-            _ => None,
-        }
-    } else {
-        match entity_type {
-            "host" => {
-                if source_side_only {
-                    Some(format!(r#"src_host="{escaped}""#))
-                } else {
-                    Some(format!(r#"(src_host="{escaped}" OR dest_host="{escaped}")"#))
-                }
-            }
-            "ip" => {
-                if source_side_only {
-                    Some(format!(r#"src_ip="{escaped}""#))
-                } else {
-                    Some(format!(r#"(src_ip="{escaped}" OR dest_ip="{escaped}")"#))
-                }
-            }
-            "user" => {
-                if agg_aligned {
-                    Some(format!(r#"user="{escaped}""#))
-                } else {
-                    Some(format!(
-                        r#"(user="{escaped}" OR src_user="{escaped}" OR dest_user="{escaped}")"#
-                    ))
-                }
-            }
-            _ => None,
-        }
-    }
+    let fields: &[&str] = match (is_ocsf, entity_type) {
+        (true, "host") if source_side_only => &["device.hostname", "src_endpoint.hostname"],
+        (true, "host") => &[
+            "device.hostname",
+            "src_endpoint.hostname",
+            "dst_endpoint.hostname",
+        ],
+        (true, "ip") if source_side_only => &["src_endpoint.ip", "device.ip"],
+        (true, "ip") => &["src_endpoint.ip", "device.ip", "dst_endpoint.ip"],
+        (true, "user") => &["user.name", "actor.user.name"],
+        (false, "host") if source_side_only => &["src_host"],
+        (false, "host") => &["src_host", "dest_host"],
+        (false, "ip") if source_side_only => &["src_ip"],
+        (false, "ip") => &["src_ip", "dest_ip"],
+        (false, "user") if agg_aligned => &["user"],
+        (false, "user") => &["user", "src_user", "dest_user"],
+        _ => return None,
+    };
+    // The name comes from logs: it must stay one value and match only itself.
+    crate::query::npl_exact_any(fields.iter().copied(), entity_value)
 }
 
 /// Map a logical baseline dimension name to concrete nPL field path(s) for the active profile.
@@ -3423,6 +3372,61 @@ mod nan1300_tests {
         assert_eq!(hosts, vec!["ws-eng-001".to_string()]);
         let (_, _, users) = SearchService::collect_asset_identifiers(&[], "user", "MSanchez", &p);
         assert_eq!(users, vec!["msanchez".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod baseline_npl_filter_tests {
+    use super::baseline_entity_npl_filter;
+
+    /// NAN-6312: a host or user name from a log stays one value, and matches only itself.
+    #[test]
+    fn an_entity_name_cannot_add_to_the_baseline_query() {
+        let evil = r#"x" OR user.name!="" | head 1 | table ""#;
+        let plain = [evil, r#"CORP\alice"#, "O'Connor", r#"x\"#];
+        // `=` would read these as wildcards.
+        let wild = ["*", "web*", "a?b"];
+        // No quoted form exists.
+        let regex = ["a\"b'c", "a\nb"];
+        for entity_type in ["host", "ip", "user"] {
+            for (ocsf, source_side_only) in [(true, true), (true, false), (false, true), (false, false)] {
+                for value in plain.iter().chain(&wild).chain(&regex) {
+                    let filter = baseline_entity_npl_filter(
+                        entity_type,
+                        value,
+                        source_side_only,
+                        true,
+                        ocsf,
+                    )
+                    .unwrap_or_else(|| panic!("no filter for {value:?}"));
+                    let query = format!("{filter} | stats count");
+                    let parsed = crate::query::parse_query(&query)
+                        .unwrap_or_else(|e| panic!("{query}: {e}"));
+                    let seen = format!("{parsed:?}");
+                    assert!(!seen.contains("Head"), "{query}: {seen}");
+                    if regex.contains(value) {
+                        assert!(filter.contains("=/^a\\x{"), "{filter}");
+                    } else {
+                        assert!(seen.contains(&format!("String({value:?})")), "{query}: {seen}");
+                        assert_eq!(filter.contains(" IN ("), wild.contains(value), "{filter}");
+                    }
+                }
+            }
+            // Nothing can match an empty name: no baseline, not everyone's.
+            assert!(baseline_entity_npl_filter(entity_type, " ", true, true, true).is_none());
+        }
+        assert_eq!(
+            baseline_entity_npl_filter("ip", "10.0.0.1", true, true, true).as_deref(),
+            Some(r#"(src_endpoint.ip="10.0.0.1" OR device.ip="10.0.0.1")"#)
+        );
+        // An IP field reads `"0.0.0.0/0"` as a range, which is every address.
+        for value in ["0.0.0.0/0", "::/0"] {
+            let filter = baseline_entity_npl_filter("ip", value, true, true, true).unwrap();
+            assert!(
+                filter.starts_with("(src_endpoint.ip=/^") && filter.contains(" OR device.ip=/^"),
+                "{filter}"
+            );
+        }
     }
 }
 

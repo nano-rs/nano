@@ -28,14 +28,14 @@ export function LogSourcesTabs({ active }: { active: LogSourcesTab }) {
     { id: 'pull-feeds', label: '3rd-Party Feeds', href: PULL_FEEDS_PATH, any: ['log_sources:view'] },
   ];
   return (
-    <nav className="shrink-0 flex items-end gap-1 border-b border-border" aria-label="Log sources">
+    <nav className="shrink-0 max-w-full overflow-x-auto overflow-y-hidden md:overflow-visible flex items-end gap-1 border-b border-border" aria-label="Log sources">
       {tabs.filter((t) => t.any.some((p) => hasPermission(p))).map((t) => (
         <Link
           key={t.id}
           to={t.href}
           aria-current={active === t.id ? 'page' : undefined}
           className={cn(
-            'h-8 px-2.5 inline-flex items-center text-[12px] border-b-2 -mb-px',
+            'shrink-0 whitespace-nowrap h-8 px-2.5 inline-flex items-center text-[12px] border-b-2 -mb-px',
             active === t.id ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground',
           )}
         >

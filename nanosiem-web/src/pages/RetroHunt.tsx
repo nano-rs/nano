@@ -20,6 +20,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowUpRight } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
@@ -513,92 +521,91 @@ export function RetroHunt() {
               </span>
             </div>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-[11.5px]">
-              <thead>
-                <tr className="text-[11.5px] text-muted-foreground border-b border-border">
-                  <th className="text-left font-medium pr-3 py-1.5">Started</th>
-                  <th className="text-left font-medium px-3 py-1.5">Status</th>
-                  <th className="text-right font-medium px-3 py-1.5">Considered</th>
-                  <th className="text-right font-medium px-3 py-1.5">Hunted</th>
-                  <th className="text-right font-medium px-3 py-1.5">Hits</th>
-                  <th className="text-left font-medium px-3 py-1.5">Truncated</th>
-                </tr>
-              </thead>
-              <tbody>
-                {viewLoading && (
-                  <tr>
-                    <td colSpan={6} className=" py-4 text-muted-foreground text-[12px]">
-                      Loading…
-                    </td>
-                  </tr>
-                )}
-                {runsError && (
-                  <tr>
-                    <td colSpan={6} role="alert" className=" py-4 text-destructive text-[12px]">
-                      Could not load runs: {errorMessage(runsError)}
-                    </td>
-                  </tr>
-                )}
-                {!viewLoading && !runsError && runs.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className=" py-4 text-muted-foreground text-[12px]">
-                      No runs yet. The rule runs on its schedule ({rule?.schedule_cron || 'cron'}).
-                    </td>
-                  </tr>
-                )}
-                {runs.map((run: RetroHuntRun) => (
-                  <tr key={run.id} className="border-b border-border/60 last:border-b-0 h-[26px]">
-                    <td className="pr-3 py-1 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-                      {formatUTC(run.started_at)}
-                    </td>
-                    <td className="px-3 py-1">
-                      <span
-                        className={
-                          run.status === 'error'
-                            ? 'text-destructive'
-                            : run.status === 'running'
-                              ? 'text-muted-foreground'
-                              : 'text-foreground'
-                        }
-                        title={run.error || undefined}
-                      >
-                        {run.status}
-                      </span>
-                    </td>
-                    <td className="px-3 py-1 text-right font-mono text-[11px]">
-                      {run.candidates_considered}
-                    </td>
-                    <td className="px-3 py-1 text-right font-mono text-[11px]">
-                      {run.indicators_hunted}
-                    </td>
-                    <td
-                      className={`px-3 py-1 text-right font-mono text-[11px] ${
-                        run.hits > 0 ? 'text-foreground font-medium' : 'text-muted-foreground'
-                      }`}
+          <Table density="compact" bleed tableClassName="text-[11.5px]">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Started</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Considered</TableHead>
+                <TableHead className="text-right">Hunted</TableHead>
+                <TableHead className="text-right">Hits</TableHead>
+                <TableHead>Truncated</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {viewLoading && (
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={6} wrap className="py-4 text-muted-foreground text-[12px]">
+                    Loading…
+                  </TableCell>
+                </TableRow>
+              )}
+              {runsError && (
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={6} wrap role="alert" className="py-4 text-destructive text-[12px]">
+                    Could not load runs: {errorMessage(runsError)}
+                  </TableCell>
+                </TableRow>
+              )}
+              {!viewLoading && !runsError && runs.length === 0 && (
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={6} wrap className="py-4 text-muted-foreground text-[12px]">
+                    No runs yet. The rule runs on its schedule ({rule?.schedule_cron || 'cron'}).
+                  </TableCell>
+                </TableRow>
+              )}
+              {runs.map((run: RetroHuntRun) => (
+                <TableRow key={run.id}>
+                  <TableCell mono className="text-[11px] text-muted-foreground">
+                    {formatUTC(run.started_at)}
+                  </TableCell>
+                  <TableCell>
+                    <span
+                      className={
+                        run.status === 'error'
+                          ? 'text-destructive'
+                          : run.status === 'running'
+                            ? 'text-muted-foreground'
+                            : 'text-foreground'
+                      }
+                      title={run.error || undefined}
                     >
-                      {run.hits}
-                    </td>
-                    <td className="px-3 py-1">
-                      {run.truncated ? (
-                        <span
-                          className="inline-flex items-center gap-1 text-warning"
-                          title={`Hit the per-run limit. ${run.overflow_remaining} indicator(s) wait for the next run.`}
-                        >
-                          <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
-                          <span className="font-mono text-[11px]">
-                            +{run.overflow_remaining} carried
-                          </span>
+                      {run.status}
+                    </span>
+                  </TableCell>
+                  <TableCell mono className="text-right text-[11px]">
+                    {run.candidates_considered}
+                  </TableCell>
+                  <TableCell mono className="text-right text-[11px]">
+                    {run.indicators_hunted}
+                  </TableCell>
+                  <TableCell
+                    mono
+                    className={`text-right text-[11px] ${
+                      run.hits > 0 ? 'text-foreground font-medium' : 'text-muted-foreground'
+                    }`}
+                  >
+                    {run.hits}
+                  </TableCell>
+                  <TableCell>
+                    {run.truncated ? (
+                      <span
+                        className="inline-flex items-center gap-1 text-warning"
+                        title={`Hit the per-run limit. ${run.overflow_remaining} indicator(s) wait for the next run.`}
+                      >
+                        <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+                        <span className="font-mono text-[11px]">
+                          +{run.overflow_remaining} carried
                         </span>
-                      ) : (
-                        <span className="text-muted-foreground">-</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </section>
       )}
     </div>

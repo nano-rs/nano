@@ -7,7 +7,7 @@ metadata:
   author: nano-rs
   version: "1.0"
   product: nano detections
-  tested-with: nano 2.7.4
+  tested-with: nano 2.7.7
   ocsf: "1.10.0"
   storage: nano/spool
 ---
@@ -46,8 +46,19 @@ Authenticate with `X-API-Key: $NANO_API_KEY` against `$NANO_API_URL`.
   `deviations`. (`signals` is a search dataset only — it is rejected `400` for
   a rule.)
 - Severity, MITRE tactics/techniques, `schedule_cron` (scheduled; default
-  `*/5 * * * *`), `lookback_minutes`, `risk_score` / `risk_entity_field`,
-  `alert_mode` (`grouped` | `per_event`), `alert_cooldown_minutes`.
+  `*/5 * * * *`, min interval 5s), `lookback_minutes` (**validated `1–10080`** =
+  1 min to 7 days; default `15` when omitted), `risk_score` (`0–100`) /
+  `risk_entity_field`, `alert_mode` (`grouped` | `per_event`),
+  `alert_cooldown_minutes` (**validated `0–10080`** = `0`/omitted off, up to 7
+  days; durable per-(rule, entity) throttle on scheduled rules only — `PUT`
+  with `null` keeps the stored value, `0` disables).
+
+**Why `lookback_minutes` caps at 7 days (`10080`):** every scheduled tick scans
+raw logs over `[now - lookback_minutes, now]`. Never set a multi-day lookback
+just to detect "first time ever seen" or rare activity — keep `lookback_minutes`
+short (schedule interval + a small overlap margin, e.g. `0 * * * *` with
+`lookback_minutes: 65`) and use **`| prevalence`** (30-day rolling snapshot) or
+`dataset="deviations"` instead.
 
 ## Author → validate → test → create
 
@@ -79,6 +90,55 @@ curl -fsS -X POST -H "X-API-Key: $NANO_API_KEY" -H 'Content-Type: application/js
     "mitre_techniques": ["T1110.003"]
   }'
 ```
+
+## Prevalence detections (`nano/spool`)
+
+`nano/spool` maintains a strictly tenant-scoped **30-day rolling prevalence
+snapshot** (`prevalence.snap` + mmap `.prev` disk index) across **8 entity
+kinds**: `registered_domain_*` (public-suffix-aware eTLD+1), `domain_*`,
+`hash_*`, `ip_*` (dst), `src_ip_*`, `web_src_ip_*`, `process_*`, and
+`parent_child_*` — each supporting both `*_prevalence <op> <count>` and
+`*_first_seen <op> now() - <duration>` (e.g. `> now() - 65m`). *(ClickHouse
+supports only `hash_*` and `domain_*` in `| prevalence` filters.)*
+
+On `nano/spool`, `| prevalence` emits `prevalence_host_count`,
+`prevalence_is_exact` (`true` for `<= 16` hosts), `prevalence_first_seen_ms`
+(`0` when unseen-in-snapshot `novel` or `unknown`), `prevalence_last_seen_ms`,
+`prevalence_rarity` (`novel`/`rare`/`uncommon`/`common`/`unknown`),
+`host_count`, `is_rare`, and `total_occurrences`. Put `enrich=true` **inline**
+on a filtered stage (`| prevalence <cond> enrich=true`) so these columns stay
+scoped to the filtered kind rather than re-probing all 8 kinds.
+
+**First-seen registered domain recipe** (`schedule_cron: "0 * * * *"`,
+`lookback_minutes: 65`, optional `alert_cooldown_minutes: 1440`):
+
+```
+class_uid=4003
+| prevalence registered_domain_first_seen > now() - 65m enrich=true
+| eval regdom = lower(registered_domain(query.hostname))
+| where isnotnull(regdom) AND regdom != ""
+| stats count() as queries, dc(device.hostname) as hosts, values(query.hostname) as sample_fqdns, min(prevalence_first_seen_ms) as first_seen_ms, min(prevalence_host_count) as host_count, first(prevalence_rarity) as rarity by regdom
+| lookup tranco_top_domains regdom AS domain OUTPUT rank CASE_INSENSITIVE
+| where isnull(rank) OR tonumber(rank) > 100000
+| sort -queries
+```
+
+- Install the first-party **`tranco_top_domains`** Marketplace pack (daily
+  `.zip` auto-refresh, columns `rank,domain`) or drop the `lookup` / `where`
+  lines if you do not use Tranco; with it, split into a high/medium rule
+  (`isnull(rank) OR tonumber(rank) > 100000`) and a low/informational
+  shadow-SaaS rule (`isnotnull(rank) AND tonumber(rank) <= 100000`).
+- **Backtest behavior**: on `nano/spool`, `POST /api/rules/test` anchors inline
+  `*_first_seen` conditions to each backtest window's end time against the
+  rolling snapshot and returns a `warning` field noting that host/event counts,
+  rarity flags, and downstream `where`/`eval` `now()` expressions reflect
+  current snapshot state rather than point-in-time history.
+- **Backfill & warm-up**: seed prevalence from existing segments with
+  `nano-spool backfill-prevalence --out-dir <data-dir> [--window-days 30] [--object-store-url <uri>]`
+  (then `POST /internal/prevalence/reload` with `X-Nano-Internal-Token`). On a
+  fresh deployment with no historical segments yet, keep first-seen rules in
+  **`live`** mode while the baseline warms up before promoting to
+  **`alerting`**. See `references/rule-authoring.md`.
 
 ## Lifecycle
 
@@ -148,4 +208,5 @@ Rules can live in a Git repo and sync into nano:
 ## References
 
 - `references/rule-authoring.md` — every rule/alert/tuning/repo endpoint with
-  fields, real-time eligibility rules, and the nanodac CLI workflow.
+  validated field bounds, real-time eligibility rules, `nano/spool` `| prevalence`
+  reference + First-seen registered domain recipe, and the nanodac CLI workflow.

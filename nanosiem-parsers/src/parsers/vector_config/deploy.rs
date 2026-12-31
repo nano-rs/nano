@@ -3482,7 +3482,7 @@ if skew_seconds < 0 { skew_seconds = 86400 }
         // NAN-1150: deploy-time guardrails — reject a malformed enrichment lane
         // BEFORE Vector reloads, so a bad parser can never corrupt the dict and
         // halt logs ingestion (NAN-1120 class).
-        Self::guard_enrichment_lane(enrichment_parsers, &content)?;
+        Self::guard_enrichment_lane(enrichment_parsers, &content).await?;
 
         let content = Self::shard_route_clickhouse_sinks(
             content,
@@ -3509,7 +3509,7 @@ if skew_seconds < 0 { skew_seconds = 86400 }
     /// must keep every blocking sink on the dedicated enrichment source rather
     /// than a shared log source (NAN-1114/1128). Returns `ValidationFailed` with a clear, parser-named
     /// reason on the first violation.
-    pub(super) fn guard_enrichment_lane(
+    pub(super) async fn guard_enrichment_lane(
         enrichment_parsers: &[Parser],
         candidate_toml: &str,
     ) -> Result<(), VectorConfigError> {
@@ -3553,14 +3553,15 @@ if skew_seconds < 0 { skew_seconds = 86400 }
             }
 
             let kind = p.enrich_kind.as_deref().unwrap_or("identity");
-            crate::parsers::validator::validate_enrichment_encoding_contract(kind, vrl).map_err(
-                |e| {
+            // In a worker process: this runs the program (NAN-6314).
+            crate::parsers::validator::check_enrichment_encoding_contract(kind, vrl)
+                .await
+                .map_err(|e| {
                     VectorConfigError::ValidationFailed(format!(
                         "enrichment parser '{}' rejected at deploy: {e}",
                         p.name
                     ))
-                },
-            )?;
+                })?;
         }
 
         // NAN-1197: defense-in-depth — on the GENERATED path, assert the lane's

@@ -5009,3 +5009,53 @@ fn rc3_ws2_clickhouse_sql_gen_parity_fixes() {
         "eq_literal must use ASCII ch_lower matching ClickHouse lower(), got:\n{sql_ascii}"
     );
 }
+
+/// ClickHouse returns a comparison as a UInt8, so `toString` of it is '0' or '1', never 'false' or
+/// 'true'. Rules such as "domain fronting" filter on `eval same = (a = b) | where same = false`.
+#[test]
+fn a_calculated_true_or_false_is_matched_as_number_and_as_text() {
+    use crate::schema::OcsfProfile;
+    let ocsf = ClickHouseSqlGenerator::new().with_profile(Arc::new(OcsfProfile::new()));
+    for (filter, expected) in [
+        ("same = false", "lower(toString(same)) IN ('false', '0')"),
+        ("same = true", "lower(toString(same)) IN ('true', '1')"),
+        ("same != false", "lower(toString(same)) NOT IN ('false', '0')"),
+        ("same != true", "lower(toString(same)) NOT IN ('true', '1')"),
+    ] {
+        let query = format!(
+            "class_uid=4002 | eval same = (http_request.url.hostname = dst_endpoint.hostname) \
+             | where {filter}"
+        );
+        let sql = ocsf
+            .generate(&parse_query(&query).unwrap(), &time_range())
+            .unwrap();
+        assert!(sql.contains(expected), "{filter}:\n{sql}");
+    }
+}
+
+/// A JSON boolean (`is_mfa` of the session has no column) is matched the same way by a search
+/// filter, a `where` stage and a list, for each way to write the value.
+#[test]
+fn a_json_boolean_is_matched_as_number_and_as_text() {
+    use crate::schema::OcsfProfile;
+    let ocsf = ClickHouseSqlGenerator::new().with_profile(Arc::new(OcsfProfile::new()));
+    for (filter, expected) in [
+        ("= true", " IN ('true', '1')"),
+        ("= 1", " IN ('true', '1')"),
+        ("= \"true\"", " IN ('true', '1')"),
+        ("= false", " IN ('false', '0')"),
+        ("= 0", " IN ('false', '0')"),
+        ("!= true", " NOT IN ('true', '1')"),
+        ("IN (true)", " IN ('true', '1')"),
+    ] {
+        for query in [
+            format!("class_uid=3002 actor.session.is_mfa {filter}"),
+            format!("class_uid=3002 | eval x = 1 | where actor.session.is_mfa {filter}"),
+        ] {
+            let sql = ocsf
+                .generate(&parse_query(&query).unwrap(), &time_range())
+                .unwrap();
+            assert!(sql.contains(expected), "{query}:\n{sql}");
+        }
+    }
+}

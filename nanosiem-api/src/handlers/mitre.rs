@@ -285,12 +285,20 @@ pub async fn get_mitre_coverage(
     let repo = MitreRepository::new(state.pool.clone());
     let severity_filter = comma_list(params.severity.as_deref());
     let mode_filter = comma_list(params.mode.as_deref());
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await.map_err(|error| {
+        tracing::error!(%error, "Failed to load the caller's visible rules");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load detection rules".to_string())
+    })?;
 
     // The summary carries no data-source readiness, so it needs no telemetry
     // probe. It holds counts only, behind the same two permissions.
     if params.view.unwrap_or_default() == CoverageView::Summary {
         let summary = repo
-            .get_coverage_summary(severity_filter.as_deref(), mode_filter.as_deref())
+            .get_coverage_summary(
+                severity_filter.as_deref(),
+                mode_filter.as_deref(),
+                visible.as_deref(),
+            )
             .await
             .map_err(|e| {
                 (
@@ -392,6 +400,7 @@ pub async fn get_mitre_coverage(
         .get_coverage(
             severity_filter.as_deref(),
             mode_filter.as_deref(),
+            visible.as_deref(),
             &telemetry,
         )
         .await
@@ -424,11 +433,25 @@ pub struct QuarantineResponse {
     pub unrepaired_count: usize,
 }
 
+/// `mitre:view` shows which mappings were lost, not which rules exist
+/// (NAN-6317).
+fn scope_rule_identity(auth: &AuthContext, mappings: &mut [MitreQuarantinedMapping]) {
+    if auth.has_permission(permissions::DETECTIONS_VIEW) {
+        return;
+    }
+    for mapping in mappings {
+        mapping.rule_id = None;
+        mapping.rule_name = None;
+    }
+}
+
 /// List detection-rule MITRE mappings dropped by a catalog sync.
 ///
 /// NAN-1918: before this endpoint existed the quarantine table had no reader at
 /// all, so a sync that renumbered techniques destroyed rule mappings with no
 /// operator-visible trace beyond a log line carrying a bare count.
+///
+/// Without `detections:view` the rows carry no rule id or name.
 #[utoipa::path(
     get,
     path = "/api/mitre/quarantine",
@@ -450,9 +473,13 @@ pub async fn get_quarantined_mappings(
         .map_err(|(status, json)| (status, json.0.message))?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await.map_err(|error| {
+        tracing::error!(%error, "Failed to load the caller's visible rules");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load detection rules".to_string())
+    })?;
     let repo = MitreRepository::new(state.pool.clone());
-    let mappings = repo
-        .list_quarantined_mappings(params.include_repaired, limit)
+    let mut mappings = repo
+        .list_quarantined_mappings(params.include_repaired, limit, visible.as_deref())
         .await
         .map_err(|error| {
             tracing::error!(%error, "Failed to list quarantined MITRE mappings");
@@ -461,6 +488,8 @@ pub async fn get_quarantined_mappings(
                 "Failed to list quarantined MITRE mappings".to_string(),
             )
         })?;
+
+    scope_rule_identity(&auth, &mut mappings);
 
     let unrepaired_count = mappings
         .iter()
@@ -703,5 +732,54 @@ mod tests {
         assert!(denied_seen.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NAN-6317: `mitre:view` alone does not name detection rules.
+    #[test]
+    fn quarantined_mappings_name_rules_only_with_detections_view() {
+        let caller = |perms: &[&str], roles: &[&str]| {
+            let mut auth = AuthContext::from_api_key(&nanosiem_core::auth::api_key::ApiKeyInfo {
+                id: uuid::Uuid::now_v7(),
+                user_id: Some(uuid::Uuid::now_v7()),
+                name: "test".into(),
+                permissions: perms.iter().map(ToString::to_string).collect(),
+                agent_lane: false,
+            });
+            auth.claims.roles = roles.iter().map(ToString::to_string).collect();
+            auth
+        };
+        let (view, rules) = (permissions::MITRE_VIEW, permissions::DETECTIONS_VIEW);
+        for (who, auth, named) in [
+            ("admin", caller(&[view, rules, permissions::SETTINGS_SYSTEM], &[]), true),
+            ("viewer", caller(&[view, rules], &[]), true),
+            ("tenant user", caller(&[view, rules], &["tenant:acme"]), true),
+            ("mitre:view only", caller(&[view], &[]), false),
+            ("tenant user, mitre:view only", caller(&[view], &["tenant:acme"]), false),
+        ] {
+            let mut rows = vec![MitreQuarantinedMapping {
+                id: 1,
+                rule_id: Some(uuid::Uuid::now_v7()),
+                rule_name: Some("secret_rule".into()),
+                original_tactics: vec!["TA0002".into()],
+                original_techniques: vec!["T1086".into()],
+                reason: "technique deprecated".into(),
+                quarantined_at: chrono::Utc::now(),
+                repaired_at: None,
+                repaired_tactics: None,
+                repaired_techniques: None,
+            }];
+            scope_rule_identity(&auth, &mut rows);
+            assert_eq!(rows[0].rule_name.is_some(), named, "{who}");
+            assert_eq!(rows[0].rule_id.is_some(), named, "{who}");
+            assert_eq!(rows[0].original_techniques, ["T1086"], "{who}: the row itself stays");
+        }
+        let handler = include_str!("mitre.rs")
+            .split_once("pub async fn get_quarantined_mappings(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        assert!(handler.contains("scope_rule_identity(&auth, &mut mappings)"));
     }
 }

@@ -23,6 +23,7 @@ use chrono::SecondsFormat;
 use convert_case::{Case, Casing};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use vrl::compiler::conversion::Conversion;
 use vrl::compiler::value::VrlValueArithmetic;
 use vrl::compiler::{Program, TargetValue, TimeZone};
@@ -51,7 +52,7 @@ const MAX_JSON_RECURSION_DEPTH: usize = 128;
 
 const RECURSION_LIMIT_ERR: &str = "residual spill recursion limit exceeded";
 
-/// Canonical non-comment VRL code lines of the v2 `scripts/residual/spill.vrl` prefix
+/// Canonical non-comment VRL code lines of the v2/v3 `scripts/residual/spill.vrl` prefix
 /// (between `# NAN-2421 residual spill.` and `# BEGIN parser-specific transformations`).
 const CANONICAL_PREFIX_CODE: &[&str] = &[
     "__mapped = .",
@@ -105,6 +106,7 @@ const CANONICAL_PREFIX_CODE: &[&str] = &[
 
 /// Canonical non-comment VRL code lines of the v2 `scripts/residual/spill.vrl` suffix
 /// (between `# END parser-specific transformations` and `# END NAN-2421 residual spill`).
+/// Retained for backward compatibility with existing and custom user parsers.
 const CANONICAL_SUFFIX_CODE: &[&str] = &[
     "for_each(__flat) -> |key, value| {",
     "__kt = encode_json(key)",
@@ -240,6 +242,202 @@ const CANONICAL_SUFFIX_CODE: &[&str] = &[
     "if includes(keys(__residual), __rk) {",
     r#"__rk = "source_" + key + "_" + to_string(__rn)"#,
     "__rn = __rn + 1",
+    "}",
+    "}",
+    "}",
+    "__residual = remove!(__residual, [key])",
+    "__residual = set!(__residual, [__rk], value)",
+    "}",
+    "}",
+    "}",
+    "__original_values = null",
+    "for_each(flatten(__existing)) -> |key, value| {",
+    r#"if !is_null(value) && value != "" && !is_array(value) && !is_object(value) && value != __raw_body {"#,
+    "__json = encode_json(value)",
+    r#"__as_json = "," + encode_json(__json)"#,
+    "__as_string = __as_json",
+    r#"if is_string(value) { __as_string = "," + __json } else if is_float(value) { __as_string = "," + encode_json(to_string!(value)) }"#,
+    "if __original_values == null {",
+    "__original_values = join!(map_values(values(flatten(__source_kv))) -> |source_value| {",
+    "__source_json = encode_json(source_value)",
+    r#"__tokens = "," + encode_json(__source_json)"#,
+    "if is_string(source_value) {",
+    r#"__tokens = __tokens + "," + __source_json"#,
+    "} else if !is_object(source_value) && !is_array(source_value) && !is_integer(source_value) && !is_boolean(source_value) {",
+    r#"__tokens = __tokens + "," + encode_json(to_string(source_value) ?? "")"#,
+    "}",
+    "__tokens",
+    r#"}, "")"#,
+    "}",
+    "__source_set = string!(__original_values)",
+    "__keep = !contains(__source_set, __as_json) && !contains(__source_set, __as_string)",
+    r#"if __keep && is_string(value) && match(string!(value), r'^[ \t\n\r]*[\x5B\x7B]') {"#,
+    "__decoded, __decode_err = parse_json(string!(value))",
+    "__keep = !(__decode_err == null && (is_object(__decoded) || is_array(__decoded)))",
+    "}",
+    "if __keep {",
+    "__key = snakecase(key)",
+    "if !includes(keys(__residual), __key) { __residual = set!(__residual, [__key], value) }",
+    "}",
+    "}",
+    "}",
+    "for_each(__preserve) -> |_index, key| {",
+    "__derived = get!(object!(__copy.existing), [string!(key)])",
+    "if __derived != null { __residual = set!(__residual, [string!(key)], __derived) }",
+    "}",
+    r#"if __time_assumed && !__time_inline { __residual = set!(__residual, ["nano_time_assumed_tz"], __src_tz_label) }"#,
+    "__discard = del(.unmapped)",
+    "if !is_empty(__residual) { .unmapped = __residual }",
+    ".",
+];
+
+/// Canonical non-comment VRL code lines of the v3 `scripts/residual/spill.vrl` suffix
+/// (`NAN-6299` / `FRO-992` / Mythos `f024`: adds `__next_suffix = {}` and `__taken` early-stop
+/// bounded collision loops for both general snake-case collisions and reserved `source_*` renames).
+const CANONICAL_SUFFIX_CODE_V3_BOUNDED: &[&str] = &[
+    "for_each(__flat) -> |key, value| {",
+    "__kt = encode_json(key)",
+    r#"if match(__kt, r'[\x28\x29\x5B\x5D\x7B\x7D]') {"#,
+    r#"__kt = replace(replace(replace(replace(replace(replace(__kt, r'\x28', "\\u0028"), r'\x29', "\\u0029"), r'\x5B', "\\u005b"), r'\x5D', "\\u005d"), r'\x7B', "\\u007b"), r'\x7D', "\\u007d")"#,
+    "}",
+    r#"__at = find(__decl, "\n" + __kt + "\t")"#,
+    "if is_integer(__at) && !is_object(value) {",
+    "__rest = slice!(__decl, int!(__at) + strlen(__kt) + 2)",
+    "__hit = false",
+    r#"for_each(array!(parse_json!(slice!(__rest, 0, int!(find(__rest, "\n")))))) -> |_i, target| {"#,
+    r#"__tok = "," + encode_json(target) + "=""#,
+    "if !__hit && is_array(value) {",
+    "__all = !is_empty(array!(value))",
+    "for_each(array!(value)) -> |_j, item| {",
+    "if __all {",
+    "__all = !is_object(item) && !is_array(item) && (contains(__repr, __tok + encode_json(encode_json(item))) || ((is_string(item) || is_float(item)) && contains(__repr, __tok + encode_json(to_string!(item)))))",
+    "}",
+    "}",
+    "__hit = __all",
+    "} else if !__hit {",
+    "__hit = contains(__repr, __tok + encode_json(encode_json(value))) || ((is_string(value) || is_float(value)) && contains(__repr, __tok + encode_json(to_string!(value))))",
+    "}",
+    "}",
+    r#"if __hit { __consumed = __consumed + ("," + encode_json(key)) }"#,
+    "}",
+    "}",
+    "__distinct = true",
+    "if __tilde {",
+    r#"__distinct = length(map_keys(__flat) -> |key| { replace(replace(key, "~1", "."), "~0", "~") }) == length(__flat)"#,
+    "}",
+    "__kept = {}",
+    "__names = {}",
+    "if __distinct {",
+    "__kept = filter(__flat) -> |key, value| {",
+    r#"value != __raw_body && !contains(__consumed, "," + encode_json(key))"#,
+    "}",
+    "__names = map_keys(__kept) -> |key| {",
+    r#"if __tilde { key = replace(replace(key, "~1", "."), "~0", "~") }"#,
+    r#"__parts = map_values(split(key, ".")) -> |part| { snakecase(string!(part)) }"#,
+    r#"join!(__parts, ".")"#,
+    "}",
+    "}",
+    "__residual = {}",
+    "__next_suffix = {}",
+    "if __distinct && length(__names) == length(__kept) {",
+    "__residual = map_values(__names) -> |value| {",
+    "if is_array(value) || is_object(value) {",
+    "if __tilde {",
+    r#"value = get!(map_keys({"v": value}, recursive: true) -> |inner| {"#,
+    r#"replace(replace(inner, "~1", "."), "~0", "~")"#,
+    r#"}, ["v"])"#,
+    "}",
+    "__complex = is_object(value)",
+    "if is_array(value) {",
+    "for_each(array!(value)) -> |_index, item| {",
+    "if is_object(item) || is_array(item) { __complex = true }",
+    "}",
+    "}",
+    "if __complex { value = encode_json(value) }",
+    "}",
+    "value",
+    "}",
+    "} else {",
+    "__spilled = filter(__flat) -> |key, value| {",
+    r#"value != __raw_body && !contains(__consumed, "," + encode_json(key))"#,
+    "}",
+    "__plain = map_values(keys(__spilled)) -> |key| {",
+    r#"key = replace(replace(string!(key), "~1", "."), "~0", "~")"#,
+    r#"join!(map_values(split(key, ".")) -> |part| { snakecase(string!(part)) }, ".")"#,
+    "}",
+    "__shared = filter(tally!(__plain)) -> |_name, count| { count > 1 }",
+    r#"__shared = "\n" + join!(map_values(keys(__shared)) -> |name| { encode_json(name) }, "\n") + "\n""#,
+    "__escaped_names = map_values(keys(__spilled)) -> |key| {",
+    "key = string!(key)",
+    r#"if contains(key, "~1") {"#,
+    r#"join!(map_values(split(key, ".")) -> |segment| {"#,
+    r#"join!(map_values(split(string!(segment), "~1")) -> |piece| {"#,
+    r#"replace(snakecase(replace(string!(piece), "~0", "~")), "~", "~0")"#,
+    r#"}, "~1")"#,
+    r#"}, ".")"#,
+    r#"} else { "" }"#,
+    "}",
+    "__escaped_shared = filter(tally!(__escaped_names)) -> |_name, count| { count > 1 }",
+    r#"__escaped_shared = "\n" + join!(map_values(keys(__escaped_shared)) -> |name| { encode_json(name) }, "\n") + "\n""#,
+    "for_each(__flat) -> |key, value| {",
+    r#"__token = "," + encode_json(key)"#,
+    "__escaped_key = key",
+    r#"key = replace(replace(key, "~1", "."), "~0", "~")"#,
+    "if is_array(value) || is_object(value) {",
+    r#"value = get!(map_keys({"v": value}, recursive: true) -> |inner| {"#,
+    r#"replace(replace(inner, "~1", "."), "~0", "~")"#,
+    r#"}, ["v"])"#,
+    "}",
+    "if !contains(__consumed, __token) && value != __raw_body {",
+    r#"__parts = map_values(split(key, ".")) -> |part| { snakecase(string!(part)) }"#,
+    r#"__base = join!(__parts, ".")"#,
+    r#"if contains(__escaped_key, "~1") && contains(__shared, "\n" + encode_json(__base) + "\n") {"#,
+    r#"__escaped_name = join!(map_values(split(__escaped_key, ".")) -> |segment| {"#,
+    r#"join!(map_values(split(string!(segment), "~1")) -> |piece| {"#,
+    r#"replace(snakecase(replace(string!(piece), "~0", "~")), "~", "~0")"#,
+    r#"}, "~1")"#,
+    r#"}, ".")"#,
+    r#"if !contains(__escaped_shared, "\n" + encode_json(__escaped_name) + "\n") { __base = __escaped_name }"#,
+    "}",
+    "__key = __base",
+    "if includes(keys(__residual), __key) {",
+    "__suffix = int(get!(__next_suffix, [__base])) ?? 2",
+    r#"__key = __base + "_" + to_string(__suffix)"#,
+    "__taken = includes(keys(__residual), __key)",
+    "if __taken {",
+    "for_each(__flat) -> |_other_key, _other_value| {",
+    "if __taken {",
+    "__suffix = __suffix + 1",
+    r#"__key = __base + "_" + to_string(__suffix)"#,
+    "__taken = includes(keys(__residual), __key)",
+    "}",
+    "}",
+    "}",
+    "__next_suffix = set!(__next_suffix, [__base], __suffix + 1)",
+    "}",
+    "__complex = is_object(value)",
+    "if is_array(value) {",
+    "for_each(array!(value)) -> |_index, item| {",
+    "if is_object(item) || is_array(item) { __complex = true }",
+    "}",
+    "}",
+    "__spill = if __complex { encode_json(value) } else { value }",
+    "__residual = set!(__residual, [__key], __spill)",
+    "}",
+    "}",
+    "}",
+    r#"if match(encode_json(keys(__residual)), r'"nano(?:"|\.|~1|_time_assumed_tz"|_time_source"|_operational")') {"#,
+    "for_each(object!(__residual)) -> |key, value| {",
+    r#"if includes(["nano", "nano_time_assumed_tz", "nano_time_source", "nano_operational"], key) || starts_with(key, "nano.") || starts_with(key, "nano~1") {"#,
+    r#"__rk = "source_" + key"#,
+    "__rn = 2",
+    "__taken = includes(keys(__residual), __rk)",
+    "if __taken {",
+    "for_each(__residual) -> |_other_key, _other_value| {",
+    "if __taken {",
+    r#"__rk = "source_" + key + "_" + to_string(__rn)"#,
+    "__rn = __rn + 1",
+    "__taken = includes(keys(__residual), __rk)",
     "}",
     "}",
     "}",
@@ -481,12 +679,14 @@ pub fn lower_residual_spill(source: &str) -> Option<LoweredResidualSpill> {
     }
 
     // 1. Verify canonical prefix & suffix VRL code lines byte-for-byte.
+    //    Accept both v2 (`CANONICAL_SUFFIX_CODE`) for existing/custom parsers and v3 bounded
+    //    (`CANONICAL_SUFFIX_CODE_V3_BOUNDED`, NAN-6299 / Mythos f024) for updated parsers.
     let prefix_code = extract_code_lines(&block_lines[..begin_i]);
     if prefix_code != CANONICAL_PREFIX_CODE {
         return None;
     }
     let suffix_code = extract_code_lines(&block_lines[end_i + 1..]);
-    if suffix_code != CANONICAL_SUFFIX_CODE {
+    if suffix_code != CANONICAL_SUFFIX_CODE && suffix_code != CANONICAL_SUFFIX_CODE_V3_BOUNDED {
         return None;
     }
 
@@ -2492,14 +2692,19 @@ fn build_residual(
         let final_key = if !residual.contains_key(base.as_str()) {
             base
         } else {
-            let suffix = next_suffix.entry(base.clone()).or_insert(2);
-            let mut candidate = format!("{base}_{}", *suffix);
-            *suffix += 1;
-            while residual.contains_key(candidate.as_str()) {
-                candidate = format!("{base}_{}", *suffix);
+            let suffix = match next_suffix.get_mut(&base) {
+                Some(s) => s,
+                None => next_suffix.entry(base.clone()).or_insert(2),
+            };
+            let base_len = base.len();
+            loop {
+                base.truncate(base_len);
+                let _ = write!(&mut base, "_{}", *suffix);
                 *suffix += 1;
+                if !residual.contains_key(base.as_str()) {
+                    break base;
+                }
             }
-            candidate
         };
         residual.insert(KeyString::from(final_key), format_spill_value(value));
     }
@@ -2517,6 +2722,11 @@ fn is_reserved_nano_key(key: &str) -> bool {
 }
 
 /// Rename reserved `nano` namespace/marker keys to `source_<name>[_N]` in sorted key order.
+///
+/// Every key in `reserved` is distinct (`BTreeMap` keys), and each existing or newly inserted key
+/// `e` in `residual` can match at most one `source_{ks}` and at most one `source_{ks'}_{rn}` (since
+/// the final `_{digits}` segment determines `ks'` uniquely). Total `contains_key` probes across all
+/// reserved keys are therefore strictly O(N) (never quadratic/cubic under Mythos f024 payloads).
 fn rename_reserved_nano_keys(residual: &mut ObjectMap) {
     // Every key starting with `"nano"` lies strictly within `["nano", "nanp")` in BTreeMap order,
     // making the 99.99% case without any `nano*` key a single O(log K) range probe.
@@ -2535,10 +2745,14 @@ fn rename_reserved_nano_keys(residual: &mut ObjectMap) {
             continue;
         };
         let ks = key.as_str();
-        let mut rk = format!("source_{ks}");
+        let mut rk = String::with_capacity("source_".len() + ks.len() + 8);
+        rk.push_str("source_");
+        rk.push_str(ks);
+        let base_len = rk.len();
         let mut rn = 2usize;
         while residual.contains_key(rk.as_str()) {
-            rk = format!("source_{ks}_{rn}");
+            rk.truncate(base_len);
+            let _ = write!(&mut rk, "_{rn}");
             rn += 1;
         }
         residual.insert(KeyString::from(rk), val);

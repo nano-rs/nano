@@ -41,3 +41,12 @@ fn source_scoped_caller_is_restricted() {
 fn unrestricted_audit_viewer_is_not_restricted() {
     assert!(!data_scope_restricted(&ctx(&["search:execute", "audit:view"], &[])));
 }
+
+/// NAN-6318: what the hunt pages read to hide create and edit. A missing
+/// `audit:view` restricts live data but not hunt writing.
+#[test]
+fn only_a_hidden_source_makes_the_caller_source_restricted() {
+    use crate::handlers::repository_target_authz::is_source_restricted;
+    assert!(!is_source_restricted(&ctx(&["hunts:manage"], &[])));
+    assert!(is_source_restricted(&ctx(&["hunts:manage", "audit:view"], &["windows_sysmon"])));
+}

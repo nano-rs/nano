@@ -75,6 +75,18 @@ impl<'de> Visitor<'de> for Count<'_> {
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
         self.0.node(0)
     }
+    // Integers wider than 64 bits, and chars, must be counted too: the default
+    // methods return a type error, which `check` would read as "not over
+    // budget" and stop counting there.
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<(), E> {
+        self.0.node(0)
+    }
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<(), E> {
+        self.0.node(0)
+    }
+    fn visit_char<E: de::Error>(self, v: char) -> Result<(), E> {
+        self.0.node(v.len_utf8())
+    }
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
         self.0.node(0)
     }

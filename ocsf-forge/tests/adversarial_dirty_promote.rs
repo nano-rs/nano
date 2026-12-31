@@ -78,7 +78,7 @@ async fn fixture1_mixed_3dialect_win_av_kv_forges_validates_and_parses_yaml() {
     let mut class_2004 = 0usize;
     let mut backslash_intact = false;
     for (idx, line) in samples.iter().enumerate() {
-        let out = execute_vrl_on_sample(&prog.program, line).expect("execute VRL");
+        let out = execute_vrl_on_sample(&prog, line).expect("execute VRL");
         let val = contract.validate_event(&out);
         assert!(val.valid, "sample {idx} failed Gate 3: {:?}\nout={out}", val.errors);
         if idx == samples.len() - 1 {
@@ -249,7 +249,7 @@ fn fixture2_llm_quirk_ir_torture_normalize_contract_guards_and_deep_grounding() 
     // Row 1: `db_name` present -> unlisted `database` object gets generic Tier-1 `type_id = 0`;
     // `reg_path` absent -> unlisted `win/reg_key` object gets Tier-2 pruned even though `is_modified = true`!
     let row = r#"{"ts":"2026-11-28T16:40:00Z","sig":"Trojan.Test","host":"wkst-1","os":"Windows 11","file_path":"C:\\Tools\\evil.exe","sha256":"b39a3f7ae8b602cd9710b905ed108b46899c7e45017b22d7c836ae3358cb0c13","proc":"spoolsv.exe","db_name":"prod_db"}"#;
-    let out = execute_vrl_on_sample(&prog.program, row).expect("exec row");
+    let out = execute_vrl_on_sample(&prog, row).expect("exec row");
     let val = contract.validate_event(&out);
     assert!(val.valid, "normalized torture IR must validate: {:?}\nout={out}", val.errors);
     let ev0 = &out["evidences"][0];
@@ -347,8 +347,8 @@ fn fixture3_sparse_partial_subobjects_prune_while_dead_bindings_trigger_sem006()
     let report = verify_parser_with_contract(&profile, &ir, &vrl, &samples, 0.55, contract);
     assert!(report.gate3_contract_ok, "sparse rows must prune cleanly with 0 Gate-3 errors: {:?}", report.errors);
     let prog = compile_vrl_safe(&vrl).expect("compile sparse DNS VRL");
-    let out0 = execute_vrl_on_sample(&prog.program, &samples[0]).expect("exec row 0");
-    let out8 = execute_vrl_on_sample(&prog.program, &samples[8]).expect("exec row 8");
+    let out0 = execute_vrl_on_sample(&prog, &samples[0]).expect("exec row 0");
+    let out8 = execute_vrl_on_sample(&prog, &samples[8]).expect("exec row 8");
     assert!(out8.get("answers").is_none(), "empty rdata row must prune answers");
     assert!(out0.get("answers").is_some(), "complete row must keep answers");
 
@@ -395,6 +395,7 @@ async fn fixture4_multiplexed_panos_dirty_csv_with_midbatch_header() {
 
 #[test]
 fn fixture5_syslog_cef_leef2_and_stage1_stage3_framing_parity() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // Verify Stage-1 `compile_framing_only_vrl` executes identically for KV, SyslogPrefix+KV, CEF (`\|`), and LEEF 2.0 (`^` & `|`)
     let kv_prog = compile_vrl_safe(&compile_framing_only_vrl(&FramingSpec {
         envelope: EnvelopeKind::SyslogPrefix,
@@ -403,7 +404,7 @@ fn fixture5_syslog_cef_leef2_and_stage1_stage3_framing_parity() {
     }))
     .expect("compile SyslogPrefix+KV framing");
     let kv_line = r#"<131>Nov 28 16:39:56 host1 sf-engine: ALERT | type=TROJAN | path="C:\Users\ewilson\trick.exe" | usr=CORP\ewilson"#;
-    let kv_out = execute_vrl_on_sample(&kv_prog.program, kv_line).expect("exec KV framing");
+    let kv_out = execute_vrl_on_sample(&kv_prog, kv_line).expect("exec KV framing");
     assert_eq!(kv_out["type"], "TROJAN");
     assert_eq!(kv_out["path"], r"C:\Users\ewilson\trick.exe");
     assert_eq!(kv_out["usr"], r"CORP\ewilson");
@@ -416,7 +417,7 @@ fn fixture5_syslog_cef_leef2_and_stage1_stage3_framing_parity() {
     }))
     .expect("compile SyslogPrefix+CEF framing");
     let cef_line = r#"<134>Nov 28 16:40:00 fw01 CEF:0|Acme|Edge\|FW|1.0|100|Blocked\|Traffic|7|src=10.1.1.1 dst=198.51.100.2 dpt=443 act=blocked"#;
-    let cef_out = execute_vrl_on_sample(&cef_prog.program, cef_line).expect("exec CEF framing");
+    let cef_out = execute_vrl_on_sample(&cef_prog, cef_line).expect("exec CEF framing");
     assert_eq!(cef_out["src"], "10.1.1.1");
     assert_eq!(cef_out["dst"], "198.51.100.2");
 
@@ -428,8 +429,8 @@ fn fixture5_syslog_cef_leef2_and_stage1_stage3_framing_parity() {
     .expect("compile SyslogPrefix+LEEF framing");
     let leef_caret = "<134>Nov 28 16:40:00 gw01 LEEF:2.0|Vendor|Prod|1.0|ALLOW|^|src=10.2.2.2^dst=203.0.113.5^dstPort=8443^usrName=alice";
     let leef_pipe = "<134>Nov 28 16:40:00 gw01 LEEF:2.0|Vendor|Prod|1.0|DENY|||src=10.2.2.3|dst=203.0.113.6|dstPort=22|usrName=bob";
-    let out_c = execute_vrl_on_sample(&leef_prog.program, leef_caret).expect("exec LEEF caret");
-    let out_p = execute_vrl_on_sample(&leef_prog.program, leef_pipe).expect("exec LEEF pipe");
+    let out_c = execute_vrl_on_sample(&leef_prog, leef_caret).expect("exec LEEF caret");
+    let out_p = execute_vrl_on_sample(&leef_prog, leef_pipe).expect("exec LEEF pipe");
     assert_eq!(out_c["src"], "10.2.2.2");
     assert_eq!(out_c["usrName"], "alice");
     assert_eq!(out_p["src"], "10.2.2.3");
@@ -515,7 +516,7 @@ async fn fixture7_multiplexed_nested_sase_json_passes_offline_5_gates() {
 
     // Verify client.ip/port -> src_endpoint and server.ip/port/hostname -> dst_endpoint
     let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile generated VRL");
-    let http_out = execute_vrl_on_sample(&compiled.program, &samples[5]).expect("exec http sample");
+    let http_out = execute_vrl_on_sample(&compiled, &samples[5]).expect("exec http sample");
     assert_eq!(http_out["src_endpoint"]["ip"], "45.141.84.201");
     assert_eq!(http_out["src_endpoint"]["port"], 39111);
     assert_eq!(http_out["dst_endpoint"]["ip"], "104.18.22.11");
@@ -523,7 +524,7 @@ async fn fixture7_multiplexed_nested_sase_json_passes_offline_5_gates() {
     assert_eq!(http_out["dst_endpoint"]["hostname"], "files.acme.io");
     assert_eq!(http_out["actor"]["user"]["email_addr"], "elena.novak@acme.io");
 
-    let auth_out = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("exec auth sample");
+    let auth_out = execute_vrl_on_sample(&compiled, &samples[0]).expect("exec auth sample");
     assert_eq!(auth_out["class_uid"], 3002);
     assert_eq!(auth_out["src_endpoint"]["ip"], "198.51.100.14");
     assert_eq!(auth_out["user"]["email_addr"], "alice.chen@acme.io");
@@ -711,7 +712,7 @@ Process Information:\n\
     assert!(v.class_uid_distribution.get(&0).is_none());
 
     let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile SectionKv VRL");
-    let logon_ok = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("exec 4624");
+    let logon_ok = execute_vrl_on_sample(&compiled, &samples[0]).expect("exec 4624");
     assert_eq!(logon_ok["class_uid"], 3002);
     assert_eq!(logon_ok["user"]["name"], "john.doe");
     assert_eq!(logon_ok["src_endpoint"]["ip"], "10.24.1.50");
@@ -719,13 +720,13 @@ Process Information:\n\
     assert_eq!(logon_ok["status_id"], 1);
     assert!(logon_ok["time"].as_i64().is_some_and(|t| t > 1_700_000_000_000));
 
-    let logon_fail = execute_vrl_on_sample(&compiled.program, &samples[1]).expect("exec 4625");
+    let logon_fail = execute_vrl_on_sample(&compiled, &samples[1]).expect("exec 4625");
     assert_eq!(logon_fail["class_uid"], 3002);
     assert_eq!(logon_fail["user"]["name"], "administrator");
     assert_eq!(logon_fail["actor"]["user"]["name"], "DC01$");
     assert_eq!(logon_fail["status_id"], 2);
 
-    let proc_ev = execute_vrl_on_sample(&compiled.program, &samples[2]).expect("exec 4688");
+    let proc_ev = execute_vrl_on_sample(&compiled, &samples[2]).expect("exec 4688");
     assert_eq!(proc_ev["class_uid"], 1007);
     assert_eq!(proc_ev["process"]["pid"], 0x808);
     assert_eq!(proc_ev["process"]["parent_process"]["pid"], 0x45c);
@@ -770,7 +771,7 @@ async fn fixture9_proofpoint_pod_deep_email_json_passes_offline_5_gates() {
     );
 
     let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile 4009 VRL");
-    let out = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("exec pod sample 0");
+    let out = execute_vrl_on_sample(&compiled, &samples[0]).expect("exec pod sample 0");
     assert_eq!(out["class_uid"], 4009);
     assert_eq!(out["email"]["from"], "billing@vendor-evil.example");
     assert_eq!(out["email"]["subject"], "URGENT: Overdue Wire Invoice #98234");
@@ -819,7 +820,7 @@ async fn fixture10_proofpoint_dlp_itm_nested_finding_passes_offline_5_gates() {
     );
 
     let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile 2004 VRL");
-    let out = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("exec dlp sample 0");
+    let out = execute_vrl_on_sample(&compiled, &samples[0]).expect("exec dlp sample 0");
     assert_eq!(out["class_uid"], 2004);
     assert_eq!(out["policy"]["name"], "Block Sensitive Data to Removable Media");
     assert_eq!(out["device"]["hostname"], "CORP-LAPTOP-042");
@@ -880,12 +881,12 @@ async fn fixture11_o365_ual_multiplexed_kv_arrays_passes_offline_5_gates() {
     assert!(v.class_uid_distribution.get(&4002).is_none());
 
     let compiled = compile_vrl_safe(&artifact.parser_vrl).expect("compile O365 UAL VRL");
-    let exch = execute_vrl_on_sample(&compiled.program, &samples[0]).expect("exec Exchange");
+    let exch = execute_vrl_on_sample(&compiled, &samples[0]).expect("exec Exchange");
     assert_eq!(exch["class_uid"], 4009);
     assert_eq!(exch["src_endpoint"]["ip"], "203.0.113.50");
     assert_eq!(exch["src_endpoint"]["port"], 54321);
 
-    let logon = execute_vrl_on_sample(&compiled.program, &samples[2]).expect("exec AzureAD logon");
+    let logon = execute_vrl_on_sample(&compiled, &samples[2]).expect("exec AzureAD logon");
     assert_eq!(logon["class_uid"], 3002);
     assert_eq!(logon["user"]["email_addr"], "alice@contoso.com");
     assert_eq!(logon["http_request"]["user_agent"], "python-requests/2.32.3");

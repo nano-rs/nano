@@ -528,17 +528,38 @@ const MARK_LIFECYCLE_ACTIVE_SQL: &str = "UPDATE log_sources SET lifecycle_status
      deployed_at = NOW(), first_deployed_at = COALESCE(first_deployed_at, CASE WHEN deployed_at IS NOT NULL THEN created_at ELSE NOW() END) \
      WHERE id = $1 AND lifecycle_status = 'draft'";
 
-/// See [`LogSourceRepository::has_ever_been_deployed`]. Guards pre-migration-399
+/// SQL: whether the `log_sources` row `ls` was ever deployed. Guards pre-migration-399
 /// rows whose `first_deployed_at` is NULL after an operator undeploy cleared
 /// `deployed = false, deployed_at = NULL` (`NAN-6240` / B9).
-const HAS_EVER_BEEN_DEPLOYED_SQL: &str = "SELECT ( \
-     deployed OR deployed_at IS NOT NULL OR first_deployed_at IS NOT NULL OR EXISTS ( \
-         SELECT 1 FROM log_source_deployments d \
-         WHERE d.log_source_id = ls.id \
-           AND d.action IN ('deploy', 'undeploy') \
-           AND d.status = 'success' \
-     ) \
- ) FROM log_sources ls WHERE ls.id = $1";
+macro_rules! ever_deployed_sql {
+    () => {
+        "(ls.deployed OR ls.deployed_at IS NOT NULL OR ls.first_deployed_at IS NOT NULL OR EXISTS ( \
+             SELECT 1 FROM log_source_deployments d \
+             WHERE d.log_source_id = ls.id \
+               AND d.action IN ('deploy', 'undeploy') \
+               AND d.status = 'success' \
+         ))"
+    };
+}
+
+/// SQL: whether the `log_sources` row `ls` may receive pushed events. The one
+/// rule for OTLP, HEC, HTTP and the pushed token list: an enabled source may,
+/// and so may a source that was never deployed (connect first, build the parser
+/// later; NAN-4912/NAN-4922). A source that was switched off or undeployed may not.
+macro_rules! may_receive_sql {
+    () => {
+        concat!(
+            "(ls.enabled OR NOT ",
+            $crate::log_sources::repository::ever_deployed_sql!(),
+            ")"
+        )
+    };
+}
+pub(crate) use {ever_deployed_sql, may_receive_sql};
+
+/// See [`LogSourceRepository::has_ever_been_deployed`].
+const HAS_EVER_BEEN_DEPLOYED_SQL: &str =
+    concat!("SELECT ", ever_deployed_sql!(), " FROM log_sources ls WHERE ls.id = $1");
 
 /// See [`LogSourceRepository::list_ever_deployed_source_ids`]. Single bounded scan
 /// per auto-heal cycle combining live/stamped sources with successful `deploy` /

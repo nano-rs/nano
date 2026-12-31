@@ -1075,8 +1075,13 @@ mod tests {
         // GET /api/cases/{id}/shadow-gauntlet -> enterprise 892.
         // v2.7.5 NAN-6242 Hunts Actors AI-managed auto-file (+1 enterprise path):
         // POST /api/hunts/campaign-candidates/auto-file -> enterprise 893.
+        // v2.7.7 NAN-6284 Provider-agnostic Decision AI settings & probe (+2 enterprise paths):
+        // GET/PUT /api/settings/decision-ai and POST /api/settings/decision-ai/test -> enterprise 895.
+        // v2.7.7 NAN-6301 Single-use cryptographic user invite links (+4 shared paths in both editions):
+        // POST /api/users/invite, POST /api/users/{id}/invite, POST /api/auth/invite/preview,
+        // POST /api/auth/invite/accept -> enterprise 899 / open 501.
         #[cfg(feature = "enterprise")]
-        let min_paths = 893;
+        let min_paths = 899;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1115,7 +1120,9 @@ mod tests {
         // NAN-6186 Pre-save pull test + log source dependents (+3) in both editions: 495.
         // v2.7.4 NAN-6187 Per-Source Health Alert Rules (+1) in both editions: 496.
         // NAN-6207 Stratified live-shape samples endpoint (GET /api/parsers/forge/samples) (+1): 497.
-        let min_paths = 497;
+        // v2.7.7 NAN-6301 Single-use cryptographic user invite links (+4 shared paths): 501.
+        // NAN-6308 PUT /api/dashboards/{id}/owner (+1) in both editions: 502.
+        let min_paths = 502;
 
         assert!(
             path_count >= min_paths,
@@ -1934,5 +1941,131 @@ mod tests {
                 "OpenAPI spec missing NAN-6217 schema {schema}"
             );
         }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn verify_nan_6284_decision_ai_paths_are_documented() {
+        let spec = build_openapi();
+        let settings = spec
+            .paths
+            .paths
+            .get("/api/settings/decision-ai")
+            .expect("/api/settings/decision-ai must be registered in SettingsApiDoc");
+        assert!(settings.get.is_some(), "GET /api/settings/decision-ai must be documented");
+        assert!(settings.put.is_some(), "PUT /api/settings/decision-ai must be documented");
+
+        let probe = spec
+            .paths
+            .paths
+            .get("/api/settings/decision-ai/test")
+            .expect("/api/settings/decision-ai/test must be registered in SettingsApiDoc");
+        assert!(probe.post.is_some(), "POST /api/settings/decision-ai/test must be documented");
+
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "DecisionAiProviderKind",
+            "DecisionAiVerdict",
+            "DecisionAiProbabilities",
+            "DecisionAiProvenance",
+            "DecisionAiSettingsResponse",
+            "UpdateDecisionAiSettingsRequest",
+            "TestDecisionAiRequest",
+            "TestDecisionAiResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing NAN-6284 schema {schema}"
+            );
+        }
+
+        // NAN-6303: DecisionAiProviderKind enum includes `google_gemini` and `decisions_api`.
+        let provider_schema = serde_json::to_value(
+            components
+                .schemas
+                .get("DecisionAiProviderKind")
+                .expect("DecisionAiProviderKind schema"),
+        )
+        .expect("serialize DecisionAiProviderKind schema");
+        let variants = provider_schema["enum"]
+            .as_array()
+            .expect("DecisionAiProviderKind should serialize as enum array");
+        for expected in ["cloudflare_workers_ai", "google_gemini", "decisions_api"] {
+            assert!(
+                variants.iter().any(|v| v.as_str() == Some(expected)),
+                "DecisionAiProviderKind OpenAPI schema missing `{expected}`: {variants:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_nan_6301_user_invite_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/users/invite",
+            "/api/users/{id}/invite",
+            "/api/auth/invite/preview",
+            "/api/auth/invite/accept",
+        ] {
+            let item = spec
+                .paths
+                .paths
+                .get(expected)
+                .unwrap_or_else(|| panic!("{expected} must be registered in build_openapi()"));
+            assert!(item.post.is_some(), "POST {expected} must be documented");
+        }
+
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "InviteUserRequest",
+            "RegenerateInviteRequest",
+            "InviteUserResponse",
+            "InvitePreviewRequest",
+            "InvitePreviewResponse",
+            "AcceptInviteRequest",
+            "AcceptInviteResponse",
+            "UserWithGroups",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing NAN-6301 schema {schema}"
+            );
+        }
+
+        let collect_props = |schema_name: &str| -> std::collections::BTreeSet<String> {
+            let val = serde_json::to_value(
+                components
+                    .schemas
+                    .get(schema_name)
+                    .unwrap_or_else(|| panic!("{schema_name} schema")),
+            )
+            .expect("serialize schema");
+            let mut keys = std::collections::BTreeSet::new();
+            if let Some(obj) = val.get("properties").and_then(|v| v.as_object()) {
+                keys.extend(obj.keys().cloned());
+            }
+            if let Some(all_of) = val.get("allOf").and_then(|v| v.as_array()) {
+                for branch in all_of {
+                    if let Some(obj) = branch.get("properties").and_then(|v| v.as_object()) {
+                        keys.extend(obj.keys().cloned());
+                    }
+                }
+            }
+            keys
+        };
+
+        let user_props = collect_props("User");
+        let uwg_props = collect_props("UserWithGroups");
+        assert!(uwg_props.contains("invite_pending"));
+        assert!(uwg_props.contains("invite_expired"));
+        assert!(user_props.contains("invite_expires_at") || uwg_props.contains("invite_expires_at"));
+        assert!(
+            !user_props.contains("invite_token_hash") && !uwg_props.contains("invite_token_hash"),
+            "invite_token_hash must NEVER appear in OpenAPI User/UserWithGroups schemas"
+        );
+        assert!(
+            !user_props.contains("password_hash") && !uwg_props.contains("password_hash"),
+            "password_hash must NEVER appear in OpenAPI User/UserWithGroups schemas"
+        );
     }
 }

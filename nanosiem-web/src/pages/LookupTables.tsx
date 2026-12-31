@@ -48,6 +48,14 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { FilterTabs } from '@/components/ui/filter-tabs';
 import { InputGroup } from '@/components/ui/input-group';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 
 type Scope = 'all' | 'used' | 'unused' | 'mine';
 type SortKey = 'updated' | 'name' | 'rows' | 'used';
@@ -326,7 +334,7 @@ export function LookupTables() {
   };
 
   return (
-    <div className="flex w-full flex-col px-6 pt-5 pb-6">
+    <div className="flex w-full flex-col px-1 sm:px-6 pt-5 pb-6">
       {/* Header — global TopBar (AppBreadcrumbs) renders the breadcrumb */}
       <PageHeader
         title={<Term id="lookup-table">Lookup tables</Term>}
@@ -343,7 +351,7 @@ export function LookupTables() {
         }
         actions={
           <>
-            <InputGroup icon={Search} size="sm" className="w-[240px]">
+            <InputGroup icon={Search} size="sm" className="w-full sm:w-[240px]">
               <Input
                 type="search"
                 value={query}
@@ -426,46 +434,49 @@ export function LookupTables() {
               ) : null
             }
           >
-            <div className="@container/table min-w-0 overflow-x-auto">
-              <table className="w-full min-w-[460px] table-fixed text-[12px]">
-                <thead>
-                  <tr className="h-8 border-b border-border text-left text-[11.5px] font-medium text-muted-foreground">
-                    <th className="py-1.5 pr-3 font-medium">Name</th>
-                    <th className="w-[80px] py-1.5 pr-3 text-right font-medium">Rows</th>
-                    <th className="w-[68px] py-1.5 pr-3 text-right font-medium @max-[760px]/table:hidden">Size</th>
-                    <th className="w-[80px] py-1.5 pr-3 font-medium @max-[680px]/table:hidden">Source</th>
-                    <th className="w-[96px] py-1.5 pr-3 font-medium @max-[840px]/table:hidden">Owner</th>
-                    <th className="w-[76px] py-1.5 pr-3 text-right font-medium">Used by</th>
-                    <th className="w-[80px] py-1.5 pr-2 text-right font-medium">Updated</th>
-                    <th className="w-[28px] py-1.5 font-medium" aria-label="Actions" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/60">
-                  {filtered.map((t) => (
-                    <LookupRow
-                      key={t.id}
-                      table={t}
-                      source={sourceByTable.get(t.name.toLowerCase()) ?? null}
-                      usedByCount={usageCounts ? (usageCounts.get(t.name.toLowerCase()) ?? 0) : null}
-                      isSelected={selectedTable?.id === t.id}
-                      canReplace={canReplace}
-                      canDelete={canDelete}
-                      rowRef={(el) => registerRowRef(t.id, el)}
-                      onSelect={() =>
-                        setSelectedTableId((prev) => (prev === t.id ? null : t.id))
-                      }
-                      onOpen={() =>
-                        navigate(`/rules/lookup-tables/${encodeURIComponent(t.name)}`)
-                      }
-                      onReplace={() =>
-                        navigate(`/rules/lookup-tables/new?update=${encodeURIComponent(t.name)}`)
-                      }
-                      onDelete={() => setTableToDelete(t)}
-                    />
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <Table
+              density="comfortable"
+              bleed
+              containerQuery
+              tableClassName="min-w-[460px] table-fixed"
+            >
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Name</TableHead>
+                  <TableHead className="w-[88px] text-right">Rows</TableHead>
+                  <TableHead className="w-[76px] text-right @max-[760px]/table:hidden">Size</TableHead>
+                  <TableHead className="w-[88px] @max-[680px]/table:hidden">Source</TableHead>
+                  <TableHead className="w-[104px] @max-[840px]/table:hidden">Owner</TableHead>
+                  <TableHead className="w-[84px] text-right">Used by</TableHead>
+                  <TableHead className="w-[88px] text-right">Updated</TableHead>
+                  <TableHead className="w-[44px]" aria-label="Actions" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filtered.map((t) => (
+                  <LookupRow
+                    key={t.id}
+                    table={t}
+                    source={sourceByTable.get(t.name.toLowerCase()) ?? null}
+                    usedByCount={usageCounts ? (usageCounts.get(t.name.toLowerCase()) ?? 0) : null}
+                    isSelected={selectedTable?.id === t.id}
+                    canReplace={canReplace}
+                    canDelete={canDelete}
+                    rowRef={(el) => registerRowRef(t.id, el)}
+                    onSelect={() =>
+                      setSelectedTableId((prev) => (prev === t.id ? null : t.id))
+                    }
+                    onOpen={() =>
+                      navigate(`/rules/lookup-tables/${encodeURIComponent(t.name)}`)
+                    }
+                    onReplace={() =>
+                      navigate(`/rules/lookup-tables/new?update=${encodeURIComponent(t.name)}`)
+                    }
+                    onDelete={() => setTableToDelete(t)}
+                  />
+                ))}
+              </TableBody>
+            </Table>
           </MasterDetailLayout>
         )}
       </div>
@@ -676,8 +687,10 @@ function LookupRow({
   const detailHref = `/rules/lookup-tables/${encodeURIComponent(table.name)}`;
 
   return (
-    <tr
+    <TableRow
       ref={rowRef}
+      interactive
+      selected={isSelected}
       data-testid="lookup-table-row"
       data-lookup-row-id={table.id}
       data-table-name={table.name}
@@ -692,12 +705,9 @@ function LookupRow({
           onSelect();
         }
       }}
-      className={cn(
-        'group cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
-        isSelected ? 'bg-primary/[0.08] hover:bg-primary/[0.10]' : 'hover:bg-card/50',
-      )}
+      className="group"
     >
-      <td className="py-2 pr-3 align-middle min-w-0">
+      <TableCell className="min-w-0">
         <div className="flex items-start gap-2.5 min-w-0">
           <Database
             className="mt-0.5 w-[13px] h-[13px] text-muted-foreground shrink-0"
@@ -727,45 +737,45 @@ function LookupRow({
             )}
           </div>
         </div>
-      </td>
-      <td className="py-2 pr-3 align-middle text-right font-mono text-[11px] text-foreground/80 tabular-nums">
+      </TableCell>
+      <TableCell mono className="text-right text-[11px] text-foreground/80">
         {table.row_count.toLocaleString()}
-      </td>
-      <td className="py-2 pr-3 align-middle text-right font-mono text-[11px] tabular-nums text-muted-foreground @max-[760px]/table:hidden">
+      </TableCell>
+      <TableCell mono className="text-right text-[11px] text-muted-foreground @max-[760px]/table:hidden">
         {formatBytes(table.size_bytes)}
-      </td>
-      <td className="py-2 pr-3 align-middle @max-[680px]/table:hidden">
+      </TableCell>
+      <TableCell className="@max-[680px]/table:hidden">
         {source ? (
           <SourceTag source={source} />
         ) : (
           <span className="text-[11px] text-muted-foreground">Local</span>
         )}
-      </td>
-      <td
+      </TableCell>
+      <TableCell
         className={cn(
-          'py-2 pr-3 align-middle text-[11px] truncate @max-[840px]/table:hidden',
+          'text-[11px] truncate @max-[840px]/table:hidden',
           table.created_by ? 'text-foreground/80' : 'text-muted-foreground/60',
         )}
         title={table.created_by?.email}
       >
         {table.created_by?.name || table.created_by?.email || '-'}
-      </td>
-      <td
+      </TableCell>
+      <TableCell
         className={cn(
-          'py-2 pr-3 align-middle text-right text-[11px] tabular-nums',
+          'text-right text-[11px] tabular-nums',
           usedByCount && usedByCount > 0 ? 'text-foreground/80' : 'text-muted-foreground/60',
         )}
       >
         {usedByCount === null ? '-' : usedByCount === 0 ? '0' : `${usedByCount} rule${usedByCount === 1 ? '' : 's'}`}
-      </td>
-      <td
-        className="py-2 pr-2 align-middle text-right text-[11px] tabular-nums text-muted-foreground truncate"
+      </TableCell>
+      <TableCell
+        className="text-right text-[11px] tabular-nums text-muted-foreground truncate"
         title={formatUTC(table.updated_at)}
       >
         {formatRelativeUpdated(table.updated_at)}
-      </td>
-      <td
-        className="py-2 align-middle"
+      </TableCell>
+      <TableCell
+        className="text-right"
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >
@@ -803,8 +813,8 @@ function LookupRow({
             )}
           </DropdownMenuContent>
         </DropdownMenu>
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }
 

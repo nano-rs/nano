@@ -155,7 +155,9 @@ pub async fn list_folder_settings(
         (status, Json(body))
     })?;
 
-    let icons = rows.into_iter().map(|r| (r.name, r.icon)).collect();
+    // A folder name can come from a rule the caller may not see (NAN-6308).
+    let hidden = auth.is_limited_to_one_tenant();
+    let icons = rows.into_iter().filter(|_| !hidden).map(|r| (r.name, r.icon)).collect();
     Ok(Json(FolderSettingsResponse { icons }))
 }
 

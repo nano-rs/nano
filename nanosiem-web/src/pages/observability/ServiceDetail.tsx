@@ -101,48 +101,52 @@ function EndpointsTable({ endpoints }: { endpoints: ServiceDetailResponse['endpo
       <div className="px-3.5 py-2.5 border-b border-border font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold flex items-center gap-2">
         <ListIcon className="w-[13px] h-[13px] text-brand" /> Endpoints
       </div>
-      <div className="grid grid-cols-[1fr_80px_80px_90px] gap-2 px-3.5 py-1.5 border-b border-border font-mono text-[9px] uppercase tracking-[0.1em] text-fg-4">
-        <span>Operation</span>
-        <span className="text-right">Requests</span>
-        <span className="text-right">Errors</span>
-        <span className="text-right">p95</span>
+      <div className="overflow-x-auto">
+        <div className="min-w-[440px]">
+          <div className="grid grid-cols-[1fr_80px_80px_90px] gap-2 px-3.5 py-1.5 border-b border-border font-mono text-[9px] uppercase tracking-[0.1em] text-fg-4">
+            <span>Operation</span>
+            <span className="text-right">Requests</span>
+            <span className="text-right">Errors</span>
+            <span className="text-right">p95</span>
+          </div>
+          {endpoints.length === 0 ? (
+            <div className="px-3.5 py-6 text-center text-[11.5px] text-fg-3">No endpoints in range.</div>
+          ) : (
+            endpoints.map((e) => {
+              const errPct = e.error_rate * 100;
+              return (
+                <div
+                  key={e.span_name}
+                  className="grid grid-cols-[1fr_80px_80px_90px] gap-2 px-3.5 py-2 border-b border-border/50 hover:bg-foreground/5 items-center"
+                >
+                  <span className="font-mono text-[11.5px] text-fg truncate" title={e.span_name}>
+                    {e.span_name}
+                  </span>
+                  <span className="font-mono text-[11.5px] text-fg-2 tabular-nums text-right">
+                    {fmtNum(e.request_count)}
+                  </span>
+                  <span
+                    className={cn(
+                      'font-mono text-[11.5px] tabular-nums text-right',
+                      errPct >= 5 ? 'text-danger' : errPct >= 1 ? 'text-warn' : 'text-fg-3'
+                    )}
+                  >
+                    {fmtPct(errPct)}
+                  </span>
+                  <span
+                    className={cn(
+                      'font-mono text-[11.5px] tabular-nums text-right',
+                      e.p95_ms >= 600 ? 'text-warn' : 'text-fg-2'
+                    )}
+                  >
+                    {fmtMs(e.p95_ms)}
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
-      {endpoints.length === 0 ? (
-        <div className="px-3.5 py-6 text-center text-[11.5px] text-fg-3">No endpoints in range.</div>
-      ) : (
-        endpoints.map((e) => {
-          const errPct = e.error_rate * 100;
-          return (
-            <div
-              key={e.span_name}
-              className="grid grid-cols-[1fr_80px_80px_90px] gap-2 px-3.5 py-2 border-b border-border/50 hover:bg-foreground/5 items-center"
-            >
-              <span className="font-mono text-[11.5px] text-fg truncate" title={e.span_name}>
-                {e.span_name}
-              </span>
-              <span className="font-mono text-[11.5px] text-fg-2 tabular-nums text-right">
-                {fmtNum(e.request_count)}
-              </span>
-              <span
-                className={cn(
-                  'font-mono text-[11.5px] tabular-nums text-right',
-                  errPct >= 5 ? 'text-danger' : errPct >= 1 ? 'text-warn' : 'text-fg-3'
-                )}
-              >
-                {fmtPct(errPct)}
-              </span>
-              <span
-                className={cn(
-                  'font-mono text-[11.5px] tabular-nums text-right',
-                  e.p95_ms >= 600 ? 'text-warn' : 'text-fg-2'
-                )}
-              >
-                {fmtMs(e.p95_ms)}
-              </span>
-            </div>
-          );
-        })
-      )}
     </div>
   );
 }

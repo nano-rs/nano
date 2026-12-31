@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 export interface IpAllowlistEntry {
   id: string;
   scope: 'global' | 'api' | 'search' | 'frontend';
@@ -49,6 +50,8 @@ export interface IpAllowlistStatus {
   total_rules: number;
   enabled_rules: number;
   rules_by_scope: Record<string, number>;
+  /** Why the allowlist does not limit anyone although it has rules. */
+  warning?: string;
 }
 
 export class IpAllowlistApi {
@@ -73,14 +76,14 @@ export class IpAllowlistApi {
   }
 
   async update(id: string, entry: UpdateIpAllowlistEntry): Promise<IpAllowlistEntry> {
-    return this.request(`/api/settings/ip-allowlist/${id}`, {
+    return this.request(`/api/settings/ip-allowlist/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(entry),
     });
   }
 
   async delete(id: string): Promise<void> {
-    return this.request(`/api/settings/ip-allowlist/${id}`, {
+    return this.request(`/api/settings/ip-allowlist/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }

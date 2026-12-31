@@ -25,6 +25,12 @@ pub(crate) const URL_ID_SEGMENT_REGEX: &str =
 
 /// Maximum allowed character/byte length for regex patterns embedded in IR.
 const MAX_REGEX_PATTERN_LEN: usize = 1024;
+/// Memory that one regular expression of an IR may take.
+const MAX_REGEX_BYTES: usize = 1 << 20;
+/// Memory that all regular expressions of one IR may take together (NAN-6314). Without a common
+/// limit, 600 that each pass [`MAX_REGEX_BYTES`] take gigabytes. The largest of the 64 parsers that
+/// nano synthesizes from its shipped samples takes 1 MB: `shipped_parsers_are_far_below_the_regex_budget`.
+pub(crate) const MAX_IR_REGEX_BYTES: usize = 16 << 20;
 
 /// Maximum nesting depth allowed for recursive [`TransformOp`] trees.
 const MAX_TRANSFORM_DEPTH: usize = 16;
@@ -651,7 +657,16 @@ impl OcsfParserIr {
 
     /// Static validation of IR structure (regex syntax safety, non-empty branches, valid OCSF paths).
     pub fn validate_static(&self) -> Result<(), Vec<String>> {
-        let mut errors = Vec::new();
+        let found = self.problems().list;
+        if found.is_empty() {
+            Ok(())
+        } else {
+            Err(found)
+        }
+    }
+
+    fn problems(&self) -> Problems {
+        let mut errors = Problems::default();
 
         if self.parser_name.trim().is_empty() {
             errors.push("parser_name must not be empty".to_string());
@@ -762,11 +777,7 @@ impl OcsfParserIr {
             }
         }
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        errors
     }
 }
 
@@ -2993,7 +3004,20 @@ fn insert_router_defs(defs: &mut serde_json::Map<String, Value>) {
     );
 }
 
-fn validate_target_path(path: &str, ctx: &str, errors: &mut Vec<String>) {
+/// What [`OcsfParserIr::validate_static`] found.
+#[derive(Default)]
+struct Problems {
+    list: Vec<String>,
+    regex_bytes: usize,
+}
+
+impl Problems {
+    fn push(&mut self, problem: String) {
+        self.list.push(problem);
+    }
+}
+
+fn validate_target_path(path: &str, ctx: &str, errors: &mut Problems) {
     if path.is_empty() {
         errors.push(format!("{ctx}.target_path must not be empty"));
         return;
@@ -3028,7 +3052,7 @@ enum RegexGroupReq<'a> {
     Specific(&'a str),
 }
 
-fn validate_branch_match(cond: &BranchMatch, ctx: &str, errors: &mut Vec<String>) {
+fn validate_branch_match(cond: &BranchMatch, ctx: &str, errors: &mut Problems) {
     if let Some(fp) = cond.field_path() {
         if fp.is_empty() {
             errors.push(format!("{ctx}.field_path must not be empty when Some"));
@@ -3075,7 +3099,7 @@ fn validate_branch_match(cond: &BranchMatch, ctx: &str, errors: &mut Vec<String>
 fn validate_discriminator_normalize(
     norm: &DiscriminatorNormalize,
     ctx: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Problems,
 ) {
     match norm {
         DiscriminatorNormalize::AfterDelimiter { delimiter }
@@ -3397,7 +3421,7 @@ fn validate_regex_pattern(
     pattern: &str,
     group_req: RegexGroupReq<'_>,
     ctx: &str,
-    errors: &mut Vec<String>,
+    errors: &mut Problems,
 ) {
     if pattern.is_empty() {
         errors.push(format!("{ctx}.pattern must not be empty"));
@@ -3418,20 +3442,33 @@ fn validate_regex_pattern(
         return;
     }
 
+    // Already refused; building the rest would only cost time and memory.
+    if errors.regex_bytes > MAX_IR_REGEX_BYTES {
+        return;
+    }
+
     // Enforce bounded NFA/DFA compilation size to prevent ReDoS/compilation DoS.
-    let compiled = match regex::RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 20)
-        .build()
-    {
+    // `regex_automata` is what `regex` is made of; only it tells how much memory a pattern takes.
+    let limits = regex_automata::meta::Config::new()
+        .nfa_size_limit(Some(MAX_REGEX_BYTES))
+        .hybrid_cache_capacity(MAX_REGEX_BYTES);
+    let compiled = match regex_automata::meta::Regex::builder().configure(limits).build(pattern) {
         Ok(re) => re,
         Err(err) => {
             errors.push(format!("{ctx}.pattern failed regex compilation: {err}"));
             return;
         }
     };
+    errors.regex_bytes += compiled.memory_usage();
+    if errors.regex_bytes > MAX_IR_REGEX_BYTES {
+        errors.push(format!(
+            "{ctx}.pattern: the regular expressions of this parser take more than {} MiB together; use fewer or smaller ones",
+            MAX_IR_REGEX_BYTES >> 20
+        ));
+    }
 
-    let capture_names: Vec<&str> = compiled.capture_names().flatten().collect();
+    let capture_names: Vec<&str> =
+        compiled.group_info().pattern_names(regex_automata::PatternID::ZERO).flatten().collect();
     match group_req {
         RegexGroupReq::None => {}
         RegexGroupReq::Specific(group) => {
@@ -3460,7 +3497,7 @@ fn validate_regex_pattern(
     }
 }
 
-fn validate_transform(op: &TransformOp, ctx: &str, depth: usize, errors: &mut Vec<String>) {
+fn validate_transform(op: &TransformOp, ctx: &str, depth: usize, errors: &mut Problems) {
     if depth > MAX_TRANSFORM_DEPTH {
         errors.push(format!(
             "{ctx} exceeds max transform nesting depth {MAX_TRANSFORM_DEPTH}"
@@ -3608,10 +3645,10 @@ fn validate_transform(op: &TransformOp, ctx: &str, depth: usize, errors: &mut Ve
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn minimal_valid_ir() -> OcsfParserIr {
+    pub(crate) fn minimal_valid_ir() -> OcsfParserIr {
         OcsfParserIr {
             parser_name: "test_ocsf".to_string(),
             source_type: "test_src".to_string(),
@@ -3734,6 +3771,58 @@ mod tests {
         });
         let errs2 = ir2.validate_static().unwrap_err();
         assert!(errs2.len() >= 2, "expected >= 2 path errors, got: {errs2:?}");
+    }
+
+    /// NAN-6314 (f083): each pattern is allowed on its own; together they took gigabytes.
+    #[test]
+    fn many_large_regexes_are_refused_together() {
+        let mut ir = minimal_valid_ir();
+        let mut add = |count: usize| {
+            for i in 0..count {
+                ir.framing.regex_templates.push(NamedRegexRule {
+                    name: format!("t{i}"),
+                    pattern: format!("^(?P<f>(?:ab?c{i}){{2000}})$"),
+                });
+            }
+            ir.validate_static()
+        };
+        assert_eq!(add(1), Ok(()));
+        let refused = add(200).unwrap_err();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("take more than 16 MiB together"), "{refused:?}");
+
+        // What comes after the refusal is not built any more.
+        let _ = add(4096);
+        let built = ir.problems().regex_bytes;
+        assert!(built <= MAX_IR_REGEX_BYTES + 2 * MAX_REGEX_BYTES, "built {built} bytes");
+    }
+
+    /// [`MAX_IR_REGEX_BYTES`] against a synthesis from the samples of every parser in
+    /// `deploy/parsers-ocsf`. Slow without optimizations.
+    #[tokio::test]
+    #[ignore = "synthesizes 64 parsers; run with --release"]
+    async fn shipped_parsers_are_far_below_the_regex_budget() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/parsers-ocsf");
+        let mut largest = (0, String::new());
+        let mut synthesized = 0;
+        for dir in std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap().path()) {
+            let Ok(text) = std::fs::read_to_string(dir.join("parser.yaml")) else { continue };
+            let yaml: serde_json::Value = serde_yaml::from_str(&text).unwrap();
+            let samples: Vec<String> = yaml["samples"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|sample| sample["raw"].as_str().or(sample.as_str()).map(str::to_string))
+                .collect();
+            let engine = crate::cegis::ForgeEngine::offline(Default::default());
+            let Ok(artifact) = engine.forge(&samples, None).await else { continue };
+            synthesized += 1;
+            let bytes = artifact.ir.problems().regex_bytes;
+            largest = largest.max((bytes, dir.file_name().unwrap().to_string_lossy().into_owned()));
+        }
+        println!("{synthesized} parsers, largest: {largest:?}");
+        assert!(synthesized > 30, "{synthesized}");
+        assert!(largest.0 * 8 < MAX_IR_REGEX_BYTES, "{largest:?}");
     }
 
     #[test]
@@ -4227,7 +4316,7 @@ mod tests {
                 let raw = format!(
                     r#"{{"event_kind":"evt_{uid}_{j}","ts":"2026-11-27T12:00:00Z","proc":"sh","fname":"a.txt","user":"alice","src_ip":"10.0.0.5","method":"GET","qname":"a.example","op":"CreateKey","title":"Alert","fid":"f-1","host":"node-1"}}"#
                 );
-                let out = execute_vrl_on_sample(&compiled.program, &raw).expect("exec merged VRL");
+                let out = execute_vrl_on_sample(&compiled, &raw).expect("exec merged VRL");
                 assert_eq!(out["class_uid"], uid, "wrong class_uid for evt_{uid}_{j}");
                 let val = contract.validate_event(&out);
                 assert!(val.valid, "evt_{uid}_{j} failed Gate 3: {:?}", val.errors);
@@ -5040,7 +5129,7 @@ mod tests {
             .expect("compile IR with auto-fixed positional regex capture group");
         let compiled = crate::verifier::compile_vrl_safe(&vrl).expect("VRL compiles cleanly");
         let sample = r#"{"msg":"op=deploy.start code=201 ua=curl/8.5"}"#;
-        let out = crate::verifier::execute_vrl_on_sample(&compiled.program, sample)
+        let out = crate::verifier::execute_vrl_on_sample(&compiled, sample)
             .expect("exec VRL");
         assert_eq!(out["api"]["operation"], serde_json::json!("deploy.start"));
         assert_eq!(out["status_code"], serde_json::json!("201"));

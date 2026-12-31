@@ -6,9 +6,9 @@
 // Expanded: 360px panel with tab header + one of:
 //   • pivt     — Triage hints (AiTriageHintsEditor)
 //   • Cases    — InspectorCasesTab (case visibility + default queue)
-//   • Versions — InspectorVersionsTab (history, inline diff, revert)
+//   • Versions — InspectorVersionsTab (plain version list; selects diff in main pane)
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import {
   ChevronRight,
   PanelRight,
@@ -19,7 +19,7 @@ import { PivtIcon } from '@/components/icons/PivtIcon';
 import { cn } from '@/lib/utils';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import type { AiTriageHints, CaseVisibility } from '@/lib/api/types';
+import type { AiTriageHints, CaseVisibility, RuleVersionResponse } from '@/lib/api/types';
 import { AiTriageHintsEditor } from '@/enterprise/components/detection/editor/AiTriageHintsEditor';
 import { InspectorCasesTab } from '@/enterprise/components/rule-editor/InspectorCasesTab';
 import { InspectorVersionsTab } from './InspectorVersionsTab';
@@ -48,8 +48,14 @@ interface InspectorDrawerProps {
   onCaseAssignedGroupChange: (groupId: string | null) => void;
 
   // Versions tab
-  currentQuery: string;
-  onVersionReverted?: () => void;
+  versions?: RuleVersionResponse[] | null;
+  versionsLoading?: boolean;
+  versionsError?: { message: string } | null;
+  onRetryVersions?: () => void;
+  selectedVersionId?: number | null;
+  onSelectVersion?: (version: RuleVersionResponse | null) => void;
+  dirty?: boolean;
+  currentVersionRowRef?: RefObject<HTMLButtonElement | null>;
   /**
    * Set by the parent when an external surface (e.g. BottomTray version
    * chip) wants to focus a specific version. The drawer reacts by switching
@@ -204,11 +210,16 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
       {tab === 'versions' && (
         <InspectorVersionsTab
           ruleId={props.ruleId}
-          currentQuery={props.currentQuery}
-          onReverted={props.onVersionReverted}
-          disabled={props.readOnly || props.disabled}
+          versions={props.versions}
+          loading={props.versionsLoading}
+          error={props.versionsError}
+          onRetry={props.onRetryVersions}
+          selectedVersionId={props.selectedVersionId}
+          onSelectVersion={props.onSelectVersion}
+          dirty={props.dirty}
           focusVersionId={props.pendingVersionFocusId}
           onFocusConsumed={props.onPendingVersionConsumed}
+          currentRowRef={props.currentVersionRowRef}
         />
       )}
     </aside>

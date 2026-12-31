@@ -54,12 +54,14 @@ pub(super) fn normalize_timezone(timezone: &str) -> Result<String, LogSourceServ
 
 /// NAN-5012: a non-blank sampling exclude condition must pass
 /// [`crate::parsers::vrl_safety::check_condition`]. Blank means "no condition".
-pub(super) fn check_sampling_condition(
+pub(super) async fn check_sampling_condition(
     condition: Option<&str>,
 ) -> Result<(), LogSourceServiceError> {
     match condition.map(str::trim).filter(|c| !c.is_empty()) {
         Some(condition) => {
-            crate::parsers::vrl_safety::check_condition("sampling_exclude_condition", condition)
+            crate::parsers::vrl_safety::check_condition_isolated("sampling_exclude_condition", condition)
+                .await
+                .map_err(not_checked)?
                 .map_err(LogSourceServiceError::InvalidVrl)
         }
         None => Ok(()),
@@ -68,10 +70,24 @@ pub(super) fn check_sampling_condition(
 
 /// NAN-5057: an enabled, non-blank extension must pass the same allowlist
 /// check as the parser it runs after.
-pub(super) fn check_extension(enabled: bool, extension_vrl: Option<&str>) -> Result<(), String> {
+/// The outer error means it was not checked.
+pub(super) async fn check_extension(
+    enabled: bool,
+    extension_vrl: Option<&str>,
+) -> Result<Result<(), String>, LogSourceServiceError> {
     match extension_vrl.filter(|v| enabled && !v.trim().is_empty()) {
-        Some(vrl) => crate::parsers::vrl_safety::check_program("extension_vrl", vrl),
-        None => Ok(()),
+        Some(vrl) => crate::parsers::vrl_safety::check_program_isolated("extension_vrl", vrl)
+            .await
+            .map_err(not_checked),
+        None => Ok(Ok(())),
+    }
+}
+
+/// No worker checked the VRL: the busy answer can be retried, anything else is a fault.
+pub(super) fn not_checked(error: crate::parsers::VrlValidatorError) -> LogSourceServiceError {
+    match error {
+        crate::parsers::VrlValidatorError::Busy(message) => LogSourceServiceError::ValidationBusy(message),
+        other => LogSourceServiceError::VrlValidationFailed(other.to_string()),
     }
 }
 
@@ -224,7 +240,7 @@ impl LogSourceService {
             ("parser_vrl", Some(new.parser_vrl.as_str())),
             ("sampling_exclude_condition", new.sampling_exclude_condition.as_deref()),
         ])?;
-        check_sampling_condition(new.sampling_exclude_condition.as_deref())?;
+        check_sampling_condition(new.sampling_exclude_condition.as_deref()).await?;
 
         // NAN-5789: a fetch source without a source configuration cannot
         // render; refuse it here rather than leave it to break every render.
@@ -358,7 +374,7 @@ impl LogSourceService {
         // NAN-5012: the exclude condition is VRL that Vector runs with its
         // full stdlib; it must be a read-only predicate over the parser
         // allowlist.
-        check_sampling_condition(update.sampling_exclude_condition.as_deref())?;
+        check_sampling_condition(update.sampling_exclude_condition.as_deref()).await?;
 
         // NAN-5057: enabling a source in the same PUT that saves its VRL must
         // not skip the `enable()` gate. Only the disabled -> enabled
@@ -382,7 +398,7 @@ impl LogSourceService {
                     .await?
                     .is_ok();
                 if !parser_ok
-                    || check_extension(extension_enabled, extension_vrl).is_err()
+                    || check_extension(extension_enabled, extension_vrl).await?.is_err()
                 {
                     return Err(LogSourceServiceError::NotValidated);
                 }
@@ -436,11 +452,11 @@ impl LogSourceService {
                 Ok(verdict) => verdict.err().unwrap_or_default(),
                 Err(busy) => return Err(self.mark_validation_pending(id, busy).await),
             };
-            if let Err(e) = check_extension(
-                log_source.extension_enabled,
-                log_source.extension_vrl.as_deref(),
-            ) {
-                errors.push(e);
+            match check_extension(log_source.extension_enabled, log_source.extension_vrl.as_deref())
+                .await
+            {
+                Ok(verdict) => errors.extend(verdict.err()),
+                Err(busy) => return Err(self.mark_validation_pending(id, busy).await),
             }
             let valid = errors.is_empty();
             let error_msg = (!valid).then(|| errors.join("; "));

@@ -1,6 +1,6 @@
 name: conduit_proxy_ocsf
 display_name: Conduit MITM Proxy (OCSF)
-version: "2.0.0"
+version: "2.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Conduit MITM proxy access logs into a complete OCSF 1.10.0
@@ -170,11 +170,12 @@ parser_vrl: |
       # detector-specific score and tier stay lossless in `data`.
       enrichments = []
       raw_signals = array(p.threat_signals) ?? []
-      for_each(raw_signals) -> |_i, sig| {
+      rows = map_values(raw_signals) -> |sig| {
+          row = null
           s = object(sig) ?? {}
           sig_name = string(s.name) ?? ""
           if sig_name != "" {
-              enrichments = push(enrichments, {
+              row = {
                   "name": "http_request.url.hostname",
                   "value": downcase(host),
                   "type": "threat_signal",
@@ -184,9 +185,11 @@ parser_vrl: |
                       "score": s.score,
                       "tier": s.tier
                   }
-              })
+              }
           }
+          row
       }
+      enrichments = filter(rows) -> |_ri, row| { row != null }
 
       # OCSF 1.9 has no cache-result, proxy-auth-method, or TLS-interception
       # attribute. Keep only those three source facts in `unmapped`.

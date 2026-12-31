@@ -2,6 +2,70 @@
 
 ## Unreleased
 
+### Security
+
+**Read before you upgrade (NAN-6322).** New installs are closed by default. Upgrades keep what
+works today and print a warning, except where this list says otherwise.
+
+- **See what affects you first (NAN-6339):** `scripts/nano upgrade-check` lists what this version
+  changes for your own installation, what to do, and how to go back. It only reads. The upgrade dry
+  run and `install.sh` print it too. For Kubernetes, see "What changes for your installation" in
+  `docs/administration/upgrades.md`.
+- **Kubernetes, `deploy/helm/nanosiem` with the GKE preset:** the edge speaks plain HTTP and is no
+  longer published on a load balancer. `helm upgrade` keeps a load balancer you already have and
+  warns. To close it, turn on `ingress` with TLS and move users to it, turn on the new
+  `ingestIngress` with TLS and move log senders to it, then set
+  `edge.keepExistingLoadBalancer=false`. **GitOps tools and `helm template` cannot see the running
+  service:** set `edge.serviceType=LoadBalancer` before you upgrade if you still need it.
+- **Legacy manifests in `deploy/k8s`:** the Vector native port (6000) had no login. It now
+  listens inside the pod only. Plain manifests cannot detect an upgrade: if senders still use the
+  port, add the `vector/open-native-listener` component first. See `deploy/k8s/README.md`.
+- **Legacy AWS ClickHouse setup:** new load balancers are internal. The setup script leaves public
+  ones as they are and warns.
+- **IP allowlist and audit log** (nanostore Compose and Helm): nano now sees the real
+  address of each user, not the address of its own proxy. If your allowlist holds the proxy or pod
+  address, **add your users' real addresses before you upgrade**, or they are locked out. If a
+  TLS Ingress is in front of nano on Helm, also set `nano.trustedProxyCidrs` (`nano` chart) or
+  `edge.trustedProxyCidrs` (`nanosiem` chart). To get back in:
+  `NANO_IP_ALLOWLIST_DISABLED=true` in `.env`, then `scripts/nano restart`. With Helm:
+  `nano.ipAllowlistDisabled=true` (`nano` chart) or `ipAllowlistDisabled=true` (`nanosiem` chart).
+- **Docker Compose: check `.env` for `NANO_IP_ALLOWLIST_DISABLED` before you upgrade (NAN-6347).**
+  Up to v2.7.6 this line did nothing. Now `true` or `1` turns the IP allowlist off, and any address
+  can reach nano. Remove the line if you want to keep the allowlist. `install.sh`,
+  `scripts/nano upgrade` and `scripts/nano restart` warn when the line turns it off.
+- **Hosted enclaves on Cloudflare:** an enclave's own IP allowlist did not limit anyone before. Now it
+  is enforced if it holds any real address, so check it before you upgrade. A list with only
+  loopback addresses (`127.0.0.1`) is not enforced, and nano logs a warning. If a customer is locked
+  out, an operator can turn the list off for that enclave. See "Getting back in" in
+  `docs/administration/ip-allowlist.md`.
+- **Agent worker (Helm):** DNS is closed unless the worker needs to look up a name. It stays open,
+  with a warning, when the chart cannot tell. That is so with GitOps tools and `helm template`, and
+  on a first install without `secrets.existingSecret`, where the next upgrade closes it. Set
+  `agentWorker.egress.allowClusterDns` to choose yourself.
+- **OCSF content converter:** customer VRL runs without your environment variables. Only functions
+  known to work on the event alone are run. Pass `--vector-docker` to run the others in a sandbox.
+- **MSSP:** ending an access grant now reaches sleeping customers, and is retried until it is
+  delivered. Rolling back a content pack needs the same access as rolling it out.
+- **Support bundle:** more kinds of keys and passwords are removed.
+
+### Fixed
+
+- **New `install.sh --engine spool` installs on Linux stopped at start (NAN-6340).** nano-spool runs
+  as its own user (uid 999) and could not read the private key for port 6000
+  (`config/vector-native/server.key`), so it took in no logs. Each start now gives that file
+  group 999 and mode `0640`, so nano-spool can read it. If your host already has a group with id 999,
+  its members can read the key too. You do not need `sudo`, and the user who installed nano keeps the
+  file. `scripts/nano restore` does the same for the key it writes. If an install failed this way,
+  extract the new release over it and run `install.sh` again.
+  **To stay on v2.7.6:** run these commands in the install directory, then run `install.sh` again. Do
+  the same again each time the installer issues a new port 6000 certificate.
+
+  ```bash
+  docker run --rm --user 0 --entrypoint chgrp -v "$PWD/config/vector-native:/k" \
+    ghcr.io/nano-rs/nano-ocsf:2.7.6 999 /k/server.key
+  chmod 640 config/vector-native/server.key   # as the user who owns the file
+  ```
+
 ### Changed
 
 - **Logs:** the detection engine moved to its own crate. Its log lines now have the target
@@ -35,6 +99,31 @@
   numbers, text ignores case, lists match any element), and regular expressions are
   case-insensitive by default; write `(?-i)` for a case-sensitive match. See
   [nanostore query semantics](docs/releases/nanostore-query-semantics.md).
+
+### Ingest security (NAN-6309)
+
+- **Hosted ingest tokens:** a token made for one source always stores events under that source,
+  whatever the sender says. The name the sender gave is kept in `unmapped.claimed_source_type`.
+  Only direct-OCSF tokens may use `/v1/direct-ocsf`; others get a 403, as nanostore already did.
+  **Check hosted tokens before you deploy the Worker:** the mode of a token cannot be changed, so
+  for each sender that posts to `/v1/direct-ocsf` with a standard token, create a token with
+  `ingest_mode` `direct_ocsf` and put it in the sender first.
+- **Install token:** an install token that an admin switched off is now refused by nanostore at once,
+  with a 401, as Vector already did. New installations also refuse an install token
+  (`VECTOR_AUTH_TOKEN`) that is publicly known, or that is in strict mode and not bound to a source.
+  Upgraded installations keep accepting such a token on nanostore in this release, so your senders
+  keep working, and System Health shows a warning. **A later release will refuse it.** To prepare,
+  set a new random token, or bind the token to its source on Log Sources > Credentials. If nano's
+  own services use the same token as your senders, set a separate `NANO_INGEST_TOKEN`; until then a
+  switched-off token keeps working and a warning is logged.
+- **Parsers:** a parser may not set a user, host or address field to a fixed value. Stored parsers
+  that do this keep working and log a warning until you next edit them.
+- **Syslog:** events handled by your own pipeline no longer get the syslog host or structured data
+  added afterwards. Map them in the pipeline if you need them.
+- **Limits:** a Vector push whose summary metrics expand past 512 MiB is refused, and Vector drops
+  that batch and counts an error. If you see this, send smaller batches: lower `batch.max_bytes` or
+  `batch.max_events` on the Vector sink. nano keeps at most
+  256 parser drafts per tenant, and fewer when they are large; the oldest go first.
 
 ## 2.0.0
 

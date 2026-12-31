@@ -12,6 +12,7 @@ import type {
   WalAppendRequest,
   WalAppendResult,
   WalDeadLetterListResponse,
+  WalBatchAuth,
   WalDeadLetterMetadata,
   WalDeadLetterReplayResponse,
   WalFlushBatchItem,
@@ -33,6 +34,8 @@ export interface WalBatchRow {
   created_at_ms: number;
   attempts: number;
   last_error: string | null;
+  /** JSON of `WalBatchAuth`; null on rows queued by an older Worker. */
+  auth_json: string | null;
 }
 
 export interface WalDeadLetterRow {
@@ -52,6 +55,7 @@ export interface WalDeadLetterRow {
   reason: string;
   created_at_ms: number;
   dead_lettered_at_ms: number;
+  auth_json: string | null;
 }
 
 export interface WalAckedIdRecord {
@@ -133,6 +137,16 @@ const TOKEN_BUCKET_BURST_SECS = 5;
 export function estimateEncodedBatchBytes(byteLen: number): number {
   const safeLen = Number.isFinite(byteLen) && byteLen > 0 ? byteLen : 0;
   return Math.ceil(safeLen / 3) * 4 + 384;
+}
+
+/** The token details stored with a batch, or null when the stored text is damaged. */
+function parseStoredAuth(json: string): WalBatchAuth | null {
+  try {
+    const auth = JSON.parse(json) as WalBatchAuth | null;
+    return auth?.credential === "app" || auth?.credential === "edge" ? auth : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Returns true strictly for permanent single-batch HTTP rejections eligible for isolation/dead-letter. */
@@ -574,7 +588,24 @@ export class EnclaveWalEngine {
 
         // FIFO chunk queue supports binary-splitting on permanent batch rejects (400/409/413/422)
         // so healthy batches flush cleanly while isolating strictly poison single batches.
-        const chunkQueue: WalBatchRow[][] = [rows];
+        const sendable: WalBatchRow[] = [];
+        const authBySeq = new Map<number, WalBatchAuth>();
+        for (const r of rows) {
+          if (r.auth_json !== null) {
+            const auth = parseStoredAuth(r.auth_json);
+            if (!auth) {
+              // Without its token details the batch must not be sent: nano-spool would store it unbound.
+              const msg = "stored token details are damaged";
+              this.storage.markBatchAttemptFailure([r.seq], msg);
+              totalDeadLettered += this.storage.moveBatchesToDeadLetter([r], msg, null, this.nowMs());
+              this.storage.setMeta("last_error", `dead-lettered 1 batch(es): ${msg}`);
+              continue;
+            }
+            authBySeq.set(r.seq, auth);
+          }
+          sendable.push(r);
+        }
+        const chunkQueue: WalBatchRow[][] = sendable.length > 0 ? [sendable] : [];
         while (chunkQueue.length > 0) {
           const chunk = chunkQueue.shift()!;
           const sentSeqs = chunk.map((r) => r.seq);
@@ -594,6 +625,10 @@ export class EnclaveWalEngine {
             };
             if (r.source_type !== null && r.source_type.length > 0) {
               item.source_type = r.source_type;
+            }
+            const auth = authBySeq.get(r.seq);
+            if (auth) {
+              item.auth = auth;
             }
             return item;
           });

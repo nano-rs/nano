@@ -108,6 +108,8 @@ export interface SyncAndImportResponse {
   skipped: number;
   unparseable: number;
   failed: { path: string; error: string }[];
+  /** Hunt files left out because the caller's roles hide some log sources. */
+  hunts_skipped?: string[];
 }
 
 export class PlaybooksApi {

@@ -114,8 +114,10 @@ impl TryFrom<ScheduledJobRow> for ScheduledJob {
             destination,
             parser_config: row.parser_config.0,
             retry_policy: RetryPolicy {
-                max_retries: row.retry_max as u32,
-                retry_delay_secs: row.retry_delay_secs as u64,
+                // Older releases could store a wrapped, negative number.
+                max_retries: u32::try_from(row.retry_max).unwrap_or(0),
+                retry_delay_secs: u64::try_from(row.retry_delay_secs)
+                    .unwrap_or(MAX_JOB_RETRY_WAIT_SECS),
             },
             enabled: row.enabled,
             last_run_at: row.last_run_at,
@@ -173,6 +175,51 @@ pub struct RetryPolicy {
     pub max_retries: u32,
     /// Delay between retries in seconds
     pub retry_delay_secs: u64,
+}
+
+/// Most retries one job run makes.
+pub const MAX_JOB_RETRIES: u32 = 10;
+/// Longest total wait between the attempts of one run. A waiting run keeps
+/// its scheduler slot, so a long wait holds back every other job.
+pub const MAX_JOB_RETRY_WAIT_SECS: u64 = 15 * 60;
+
+impl RetryPolicy {
+    /// Why this policy cannot be saved, if it cannot.
+    pub fn check(&self) -> Result<(), String> {
+        if self.max_retries > MAX_JOB_RETRIES {
+            return Err(format!("max_retries must be at most {MAX_JOB_RETRIES}"));
+        }
+        if self.retry_delay_secs > MAX_JOB_RETRY_WAIT_SECS {
+            return Err(format!("retry_delay_secs must be at most {MAX_JOB_RETRY_WAIT_SECS} seconds"));
+        }
+        if self.retry_delay_secs.saturating_mul(u64::from(self.max_retries)) > MAX_JOB_RETRY_WAIT_SECS {
+            return Err(format!(
+                "max_retries x retry_delay_secs must be at most {MAX_JOB_RETRY_WAIT_SECS} seconds"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `(max_retries, retry_delay_secs)` as the database stores them. A number
+    /// too large for the column is stored as the largest one, never wrapped.
+    pub(crate) fn as_columns(&self) -> (i32, i32) {
+        (
+            i32::try_from(self.max_retries).unwrap_or(i32::MAX),
+            i32::try_from(self.retry_delay_secs).unwrap_or(i32::MAX),
+        )
+    }
+
+    /// The policy a run uses. One saved before the limits existed keeps
+    /// working, with fewer retries or shorter waits.
+    pub fn bounded(&self) -> Self {
+        let max_retries = self.max_retries.min(MAX_JOB_RETRIES);
+        Self {
+            max_retries,
+            retry_delay_secs: self
+                .retry_delay_secs
+                .min(MAX_JOB_RETRY_WAIT_SECS / u64::from(max_retries.max(1))),
+        }
+    }
 }
 
 impl Default for RetryPolicy {

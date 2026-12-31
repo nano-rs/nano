@@ -10,6 +10,7 @@ pub mod artifacts;
 #[cfg(feature = "enterprise")]
 pub mod case_visibility;
 pub mod dashboards;
+pub mod share_disclosure;
 pub mod detection_rules;
 pub mod feedback;
 pub mod folder_settings;
@@ -44,7 +45,7 @@ pub use rate_limit::{RateLimitRepository, RateLimitRepositoryError};
 pub use recent_activity::{
     RecentActivityError, RecentActivityItem, RecentActivityRepository, RecentItemType,
 };
-pub use saved_searches::{SavedSearchRepository, SavedSearchRepositoryError};
+pub use saved_searches::{SavedSearchPrincipal, SavedSearchRepository, SavedSearchRepositoryError};
 pub use search_history::{
     NewSearchHistoryEntry, SearchHistoryEntry, SearchHistoryError, SearchHistoryRepository,
 };

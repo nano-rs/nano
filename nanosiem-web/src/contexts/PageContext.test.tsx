@@ -137,6 +137,7 @@ describe('PageContext Here card overrides', () => {
     ['/notebooks', 'notebooks'],
     ['/notebooks/n1', 'notebook'],
     ['/ingestion/log-sources', 'log-sources'],
+    ['/ingestion/log-sources/connect', 'add-source'],
     ['/ingestion/log-sources/ls1', 'log-source'],
     ['/ingestion/log-sources/repositories', 'parser-repositories'],
     ['/ingestion/log-sources/credentials', 'ingest-credentials'],

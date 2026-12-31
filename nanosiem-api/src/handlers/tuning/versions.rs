@@ -221,6 +221,7 @@ pub async fn list_versions(
     Path(rule_id): Path<TypeIdParam>,
 ) -> Result<Json<Vec<RuleVersion>>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    crate::handlers::detections::crud::ensure_rule_visible(&state.pool, &auth, *rule_id).await?;
 
     let versions = RuleVersionManager::new(state.pool.clone())
         .get_version_history(*rule_id)
@@ -256,6 +257,7 @@ pub async fn get_version(
     Path((rule_id, version_id)): Path<(TypeIdParam, i32)>,
 ) -> Result<Json<RuleVersion>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    crate::handlers::detections::crud::ensure_rule_visible(&state.pool, &auth, *rule_id).await?;
 
     let version = RuleVersionManager::new(state.pool.clone())
         .get_version(version_id)
@@ -372,6 +374,7 @@ pub async fn get_rule_versions(
     Path(rule_id): Path<TypeIdParam>,
 ) -> Result<Json<Vec<RuleVersionResponse>>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    crate::handlers::detections::crud::ensure_rule_visible(&state.pool, &auth, *rule_id).await?;
 
     let version_manager = RuleVersionManager::new(state.pool.clone());
     let versions = version_manager
@@ -433,6 +436,7 @@ pub async fn get_rule_versions(
                 change_reason: v.change_reason,
                 tuning_proposal_id: v.tuning_proposal_id,
                 reverted_from_version: v.reverted_from_version,
+                metadata_snapshot: v.metadata_snapshot,
             }
         })
         .collect();

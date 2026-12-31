@@ -1,0 +1,415 @@
+{
+  "about": "Queries the web and desktop apps build from clicked values. The TypeScript tests check that the apps emit `query`; tests/npl_pivots.rs parses it and checks what it means (NAN-6321).",
+  "accepted_fields": [
+    {
+      "field": "user.name",
+      "ref": "user.name"
+    },
+    {
+      "field": "actor.process.name",
+      "ref": "actor.process.name"
+    },
+    {
+      "field": "_risk",
+      "ref": "_risk"
+    },
+    {
+      "field": "unmapped.UserAgent",
+      "ref": "unmapped.UserAgent"
+    },
+    {
+      "field": "unmapped.User Agent",
+      "ref": "unmapped.\"User Agent\""
+    },
+    {
+      "field": "unmapped.app.kubernetes.io/name",
+      "ref": "unmapped.\"app.kubernetes.io/name\""
+    },
+    {
+      "field": "unmapped.x=1 | delete y\" OR a",
+      "ref": "unmapped.\"x=1 | delete y\\\" OR a\""
+    },
+    {
+      "field": "unmapped.a\\b",
+      "ref": "unmapped.\"a\\\\b\""
+    },
+    {
+      "field": "ext.User Agent",
+      "ref": "\"ext.User Agent\""
+    },
+    {
+      "field": "labels.app~1kubernetes~1io",
+      "ref": "labels.app~1kubernetes~1io"
+    },
+    {
+      "field": "ioc",
+      "ref": "\"ioc\""
+    },
+    {
+      "field": "earliest",
+      "ref": "\"earliest\""
+    },
+    {
+      "field": "latest",
+      "ref": "\"latest\""
+    },
+    {
+      "field": "true",
+      "ref": "true"
+    },
+    {
+      "field": "in",
+      "ref": "in"
+    }
+  ],
+  "refused_fields": [
+    "p95 latency",
+    "a b",
+    "a=1 | head 1 | where b",
+    "count(*)",
+    "app.us-east-1",
+    "1st",
+    "$user",
+    "ext.a=b",
+    "ext..a",
+    ".",
+    "and",
+    "OR",
+    "Not"
+  ],
+  "queries": [
+    {
+      "name": "plain value",
+      "call": [
+        "addFilterClause",
+        "error",
+        "user.name",
+        "alice",
+        false
+      ],
+      "query": "error user.name=\"alice\"",
+      "terms": [
+        [
+          "keyword",
+          "error"
+        ],
+        [
+          "user.name",
+          "Eq",
+          "alice"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "not equal",
+      "call": [
+        "addFilterClause",
+        "",
+        "user.name",
+        "alice",
+        true
+      ],
+      "query": "user.name!=\"alice\"",
+      "terms": [
+        [
+          "user.name",
+          "Ne",
+          "alice"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "before the first pipe",
+      "call": [
+        "addFilterClause",
+        "a=1 | stats count by b",
+        "c",
+        "v",
+        false
+      ],
+      "query": "a=1 c=\"v\" | stats count by b",
+      "terms": [
+        [
+          "a",
+          "Eq",
+          "1"
+        ],
+        [
+          "c",
+          "Eq",
+          "v"
+        ]
+      ],
+      "stages": 1
+    },
+    {
+      "name": "a star is text",
+      "call": [
+        "addFilterClause",
+        "",
+        "user.name",
+        "*",
+        false
+      ],
+      "query": "user.name IN (\"*\")",
+      "terms": [
+        [
+          "user.name",
+          "IN",
+          "*"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "excluding a star is text",
+      "call": [
+        "addFilterClause",
+        "",
+        "user.name",
+        "a*?",
+        true
+      ],
+      "query": "user.name NOT IN (\"a*?\")",
+      "terms": [
+        [
+          "user.name",
+          "NOT IN",
+          "a*?"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "double quotes are kept",
+      "call": [
+        "addFilterClause",
+        "",
+        "actor.process.cmd_line",
+        "say \"hi\" | head 1",
+        false
+      ],
+      "query": "actor.process.cmd_line='say \"hi\" | head 1'",
+      "terms": [
+        [
+          "actor.process.cmd_line",
+          "Eq",
+          "say \"hi\" | head 1"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "both quotes use a regex",
+      "call": [
+        "addFilterClause",
+        "",
+        "user.name",
+        "a\"b'c",
+        false
+      ],
+      "query": "user.name=/^a\\x22b\\x27c$/",
+      "terms": [
+        [
+          "user.name",
+          "Regex",
+          "/^a\\x22b\\x27c$/"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "excluding both quotes",
+      "call": [
+        "addFilterClause",
+        "",
+        "user.name",
+        "a\"b'c",
+        true
+      ],
+      "query": "user.name!=/^a\\x22b\\x27c$/",
+      "terms": [
+        [
+          "user.name",
+          "NotRegex",
+          "/^a\\x22b\\x27c$/"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "a line break is kept",
+      "call": [
+        "addFilterClause",
+        "",
+        "user.name",
+        "a\nb",
+        false
+      ],
+      "query": "user.name=/^a\\nb$/",
+      "terms": [
+        [
+          "user.name",
+          "Regex",
+          "/^a\\nb$/"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "hostile vendor field",
+      "call": [
+        "addFilterClause",
+        "error",
+        "unmapped.x=1 | delete y\" OR a",
+        "v",
+        false
+      ],
+      "query": "error unmapped.\"x=1 | delete y\\\" OR a\"=\"v\"",
+      "terms": [
+        [
+          "keyword",
+          "error"
+        ],
+        [
+          "unmapped.x=1 | delete y\" OR a",
+          "Eq",
+          "v"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "an OR base is grouped",
+      "call": [
+        "addFilterClause",
+        "a=1 OR b=2",
+        "c",
+        "v",
+        false
+      ],
+      "query": "(a=1 OR b=2) c=\"v\"",
+      "terms": [
+        [
+          "a",
+          "Eq",
+          "1"
+        ],
+        [
+          "b",
+          "Eq",
+          "2"
+        ],
+        [
+          "c",
+          "Eq",
+          "v"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "a comment does not hide the filter",
+      "call": [
+        "addFilterClause",
+        "a=1 // note",
+        "c",
+        "v",
+        false
+      ],
+      "query": "a=1 // note\nc=\"v\"",
+      "terms": [
+        [
+          "a",
+          "Eq",
+          "1"
+        ],
+        [
+          "c",
+          "Eq",
+          "v"
+        ]
+      ],
+      "stages": 0
+    },
+    {
+      "name": "stage removed after a comment",
+      "call": [
+        "removeStage",
+        "a=1 // note\n| cloud | head 5",
+        "cloud"
+      ],
+      "query": "a=1 // note\n| head 5",
+      "terms": [
+        [
+          "a",
+          "Eq",
+          "1"
+        ]
+      ],
+      "stages": 1
+    },
+    {
+      "name": "leaving the cloud view after a comment",
+      "call": [
+        "leaveCloud",
+        "a=1 // note\n| cloud by=service | head 5",
+        "api.operation",
+        "Get*"
+      ],
+      "query": "a=1 // note\napi.operation IN (\"Get*\") | head 5",
+      "terms": [
+        [
+          "a",
+          "Eq",
+          "1"
+        ],
+        [
+          "api.operation",
+          "IN",
+          "Get*"
+        ]
+      ],
+      "stages": 1
+    },
+    {
+      "name": "comment inside the cloud stage",
+      "call": [
+        "setCloudArgs",
+        "* | cloud by=service // note\n| head 5",
+        "bob"
+      ],
+      "query": "* | cloud by=service principal=bob | head 5",
+      "terms": [
+        [
+          "keyword",
+          "*"
+        ]
+      ],
+      "stages": 2
+    },
+    {
+      "name": "trace pivot",
+      "call": [
+        "trace",
+        "ABC*"
+      ],
+      "query": "trace_id IN (\"abc*\") OR metadata.correlation_uid IN (\"abc*\")",
+      "terms": [
+        [
+          "trace_id",
+          "IN",
+          "abc*"
+        ],
+        [
+          "metadata.correlation_uid",
+          "IN",
+          "abc*"
+        ]
+      ],
+      "stages": 0
+    }
+  ]
+}

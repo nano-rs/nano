@@ -311,8 +311,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('NAN-6163 Detection rules landing page redesign', () => {
-  it('renders header actions, 4 open typographic stats, and removes legacy chrome', () => {
+describe('NAN-6163 / NAN-6364 Detection rules landing page & 4-card overview', () => {
+  it('renders header actions, 4 overview cards (fleet, firing, review, health), and removes legacy chrome', () => {
     const { container } = renderRules('/rules');
 
     // Header title + actions
@@ -326,16 +326,27 @@ describe('NAN-6163 Detection rules landing page redesign', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Draft with pivt' }));
     expect(mocks.openPivtPanel).toHaveBeenCalledWith('@detection ');
 
-    // 4 open stats: 3 live (r-firing, r-month, r-silent), 1 staging + 1 paused, 26 alerts, 1 silent, 1 running late
-    expect(screen.getByText('live rules')).toBeTruthy();
-    expect(screen.getByText('1 in staging, 1 paused')).toBeTruthy();
-    expect(screen.getByText('26')).toBeTruthy();
-    expect(screen.getByText('In the last 24 hours')).toBeTruthy();
-    expect(screen.getByText('silent rule')).toBeTruthy();
-    expect(screen.getByText('running late')).toBeTruthy();
-    expect(screen.getByTestId('schedule-lag').textContent).toContain('windows_failed_login_threshold, 6m behind');
+    // 4-card overview: Detection fleet, Firing now, Needs review, Fleet health
+    const overview = screen.getByTestId('rules-overview');
+    expect(within(overview).getAllByRole('article')).toHaveLength(4);
+    expect(within(overview).getByText('Detection fleet')).toBeTruthy();
+    expect(within(overview).getByText('live rules')).toBeTruthy();
+    expect(within(overview).getByText('5 total')).toBeTruthy();
+    expect(within(overview).getByText('Firing now')).toBeTruthy();
+    expect(within(overview).getByText('26')).toBeTruthy();
+    expect(within(overview).getByText('Needs review')).toBeTruthy();
+    expect(within(overview).getByText('silent rule')).toBeTruthy();
+    expect(within(overview).getByText('running late')).toBeTruthy();
+    expect(within(overview).getByTestId('schedule-lag')).toBeTruthy();
+    expect(overview.textContent).toContain('windows_failed_login_threshold, 6m behind');
 
-    // Legacy chrome is removed: no refresh button, no keyboard hint badges, no tactic chip strip, no em-dashes
+    // Clicking severity in Detection fleet filters the rule list
+    fireEvent.click(within(overview).getByRole('button', { name: /Crit/ }));
+    expect(currentUrl).toBe('/rules?severity=critical');
+    fireEvent.click(within(overview).getByRole('button', { name: /Crit/ }));
+    expect(currentUrl).toBe('/rules');
+
+    // Legacy chrome stays removed: no refresh button, no keyboard hint badges, no tactic chip strip, no em-dashes
     expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
     expect(screen.queryByRole('group', { name: 'Filter by tactic' })).toBeNull();
     expect(container.querySelector('kbd')).toBeNull();
@@ -343,7 +354,7 @@ describe('NAN-6163 Detection rules landing page redesign', () => {
     expect(container.textContent).not.toContain('—');
   });
 
-  it('shows All on time when scheduling lag is zero and adapts live subline for staging-only or all running', () => {
+  it('shows All on time when scheduling lag is zero and navigates to silent tuning from Needs review', () => {
     mocks.schedulingLag = {
       total: 2,
       behind_schedule: 0,
@@ -358,14 +369,10 @@ describe('NAN-6163 Detection rules landing page redesign', () => {
     mocks.rules = mocks.rules.filter((r) => r.mode !== 'paused');
     renderRules('/rules');
 
-    expect(screen.getByText('All on time')).toBeTruthy();
-    expect(screen.getByText('Every scheduled rule on cadence')).toBeTruthy();
-    expect(screen.getByText('1 more in staging')).toBeTruthy();
-
-    cleanup();
-    mocks.rules = mocks.rules.filter((r) => r.mode !== 'staging');
-    renderRules('/rules');
-    expect(screen.getByText('All running')).toBeTruthy();
+    const overview = screen.getByTestId('rules-overview');
+    expect(within(overview).getByText('All on time')).toBeTruthy();
+    fireEvent.click(within(overview).getByRole('button', { name: /Review silent rules/ }));
+    expect(currentUrl).toBe('/rules/tuning?tab=silent');
   });
 
   it('groups rules in exact order (Firing now, This month, Silent, Staging, Paused), omits empty groups, and renders column headers once', () => {

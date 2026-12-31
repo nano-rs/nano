@@ -225,6 +225,12 @@ describe("auth & validation invariants", () => {
         "x-client-cert-san": "spiffe://evil/tenant/00000000-0000-0000-0000-000000000000",
         "x-customer-id": "globex",
         "x-ingest-token": "secret",
+        "x-nano-client-ip": "203.0.113.9",
+        "x-nano-client-ip-proof": "claimed",
+        "x-forwarded-for": "127.0.0.1",
+        "x-real-ip": "127.0.0.1",
+        "true-client-ip": "127.0.0.1",
+        forwarded: "for=127.0.0.1",
         "content-type": "application/json",
         accept: "text/html",
       }),
@@ -235,6 +241,9 @@ describe("auth & validation invariants", () => {
     expect(clean.get("x-client-cert-san")).toBeNull();
     expect(clean.get("x-customer-id")).toBeNull();
     expect(clean.get("x-ingest-token")).toBeNull();
+    for (const name of ["x-nano-client-ip", "x-nano-client-ip-proof", "x-forwarded-for", "x-real-ip", "true-client-ip", "forwarded"]) {
+      expect(clean.get(name)).toBeNull();
+    }
     expect(clean.get("content-type")).toBe("application/json");
     expect(clean.get("accept")).toBe("text/html");
   });

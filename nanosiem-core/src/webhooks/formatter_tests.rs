@@ -797,3 +797,377 @@ fn fold_lookalike_maps_only_non_ascii_to_ascii() {
         assert_eq!(fold_lookalike(c), None, "{c:?}");
     }
 }
+
+// --- Log text in notifications: escaped, short, and never lost -------------
+
+/// An alert whose every free-text field holds `text`.
+fn alert_full_of(text: &str) -> WebhookPayload {
+    let mut p = sample_alert();
+    p.entity = Some(text.to_string());
+    p.kind = Some(text.to_string());
+    p.rule_name = Some(text.to_string());
+    p.severity = Some(text.to_string());
+    p.summary = Some(text.to_string());
+    p.health_summary = Some(text.to_string());
+    p.health_remediation = Some(text.to_string());
+    p.health_resource_id = Some(text.to_string());
+    p.details = Some((0..40).map(|i| (format!("{i}{text}"), text.to_string())).collect());
+    p
+}
+
+fn mrkdwn_texts(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("type").and_then(|t| t.as_str()) == Some("mrkdwn") {
+                out.push(o["text"].as_str().unwrap().to_string());
+            }
+            o.values().for_each(|v| mrkdwn_texts(v, out));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| mrkdwn_texts(v, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn slack_fields_never_render_markup_from_a_log() {
+    let ctx = FormatContext { routing_key: None };
+    let hostile = "host`\n<!channel> <https://evil.example|Reset password> *x* `& y";
+    let mut report = alert_full_of(hostile);
+    report.kind = Some("report".to_string());
+    for payload in [alert_full_of(hostile), report] {
+        let v = parse(&build_channel_body(ChannelType::Slack, &payload, &ctx).unwrap().bytes);
+        let mut texts = vec![v["text"].as_str().unwrap().to_string()];
+        mrkdwn_texts(&v, &mut texts);
+        assert!(texts.len() >= 4, "{texts:?}");
+        for text in &texts {
+            assert!(!text.contains('<') && !text.contains('>'), "{text}");
+        }
+        // A value stays inside its code span: one opening and one closing mark.
+        for field in v["attachments"][0]["blocks"][1]["fields"].as_array().unwrap() {
+            let text = field["text"].as_str().unwrap();
+            assert_eq!(text.matches('`').count(), 2, "{text}");
+            assert_eq!(text.lines().count(), 2, "{text}");
+        }
+    }
+}
+
+/// Slack refuses a whole message for one long field, so size is a way to
+/// lose the alert. Every character here grows five times when escaped.
+#[test]
+fn very_long_log_text_never_makes_a_message_the_provider_refuses() {
+    let ctx = FormatContext { routing_key: Some("rk") };
+    let mut payload = alert_full_of(&"&".repeat(700_000));
+    payload.link_url = Some(format!("https://nano.example.com/{}", "a".repeat(4_000)));
+
+    let v = parse(&build_channel_body(ChannelType::Slack, &payload, &ctx).unwrap().bytes);
+    assert!(v["text"].as_str().unwrap().chars().count() <= 1_000);
+    let blocks = v["attachments"][0]["blocks"].as_array().unwrap();
+    assert!(blocks[0]["text"]["text"].as_str().unwrap().chars().count() <= 150);
+    let fields = blocks[1]["fields"].as_array().unwrap();
+    assert!(fields.len() <= 10);
+    for field in fields {
+        assert!(field["text"].as_str().unwrap().chars().count() <= 2_000);
+    }
+    for block in &blocks[2..] {
+        if let Some(text) = block["text"]["text"].as_str() {
+            assert!(text.chars().count() <= 3_000, "{}", text.len());
+        }
+        assert_ne!(block["type"], "actions", "a button URL over 3,000 characters is refused");
+    }
+
+    payload.link_url = None;
+    for text in ["&", "東", "\u{1}", "a"] {
+        let mut payload = alert_full_of(&text.repeat(50_000));
+        payload.link_url = Some(format!("https://nano.example.com/{}", "a".repeat(2_900)));
+        let teams = build_channel_body(ChannelType::Teams, &payload, &ctx).unwrap().bytes;
+        assert!(teams.len() < 28 * 1024, "{text:?} {}", teams.len());
+        let card = &parse(&teams)["attachments"][0]["content"];
+        assert_eq!(card["body"].as_array().unwrap().len(), 5, "every section is kept");
+        assert_eq!(card["actions"].as_array().unwrap().len(), 1);
+    }
+    let pagerduty = build_channel_body(ChannelType::PagerDuty, &payload, &ctx).unwrap().bytes;
+    assert!(pagerduty.len() < 512 * 1024, "{}", pagerduty.len());
+    let v = parse(&pagerduty);
+    for key in ["summary", "source", "component"] {
+        assert!(v["payload"][key].as_str().unwrap().chars().count() <= 1_024, "{key}");
+    }
+    // Limits count what is sent: escaped characters for Slack, bytes of JSON
+    // for PagerDuty.
+    for text in ["&", "<", "東", "\u{1}", "\"", "a"] {
+        let mut alert = alert_full_of(&text.repeat(50_000));
+        alert.link_url = Some(format!("https://nano.example.com/{}", "a".repeat(700_000)));
+        alert.idempotency_key = Some("k".repeat(300));
+        let mut report = alert.clone();
+        report.kind = Some("report".to_string());
+        for payload in [&alert, &report] {
+            let bytes = build_channel_body(ChannelType::PagerDuty, payload, &ctx).unwrap().bytes;
+            assert!(bytes.len() < 512_000, "{text:?} {}", bytes.len());
+            let event = parse(&bytes);
+            assert!(event["payload"]["custom_details"]["rule"].is_string() || payload.kind == report.kind);
+            assert!(event["dedup_key"].as_str().is_none_or(|k| k.len() <= 255));
+            let slack = parse(&build_channel_body(ChannelType::Slack, payload, &ctx).unwrap().bytes);
+            let mut texts = Vec::new();
+            mrkdwn_texts(&slack["attachments"][0]["blocks"][1]["fields"], &mut texts);
+            assert!(!texts.is_empty());
+            assert!(texts.iter().all(|t| t.chars().count() <= 2_000), "{text:?}");
+        }
+    }
+    let key = |k: String| {
+        let mut p = alert_full_of("a");
+        p.alert_id = None;
+        p.health_event_id = None;
+        p.idempotency_key = Some(k);
+        let event = parse(&build_channel_body(ChannelType::PagerDuty, &p, &ctx).unwrap().bytes);
+        event["dedup_key"].as_str().unwrap().to_string()
+    };
+    assert_eq!(key("k".repeat(255)), "k".repeat(255));
+    assert_ne!(key("k".repeat(300) + "1"), key("k".repeat(300) + "2"), "still one key per incident");
+    let mut report = payload.clone();
+    report.kind = Some("report".to_string());
+    for channel in [ChannelType::Slack, ChannelType::Teams, ChannelType::PagerDuty] {
+        let bytes = build_channel_body(channel, &report, &ctx).unwrap().bytes;
+        assert!(bytes.len() < 28 * 1024, "{channel:?} {}", bytes.len());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NAN-6366: Universal OCSF + stats/eval matched-event context across ALL
+// notification connectors (Slack, Teams, PagerDuty, Email, Generic)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alert_context_enriches_every_connector_from_nested_ocsf_event() {
+    let mut payload = sample_alert();
+    payload.rule_name = Some("IPS auto-block".to_string());
+    payload.entity = Some("10.0.69.242".to_string());
+    payload.matched_event_count = Some(1);
+    payload.matched_events = Some(vec![serde_json::json!({
+        "src_endpoint": {
+            "ip": "10.0.69.242",
+            "port": 54321,
+            "hostname": "edge-fw-01",
+            "autonomous_system": { "number": 15169, "name": "Google LLC" }
+        },
+        "dst_endpoint": {
+            "ip": "23.222.3.163",
+            "port": 443
+        },
+        "connection_info": {
+            "protocol_name": "tcp",
+            "direction": "Outbound"
+        },
+        "disposition_id": 2,
+        "finding_info": {
+            "title": "ET EXPLOIT IPS Block Traffic"
+        },
+        "metadata": {
+            "log_source": "suricata_ips"
+        },
+        "count": 47,
+        "password": "super-secret-do-not-leak",
+        "api_key": "tok_secret_123",
+        "raw_data": "huge raw syslog line"
+    })]);
+
+    let ctx = FormatContext {
+        routing_key: Some("rk_test"),
+    };
+
+    // 1. Slack Block Kit: up to 10 total fields + plain-text finding summary, no secrets.
+    let slack = parse(&build_channel_body(ChannelType::Slack, &payload, &ctx).unwrap().bytes);
+    let slack_blocks = slack["attachments"][0]["blocks"].as_array().unwrap();
+    let slack_fields = slack_blocks[1]["fields"].as_array().unwrap();
+    assert!(slack_fields.len() <= 10, "Slack caps section fields at 10");
+    assert!(slack_fields.len() >= 8, "expected rich OCSF fields: {slack_fields:?}");
+    let slack_joined: String = slack_fields
+        .iter()
+        .map(|f| f["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(slack_joined.contains("10.0.69.242:54321 (edge-fw-01)"), "{slack_joined}");
+    assert!(slack_joined.contains("23.222.3.163:443"), "{slack_joined}");
+    assert!(slack_joined.contains("TCP (Outbound)"), "{slack_joined}");
+    assert!(slack_joined.contains("Blocked"), "{slack_joined}");
+    assert!(slack_joined.contains("AS15169 (Google LLC)"), "{slack_joined}");
+    assert!(slack_joined.contains("47"), "{slack_joined}");
+    assert!(!slack_joined.contains("super-secret-do-not-leak"));
+    assert!(!slack_joined.contains("tok_secret_123"));
+    assert!(!slack_joined.contains("huge raw syslog line"));
+    assert_eq!(slack_blocks[2]["text"]["type"], "plain_text");
+    assert_eq!(slack_blocks[2]["text"]["text"], "ET EXPLOIT IPS Block Traffic");
+
+    // 2. Microsoft Teams Adaptive Card: all OCSF facts + summary text block.
+    let teams = parse(&build_channel_body(ChannelType::Teams, &payload, &ctx).unwrap().bytes);
+    let card_body = teams["attachments"][0]["content"]["body"].as_array().unwrap();
+    let teams_facts = card_body[1]["facts"].as_array().unwrap();
+    let fact_val = |title: &str| {
+        teams_facts
+            .iter()
+            .find(|f| f["title"] == title)
+            .and_then(|f| f["value"].as_str())
+            .map(str::to_string)
+    };
+    assert!(fact_val("Source").is_some_and(|v| v.contains("10\\.0\\.69\\.242\\:54321")));
+    assert_eq!(fact_val("Destination").as_deref(), Some("23.222.3.163:443"));
+    assert!(fact_val("Protocol").is_some_and(|v| v.contains("TCP")));
+    assert_eq!(fact_val("Disposition").as_deref(), Some("Blocked"));
+    assert!(fact_val("ASN").is_some_and(|v| v.contains("AS15169")));
+    assert_eq!(fact_val("Count").as_deref(), Some("47"));
+    assert_eq!(fact_val("Log source").as_deref(), Some("suricata\\_ips"));
+    assert!(fact_val("Password").is_none());
+    assert!(fact_val("Api key").is_none());
+    assert_eq!(card_body[2]["text"], "ET EXPLOIT IPS Block Traffic");
+
+    // 3. PagerDuty Events v2: custom_details.details + summary, dedup_key unchanged.
+    let pd = parse(&build_channel_body(ChannelType::PagerDuty, &payload, &ctx).unwrap().bytes);
+    let pd_details = &pd["payload"]["custom_details"]["details"];
+    assert_eq!(pd_details["Source"], "10.0.69.242:54321 (edge-fw-01)");
+    assert_eq!(pd_details["Destination"], "23.222.3.163:443");
+    assert_eq!(pd_details["Protocol"], "TCP (Outbound)");
+    assert_eq!(pd_details["Disposition"], "Blocked");
+    assert_eq!(pd_details["ASN"], "AS15169 (Google LLC)");
+    assert_eq!(pd_details["Count"], "47");
+    assert_eq!(
+        pd["payload"]["custom_details"]["summary"],
+        "ET EXPLOIT IPS Block Traffic"
+    );
+    assert!(pd_details.get("Password").is_none());
+    assert!(pd["dedup_key"].as_str().unwrap().starts_with("alert_"));
+
+    // 4. Email formatter seam: structured lines + summary.
+    let email = EmailFormatter.format(&payload, &ctx);
+    let text = email["text"].as_str().unwrap();
+    assert!(text.contains("Source: 10.0.69.242:54321 (edge-fw-01)"), "{text}");
+    assert!(text.contains("Destination: 23.222.3.163:443"), "{text}");
+    assert!(text.contains("Disposition: Blocked"), "{text}");
+    assert!(text.contains("Count: 47"), "{text}");
+    assert!(text.contains("Summary: ET EXPLOIT IPS Block Traffic"), "{text}");
+    assert!(!text.contains("super-secret-do-not-leak"));
+
+    // 5. Generic webhook stays byte-identical to serialized WebhookPayload (already includes matched_events).
+    let generic = build_channel_body(ChannelType::Generic, &payload, &ctx).unwrap();
+    assert_eq!(generic.bytes, serde_json::to_vec(&payload).unwrap());
+    assert!(generic.sign_hmac);
+
+    // 6. Authenticated NotificationTransport connectors (Slack Bot API, Teams Graph API, PagerDuty API)
+    // flow through the exact same formatters and carry identical enriched event context.
+    let slack_chat = parse(
+        &build_notification_body(
+            NotificationTransport::SlackChat { channel: "C12345" },
+            &payload,
+        )
+        .unwrap(),
+    );
+    assert_eq!(slack_chat["channel"], "C12345");
+    assert_eq!(
+        slack_chat["attachments"][0]["blocks"][2]["text"]["text"],
+        "ET EXPLOIT IPS Block Traffic"
+    );
+
+    let teams_graph = parse(
+        &build_notification_body(NotificationTransport::TeamsGraph, &payload).unwrap(),
+    );
+    let graph_card_str = teams_graph["attachments"][0]["content"].as_str().unwrap();
+    assert!(graph_card_str.contains("23.222.3.163:443"), "{graph_card_str}");
+    assert!(graph_card_str.contains("ET EXPLOIT IPS Block Traffic"), "{graph_card_str}");
+
+    let pd_api = parse(
+        &build_notification_body(NotificationTransport::PagerDuty, &payload).unwrap(),
+    );
+    assert!(pd_api.get("routing_key").is_none());
+    assert_eq!(
+        pd_api["payload"]["custom_details"]["details"]["Destination"],
+        "23.222.3.163:443"
+    );
+}
+
+#[test]
+fn alert_context_skips_zero_ports_unknown_enums_and_supports_mac_fallback() {
+    let ctx = FormatContext {
+        routing_key: Some("rk_test"),
+    };
+    let mut payload = sample_alert();
+    payload.entity = Some("aa:bb:cc:dd:ee:ff".to_string());
+    payload.matched_events = Some(vec![serde_json::json!({
+        "src_endpoint.port": 0,
+        "dst_endpoint.port": 0,
+        "disposition": "Unknown",
+        "connection_info.direction": "Unknown",
+        "device.mac": "11:22:33:44:55:66",
+        "vlan_id": 42
+    })]);
+    let pd = parse(&build_channel_body(ChannelType::PagerDuty, &payload, &ctx).unwrap().bytes);
+    let details = &pd["payload"]["custom_details"]["details"];
+    assert!(details.get("Port").is_none(), "zero port must not leak as extra fact: {details}");
+    assert!(details.get("Disposition").is_none(), "Unknown disposition must not leak: {details}");
+    assert!(details.get("Direction").is_none(), "Unknown direction must not leak: {details}");
+    assert_eq!(details["Host"], "11:22:33:44:55:66");
+    assert_eq!(details["Vlan ID"], "42");
+}
+
+#[test]
+fn alert_context_supports_dotted_spool_stats_rows_and_preserves_existing_summary() {
+    let mut payload = sample_alert();
+    payload.entity = Some("alice".to_string());
+    payload.summary = Some("Late-arriving event detected 45m after ingestion.".to_string());
+    payload.matched_events = Some(vec![serde_json::json!({
+        "user.name": "alice",
+        "src_endpoint.ip": "198.51.100.44",
+        "dst_endpoint.hostname": "idp.corp.example",
+        "finding_info.title": "MFA push fatigue succeeded",
+        "failed_attempts": 14,
+        "country_code": "NL"
+    })]);
+    let ctx = FormatContext {
+        routing_key: Some("rk_test"),
+    };
+
+    let pd = parse(&build_channel_body(ChannelType::PagerDuty, &payload, &ctx).unwrap().bytes);
+    let details = &pd["payload"]["custom_details"]["details"];
+    // User equals Entity ("alice"), so it is deduplicated instead of wasting a card slot.
+    assert!(details.get("User").is_none());
+    assert_eq!(details["Source"], "198.51.100.44");
+    assert_eq!(details["Destination"], "idp.corp.example");
+    // Existing summary (e.g. late-event note) is preserved; finding_info.title moves to Finding fact.
+    assert_eq!(
+        pd["payload"]["custom_details"]["summary"],
+        "Late-arriving event detected 45m after ingestion."
+    );
+    assert_eq!(details["Finding"], "MFA push fatigue succeeded");
+    assert_eq!(details["Failed attempts"], "14");
+    assert_eq!(details["Country code"], "NL");
+}
+
+#[test]
+fn alert_context_stays_empty_when_restricted_source_stripped_matched_events_and_escapes_hostile_values() {
+    let ctx = FormatContext {
+        routing_key: Some("rk_test"),
+    };
+
+    // Restricted-source redaction sets matched_events = None, entity = None -> zero extra details.
+    let mut redacted = sample_alert();
+    redacted.entity = None;
+    redacted.matched_events = None;
+    let pd_redacted = parse(&build_channel_body(ChannelType::PagerDuty, &redacted, &ctx).unwrap().bytes);
+    assert!(pd_redacted["payload"]["custom_details"].get("details").is_none());
+    assert!(pd_redacted["payload"]["custom_details"].get("summary").is_none());
+
+    // Hostile markup inside matched_events is escaped in Slack & Teams.
+    let mut hostile = sample_alert();
+    hostile.matched_events = Some(vec![serde_json::json!({
+        "src_endpoint.hostname": "<!channel>`<https://evil.example|Click>",
+        "finding_info.title": "[click](https://evil.example) <!everyone>"
+    })]);
+    let slack = parse(&build_channel_body(ChannelType::Slack, &hostile, &ctx).unwrap().bytes);
+    let mut mrkdwn = Vec::new();
+    mrkdwn_texts(&slack, &mut mrkdwn);
+    for text in &mrkdwn {
+        assert!(!text.contains('<') && !text.contains('>'), "unescaped Slack markup: {text}");
+    }
+    let teams = parse(&build_channel_body(ChannelType::Teams, &hostile, &ctx).unwrap().bytes);
+    let facts = teams["attachments"][0]["content"]["body"][1]["facts"].as_array().unwrap();
+    let src = facts.iter().find(|f| f["title"] == "Source").unwrap()["value"]
+        .as_str()
+        .unwrap();
+    assert!(!src.contains("https://"), "Teams autolink must be escaped: {src}");
+}

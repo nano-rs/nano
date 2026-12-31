@@ -118,3 +118,48 @@ fn resume_and_adopt_take_the_setup_consent() {
         serde_json::from_value(serde_json::json!({"name": "f", "connector": "okta_system_log"})).unwrap();
     assert!(!c.set_up_log_sources, "consent is never implied");
 }
+
+/// NAN-6316 (f034): a feed is hidden when its source type or one of its lanes is denied.
+#[test]
+fn feeds_follow_the_callers_denied_lanes() {
+    use nanosiem_core::auth::ScopeSet;
+    let denied = |source: &str| ScopeSet::from_denied([source.to_string()].into());
+    let feed = |connector: &str, config: serde_json::Value| FeedSummary {
+        id: Uuid::now_v7(),
+        name: connector.into(),
+        connector: connector.into(),
+        source_type: first_party::plan(connector).unwrap().source_type,
+        spec_sha256: String::new(),
+        enabled: true,
+        schedule: None,
+        config: config.as_object().unwrap().clone(),
+        credential_id: None,
+        max_run_secs: None,
+        next_run_at: Utc::now(),
+        running: false,
+        consecutive_failures: 0,
+        last_run_at: None,
+        last_status: None,
+        last_error: None,
+        last_success_at: None,
+        created_at: Utc::now(),
+    };
+    let okta = feed("okta_system_log", serde_json::json!({}));
+    let netskope = feed("netskope", serde_json::json!({"STREAMS": "alert, page"}));
+    // Lanes that cannot be worked out.
+    let broken = feed("netskope", serde_json::json!({"STREAMS": "not a slug!"}));
+    let users = feed("okta_users", serde_json::json!({}));
+
+    for (scope, sees) in [
+        (ScopeSet::unrestricted(), [true, true, true, true]),
+        // Every editor without `audit:view` carries this one.
+        (ScopeSet::with_row_filter_only(Default::default(), ["audit".to_string()].into()), [true, true, true, true]),
+        (denied("okta"), [false, true, false, true]),
+        (denied("OKTA_ocsf"), [false, true, false, true]),
+        (denied("netskope_page"), [true, false, false, true]),
+        (denied("netskope_malware"), [true, true, false, true]),
+    ] {
+        let seen = [&okta, &netskope, &broken, &users].map(|feed| feed_visible(feed, &scope));
+        assert_eq!(seen, sees, "{scope:?}");
+    }
+}

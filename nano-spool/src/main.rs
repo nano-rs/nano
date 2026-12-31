@@ -73,18 +73,19 @@ use nano_spool::storage::otel_store::{OtelStore, OtelStoreConfig, DEFAULT_MAX_OT
 use nano_spool::storage::{
     rebuild_catalog_from_object_store_with_uri_base, reparse_segments_in_dir,
     resolve_compactor_batch_caps_from_env, resolve_prevalence_snapshot_object_key,
-    run_compactor_daemon, serve_stateless_search_with_tokens, CatalogRebuildReport,
-    ColdTierConfig, CompactorGcConfig, DiskPressureConfig, DistributedCompactorGc,
-    LiveIngestConfig, LiveIngestHandle, LiveIngestPipeline, LiveOcsfStore, MultiVmConfig,
-    MultiVmFlusherConfig, MultiVmIngestFlusher, MultiVmIngestHandle, NodeRole, NvmeLruCache,
-    PrevalenceSyncLoop, ReparseOptions, ScopedInternalTokens, SegmentFormat, SegmentReader,
-    StatelessSearchNode, StorageError, WriterConfig, DEFAULT_COLD_CACHE_MAX_BYTES,
-    DEFAULT_COMPACTOR_INTERVAL_SECS, DEFAULT_COMPACT_THRESHOLD,
+    run_compactor_daemon, run_prevalence_backfill, serve_stateless_search_with_tokens,
+    CatalogRebuildReport, ColdTierConfig, CompactorGcConfig, DiskPressureConfig,
+    DistributedCompactorGc, LiveIngestConfig, LiveIngestHandle, LiveIngestPipeline, LiveOcsfStore,
+    MultiVmConfig, MultiVmFlusherConfig, MultiVmIngestFlusher, MultiVmIngestHandle, NodeRole,
+    NvmeLruCache, PrevalenceBackfillConfig, PrevalenceBackfillReport, PrevalenceSyncLoop,
+    PrevalenceSyncOutcome, ReparseOptions, ScopedInternalTokens, SegmentFormat, SegmentReader,
+    StatelessSearchNode, StorageError, WriterConfig, DEFAULT_BACKFILL_WINDOW_DAYS,
+    DEFAULT_COLD_CACHE_MAX_BYTES, DEFAULT_COMPACTOR_INTERVAL_SECS, DEFAULT_COMPACT_THRESHOLD,
     DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS, DEFAULT_FLUSH_ROWS, DEFAULT_FLUSH_SECS,
-    DEFAULT_GC_GRACE_SECS, DEFAULT_MAX_WAL_BYTES,
-    DEFAULT_MULTI_VM_GC_GRACE_SECS, DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS,
-    DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS, DEFAULT_ORPHAN_MIN_AGE_SECS,
-    DEFAULT_PREVALENCE_SYNC_INTERVAL_SECS, DEFAULT_RETENTION_CHECK_SECS,
+    DEFAULT_GC_GRACE_SECS, DEFAULT_MAX_WAL_BYTES, DEFAULT_MULTI_VM_GC_GRACE_SECS,
+    DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS, DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS,
+    DEFAULT_ORPHAN_MIN_AGE_SECS, DEFAULT_PREVALENCE_SYNC_INTERVAL_SECS,
+    DEFAULT_RETENTION_CHECK_SECS, MAX_BACKFILL_WINDOW_DAYS, MIN_BACKFILL_WINDOW_DAYS,
 };
 use nano_spool::types::{OcsfRecord, OcsfVersion, RbacScope};
 use serde::Deserialize;
@@ -353,6 +354,44 @@ enum Cmd {
         #[arg(long)]
         prefix: Option<String>,
         /// Scan and validate all objects without mutating the catalog.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs`; env: `NANO_COLD_TIER_PROVIDER`).
+        #[arg(long)]
+        cold_tier_provider: Option<String>,
+        /// Optional S3-compatible endpoint override (env: `NANO_COLD_TIER_ENDPOINT`).
+        #[arg(long)]
+        cold_tier_endpoint: Option<String>,
+        /// Optional bucket/container override (env: `NANO_COLD_TIER_BUCKET`).
+        #[arg(long)]
+        cold_tier_bucket: Option<String>,
+        /// Optional signing region override (env: `NANO_COLD_TIER_REGION`).
+        #[arg(long)]
+        cold_tier_region: Option<String>,
+        /// Optional path-style addressing override (env: `NANO_COLD_TIER_PATH_STYLE`).
+        #[arg(long)]
+        cold_tier_path_style: Option<bool>,
+    },
+    /// Seed or losslessly merge fleet prevalence (`prevalence.snap` + `.state` + optional `.prev`
+    /// disk index) by streaming historical `.seg`/`.nseg`/`.parquet` segments within `--window-days`
+    /// (`NAN-6429`).
+    BackfillPrevalence {
+        /// Local data directory containing `.seg`/`.nseg` segments and `prevalence.snap` (alias: `--data-dir`; env: `NANO_OCSF_DATA_DIR`, required if unset).
+        #[arg(long, alias = "data-dir")]
+        out_dir: Option<PathBuf>,
+        /// Rolling prevalence lookback window in days (default: `30`, clamped to `1..=90`).
+        #[arg(long, default_value_t = DEFAULT_BACKFILL_WINDOW_DAYS)]
+        window_days: u32,
+        /// Optional object store URL (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `gs://...`, `az://...`; alias: `--object-store-uri`; env: `NANO_OBJECT_STORE_URL` / `NANO_OBJECT_STORE_URI` / `NANO_COLD_TIER_BUCKET_URI` / `NANO_COLD_TIER_URI`).
+        #[arg(long, alias = "object-store-uri")]
+        object_store_url: Option<String>,
+        /// Optional logical object key prefix inside the bucket/directory (alias: `--prefix`; env: `NANO_OBJECT_STORE_KEY_PREFIX` / `NANO_OBJECT_STORE_PREFIX` / `NANO_COLD_TIER_PREFIX`).
+        #[arg(long, alias = "prefix")]
+        key_prefix: Option<String>,
+        /// Optional safety cap on maximum eligible segments scanned (for bounded or test runs).
+        #[arg(long)]
+        max_segments: Option<usize>,
+        /// Scan segments and report stats without writing local snapshots or uploading to object storage.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs`; env: `NANO_COLD_TIER_PROVIDER`).
@@ -2076,6 +2115,174 @@ async fn execute_rebuild_catalog(
     .await
 }
 
+#[derive(Debug, Clone, Default)]
+struct BackfillPrevalenceCliArgs {
+    out_dir: Option<PathBuf>,
+    window_days: u32,
+    object_store_url: Option<String>,
+    key_prefix: Option<String>,
+    max_segments: Option<usize>,
+    dry_run: bool,
+    cold_tier_provider: Option<String>,
+    cold_tier_endpoint: Option<String>,
+    cold_tier_bucket: Option<String>,
+    cold_tier_region: Option<String>,
+    cold_tier_path_style: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedBackfillPrevalence {
+    out_dir: PathBuf,
+    window_days: u32,
+    object_store_cfg: Option<ColdTierConfig>,
+    key_prefix: String,
+    max_segments: Option<usize>,
+    dry_run: bool,
+}
+
+fn resolve_backfill_prevalence_from_lookup<F>(
+    args: &BackfillPrevalenceCliArgs,
+    lookup: F,
+) -> Result<ResolvedBackfillPrevalence>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let get = |k: &str| -> Option<String> {
+        lookup(k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let clean_opt = |v: &Option<String>| -> Option<String> {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let out_dir = args
+        .out_dir
+        .clone()
+        .or_else(|| get("NANO_OCSF_DATA_DIR").map(PathBuf::from))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "backfill-prevalence requires --out-dir or NANO_OCSF_DATA_DIR"
+            )
+        })?;
+
+    if args.max_segments == Some(0) {
+        bail!("--max-segments must be >= 1");
+    }
+
+    if args.window_days == 0 {
+        bail!(
+            "--window-days must be between {MIN_BACKFILL_WINDOW_DAYS} and {MAX_BACKFILL_WINDOW_DAYS}"
+        );
+    }
+    let window_days = args
+        .window_days
+        .clamp(MIN_BACKFILL_WINDOW_DAYS, MAX_BACKFILL_WINDOW_DAYS);
+
+    let eff_uri = clean_opt(&args.object_store_url)
+        .or_else(|| get("NANO_OBJECT_STORE_URL"))
+        .or_else(|| get("NANO_OBJECT_STORE_URI"))
+        .or_else(|| get("NANO_COLD_TIER_BUCKET_URI"))
+        .or_else(|| get("NANO_COLD_TIER_URI"));
+    let eff_prefix = clean_opt(&args.key_prefix)
+        .or_else(|| get("NANO_OBJECT_STORE_KEY_PREFIX"))
+        .or_else(|| get("NANO_OBJECT_STORE_PREFIX"))
+        .or_else(|| get("NANO_COLD_TIER_PREFIX"));
+
+    let any_store_hint = eff_uri.is_some()
+        || clean_opt(&args.cold_tier_provider).is_some()
+        || clean_opt(&args.cold_tier_endpoint).is_some()
+        || clean_opt(&args.cold_tier_bucket).is_some()
+        || get("NANO_COLD_TIER_PROVIDER")
+            .is_some_and(|p| !p.eq_ignore_ascii_case("none"));
+
+    let (object_store_cfg, key_prefix) = if any_store_hint {
+        // Resolve the base store without forcing `NANO_COLD_TIER_PREFIX` so we can detect whether
+        // the URI itself embeds a deployment prefix and avoid double-prefixing (P1-4).
+        let base_cfg = ColdTierConfig::from_lookup(|key| {
+            let cli_override = match key {
+                "NANO_COLD_TIER_PROVIDER" => clean_opt(&args.cold_tier_provider),
+                "NANO_COLD_TIER_URI" => eff_uri.clone(),
+                "NANO_COLD_TIER_ENDPOINT" => clean_opt(&args.cold_tier_endpoint),
+                "NANO_COLD_TIER_BUCKET" => clean_opt(&args.cold_tier_bucket),
+                "NANO_COLD_TIER_PREFIX" => None,
+                "NANO_COLD_TIER_REGION" => clean_opt(&args.cold_tier_region),
+                "NANO_COLD_TIER_PATH_STYLE" => args.cold_tier_path_style.map(|b| b.to_string()),
+                _ => None,
+            };
+            if key == "NANO_COLD_TIER_PREFIX" {
+                None
+            } else {
+                cli_override.or_else(|| lookup(key))
+            }
+        })
+        .context("resolve object store configuration for backfill-prevalence")?;
+
+        if base_cfg.is_enabled() {
+            base_cfg
+                .validate()
+                .context("validate object store configuration for backfill-prevalence")?;
+            let uri_embedded_prefix = base_cfg.prefix.trim_matches('/').to_string();
+            let resolved_prefix = match eff_prefix {
+                Some(ref pfx) => {
+                    let trimmed = pfx.trim_matches('/');
+                    if uri_embedded_prefix.is_empty() {
+                        trimmed.to_string()
+                    } else if trimmed == uri_embedded_prefix {
+                        String::new()
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix(&uri_embedded_prefix)
+                        .and_then(|s| s.strip_prefix('/'))
+                    {
+                        rest.trim_matches('/').to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                None => String::new(),
+            };
+            (Some(base_cfg), resolved_prefix)
+        } else {
+            (None, String::new())
+        }
+    } else {
+        (None, eff_prefix.unwrap_or_default())
+    };
+
+    Ok(ResolvedBackfillPrevalence {
+        out_dir,
+        window_days,
+        object_store_cfg,
+        key_prefix,
+        max_segments: args.max_segments,
+        dry_run: args.dry_run,
+    })
+}
+
+fn execute_backfill_prevalence(
+    resolved: &ResolvedBackfillPrevalence,
+) -> Result<PrevalenceBackfillReport> {
+    let object_store = match resolved.object_store_cfg.as_ref() {
+        Some(cfg) => cfg
+            .build_object_store()
+            .context("build object store for backfill-prevalence")?,
+        None => None,
+    };
+    run_prevalence_backfill(&PrevalenceBackfillConfig {
+        out_dir: resolved.out_dir.clone(),
+        window_days: resolved.window_days,
+        object_store,
+        key_prefix: resolved.key_prefix.clone(),
+        max_segments: resolved.max_segments,
+        max_entities: None,
+        dry_run: resolved.dry_run,
+        now_ms: None,
+    })
+}
+
 /// Wave 6B (R3-a3-15): subjects for `gdpr-erase` from a file, stdin or `NANO_GDPR_SUBJECTS`
 /// (newline-separated) so they need not appear on the command line. `--subject` still works
 /// (scripts keep running) but prints a warning: argv is visible to every local user through the
@@ -2343,6 +2550,9 @@ fn build_bounded_tokio_runtime() -> std::io::Result<(tokio::runtime::Runtime, us
 }
 
 fn main() -> Result<()> {
+    // NAN-6314: a worker for submitted parser VRL. Before the allocator hooks and the runtime:
+    // nothing else may run in that process.
+    ocsf_forge::vrl_sandbox::run_worker_if_requested();
     nano_spool::install_rjem_allocator_hooks!();
     let (runtime, worker_threads, max_blocking_threads) = build_bounded_tokio_runtime()?;
     runtime.block_on(async_main(worker_threads, max_blocking_threads))
@@ -2673,6 +2883,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
             })
             .context("resolve cold-tier configuration")?;
 
+            let deployed_retention_days = eff_retention_days;
             // Load persisted UI retention policy sidecar (`<out_dir>/retention_policy.json`) on
             // boot so restarts preserve UI-configured hot + OTel retention TTLs while NEVER
             // overwriting an independently configured cold-tier retention policy (`Some(0)` =
@@ -3131,6 +3342,46 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                         )
                         .with_disk_cache_dir(prevalence_disk_cache_dir);
                         let prevalence_sync_key = prevalence_sync_loop.object_key();
+                        let prevalence_reload_loop = prevalence_sync_loop.clone();
+                        let prevalence_reload_builder = Arc::clone(&prevalence_builder);
+                        let prevalence_reload_enricher = enricher.clone();
+                        let mv_prevalence_reload_handler: nano_spool::ingest::server::PrevalenceReloadHandler =
+                            Arc::new(move || {
+                                let reload_loop = prevalence_reload_loop.clone();
+                                let reload_builder = Arc::clone(&prevalence_reload_builder);
+                                let reload_enricher = prevalence_reload_enricher.clone();
+                                Box::pin(async move {
+                                    match reload_loop
+                                        .sync_once_into_builder(reload_builder, reload_enricher)
+                                        .await?
+                                    {
+                                        PrevalenceSyncOutcome::Updated {
+                                            etag,
+                                            sha256,
+                                            version,
+                                            entity_count,
+                                        } => Ok(serde_json::json!({
+                                            "reloaded": true,
+                                            "status": "updated",
+                                            "etag": etag,
+                                            "sha256": sha256,
+                                            "revision": version,
+                                            "total_entities": entity_count,
+                                        })),
+                                        PrevalenceSyncOutcome::Unchanged { etag } => {
+                                            Ok(serde_json::json!({
+                                                "reloaded": false,
+                                                "status": "unchanged",
+                                                "etag": etag,
+                                            }))
+                                        }
+                                        PrevalenceSyncOutcome::NotFound => Ok(serde_json::json!({
+                                            "reloaded": false,
+                                            "status": "not_found",
+                                        })),
+                                    }
+                                })
+                            });
                         let (prevalence_stop_tx, prevalence_stop_rx) =
                             tokio::sync::watch::channel(false);
                         let prevalence_sync_handle = prevalence_sync_loop.spawn_for_builder(
@@ -3226,6 +3477,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                             enrichment_reload_handler: feed_watcher
                                 .as_ref()
                                 .map(|w| w.reload_http_handler()),
+                            prevalence_reload_handler: Some(mv_prevalence_reload_handler),
                             behavior_ledger: behavior_ledger_handle.clone(),
                             disk_pressure: Some(Arc::clone(mv_handle.disk_pressure_status())),
                             fallible_sink: Some(Arc::clone(&fallible_sink_wrapped)),
@@ -3473,8 +3725,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                         let upgrade_otel_store = server_cfg.otel_store.clone();
                         let full_router =
                             build_router_with_config(Arc::clone(&reg), None, server_cfg);
-                        handle.upgrade_to_ingest_router(full_router, upgrade_otel_store);
-                        let control_plane_sync_handle = pg_control_pool.clone().map(|pool| {
+                        let control_plane_syncer = pg_control_pool.clone().map(|pool| {
                             let advertise_url = nano_spool::ingest::control_plane_sync::resolve_ingest_advertise_url(
                                 &handle.base_url(),
                             );
@@ -3495,14 +3746,18 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                                     pipeline_control: Arc::clone(&shared_pipeline_control),
                                     vector_native_live: sync_vector_native_live,
                                     otel_store: sync_otel_store,
+                                    deployed_retention_days,
                                     flusher: Arc::clone(&flusher),
                                     control_plane_hydrated: Arc::clone(&control_plane_hydrated),
                                     draining: Arc::clone(&draining_flag),
                                     auto_parsers_dir: daemon_auto_dir.clone(),
                                 },
                             )
-                            .spawn()
                         });
+                        // After `new`, which stops the OTel expiry until the policy has been read;
+                        // the upgrade starts the OTel maintenance loop (NAN-6368).
+                        handle.upgrade_to_ingest_router(full_router, upgrade_otel_store);
+                        let control_plane_sync_handle = control_plane_syncer.map(|s| s.spawn());
                         // Control-plane syncer now owns the independent 10s heartbeat loop.
                         drop(boot_starting_hb_guard);
                         let forge_daemon_cfg = ForgeDaemonConfig::from_env();
@@ -4284,6 +4539,23 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                         })
                         .map(Arc::new)
                 });
+            let single_prevalence_reload_handler: Option<
+                nano_spool::ingest::server::PrevalenceReloadHandler,
+            > = pipeline_handle.as_ref().map(|ph| {
+                let reload_h = ph.prevalence_reload_handle();
+                let handler: nano_spool::ingest::server::PrevalenceReloadHandler =
+                    Arc::new(move || {
+                        let rh = reload_h.clone();
+                        Box::pin(async move {
+                            let rep = tokio::task::spawn_blocking(move || rh.reload_from_disk())
+                                .await
+                                .context("join Single-VM prevalence reload task")??;
+                            Ok(serde_json::to_value(&rep)
+                                .unwrap_or_else(|_| serde_json::json!({ "reloaded": rep.reloaded })))
+                        })
+                    });
+                handler
+            });
             let mut server_cfg = IngestServerConfig {
                 shard_id: 0,
                 enricher: enricher.clone(),
@@ -4291,6 +4563,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                 enrichment_reload_handler: feed_watcher
                     .as_ref()
                     .map(|w| w.reload_http_handler()),
+                prevalence_reload_handler: single_prevalence_reload_handler,
                 behavior_ledger: behavior_ledger_handle,
                 disk_pressure: disk_pressure_opt.clone(),
                 fallible_sink: fallible_sink_opt.clone(),
@@ -5332,6 +5605,56 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                 report.errors.len()
             );
         }
+        Cmd::BackfillPrevalence {
+            out_dir,
+            window_days,
+            object_store_url,
+            key_prefix,
+            max_segments,
+            dry_run,
+            cold_tier_provider,
+            cold_tier_endpoint,
+            cold_tier_bucket,
+            cold_tier_region,
+            cold_tier_path_style,
+        } => {
+            let args = BackfillPrevalenceCliArgs {
+                out_dir,
+                window_days,
+                object_store_url,
+                key_prefix,
+                max_segments,
+                dry_run,
+                cold_tier_provider,
+                cold_tier_endpoint,
+                cold_tier_bucket,
+                cold_tier_region,
+                cold_tier_path_style,
+            };
+            let resolved =
+                resolve_backfill_prevalence_from_lookup(&args, |k| std::env::var(k).ok())?;
+            let report = tokio::task::spawn_blocking(move || execute_backfill_prevalence(&resolved))
+                .await
+                .context("join backfill-prevalence worker task")??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            eprintln!(
+                "Prevalence backfill complete (dry_run={}, window_days={}, elapsed={} ms): segments_scanned={} | records_scanned={} | artifacts_merged={} | snapshot_path={} | object_store_key={} | warnings={}",
+                report.dry_run,
+                report.window_days,
+                report.elapsed_ms,
+                report.segments_scanned,
+                report.records_scanned,
+                report.artifacts_merged,
+                report.snapshot_path.as_deref().unwrap_or("none"),
+                report.object_store_key.as_deref().unwrap_or("none"),
+                report.warnings.len()
+            );
+            if report.live_node_lock_detected {
+                eprintln!(
+                    "Note: live nano-spool serve owns manifest.lock; skipped local out-dir writes and published to object store only. Trigger POST /internal/prevalence/reload with NANO_INTERNAL_CONTROL_TOKEN or wait for PrevalenceSyncLoop."
+                );
+            }
+        }
         Cmd::Gates {
             rows,
             gate,
@@ -5570,20 +5893,7 @@ fn execute_cli_reparse(
                 continue;
             }
 
-            let raw_text = orig
-                .payload
-                .get("raw_data")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    orig.payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| serde_json::to_string(&orig.payload).unwrap_or_default());
+            let raw_text = nano_spool::types::reparse_raw_text(&orig).unwrap_or_default();
 
             if raw_text.is_empty() {
                 report.rows_unchanged = report.rows_unchanged.saturating_add(1);
@@ -6370,6 +6680,183 @@ mod tests {
         assert_eq!(live_rep.seg_rebuilt, 1);
         assert_eq!(live_rep.already_present, 0);
         assert!(live_rep.errors.is_empty(), "errors: {:?}", live_rep.errors);
+    }
+
+    #[test]
+    fn nan_6429_backfill_prevalence_cli_parsing_env_resolution_and_execution() {
+        // 1. Direct CLI parsing with explicit flags & aliases.
+        let cli = Cli::try_parse_from([
+            "nano-spool",
+            "backfill-prevalence",
+            "--out-dir",
+            "/tmp/nano-data",
+            "--window-days",
+            "120",
+            "--object-store-url",
+            "file:///tmp/bucket",
+            "--key-prefix",
+            "prod",
+            "--max-segments",
+            "5",
+            "--dry-run",
+        ])
+        .expect("parse backfill-prevalence subcommand");
+        match cli.cmd {
+            Cmd::BackfillPrevalence {
+                out_dir,
+                window_days,
+                object_store_url,
+                key_prefix,
+                max_segments,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(out_dir, Some(PathBuf::from("/tmp/nano-data")));
+                assert_eq!(window_days, 120);
+                assert_eq!(object_store_url.as_deref(), Some("file:///tmp/bucket"));
+                assert_eq!(key_prefix.as_deref(), Some("prod"));
+                assert_eq!(max_segments, Some(5));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Cmd::BackfillPrevalence"),
+        }
+
+        // 2. Missing --out-dir and NANO_OCSF_DATA_DIR fails closed.
+        let empty_env: BTreeMap<&str, String> = BTreeMap::new();
+        assert!(resolve_backfill_prevalence_from_lookup(
+            &BackfillPrevalenceCliArgs::default(),
+            |k| empty_env.get(k).cloned()
+        )
+        .is_err());
+
+        // 3. `--max-segments 0` and `--window-days 0` both fail closed.
+        let bad_cap = BackfillPrevalenceCliArgs {
+            out_dir: Some(PathBuf::from("/tmp/nano-data")),
+            window_days: 30,
+            max_segments: Some(0),
+            ..BackfillPrevalenceCliArgs::default()
+        };
+        assert!(resolve_backfill_prevalence_from_lookup(&bad_cap, |_| None).is_err());
+
+        let bad_window = BackfillPrevalenceCliArgs {
+            out_dir: Some(PathBuf::from("/tmp/nano-data")),
+            window_days: 0,
+            ..BackfillPrevalenceCliArgs::default()
+        };
+        assert!(resolve_backfill_prevalence_from_lookup(&bad_window, |_| None).is_err());
+
+        // 3b. Overlapping URI + `--key-prefix` MUST NEVER double-prefix (`s3://bucket/prod` + `prod/sub` -> `sub`, `+ prod` -> ``)!
+        let s3_env: BTreeMap<&str, String> = BTreeMap::from([
+            ("AWS_ACCESS_KEY_ID", "test-ak".to_string()),
+            ("AWS_SECRET_ACCESS_KEY", "test-sk".to_string()),
+        ]);
+        let overlap_sub = resolve_backfill_prevalence_from_lookup(
+            &BackfillPrevalenceCliArgs {
+                out_dir: Some(PathBuf::from("/tmp/nano-data")),
+                window_days: 30,
+                object_store_url: Some("s3://my-bucket/prod".to_string()),
+                key_prefix: Some("prod/sub".to_string()),
+                ..BackfillPrevalenceCliArgs::default()
+            },
+            |k| s3_env.get(k).cloned(),
+        )
+        .expect("resolve overlapping s3 prefix");
+        assert_eq!(
+            overlap_sub.object_store_cfg.as_ref().unwrap().prefix,
+            "prod"
+        );
+        assert_eq!(overlap_sub.key_prefix, "sub");
+
+        let overlap_exact = resolve_backfill_prevalence_from_lookup(
+            &BackfillPrevalenceCliArgs {
+                out_dir: Some(PathBuf::from("/tmp/nano-data")),
+                window_days: 30,
+                object_store_url: Some("s3://my-bucket/prod".to_string()),
+                key_prefix: Some("prod".to_string()),
+                ..BackfillPrevalenceCliArgs::default()
+            },
+            |k| s3_env.get(k).cloned(),
+        )
+        .expect("resolve identical s3 prefix");
+        assert_eq!(
+            overlap_exact.object_store_cfg.as_ref().unwrap().prefix,
+            "prod"
+        );
+        assert_eq!(overlap_exact.key_prefix, "");
+
+        // 4. Env fallback chain (`NANO_OCSF_DATA_DIR`, `NANO_OBJECT_STORE_URL`, `NANO_OBJECT_STORE_KEY_PREFIX`)
+        //    and clamping `--window-days` to `1..=90`, plus zero double-prefixing when URL embeds prefix.
+        let local_tmp = tempfile::tempdir().unwrap();
+        let remote_tmp = tempfile::tempdir().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = now_ms - 2 * 86_400_000;
+        let rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(ts, 4003, 1, 99),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 10,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 10,
+            source_type: "dns".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 4003,
+                "device": { "hostname": "cli-backfill-host" },
+                "query": { "hostname": "api.cli-backfill.co.uk" }
+            }),
+            wire_bytes: 160,
+            matched_rule_ids: Vec::new(),
+        };
+        write_segment_atomic_with_sidecar(
+            &local_tmp.path().join("hist.nseg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "seg-cli-backfill-1".into(),
+                tenant_id: "default".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+
+        let env_map: BTreeMap<&str, String> = BTreeMap::from([
+            (
+                "NANO_OCSF_DATA_DIR",
+                local_tmp.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "NANO_OBJECT_STORE_URL",
+                format!("file://{}", remote_tmp.path().display()),
+            ),
+            ("NANO_OBJECT_STORE_KEY_PREFIX", "prod".to_string()),
+        ]);
+        let args = BackfillPrevalenceCliArgs {
+            window_days: 365, // clamped to MAX_BACKFILL_WINDOW_DAYS (90)
+            dry_run: false,
+            ..BackfillPrevalenceCliArgs::default()
+        };
+        let resolved =
+            resolve_backfill_prevalence_from_lookup(&args, |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(resolved.out_dir, local_tmp.path());
+        assert_eq!(resolved.window_days, MAX_BACKFILL_WINDOW_DAYS);
+        assert_eq!(resolved.key_prefix, "prod");
+        assert!(resolved.object_store_cfg.is_some());
+
+        let rep = execute_backfill_prevalence(&resolved).expect("execute backfill-prevalence");
+        assert_eq!(rep.segments_scanned, 1);
+        assert_eq!(rep.records_scanned, 1);
+        assert!(local_tmp.path().join("prevalence.snap").is_file());
+        assert!(local_tmp.path().join("prevalence.snap.state").is_file());
+        assert_eq!(
+            rep.object_store_key.as_deref(),
+            Some("prod/prevalence/prevalence.snap")
+        );
+        assert!(remote_tmp
+            .path()
+            .join("prod/prevalence/prevalence.snap")
+            .is_file());
+        assert!(remote_tmp
+            .path()
+            .join("prod/prevalence/prevalence.snap.state")
+            .is_file());
     }
 
     #[test]

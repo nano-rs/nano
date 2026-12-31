@@ -264,8 +264,132 @@ pub struct User {
     #[sqlx(default)]
     #[serde(default)]
     pub local_login_break_glass: bool,
+    /// NAN-6301: SHA-256 hex digest of an active single-use onboarding invite token.
+    /// NEVER serialized into API responses.
+    #[sqlx(default)]
+    #[serde(skip_serializing, default)]
+    pub invite_token_hash: Option<String>,
+    /// NAN-6301: expiration timestamp of the pending invite link (if any).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub invite_expires_at: Option<DateTime<Utc>>,
+    /// NAN-6301: timestamp when the user accepted their invite link and activated their account.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub invite_accepted_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl User {
+    /// True when the account was invited and is still waiting for the recipient
+    /// to accept their single-use link and set an initial password (including
+    /// invites whose current link expired or was revoked on an email-typo fix,
+    /// tracked via `invite_expires_at` so an admin can 1-click regenerate a new
+    /// link without creating a dead-end state).
+    pub fn is_invite_pending(&self) -> bool {
+        self.status == "disabled"
+            && self.password_hash.is_none()
+            && self.invite_accepted_at.is_none()
+            && self.oidc_provider_id.is_none()
+            && (self.invite_token_hash.is_some() || self.invite_expires_at.is_some())
+    }
+
+    /// True when the account has a pending invite whose link has expired or
+    /// been revoked pending reissue at or before `now`.
+    pub fn is_invite_expired(&self, now: DateTime<Utc>) -> bool {
+        self.is_invite_pending()
+            && (self.invite_token_hash.is_none()
+                || self.invite_expires_at.map_or(true, |exp| exp <= now))
+    }
+}
+
+/// Default lifetime for single-use user invite links (48 hours).
+pub const DEFAULT_INVITE_EXPIRY_HOURS: u32 = 48;
+/// Minimum allowed lifetime for single-use user invite links (1 hour).
+pub const MIN_INVITE_EXPIRY_HOURS: u32 = 1;
+/// Maximum allowed lifetime for single-use user invite links (168 hours / 7 days).
+pub const MAX_INVITE_EXPIRY_HOURS: u32 = 168;
+
+/// Resolve an optional requested invite TTL in hours, defaulting to 48 hours
+/// and clamping strictly to `1..=168` (never allowing non-expiring invites).
+pub fn resolve_invite_expiry_hours(requested: Option<u32>) -> u32 {
+    requested
+        .unwrap_or(DEFAULT_INVITE_EXPIRY_HOURS)
+        .clamp(MIN_INVITE_EXPIRY_HOURS, MAX_INVITE_EXPIRY_HOURS)
+}
+
+/// Request to invite a new local user via a single-use cryptographic link (NAN-6301)
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct InviteUserRequest {
+    pub email: String,
+    pub name: String,
+    #[serde(default, with = "typeid::group::vec")]
+    #[schema(value_type = Vec<String>)]
+    pub group_ids: Vec<Uuid>,
+    /// Invite link validity in hours (default 48, clamped to 1..=168).
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// Optional request body to regenerate a pending user's invite link (NAN-6301)
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+pub struct RegenerateInviteRequest {
+    /// New invite link validity in hours (default 48, clamped to 1..=168).
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// Response from inviting a user or regenerating a pending invite link (NAN-6301)
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct InviteUserResponse {
+    pub user: UserWithGroups,
+    pub groups: Vec<GroupSummary>,
+    /// One-time raw invite token (shown once; only its SHA-256 hash is stored).
+    pub invite_token: String,
+    /// Relative invite path (respecting `NANO_PUBLIC_BASE_PATH`) with `#token=...` fragment.
+    pub invite_path: String,
+    /// Expiration timestamp of the invite link.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Request to preview a pending invite token without consuming it (NAN-6301)
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct InvitePreviewRequest {
+    pub token: String,
+}
+
+/// Minimal invite metadata returned before acceptance (no user IDs, roles, or groups)
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct InvitePreviewResponse {
+    pub email: String,
+    pub name: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Request to accept a single-use invite link and set the initial password (NAN-6301)
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AcceptInviteRequest {
+    pub token: String,
+    pub password: String,
+    /// Optional display name update during onboarding.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Response after accepting a single-use invite link and activating the account (NAN-6301)
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct AcceptInviteResponse {
+    pub message: String,
+    pub email: String,
+}
+
+/// Internal projection returned atomically when an invite is accepted.
+#[derive(Debug, Clone, FromRow)]
+pub struct AcceptedInviteUser {
+    pub id: Uuid,
+    pub email: String,
+    pub name: String,
 }
 
 /// Request to create a new local user
@@ -306,6 +430,31 @@ pub struct UserWithGroups {
     #[serde(flatten)]
     pub user: User,
     pub groups: Vec<GroupSummary>,
+    /// True when the user has a pending single-use onboarding invite awaiting acceptance.
+    pub invite_pending: bool,
+    /// True when the pending onboarding invite has expired.
+    pub invite_expired: bool,
+}
+
+impl UserWithGroups {
+    /// Construct a `UserWithGroups` computing `invite_pending` and `invite_expired`
+    /// at the current UTC timestamp.
+    pub fn new(user: User, groups: Vec<GroupSummary>) -> Self {
+        Self::new_at(user, groups, Utc::now())
+    }
+
+    /// Construct a `UserWithGroups` evaluating invite expiry against an explicit clock
+    /// instant (useful in deterministic unit tests).
+    pub fn new_at(user: User, groups: Vec<GroupSummary>, now: DateTime<Utc>) -> Self {
+        let invite_pending = user.is_invite_pending();
+        let invite_expired = user.is_invite_expired(now);
+        Self {
+            user,
+            groups,
+            invite_pending,
+            invite_expired,
+        }
+    }
 }
 
 /// Group summary for embedding in user responses
@@ -635,6 +784,27 @@ fn default_token_purpose() -> String {
 }
 
 impl TokenClaims {
+    /// When the token was minted, to the millisecond (NAN-6308).
+    ///
+    /// `iat` has whole-second precision. Every token nano mints carries a
+    /// UUIDv7 `jti`, whose timestamp gives the exact millisecond; it is used
+    /// when it falls in the `iat` second, otherwise `iat` stands.
+    pub fn issued_at(&self) -> DateTime<Utc> {
+        let from_jti = self
+            .jti
+            .get_timestamp()
+            .filter(|_| self.jti.get_version_num() == 7)
+            .and_then(|ts| {
+                let (secs, nanos) = ts.to_unix();
+                DateTime::<Utc>::from_timestamp(i64::try_from(secs).ok()?, nanos)
+            })
+            // The jti is minted just after `iat`, possibly in the next second.
+            .filter(|t| (0..=1).contains(&(t.timestamp() - self.iat)));
+        from_jti
+            .or_else(|| DateTime::<Utc>::from_timestamp(self.iat, 0))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+
     /// Check if the token has a specific permission
     pub fn has_permission(&self, permission: &str) -> bool {
         self.permissions.contains(&permission.to_string())
@@ -698,6 +868,9 @@ pub struct UserInfo {
     pub preferred_query_mode: QueryMode,
     pub default_time_range: TimeRangePreset,
     pub landing_page: LandingPage,
+    /// See `tenant_limited` of `GET /api/auth/me`.
+    #[serde(default)]
+    pub tenant_limited: bool,
 }
 
 /// User preferences for settings

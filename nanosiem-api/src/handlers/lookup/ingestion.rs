@@ -19,12 +19,11 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::scheduler::{
-    calculate_next_run, SchedulerRepository, SchedulerRepositoryError, MAX_CRON_PREVIEW_COUNT,
+    calculate_next_run, redact_job_error, redact_job_for_response, restore_job_url, SchedulerRepository, SchedulerRepositoryError, MAX_CRON_PREVIEW_COUNT,
 };
 use nanosiem_core::upload::{LookupMode, ParserConfig, UploadDestination};
 use nanosiem_core::{
-    calculate_next_runs, describe_cron, merge_auth_headers_for_url, redact_auth_headers,
-    validate_cron,
+    calculate_next_runs, describe_cron, merge_auth_headers_for_url, validate_cron,
     JobExecution, NewScheduledJob, ScheduledJob, SchedulerError,
     SchedulerService, SsrfError, SsrfValidator, UpdateScheduledJob,
 };
@@ -139,7 +138,8 @@ pub(crate) fn authorize_lookup_ingestion_connection_mutation(
     Ok(())
 }
 
-/// Enforce `credentials:use` when manually triggering a vault-backed lookup ingestion job (P1-3).
+/// Enforce `credentials:use` before a vault-backed lookup ingestion job runs with its stored
+/// credential: a manual run (P1-3), or enabling the schedule that runs it.
 pub(crate) fn authorize_lookup_ingestion_trigger(
     auth: &AuthContext,
     job_connection_id: Option<uuid::Uuid>,
@@ -148,6 +148,23 @@ pub(crate) fn authorize_lookup_ingestion_trigger(
         ensure_permission(auth, permissions::CREDENTIALS_USE)?;
     }
     Ok(())
+}
+
+/// Refuse a retry policy outside the limits, except the one already stored:
+/// a job saved before the limits existed can still be edited, and its runs use
+/// the bounded policy.
+fn check_retry_policy(
+    requested: Option<&nanosiem_core::RetryPolicy>,
+    stored: Option<&nanosiem_core::RetryPolicy>,
+) -> Result<(), ApiError> {
+    let same = |a: &nanosiem_core::RetryPolicy, b: &nanosiem_core::RetryPolicy| {
+        (a.max_retries, a.retry_delay_secs) == (b.max_retries, b.retry_delay_secs)
+    };
+    match (requested, stored) {
+        (Some(new), Some(old)) if same(new, old) => Ok(()),
+        (Some(new), _) => new.check().map_err(ApiError::ValidationError),
+        (None, _) => Ok(()),
+    }
 }
 
 /// Longest cron expression accepted for validation. Real expressions are
@@ -215,7 +232,7 @@ pub async fn get_lookup_ingestion(
     // NAN-1358: never return auth-header secrets in cleartext (this endpoint is
     // readable with only lookup:view).
     if let Some(job) = job.as_mut() {
-        redact_auth_headers(&mut job.auth_headers);
+        redact_job_for_response(job, auth.has_permission(permissions::LOOKUP_EDIT));
     }
 
     Ok(Json(job))
@@ -245,7 +262,7 @@ pub async fn upsert_lookup_ingestion(
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
     Path(name): Path<String>,
-    Json(request): Json<UpsertLookupIngestionRequest>,
+    Json(mut request): Json<UpsertLookupIngestionRequest>,
 ) -> Result<Json<ScheduledJob>, ApiError> {
     ensure_permission(&auth, permissions::LOOKUP_EDIT)?;
 
@@ -264,6 +281,15 @@ pub async fn upsert_lookup_ingestion(
         .get_job_for_lookup_table(&name)
         .await
         .map_err(scheduler_error_to_api)?;
+
+    // Responses hide secrets inside the URL. Put back what the client returned
+    // masked before anything below judges or stores the URL.
+    request.url = restore_job_url(&request.url, existing.as_ref().map(|j| j.url.as_str()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    check_retry_policy(
+        request.retry_policy.as_ref(),
+        existing.as_ref().map(|j| &j.retry_policy),
+    )?;
 
     let existing_connection_id = existing.as_ref().and_then(|j| j.connection_id);
     let existing_url = existing.as_ref().map(|j| j.url.as_str());
@@ -457,7 +483,7 @@ pub async fn upsert_lookup_ingestion(
 
     info!(lookup_table = %name, job_id = %job.id, "Lookup ingestion upserted");
     // NAN-1358: don't echo the stored secrets back in the response.
-    redact_auth_headers(&mut job.auth_headers);
+    redact_job_for_response(&mut job, true);
     Ok(Json(job))
 }
 
@@ -537,10 +563,13 @@ pub async fn trigger_lookup_ingestion(
     // Fable R1 P1-3: triggering a vault-backed lookup ingestion job requires `credentials:use`.
     authorize_lookup_ingestion_trigger(&auth, existing.connection_id)?;
 
-    let execution = scheduler_service
+    let mut execution = scheduler_service
         .trigger_job_for_lookup_table(&name)
         .await
         .map_err(scheduler_error_to_api)?;
+    if let Some(error) = execution.error.as_mut() {
+        *error = redact_job_error(error, &existing.url, true);
+    }
 
     info!(
         lookup_table = %name,
@@ -563,7 +592,7 @@ pub async fn trigger_lookup_ingestion(
     ),
     responses(
         (status = 200, description = "Ingestion enabled", body = ScheduledJob),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Missing lookup:edit, or credentials:use when the job uses a stored credential"),
         (status = 404, description = "No ingestion config"),
     ),
     security(("api_key" = []))
@@ -585,13 +614,15 @@ pub async fn enable_lookup_ingestion(
             ApiError::NotFound(format!("No ingestion config for lookup table: {}", name))
         })?;
 
+    authorize_lookup_ingestion_trigger(&auth, existing.connection_id)?;
+
     let mut job = scheduler_service
         .enable_job(existing.id)
         .await
         .map_err(scheduler_error_to_api)?;
 
     info!(lookup_table = %name, "Lookup ingestion enabled");
-    redact_auth_headers(&mut job.auth_headers);
+    redact_job_for_response(&mut job, true);
     Ok(Json(job))
 }
 
@@ -635,7 +666,7 @@ pub async fn disable_lookup_ingestion(
         .map_err(scheduler_error_to_api)?;
 
     info!(lookup_table = %name, "Lookup ingestion disabled");
-    redact_auth_headers(&mut job.auth_headers);
+    redact_job_for_response(&mut job, true);
     Ok(Json(job))
 }
 
@@ -899,6 +930,18 @@ mod tests {
                 window[0], window[1],
                 "all IP-class rejections must produce the same message"
             );
+        }
+    }
+
+    #[test]
+    fn retry_policy_outside_the_limits_is_refused_unless_already_stored() {
+        let policy = |max_retries, retry_delay_secs| nanosiem_core::RetryPolicy { max_retries, retry_delay_secs };
+        let old = policy(3, 3_600);
+        assert!(check_retry_policy(None, Some(&old)).is_ok());
+        assert!(check_retry_policy(Some(&policy(3, 60)), None).is_ok());
+        assert!(check_retry_policy(Some(&old), Some(&old)).is_ok());
+        for (new, stored) in [(&old, None), (&policy(4, 3_600), Some(&old)), (&policy(u32::MAX, 0), None)] {
+            assert_validation_error(check_retry_policy(Some(new), stored).unwrap_err(), "at most");
         }
     }
 

@@ -851,12 +851,37 @@ pub(super) const FUNCTIONS: &[FunctionSpec] = &[
     spec("log", &["ln"], 1, Some(1)),
     spec("log10", &[], 1, Some(1)),
     // Type conversion
-    spec("tonumber", &["to_number"], 1, Some(1)),
-    spec("toint", &["to_int"], 1, Some(1)),
+    spec(
+        "tonumber",
+        &[
+            "to_number",
+            "tofloat",
+            "to_float",
+            "tofloatorzero",
+            "tofloat64orzero",
+            "to_float_or_zero",
+        ],
+        1,
+        Some(1),
+    ),
+    spec(
+        "toint",
+        &[
+            "to_int",
+            "tolong",
+            "tointorzero",
+            "to_int_or_zero",
+            "toint64orzero",
+        ],
+        1,
+        Some(1),
+    ),
+    spec("toint32orzero", &["to_int32_or_zero"], 1, Some(1)),
     spec("tostring", &["to_string"], 1, Some(1)),
     // Time
     spec("now", &[], 0, Some(0)),
     spec("dayofweek", &["dow"], 1, Some(1)),
+    spec("strftime", &["to_char"], 2, Some(2)),
 ];
 
 /// Case-insensitive lookup by canonical name or alias.
@@ -883,6 +908,146 @@ pub(super) fn json_scalar_string(v: &serde_json::Value) -> Option<String> {
         serde_json::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
+}
+
+/// Maximum allowed `strftime()` format string length (bytes).
+const MAX_STRFTIME_FORMAT_BYTES: usize = 128;
+/// Maximum formatted output length produced by `strftime()` (bytes).
+const MAX_STRFTIME_OUTPUT_BYTES: usize = 512;
+
+/// Parse a timestamp JSON value for post-processing `strftime()`: accepts
+/// RFC3339 / ISO-8601 / ClickHouse datetime strings (and `YYYY-MM-DD`),
+/// numeric epoch timestamps (seconds, milliseconds if `|n| >= 1e11` matching
+/// `nano-spool`, microseconds if `|n| >= 1e15`, nanoseconds if `|n| >= 1e18`),
+/// or numeric strings representing those epochs.
+fn parse_eval_timestamp_utc(value: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let from_i64 = |n: i64| -> Option<chrono::DateTime<chrono::Utc>> {
+        let abs = n.unsigned_abs();
+        if abs >= 1_000_000_000_000_000_000 {
+            Some(chrono::DateTime::from_timestamp_nanos(n))
+        } else if abs >= 1_000_000_000_000_000 {
+            chrono::DateTime::from_timestamp_micros(n)
+        } else if abs >= 100_000_000_000 {
+            chrono::DateTime::from_timestamp_millis(n)
+        } else {
+            chrono::DateTime::from_timestamp(n, 0)
+        }
+    };
+    let from_f64 = |f: f64| -> Option<chrono::DateTime<chrono::Utc>> {
+        if !f.is_finite() {
+            return None;
+        }
+        let abs = f.abs();
+        if abs >= 1e18 {
+            if abs >= 1e22 {
+                return None;
+            }
+            let secs = (f / 1e9).floor();
+            let rem_ns = (f - secs * 1e9).round();
+            let (secs_i, ns_u) = if rem_ns >= 1e9 {
+                ((secs as i64).checked_add(1)?, 0u32)
+            } else if rem_ns < 0.0 {
+                ((secs as i64).checked_sub(1)?, (rem_ns + 1e9) as u32)
+            } else {
+                (secs as i64, rem_ns as u32)
+            };
+            chrono::DateTime::from_timestamp(secs_i, ns_u)
+        } else if abs >= 1e15 {
+            chrono::DateTime::from_timestamp_micros(f.trunc() as i64)
+        } else if abs >= 1e11 {
+            chrono::DateTime::from_timestamp_millis(f.trunc() as i64)
+        } else {
+            let ms = (f * 1000.0).round();
+            chrono::DateTime::from_timestamp_millis(ms as i64)
+        }
+    };
+
+    match value {
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                from_i64(i)
+            } else {
+                n.as_f64().and_then(from_f64)
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(dt) = crate::search::evaluator::helpers::parse_datetime_flexible(trimmed) {
+                return Some(dt);
+            }
+            if let Ok(nd) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                return nd.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+            }
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return from_i64(i);
+            }
+            if let Ok(f) = trimmed.parse::<f64>() {
+                return from_f64(f);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+struct BoundedFmtWriter {
+    buf: String,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl std::fmt::Write for BoundedFmtWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.buf.len().saturating_add(s.len()) > self.limit {
+            self.overflowed = true;
+            return Err(std::fmt::Error);
+        }
+        self.buf.push_str(s);
+        Ok(())
+    }
+}
+
+/// Format `dt` using a validated, length-bounded chrono strftime format string
+/// without panicking on invalid specifiers or allocating an intermediate `Vec`,
+/// charging the result against `budget`.
+fn format_strftime_bounded(
+    dt: chrono::DateTime<chrono::Utc>,
+    fmt: &str,
+    budget: &mut EvalStringBudget,
+) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if fmt.is_empty() || fmt.len() > MAX_STRFTIME_FORMAT_BYTES {
+        return None;
+    }
+    if chrono::format::StrftimeItems::new(fmt)
+        .any(|item| matches!(item, chrono::format::Item::Error))
+    {
+        return None;
+    }
+
+    let mut writer = BoundedFmtWriter {
+        buf: String::with_capacity(fmt.len().min(MAX_STRFTIME_OUTPUT_BYTES)),
+        limit: MAX_STRFTIME_OUTPUT_BYTES,
+        overflowed: false,
+    };
+    if write!(
+        writer,
+        "{}",
+        dt.format_with_items(chrono::format::StrftimeItems::new(fmt))
+    )
+    .is_err()
+        || writer.overflowed
+    {
+        return None;
+    }
+    if !budget.charge(writer.buf.len(), "eval strftime") {
+        return None;
+    }
+    Some(writer.buf)
 }
 
 /// Parse an address; IPv4-mapped IPv6 is folded to IPv4 like ClickHouse does.
@@ -2070,23 +2235,59 @@ fn evaluate_function_call(
         // Type Conversion Functions
         // ============================================================
         "tonumber" => {
-            // SQL: toFloat64OrZero(toString(x)) — unparseable is 0, not null.
-            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
-            let parsed = match &arg {
-                serde_json::Value::Number(n) => n.as_f64(),
-                serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
-                serde_json::Value::Bool(b) => Some(f64::from(u8::from(*b))),
+            // SQL: toFloat64OrZero(toString(x)) — missing, null, unparseable, NaN, and +/-Inf become 0.0.
+            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget);
+            if budget.is_exceeded() {
+                return None;
+            }
+            let parsed = match arg.as_ref() {
+                Some(serde_json::Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()),
+                Some(serde_json::Value::String(s)) => {
+                    s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
+                }
+                Some(serde_json::Value::Bool(b)) => Some(f64::from(u8::from(*b))),
                 _ => None,
             };
             Some(serde_json::json!(parsed.unwrap_or(0.0)))
         }
         "toint" => {
-            // SQL: toInt64OrZero(x) — integer text only, anything else is 0.
-            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
-            let parsed = match &arg {
-                serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
-                serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
-                serde_json::Value::Bool(b) => Some(i64::from(*b)),
+            // SQL: toInt64OrZero(x) — missing, null, unparseable, NaN/Inf, or i64 overflow become 0.
+            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget);
+            if budget.is_exceeded() {
+                return None;
+            }
+            let parsed = match arg.as_ref() {
+                Some(serde_json::Value::Number(n)) => n.as_i64().or_else(|| {
+                    n.as_f64().filter(|f| f.is_finite()).and_then(|f| {
+                        let t = f.trunc();
+                        (t >= i64::MIN as f64 && t < 9_223_372_036_854_775_808.0)
+                            .then_some(t as i64)
+                    })
+                }),
+                Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+                Some(serde_json::Value::Bool(b)) => Some(i64::from(*b)),
+                _ => None,
+            };
+            Some(serde_json::json!(parsed.unwrap_or(0)))
+        }
+        "toint32orzero" => {
+            // SQL: toInt32OrZero(x) — i32 range only; out-of-range, missing, null, NaN/Inf, or unparseable -> 0.
+            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget);
+            if budget.is_exceeded() {
+                return None;
+            }
+            let parsed: Option<i32> = match arg.as_ref() {
+                Some(serde_json::Value::Number(n)) => n
+                    .as_i64()
+                    .and_then(|i| i32::try_from(i).ok())
+                    .or_else(|| {
+                        n.as_f64().filter(|f| f.is_finite()).and_then(|f| {
+                            let t = f.trunc();
+                            (t >= i32::MIN as f64 && t <= i32::MAX as f64).then_some(t as i32)
+                        })
+                    }),
+                Some(serde_json::Value::String(s)) => s.trim().parse::<i32>().ok(),
+                Some(serde_json::Value::Bool(b)) => Some(i32::from(*b)),
                 _ => None,
             };
             Some(serde_json::json!(parsed.unwrap_or(0)))
@@ -2098,6 +2299,15 @@ fn evaluate_function_call(
             let arg = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
             let dt = crate::search::evaluator::helpers::parse_datetime_flexible(arg.as_str()?)?;
             Some(serde_json::json!(dt.weekday().number_from_monday()))
+        }
+        "strftime" => {
+            // SQL & nano/spool parity: strftime(timestamp, format).
+            let ts_val = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
+            let fmt_val = evaluate_eval_expression_with_budget(&args[1], row, budget)?;
+            let dt = parse_eval_timestamp_utc(&ts_val)?;
+            let fmt = fmt_val.as_str()?;
+            let formatted = format_strftime_bounded(dt, fmt, budget)?;
+            Some(serde_json::Value::String(formatted))
         }
         "tostring" => {
             let arg = args
@@ -2700,6 +2910,263 @@ mod nan2331_scalar_min_max_tests {
             eval_one("array_join", vec![EvalExpression::Field("tags".to_string())], row),
             Some(serde_json::json!("a,b,c"))
         );
+    }
+
+    #[test]
+    fn nan6432_strftime_and_conversion_aliases_evaluate_safely() {
+        let eval_one = |name: &str, args: Vec<EvalExpression>, row: serde_json::Value| {
+            let expr = EvalExpression::FunctionCall {
+                name: name.to_string(),
+                args,
+            };
+            evaluate_eval_expression(&expr, row.as_object().unwrap())
+        };
+
+        // 1. toIntOrZero / toInt32OrZero / toFloatOrZero / to_float_or_zero / to_float aliases
+        //    including missing fields, null, NaN/Inf, and i32 bounds checking.
+        for (func, input, expected) in [
+            ("toIntOrZero", "42", serde_json::json!(42)),
+            ("toIntOrZero", "not_int", serde_json::json!(0)),
+            ("toIntOrZero", "NaN", serde_json::json!(0)),
+            ("toIntOrZero", "inf", serde_json::json!(0)),
+            ("toInt64OrZero", "-99", serde_json::json!(-99)),
+            ("toInt64OrZero", "9999999999", serde_json::json!(9_999_999_999i64)),
+            ("toInt32OrZero", "1234", serde_json::json!(1234)),
+            ("toInt32OrZero", "2147483647", serde_json::json!(2_147_483_647)),
+            ("toInt32OrZero", "-2147483648", serde_json::json!(-2_147_483_648)),
+            ("toInt32OrZero", "9999999999", serde_json::json!(0)),
+            ("to_int_or_zero", "7", serde_json::json!(7)),
+            ("toFloatOrZero", "3.25", serde_json::json!(3.25)),
+            ("toFloatOrZero", "bad", serde_json::json!(0.0)),
+            ("toFloatOrZero", "NaN", serde_json::json!(0.0)),
+            ("toFloatOrZero", "inf", serde_json::json!(0.0)),
+            ("toFloatOrZero", "-inf", serde_json::json!(0.0)),
+            ("toFloat64OrZero", "-0.5", serde_json::json!(-0.5)),
+            ("to_float_or_zero", "9.5", serde_json::json!(9.5)),
+            ("toFloat", "1.5", serde_json::json!(1.5)),
+            ("to_float", "2.5", serde_json::json!(2.5)),
+        ] {
+            assert_eq!(
+                eval_one(
+                    func,
+                    vec![EvalExpression::Literal(Value::String(input.to_string()))],
+                    serde_json::json!({}),
+                ),
+                Some(expected),
+                "{func}({input})"
+            );
+        }
+
+        // Missing fields and explicit nulls coerce to 0 / 0.0 (never null).
+        for (func, expected) in [
+            ("toIntOrZero", serde_json::json!(0)),
+            ("toInt64OrZero", serde_json::json!(0)),
+            ("toInt32OrZero", serde_json::json!(0)),
+            ("to_int_or_zero", serde_json::json!(0)),
+            ("toFloatOrZero", serde_json::json!(0.0)),
+            ("toFloat64OrZero", serde_json::json!(0.0)),
+            ("to_float_or_zero", serde_json::json!(0.0)),
+        ] {
+            assert_eq!(
+                eval_one(
+                    func,
+                    vec![EvalExpression::Field("does_not_exist".to_string())],
+                    serde_json::json!({ "present_null": null }),
+                ),
+                Some(expected.clone()),
+                "{func}(missing)"
+            );
+            assert_eq!(
+                eval_one(
+                    func,
+                    vec![EvalExpression::Field("present_null".to_string())],
+                    serde_json::json!({ "present_null": null }),
+                ),
+                Some(expected),
+                "{func}(null)"
+            );
+        }
+        // Numeric i32 overflow literal for toInt32OrZero -> 0
+        assert_eq!(
+            eval_one(
+                "toInt32OrZero",
+                vec![EvalExpression::Literal(Value::Number(9_999_999_999.0))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!(0))
+        );
+
+        // 2. strftime / to_char(timestamp, format): RFC3339, ClickHouse timestamp, epoch sec/ms/us/ns,
+        //    pre-2001 ms epoch (1e11 cutoff), and negative pre-1970 epochs.
+        //    2023-11-14T23:14:21Z == 1_700_003_661 s == 1_700_003_661_000 ms
+        let row = serde_json::json!({
+            "rfc3339": "2023-11-14T23:14:21Z",
+            "rfc3339_offset": "2023-11-15T01:14:21+02:00",
+            "ch_ts": "2023-11-14 23:14:21.000000",
+            "epoch_sec": 1_700_003_661i64,
+            "epoch_sec_f": 1_700_003_661.0f64,
+            "epoch_ms": 1_700_003_661_000i64,
+            "epoch_ms_str": "1700003661000",
+            "epoch_us": 1_700_003_661_000_000i64,
+            "epoch_ns": 1_700_003_661_000_000_000i64,
+            "epoch_ns_f": 1_700_003_661_000_000_000.0f64,
+            "epoch_ns_str": "1700003661000000000",
+            "pre_2001_ms": 946_684_800_000i64,
+            "pre_1970_sec": -86_400i64,
+            "pre_1970_ms": -315_619_200_000i64,
+        });
+        for field in [
+            "rfc3339",
+            "rfc3339_offset",
+            "ch_ts",
+            "epoch_sec",
+            "epoch_sec_f",
+            "epoch_ms",
+            "epoch_ms_str",
+            "epoch_us",
+            "epoch_ns",
+            "epoch_ns_f",
+            "epoch_ns_str",
+        ] {
+            assert_eq!(
+                eval_one(
+                    "strftime",
+                    vec![
+                        EvalExpression::Field(field.to_string()),
+                        EvalExpression::Literal(Value::String("%Y-%m-%d %H:%M:%S".to_string())),
+                    ],
+                    row.clone(),
+                ),
+                Some(serde_json::json!("2023-11-14 23:14:21")),
+                "strftime({field})"
+            );
+        }
+        // `to_char` alias parity
+        assert_eq!(
+            eval_one(
+                "to_char",
+                vec![
+                    EvalExpression::Field("rfc3339".to_string()),
+                    EvalExpression::Literal(Value::String("%Y-%m-%d".to_string())),
+                ],
+                row.clone(),
+            ),
+            Some(serde_json::json!("2023-11-14"))
+        );
+        // Pre-2001 millisecond epoch (`>= 1e11` cutoff, matching nano-spool) -> 2000-01-01
+        assert_eq!(
+            eval_one(
+                "strftime",
+                vec![
+                    EvalExpression::Field("pre_2001_ms".to_string()),
+                    EvalExpression::Literal(Value::String("%Y-%m-%d %H:%M:%S".to_string())),
+                ],
+                row.clone(),
+            ),
+            Some(serde_json::json!("2000-01-01 00:00:00"))
+        );
+        // Negative pre-1970 epoch seconds & milliseconds
+        assert_eq!(
+            eval_one(
+                "strftime",
+                vec![
+                    EvalExpression::Field("pre_1970_sec".to_string()),
+                    EvalExpression::Literal(Value::String("%Y-%m-%d %H:%M:%S".to_string())),
+                ],
+                row.clone(),
+            ),
+            Some(serde_json::json!("1969-12-31 00:00:00"))
+        );
+        assert_eq!(
+            eval_one(
+                "strftime",
+                vec![
+                    EvalExpression::Field("pre_1970_ms".to_string()),
+                    EvalExpression::Literal(Value::String("%Y-%m-%d".to_string())),
+                ],
+                row.clone(),
+            ),
+            Some(serde_json::json!("1960-01-01"))
+        );
+
+        // Literal numeric epoch seconds & milliseconds (Value::Number is f64)
+        assert_eq!(
+            eval_one(
+                "strftime",
+                vec![
+                    EvalExpression::Literal(Value::Number(1_700_003_661.0)),
+                    EvalExpression::Literal(Value::String("%Y-%m-%d %H:%M".to_string())),
+                ],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!("2023-11-14 23:14"))
+        );
+        assert_eq!(
+            eval_one(
+                "strftime",
+                vec![
+                    EvalExpression::Literal(Value::Number(1_700_003_661_000.0)),
+                    EvalExpression::Literal(Value::String("%H".to_string())),
+                ],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!("23"))
+        );
+
+        // 3. Invalid format specifiers, empty/overlong format strings, and expansion bombs return None without panic
+        for bad_fmt in [
+            "".to_string(),
+            "%".to_string(),
+            "%Q".to_string(),
+            "%9999999Y".to_string(),
+            "%Q%!%+%-%:::z".to_string(),
+            "x".repeat(MAX_STRFTIME_FORMAT_BYTES + 1),
+            "%c".repeat(40), // 80 bytes format -> ~960 bytes output (> 512 byte cap)
+        ] {
+            assert_eq!(
+                eval_one(
+                    "strftime",
+                    vec![
+                        EvalExpression::Field("rfc3339".to_string()),
+                        EvalExpression::Literal(Value::String(bad_fmt.clone())),
+                    ],
+                    row.clone(),
+                ),
+                None,
+                "invalid/pathological strftime format must return None without panicking: {bad_fmt:?}"
+            );
+        }
+
+        // 4. Out-of-range / non-finite epoch values return None without panic
+        for bad_ts in [
+            EvalExpression::Literal(Value::Number(1e308)),
+            EvalExpression::Literal(Value::Number(-1e308)),
+            EvalExpression::Literal(Value::String("not-a-date".to_string())),
+        ] {
+            assert_eq!(
+                eval_one(
+                    "strftime",
+                    vec![bad_ts, EvalExpression::Literal(Value::String("%Y".to_string()))],
+                    serde_json::json!({}),
+                ),
+                None
+            );
+        }
+
+        // 5. Tight EvalStringBudget trips cleanly on strftime output
+        let mut tight = EvalStringBudget::new(8, 8, 8);
+        let expr = EvalExpression::FunctionCall {
+            name: "strftime".to_string(),
+            args: vec![
+                EvalExpression::Field("rfc3339".to_string()),
+                EvalExpression::Literal(Value::String("%Y-%m-%d %H:%M:%S".to_string())),
+            ],
+        };
+        assert_eq!(
+            evaluate_eval_expression_with_budget(&expr, row.as_object().unwrap(), &mut tight),
+            None
+        );
+        assert!(tight.is_exceeded(), "strftime must charge EvalStringBudget");
     }
 }
 

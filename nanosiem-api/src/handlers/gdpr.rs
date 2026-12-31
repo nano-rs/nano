@@ -178,7 +178,7 @@ pub async fn list_anonymization_requests(
 
     // Mythos f016: list ONLY the caller tenant's requests (the service's
     // `list_requests` reads the whole table across tenants).
-    let scope = TenantScope::for_service(&service);
+    let scope = TenantScope::for_service(&service).await?;
     let (ids, total) = scope
         .owned_request_page(&state.pool, limit, offset)
         .await
@@ -220,6 +220,7 @@ pub async fn get_anonymization_request(
     let service = build_service(&state, &auth)?;
     // Mythos f016: another tenant's request is indistinguishable from a missing one.
     TenantScope::for_service(&service)
+        .await?
         .ensure_owned(&state.pool, *id)
         .await?;
     let request = service.get_request(*id).await.map_err(map_err)?;
@@ -259,6 +260,7 @@ pub async fn execute_anonymization(
     // Mythos f016: the pre-read and execution are refused (404) for a request
     // owned by another tenant — before any audit event or background mutation.
     TenantScope::for_service(&service)
+        .await?
         .ensure_owned(&state.pool, *id)
         .await?;
 
@@ -348,7 +350,8 @@ fn build_service(
     })?;
     Ok(
         AnonymizationService::new(state.pool.clone(), state.dual_pool.clone())
-            .with_tenant_id(tenant_id),
+            .with_tenant_id(tenant_id)
+            .with_tenant_claimed(crate::handlers::parsers_forge::caller_has_tenant_scope(auth)),
     )
 }
 
@@ -369,20 +372,19 @@ fn internal_err(e: sqlx::Error) -> (StatusCode, Json<GdprApiError>) {
 /// deployment's own tenant. Visibility fails closed: a request with ANY
 /// tombstone under another tenant is never visible.
 struct TenantScope {
-    caller: String,
+    /// Every name of the caller's tenant: older requests can be recorded
+    /// under another name of the deployment.
+    caller: Vec<String>,
     caller_is_deployment: bool,
 }
 
 impl TenantScope {
-    fn for_service(service: &AnonymizationService) -> Self {
-        let caller = service.effective_tenant_id();
-        let deployment = nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(
-            &crate::handlers::parsers_forge::resolve_deployment_tenant_id(),
-        );
-        Self {
-            caller_is_deployment: caller == deployment,
-            caller,
-        }
+    async fn for_service(service: &AnonymizationService) -> GdprResult<Self> {
+        let scope = service.erasure_scope().await.map_err(map_err)?;
+        Ok(Self {
+            caller_is_deployment: scope.owns_deployment_data(),
+            caller: scope.names().to_vec(),
+        })
     }
 
     async fn tombstones_present(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
@@ -423,7 +425,7 @@ impl TenantScope {
                 WHEN EXISTS (SELECT 1 FROM gdpr_erasure_tombstones t WHERE t.request_id = r.id)
                 THEN NOT EXISTS (
                     SELECT 1 FROM gdpr_erasure_tombstones t
-                     WHERE t.request_id = r.id AND lower(btrim(t.tenant_id)) <> $1)
+                     WHERE t.request_id = r.id AND lower(btrim(t.tenant_id)) <> ALL($1))
                 ELSE $2
             END
         "#;
@@ -476,18 +478,17 @@ fn ensure_request_pending(request: &AnonymizationRequest) -> GdprResult<()> {
 
 /// Pure ownership rule behind [`TenantScope`].
 fn request_visible_to(
-    caller: &str,
+    caller: &[String],
     caller_is_deployment: bool,
     tombstone_tenants: &[String],
 ) -> bool {
     if tombstone_tenants.is_empty() {
         return caller_is_deployment;
     }
-    let normalized_caller =
-        nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(caller);
-    tombstone_tenants.iter().all(|t| {
-        nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(t) == normalized_caller
-    })
+    let normalize = nanosiem_core::search::external_executor::normalize_gdpr_tenant_id;
+    tombstone_tenants
+        .iter()
+        .all(|t| caller.iter().any(|name| normalize(name) == normalize(t)))
 }
 
 #[cfg(test)]
@@ -496,33 +497,33 @@ mod tenant_scope_tests {
 
     #[test]
     fn f016_foreign_tenant_request_is_not_visible() {
-        assert!(!request_visible_to("acme", false, &["globex".into()]));
-        assert!(!request_visible_to("default", true, &["globex".into()]));
+        assert!(!request_visible_to(&["acme".into()], false, &["globex".into()]));
+        assert!(!request_visible_to(&["default".into()], true, &["globex".into()]));
     }
 
     #[test]
     fn f016_mixed_tombstones_fail_closed() {
-        assert!(!request_visible_to("acme", false, &["acme".into(), "globex".into()]));
+        assert!(!request_visible_to(&["acme".into()], false, &["acme".into(), "globex".into()]));
     }
 
     #[test]
     fn f016_own_tenant_request_is_visible() {
-        assert!(request_visible_to("acme", false, &[" acme ".into()]));
+        assert!(request_visible_to(&["acme".into()], false, &[" acme ".into()]));
     }
 
     #[test]
     fn rc3_ws3_mixed_case_tombstone_and_caller_tenant_match() {
-        assert!(request_visible_to("acme", false, &[" Acme ".into()]));
-        assert!(request_visible_to("Acme", false, &["acme".into()]));
-        assert!(!request_visible_to("Acme", false, &["Globex".into()]));
+        assert!(request_visible_to(&["acme".into()], false, &[" Acme ".into()]));
+        assert!(request_visible_to(&["Acme".into()], false, &["acme".into()]));
+        assert!(!request_visible_to(&["Acme".into()], false, &["Globex".into()]));
     }
 
     #[test]
     fn f016_untombstoned_request_belongs_to_deployment_tenant_only() {
         // Single-tenant / ClickHouse path: the deployment tenant keeps seeing its requests.
-        assert!(request_visible_to("default", true, &[]));
+        assert!(request_visible_to(&["default".into()], true, &[]));
         // A tenant-scoped caller from another tenant does not.
-        assert!(!request_visible_to("acme", false, &[]));
+        assert!(!request_visible_to(&["acme".into()], false, &[]));
     }
 
     #[test]

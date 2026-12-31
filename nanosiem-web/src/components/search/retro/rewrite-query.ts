@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { findStage } from '@/lib/npl-pipeline';
 import { nplQuoted } from '@/lib/npl-quote';
 
 export type RetroViewId = 'summary' | 'list' | 'asset' | 'user';
@@ -16,11 +17,11 @@ export function rewriteRetroQuery(
   indicator: string | null
 ): string | null {
   if (!query) return null;
-  const m = query.match(/\|\s*retro\b/i);
-  if (!m) return null;
+  const stage = findStage(query, 'retro');
+  if (!stage) return null;
 
   // head = everything before `| retro` (the ioc source clause).
-  const head = query.slice(0, m.index).trim();
+  const head = query.slice(0, stage.start).trim();
 
   if (pick === 'summary') {
     // Collapse to a single-indicator hunt. Prefer the known indicator; else the

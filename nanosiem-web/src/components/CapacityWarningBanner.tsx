@@ -36,11 +36,11 @@ export function CapacityWarningBanner() {
   return (
     <div
       role="status"
-      className={`mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12px] ${over
+      className={`mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border px-3 py-2 text-[12px] ${over
         ? 'border-warning/30 bg-warning/10'
         : 'border-border bg-muted/40'}`}
     >
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
         <Gauge className={`h-4 w-4 shrink-0 ${over ? 'text-warning' : 'text-primary'}`} strokeWidth={1.5} />
         <span className="font-medium">
           <span className="font-mono">{formatPercent(warning.percent_used)}</span> of contracted capacity

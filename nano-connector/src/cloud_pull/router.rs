@@ -14,7 +14,9 @@ use std::time::Duration;
 use flate2::read::MultiGzDecoder;
 use nanosiem_core::source_configs::types::RoutingRule;
 use regex::{Regex, RegexBuilder};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -397,54 +399,132 @@ struct AzureTruncationMarker {
 /// - Single JSON object (without array `records`), scalar, or non-JSON string:
 ///   passes through untouched as 1 event (never dropped).
 pub fn split_azure_records_batch(raw: &str) -> Vec<String> {
-    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+    let Some(ExpandedRecords { mut events, total }) =
+        expand_json_records(raw, "records", true, AZURE_RECORDS_CAP)
+    else {
         return vec![raw.to_string()];
     };
 
-    let records = match parsed {
-        Value::Array(arr) => arr,
-        Value::Object(mut obj) => match obj.get("records") {
-            Some(Value::Array(_)) => match obj.remove("records") {
-                Some(Value::Array(arr)) => arr,
-                _ => return vec![raw.to_string()],
-            },
-            _ => return vec![raw.to_string()],
-        },
-        _ => return vec![raw.to_string()],
-    };
-
-    let total = records.len();
-    if total == 0 {
-        return Vec::new();
-    }
-
-    let truncated = total > AZURE_RECORDS_CAP;
-    let kept = total.min(AZURE_RECORDS_CAP);
-    let mut out = Vec::with_capacity(kept + usize::from(truncated));
-
-    for record in records.into_iter().take(kept) {
-        match record {
-            Value::String(s) => out.push(s),
-            other => {
-                if let Ok(encoded) = serde_json::to_string(&other) {
-                    out.push(encoded);
-                }
-            }
-        }
-    }
-
-    if truncated {
+    if total > AZURE_RECORDS_CAP {
         let marker = AzureTruncationMarker {
             nano_pull_error: "azure_records_truncated",
             records_total: total,
             records_kept: AZURE_RECORDS_CAP,
         };
         if let Ok(encoded) = serde_json::to_string(&marker) {
-            out.push(encoded);
+            events.push(encoded);
         }
     }
 
-    out
+    events
+}
+
+/// Records of a JSON batch envelope, one event string each.
+pub(crate) struct ExpandedRecords {
+    pub events: Vec<String>,
+    /// Records in the batch, including those past `keep`.
+    pub total: usize,
+}
+
+/// Records up to this size are normalized through [`Value`]. That can take 16
+/// times the text's size in memory, so larger ones keep their original text.
+const NORMALIZE_RECORD_MAX_BYTES: usize = 1024 * 1024;
+
+/// Split `{"<key>": [...]}` (or a bare `[...]` when `allow_bare_array`) into one
+/// event per record, keeping the first `keep`.
+///
+/// Works on the text one record at a time. Building the whole batch as a
+/// [`Value`] costs up to 16 times the payload, which is itself up to 256 MiB.
+///
+/// `None` when `raw` is not such an envelope or not valid JSON.
+pub(crate) fn expand_json_records(
+    raw: &str,
+    key: &str,
+    allow_bare_array: bool,
+    keep: usize,
+) -> Option<ExpandedRecords> {
+    let is_array = |json: &str| json.trim_start().starts_with('[');
+    let records: &str = if is_array(raw) {
+        if !allow_bare_array {
+            return None;
+        }
+        raw
+    } else {
+        let mut de = serde_json::Deserializer::from_str(raw);
+        let field = serde::Deserializer::deserialize_map(&mut de, LastField { key }).ok()?;
+        de.end().ok()?;
+        field.map(RawValue::get).filter(|json| is_array(json))?
+    };
+
+    let mut de = serde_json::Deserializer::from_str(records);
+    let expanded = serde::Deserializer::deserialize_seq(&mut de, RecordStrings { keep }).ok()?;
+    de.end().ok()?;
+    Some(expanded)
+}
+
+/// Finds one field of an object without building the others. As with a parsed
+/// [`Value`], the last duplicate wins.
+struct LastField<'k> {
+    key: &'k str,
+}
+
+impl<'de> Visitor<'de> for LastField<'_> {
+    type Value = Option<&'de RawValue>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == self.key {
+                found = Some(map.next_value::<&RawValue>()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+struct RecordStrings {
+    keep: usize,
+}
+
+impl<'de> Visitor<'de> for RecordStrings {
+    type Value = ExpandedRecords;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON array of records")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut events = Vec::new();
+        let mut total = 0usize;
+        while events.len() < self.keep {
+            let Some(record) = seq.next_element::<&RawValue>()? else {
+                return Ok(ExpandedRecords { events, total });
+            };
+            total += 1;
+            events.push(record_event_text(record.get()).map_err(serde::de::Error::custom)?);
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            total += 1;
+        }
+        Ok(ExpandedRecords { events, total })
+    }
+}
+
+/// A string record becomes its own text; anything else becomes compact JSON.
+fn record_event_text(json: &str) -> Result<String, serde_json::Error> {
+    if json.starts_with('"') {
+        serde_json::from_str(json)
+    } else if json.len() <= NORMALIZE_RECORD_MAX_BYTES {
+        serde_json::to_string(&serde_json::from_str::<Value>(json)?)
+    } else {
+        Ok(json.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +602,10 @@ enum StreamState<'a> {
     /// Pre-buffered records/lines (used only for single-object `{"Records": [...]}`
     /// CloudTrail envelopes or multi-line JSON envelope fallback).
     Queued(VecDeque<String>),
+    /// A multi-line JSON document that turned out not to be an envelope. Its
+    /// lines are cut on demand: one `String` per short line would take many times
+    /// the document's size.
+    Buffered { text: String, pos: usize },
     /// Pure streaming line-by-line mode (O(chunk) RAM, never buffers the full file).
     Lines {
         reader: BufReader<BoundedDecompressReader<Box<dyn Read + Send + 'a>>>,
@@ -651,11 +735,10 @@ pub fn open_s3_line_chunk_reader<'a>(
     // (enforced by `BoundedDecompressReader`).
     let mut combined = String::with_capacity(first_line.len() + 1024);
     combined.push_str(&first_line);
-    let mut raw_lines = vec![first_line];
+    drop(first_line);
     while let Some(next_line) = read_next_non_empty_line(&mut reader, &mut line_buf, kind_label)? {
         combined.push('\n');
         combined.push_str(&next_line);
-        raw_lines.push(next_line);
     }
 
     let trimmed_all = combined.trim();
@@ -672,10 +755,9 @@ pub fn open_s3_line_chunk_reader<'a>(
     }
 
     Ok(S3LineChunkReader {
-        state: if raw_lines.is_empty() {
-            StreamState::Done
-        } else {
-            StreamState::Queued(raw_lines.into())
+        state: StreamState::Buffered {
+            text: combined,
+            pos: 0,
         },
     })
 }
@@ -712,6 +794,27 @@ impl<'a> S3LineChunkReader<'a> {
                 }
                 if queue.is_empty() {
                     self.state = StreamState::Done;
+                }
+                Ok(Some(chunk))
+            }
+            StreamState::Buffered { text, pos } => {
+                let mut chunk = Vec::new();
+                let mut chunk_bytes = 0usize;
+                while *pos < text.len() {
+                    let rest = &text[*pos..];
+                    let line = rest.split('\n').next().unwrap_or(rest);
+                    if !chunk.is_empty()
+                        && (chunk.len() >= max_lines || chunk_bytes + line.len() > max_bytes)
+                    {
+                        break;
+                    }
+                    chunk_bytes += line.len();
+                    *pos += line.len() + 1;
+                    chunk.push(line.to_string());
+                }
+                if chunk.is_empty() {
+                    self.state = StreamState::Done;
+                    return Ok(None);
                 }
                 Ok(Some(chunk))
             }
@@ -800,29 +903,31 @@ fn read_next_non_empty_line<R: Read>(
     }
 }
 
+/// Records one S3 object's `{"Records": [...]}` envelope may hold. Real envelopes
+/// stay far below this; tiny records (`[0,0,0,...]`) would otherwise turn a
+/// 256 MiB object into over 100 million strings.
+const S3_ENVELOPE_MAX_RECORDS: usize = 5_000_000;
+
 fn try_expand_s3_records_envelope(trimmed: &str) -> Result<Option<Vec<String>>, String> {
-    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed) else {
+    try_expand_s3_records_envelope_with_cap(trimmed, S3_ENVELOPE_MAX_RECORDS)
+}
+
+fn try_expand_s3_records_envelope_with_cap(
+    trimmed: &str,
+    max_records: usize,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(ExpandedRecords { mut events, total }) =
+        expand_json_records(trimmed, "Records", false, max_records)
+    else {
         return Ok(None);
     };
-    let Some(Value::Array(records)) = obj.remove("Records") else {
-        return Ok(None);
-    };
-    let mut out = Vec::with_capacity(records.len());
-    for rec in records {
-        match rec {
-            Value::String(s) => {
-                if !s.trim().is_empty() {
-                    out.push(s);
-                }
-            }
-            other => {
-                let line = serde_json::to_string(&other)
-                    .map_err(|e| format!("failed to serialize S3 record: {e}"))?;
-                out.push(line);
-            }
-        }
+    if total > max_records {
+        return Err(format!(
+            "S3 object envelope has {total} records, which exceeds cap ({max_records} records)"
+        ));
     }
-    Ok(Some(out))
+    events.retain(|event| !event.trim().is_empty());
+    Ok(Some(events))
 }
 
 /// Decompress (auto-detecting gzip / zstd / plain) and split an S3 object
@@ -1716,5 +1821,80 @@ mod tests {
             Err(EmitError::Rejected { status: 200, .. })
         ));
         srv_code6.abort();
+    }
+
+    #[test]
+    fn s3_envelope_expansion_matches_a_parsed_value_without_building_one() {
+        let expand = |raw: &str| try_expand_s3_records_envelope(raw).unwrap();
+        // Compact, sorted keys, strings unquoted, blank strings dropped.
+        assert_eq!(
+            expand(r#" {"a":[1,{"Records":[9]}],"Records":[ {"b": 1, "a": "x"}, "line\n2", " ", 5 ]} "#),
+            Some(vec![r#"{"a":"x","b":1}"#.into(), "line\n2".into(), "5".into()])
+        );
+        // The last duplicate wins; an escaped key is the same key.
+        assert_eq!(
+            expand(r#"{"Records":[1],"\u0052ecords":[2]}"#),
+            Some(vec!["2".into()])
+        );
+        assert_eq!(expand(r#"{"Records":[]}"#), Some(vec![]));
+        for not_an_envelope in [
+            r#"{"Records":{}}"#,
+            r#"{"other":[1]}"#,
+            r#"[1,2]"#,
+            r#"{"Records":[1]} trailing"#,
+            r#"{"Records":[1,]}"#,
+            r#"{"Records":[1]"#,
+        ] {
+            assert_eq!(expand(not_an_envelope), None, "{not_an_envelope}");
+        }
+    }
+
+    #[test]
+    fn s3_envelope_with_too_many_records_is_refused_with_a_clear_error() {
+        let raw = r#"{"Records":[0,0,0,0]}"#;
+        assert!(try_expand_s3_records_envelope_with_cap(raw, 4).is_ok());
+        let err = try_expand_s3_records_envelope_with_cap(raw, 3).unwrap_err();
+        assert!(err.contains("4 records") && err.contains("exceeds cap"), "{err}");
+    }
+
+    #[test]
+    fn very_large_record_keeps_its_text() {
+        let record = format!("{{\"z\": [{}0], \"a\": 1}}", "0, ".repeat(400_000));
+        assert!(record.len() > NORMALIZE_RECORD_MAX_BYTES);
+        let raw = format!("{{\"Records\": [{record}]}}");
+        assert_eq!(
+            try_expand_s3_records_envelope(&raw).unwrap(),
+            Some(vec![record])
+        );
+    }
+
+    /// One line per element, 64 MiB of them, must not cost a `Value` or a
+    /// `String` each. Run under a memory cap to see the difference.
+    #[test]
+    fn hostile_s3_envelopes_stay_near_their_own_size() {
+        let elements = 32 * 1024 * 1024;
+        let one_record = format!("{{\"Records\":[[{}0]]}}", "0,".repeat(elements));
+        let lines =
+            split_s3_object_lines_with_cap(one_record.as_bytes(), "x.json", None, 1 << 30).unwrap();
+        assert_eq!(lines.len(), 1);
+        drop(one_record);
+
+        let not_json = format!("{{\n{}", "a\n".repeat(elements));
+        let mut reader =
+            open_s3_line_chunk_reader(not_json.as_bytes(), "x.json", None, 1 << 30).unwrap();
+        let mut seen = 0;
+        while let Some(chunk) = reader.next_chunk(500, 1 << 20).unwrap() {
+            seen += chunk.len();
+        }
+        assert_eq!(seen, elements + 1);
+    }
+
+    #[test]
+    fn multi_line_json_that_is_no_envelope_keeps_its_lines() {
+        let doc = "{\n  \"a\": 1,\r\n\n  \"b\": 2\n}\n";
+        assert_eq!(
+            split_s3_object_lines(doc.as_bytes(), "doc.json", None).unwrap(),
+            vec!["{", "  \"a\": 1,", "  \"b\": 2", "}"]
+        );
     }
 }

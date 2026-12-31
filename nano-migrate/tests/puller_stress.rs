@@ -916,3 +916,77 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
         Err(PullError::InvalidRequest(_))
     ));
 }
+
+/// NAN-6317: without `settings:system` nothing is sent to an internal address, and the answer is
+/// the same whether or not something listens there. Redirects are followed for nobody.
+#[tokio::test]
+async fn internal_addresses_need_an_admin_and_reveal_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entry": [], "paging": { "total": 0, "perPage": 100, "offset": 0 }
+        })))
+        .mount(&server)
+        .await;
+    let port = server.address().port();
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let pull = |url: String, policy: PullNetworkPolicy| async move {
+        let req = LivePullRequest {
+            vendor: VendorKind::Splunk,
+            endpoint_url: Some(url),
+            credentials: PullCredentials::bearer("tok"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
+        };
+        pull_vendor_rules_with_policy(&req, &policy).await
+    };
+    let admin = PullNetworkPolicy::loopback_test_only;
+    let editor = || admin().public_addresses_only();
+
+    let mut answers = std::collections::BTreeSet::new();
+    for url in [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://127.0.0.1:{closed_port}"),
+        // A name: decided on the address it resolves to.
+        format!("http://localhost:{port}"),
+        format!("http://localhost:{closed_port}"),
+        format!("http://[::ffff:127.0.0.1]:{port}"),
+        "http://10.0.0.5:8089".to_string(),
+        "http://169.254.169.254/".to_string(),
+        // RFC 6761: this name never resolves.
+        "http://siem.invalid:8089".to_string(),
+    ] {
+        let err = pull(url.clone(), editor()).await.expect_err(&url);
+        assert!(
+            matches!(err, PullError::AddressRefused { unresolved, admin_can_pull: true } if unresolved == url.contains(".invalid")),
+            "{url}: {err:?}"
+        );
+        answers.insert(err.to_string());
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(server.received_requests().await.unwrap().is_empty(), "nothing was sent");
+
+    pull(format!("http://127.0.0.1:{port}"), admin()).await.expect("an admin pulls as before");
+    pull(format!("http://localhost:{port}"), admin()).await.expect("by name too");
+    let sent = server.received_requests().await.unwrap().len();
+    assert!(sent >= 2);
+    let err = pull("http://siem.invalid:8089".into(), admin()).await.expect_err("no such name");
+    assert!(
+        matches!(&err, PullError::NameNotResolved(m) if m.contains("siem.invalid")),
+        "an admin keeps the exact DNS error: {err:?}"
+    );
+
+    let redirecting = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", server.uri().as_str()))
+        .mount(&redirecting)
+        .await;
+    let err = pull(redirecting.uri(), admin()).await.expect_err("a redirect is not followed");
+    assert!(matches!(err, PullError::Upstream(_)), "{err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), sent);
+}

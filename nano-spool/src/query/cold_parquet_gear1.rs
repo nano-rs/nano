@@ -65,7 +65,8 @@ use crate::query::gear1::{
     configured_post_agg_budget_bytes, configured_values_list_finalize_max_bytes,
     filter_live_segments_for_plan, infer_hot_col_specs_for_federated,
     infer_hot_col_specs_for_live_segments, spawn_hot_arrow_stream_over_live_segments_with_cancel,
-    spawn_hot_arrow_stream_with_cancel, typed_cell_heap_bytes, ColumnarQueryResult,
+    spawn_hot_arrow_stream_with_cancel, SyntheticCells,
+    typed_cell_heap_bytes, ColumnarQueryResult,
     ColumnarResultTable, FusedHistogram, HistogramSpec, HotColSpec, LiveColumnarExecutionOutcome,
     LiveSegmentOpenFailures, QueryCancelContext, QueryEngine, QueryTelemetry, ScanStats,
     TypedCell, DEFAULT_LIVE_SEGMENT_BATCH_SIZE,
@@ -430,6 +431,60 @@ fn convert_parquet_ts_to_ms(
         },
         _ => None,
     }
+}
+
+/// Newest arrival time (`ingest_time_ms`) of any row in a cold Parquet object, read from its
+/// footer only. `None` when the footer does not say, so the caller must assume "any time".
+pub fn cold_parquet_max_ingest_time_ms(
+    store: &dyn ObjectStore,
+    cref: &ColdSegmentRef,
+) -> Result<Option<i64>> {
+    const TAIL_BYTES: u64 = 64 * 1024;
+    const TRAILER_BYTES: usize = 8;
+    /// A footer larger than this is not worth reading for one number.
+    const MAX_FOOTER_BYTES: usize = 16 * 1024 * 1024;
+    let size = match cref.bytes {
+        0 => store.head(&cref.object_key)?.size,
+        known => known,
+    };
+    let tail_len = size.min(TAIL_BYTES) as usize;
+    let mut tail = store.get_range(&cref.object_key, size - tail_len as u64, tail_len)?;
+    if tail.len() < TRAILER_BYTES || !tail.ends_with(b"PAR1") {
+        bail!("cold object {} has no Parquet footer", cref.segment_id);
+    }
+    let len_at = tail.len() - TRAILER_BYTES;
+    let footer_len = u32::from_le_bytes([
+        tail[len_at],
+        tail[len_at + 1],
+        tail[len_at + 2],
+        tail[len_at + 3],
+    ]) as usize;
+    let needed = footer_len.saturating_add(TRAILER_BYTES);
+    if footer_len > MAX_FOOTER_BYTES || needed as u64 > size {
+        return Ok(None);
+    }
+    if needed > tail.len() {
+        tail = store.get_range(&cref.object_key, size - needed as u64, needed)?;
+        if tail.len() != needed {
+            bail!("short read of the Parquet footer of {}", cref.segment_id);
+        }
+    }
+    let from = tail.len() - needed;
+    let metadata = parquet::file::metadata::ParquetMetaDataReader::decode_metadata(
+        &tail[from..from + footer_len],
+    )?;
+    let leaves = build_flat_leaf_col_map(metadata.file_metadata().schema_descr());
+    let Some(&leaf) = leaves.get("ingest_time_ms") else {
+        return Ok(None);
+    };
+    let mut newest = None;
+    for rg in metadata.row_groups() {
+        let Some((_, max, true)) = rg_int_min_max(rg, leaf, None, true) else {
+            return Ok(None);
+        };
+        newest = newest.max(i64::try_from(max).ok());
+    }
+    Ok(newest)
 }
 
 fn rg_int_min_max(
@@ -1651,7 +1706,7 @@ impl<'a> BatchCol<'a> {
                 if s.is_empty() || s == "[]" {
                     return TypedCell::StrList(Vec::new());
                 }
-                match serde_json::from_str::<Value>(s) {
+                match crate::storage::json_depth::from_stored_str::<Value>(s) {
                     Ok(Value::Array(items)) => {
                         if items.is_empty() {
                             TypedCell::StrList(Vec::new())
@@ -1876,7 +1931,7 @@ fn eval_typed_cell_ci_op(cell: &TypedCell, op: &CiOp) -> bool {
             }
         }
         TypedCell::JsonArray(raw) => {
-            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+            if let Ok(Value::Array(items)) = crate::storage::json_depth::from_stored_str::<Value>(raw) {
                 if items.is_empty() {
                     op.eval_str("")
                 } else if op.is_negated_neq() {
@@ -2794,7 +2849,7 @@ impl<'a> ArrowBatchView<'a> {
             if raw.is_empty() {
                 return None;
             }
-            let parsed = serde_json::from_str::<Value>(raw.as_ref()).ok()?;
+            let parsed = crate::storage::json_depth::from_stored_str::<Value>(raw.as_ref()).ok()?;
             *json_cache = Some(parsed);
         }
         json_cache.as_ref().map(|v| (v, kind))
@@ -4454,6 +4509,7 @@ fn apply_trailing_stages_columnar(
         .map(|row| (row, EvalStringBudget::per_row()))
         .collect();
     let post_budget = Arc::new(Gear1ByteBudget::new(configured_post_agg_budget_bytes()));
+    let mut synthetic = SyntheticCells::per_query();
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
     let max_groups = configured_gear1_max_groups();
     let mut post_truncated = false;
@@ -4552,6 +4608,11 @@ fn apply_trailing_stages_columnar(
                     .ok()
                     .map(TypedCell::I64)
                     .or_else(|| parse_finite_f64(value).map(TypedCell::F64));
+                let free = synthetic.take_free(if fields.is_empty() { cols.len() } else { fields.len() });
+                let new_cols = fields.iter().skip(free).filter(|f| !cols.contains(f)).count();
+                if !post_budget.charge(SyntheticCells::slot_bytes(rows.len(), new_cols)) {
+                    return Ok(None);
+                }
                 let target_indices: Vec<usize> = if fields.is_empty() {
                     cols.iter()
                         .enumerate()
@@ -4575,7 +4636,7 @@ fn apply_trailing_stages_columnar(
                     }
                     idxs
                 };
-                for ci in target_indices {
+                for (n, ci) in target_indices.into_iter().enumerate() {
                     let saw_non_num = rows.iter().any(|(r, _)| {
                         matches!(
                             r[ci],
@@ -4592,8 +4653,13 @@ fn apply_trailing_stages_columnar(
                     } else {
                         TypedCell::Str(value.clone())
                     };
+                    let fill_bytes =
+                        SyntheticCells::text_bytes(n < free, typed_cell_heap_bytes(&fill_cell));
                     for (row, _) in &mut rows {
                         if row[ci].is_null_or_empty_str() {
+                            if !post_budget.charge(fill_bytes) {
+                                return Ok(None);
+                            }
                             row[ci] = fill_cell.clone();
                         }
                     }
@@ -5203,6 +5269,11 @@ fn apply_trailing_stages_columnar(
                     .iter()
                     .map(|tc| cols.iter().position(|c| c == tc))
                     .collect();
+                if !post_budget
+                    .charge(synthetic.table_stage_bytes(rows.iter().map(|(r, _)| r), &col_indices))
+                {
+                    return Ok(None);
+                }
                 rows = rows
                     .into_iter()
                     .map(|(row, budget)| {
@@ -14931,6 +15002,21 @@ mod tests {
                 );
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    /// f091: same as the hot path, for the stages after a cold Parquet aggregation.
+    #[test]
+    fn f091_free_cells_are_counted_per_query_cold() {
+        use crate::query::gear1::tests::{f091_chained_fillnull, f091_rows, f091_tail, F091_NORMAL};
+        let run = |q: &str, n: usize| {
+            let (cols, rows) = f091_rows(n);
+            apply_trailing_stages_columnar(cols, rows, &f091_tail(q), 1_000_000).unwrap()
+        };
+        assert!(run(&f091_chained_fillnull(), 4_000).is_none(), "must go to Gear-2");
+        for q in F091_NORMAL {
+            let (table, _) = run(q, 65_536).unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(table.rows.len(), 65_536, "{q}");
         }
     }
 }

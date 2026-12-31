@@ -35,6 +35,8 @@ export interface SearchPivtState {
   runQuery: (query: string) => void;
   /** The time range to store on a saved search. */
   savedTimeRange: () => SavedSearchTimeRange | undefined;
+  /** May save a search as public (`search:share`). */
+  canShare: boolean;
 }
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'informational'];
@@ -81,7 +83,9 @@ function buildActions(s: SearchPivtState): PivtActionSpec[] {
         description: 'Save the current search under a name.',
         params: {
           name: { type: 'string', description: 'Saved search name', required: true, maxLength: 120 },
-          visibility: { type: 'enum', description: 'private (default) or public', values: ['private', 'public'] },
+          visibility: s.canShare
+            ? { type: 'enum', description: 'private (default) or public', values: ['private', 'public'] }
+            : { type: 'enum', description: 'private: this user may not share searches', values: ['private'] },
         },
         permission: 'search:save',
         mutates: true,

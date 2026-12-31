@@ -24,6 +24,7 @@ pub mod routes;
 pub mod sentry_test_trigger;
 pub mod state;
 pub mod storage_migration;
+pub mod tenant_routes;
 pub mod utils;
 
 pub use config::ApiConfig;
@@ -31,3 +32,7 @@ pub use error::ApiError;
 pub use metrics::AppMetrics;
 pub use routes::create_router;
 pub use state::AppState;
+
+#[cfg(test)]
+#[path = "../../nanosiem-search/src/findings_sql_fixture.rs"]
+pub(crate) mod findings_sql_fixture;

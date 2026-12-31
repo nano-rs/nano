@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type {
   EnrichmentSource,
   IpLookupResult,
@@ -111,13 +112,13 @@ export class EnrichmentApi {
   }
 
   async enableEnrichmentSource(sourceId: string): Promise<{ success: boolean; message: string }> {
-    return this.request(`/api/enrichment/sources/${sourceId}/enable`, {
+    return this.request(`/api/enrichment/sources/${pathSegment(sourceId)}/enable`, {
       method: 'POST',
     });
   }
 
   async disableEnrichmentSource(sourceId: string): Promise<{ success: boolean; message: string }> {
-    return this.request(`/api/enrichment/sources/${sourceId}/disable`, {
+    return this.request(`/api/enrichment/sources/${pathSegment(sourceId)}/disable`, {
       method: 'POST',
     });
   }
@@ -144,7 +145,7 @@ export class EnrichmentApi {
   }
 
   async getAgentEnrichmentProvider(providerId: string): Promise<AgentEnrichmentProvider> {
-    return this.request(`/api/settings/agent-enrichments/${providerId}`);
+    return this.request(`/api/settings/agent-enrichments/${pathSegment(providerId)}`);
   }
 
   async createAgentEnrichmentProvider(request: CreateAgentEnrichmentProviderRequest): Promise<AgentEnrichmentProvider> {
@@ -155,27 +156,27 @@ export class EnrichmentApi {
   }
 
   async updateAgentEnrichmentProvider(providerId: string, request: UpdateAgentEnrichmentProviderRequest): Promise<AgentEnrichmentProvider> {
-    return this.request(`/api/settings/agent-enrichments/${providerId}`, {
+    return this.request(`/api/settings/agent-enrichments/${pathSegment(providerId)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteAgentEnrichmentProvider(providerId: string): Promise<{ success: boolean; message: string; cache_entries_cleared: number }> {
-    return this.request(`/api/settings/agent-enrichments/${providerId}`, {
+    return this.request(`/api/settings/agent-enrichments/${pathSegment(providerId)}`, {
       method: 'DELETE',
     });
   }
 
   async updateAgentEnrichmentCredentials(providerId: string, credentials: Record<string, string>): Promise<{ success: boolean; message: string }> {
-    return this.request(`/api/settings/agent-enrichments/${providerId}/credentials`, {
+    return this.request(`/api/settings/agent-enrichments/${pathSegment(providerId)}/credentials`, {
       method: 'PUT',
       body: JSON.stringify({ credentials }),
     });
   }
 
   async testAgentEnrichmentConnection(providerId: string): Promise<{ success: boolean; message: string; response_time_ms?: number; error?: string }> {
-    return this.request(`/api/settings/agent-enrichments/${providerId}/test`, {
+    return this.request(`/api/settings/agent-enrichments/${pathSegment(providerId)}/test`, {
       method: 'POST',
     });
   }

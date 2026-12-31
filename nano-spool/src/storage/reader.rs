@@ -4371,12 +4371,12 @@ impl SegmentReader {
         stripe_idx: u32,
         array_path: &str,
     ) -> Result<ArrayStructStripe> {
-        let norm = normalize_array_path(array_path);
         let s_dir = self
             .footer
             .stripes
             .get(stripe_idx as usize)
             .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let norm = stored_array_path(s_dir, array_path);
         let Some(arr_dir) = s_dir.arrays.get(norm) else {
             return Ok(ArrayStructStripe::empty(norm, s_dir.row_count as usize));
         };
@@ -4385,42 +4385,53 @@ impl SegmentReader {
     }
 
     /// Read offset levels and ONLY the requested child leaf columns of a nested array-of-structs.
+    ///
+    /// An array that v2.7.6 mixed up with another one is returned empty, see [`mixed_by_v2_7_6`].
     pub fn read_array_struct_columns(
         &self,
         stripe_idx: u32,
         array_path: &str,
         child_cols: &[&str],
     ) -> Result<ArrayStructStripe> {
-        let norm = normalize_array_path(array_path);
+        let res = self.read_array_struct_columns_strict(stripe_idx, array_path, child_cols);
+        let Err(StorageError::Corrupt { kind, detail }) = &res else {
+            return res;
+        };
+        let Some(s_dir) = self.footer.stripes.get(stripe_idx as usize) else {
+            return res;
+        };
+        let norm = stored_array_path(s_dir, array_path);
+        if !matches!(*kind, "ArrayOffsets" | "ArrayElementCount") || !mixed_by_v2_7_6(s_dir, norm) {
+            return res;
+        }
+        tracing::warn!(
+            segment = %self.meta().segment_id,
+            stripe = stripe_idx,
+            field = norm,
+            reason = %detail,
+            "field cannot be read: v2.7.6 or older stored two fields under this name; the events and their raw text are complete"
+        );
+        Ok(ArrayStructStripe::empty(norm, s_dir.row_count as usize))
+    }
+
+    fn read_array_struct_columns_strict(
+        &self,
+        stripe_idx: u32,
+        array_path: &str,
+        child_cols: &[&str],
+    ) -> Result<ArrayStructStripe> {
         let s_dir = self
             .footer
             .stripes
             .get(stripe_idx as usize)
             .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let norm = stored_array_path(s_dir, array_path);
         let row_count = s_dir.row_count as usize;
         let Some(arr_dir) = s_dir.arrays.get(norm) else {
             return Ok(ArrayStructStripe::empty(norm, row_count));
         };
 
-        let parts_len = norm.split("[].").count();
-        if parts_len > crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH {
-            return Err(StorageError::Corrupt {
-                kind: "ArrayOffsets",
-                detail: format!(
-                    "array path '{norm}' nesting depth {parts_len} exceeds maximum {}",
-                    crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH
-                ),
-            });
-        }
-        let n_off = arr_dir.level_offset_chunks.len();
-        if n_off != parts_len {
-            return Err(StorageError::Corrupt {
-                kind: "ArrayOffsets",
-                detail: format!(
-                    "array '{norm}' level_offset_chunks len {n_off} != path depth {parts_len}"
-                ),
-            });
-        }
+        let n_off = array_path_parts(s_dir, norm)?.len();
         let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(n_off + child_cols.len());
         for off_meta in &arr_dir.level_offset_chunks {
             ranges.push((off_meta.offset, off_meta.len as usize));
@@ -4545,7 +4556,7 @@ impl SegmentReader {
                             || mc_rows > crate::storage::writer::MAX_COLUMN_DECODE_ROWS
                         {
                             return Err(StorageError::Corrupt {
-                                kind: "StripeArrayLeafMiniChunk",
+                                kind: "ArrayElementCount",
                                 detail: format!(
                                     "empty array mini_chunk row_count {} exceeds total_elems {total_elems}",
                                     mc.row_count
@@ -4553,14 +4564,14 @@ impl SegmentReader {
                             });
                         }
                         acc_rows = acc_rows.checked_add(mc_rows).ok_or_else(|| StorageError::Corrupt {
-                            kind: "StripeArrayLeafMiniChunk",
+                            kind: "ArrayElementCount",
                             detail: format!(
                                 "cumulative array mini_chunk rows overflowed total_elems {total_elems}"
                             ),
                         })?;
                         if acc_rows > total_elems {
                             return Err(StorageError::Corrupt {
-                                kind: "StripeArrayLeafMiniChunk",
+                                kind: "ArrayElementCount",
                                 detail: format!(
                                     "cumulative array mini_chunk rows {acc_rows} exceeds total_elems {total_elems}"
                                 ),
@@ -4600,14 +4611,14 @@ impl SegmentReader {
                         cur += 1;
                         let part_len = c.len();
                         acc_rows = acc_rows.checked_add(part_len).ok_or_else(|| StorageError::Corrupt {
-                            kind: "StripeArrayLeafMiniChunk",
+                            kind: "ArrayElementCount",
                             detail: format!(
                                 "cumulative array mini_chunk rows overflowed total_elems {total_elems}"
                             ),
                         })?;
                         if acc_rows > total_elems {
                             return Err(StorageError::Corrupt {
-                                kind: "StripeArrayLeafMiniChunk",
+                                kind: "ArrayElementCount",
                                 detail: format!(
                                     "cumulative array mini_chunk rows {acc_rows} exceeds total_elems {total_elems}"
                                 ),
@@ -4618,7 +4629,7 @@ impl SegmentReader {
                 }
                 if acc_rows != total_elems {
                     return Err(StorageError::Corrupt {
-                        kind: "StripeArrayLeafMiniChunk",
+                        kind: "ArrayElementCount",
                         detail: format!(
                             "cumulative array mini_chunk rows {acc_rows} does not match total_elems {total_elems}"
                         ),
@@ -4910,8 +4921,9 @@ impl SegmentReader {
                 crate::types::StripeRowMask::AllHidden => continue,
                 crate::types::StripeRowMask::AllVisible => {
                     for (col_name, col_meta) in &s_dir.columns {
+                        let elided = col_meta.has_msg_eq_raw || col_meta.has_uid_eq_id;
                         if col_name.starts_with('_')
-                            || col_meta.null_count == Some(s_dir.row_count)
+                            || (col_meta.null_count == Some(s_dir.row_count) && !elided)
                         {
                             continue;
                         }
@@ -4945,13 +4957,16 @@ impl SegmentReader {
                     }
                     let mut probe_cols: Vec<&str> = Vec::new();
                     for (col_name, col_meta) in &s_dir.columns {
+                        let elided = col_meta.has_msg_eq_raw || col_meta.has_uid_eq_id;
                         if col_name.starts_with('_')
                             || visible.contains(col_name)
-                            || col_meta.null_count == Some(s_dir.row_count)
+                            || (col_meta.null_count == Some(s_dir.row_count) && !elided)
                         {
                             continue;
                         }
-                        if col_meta.null_count == Some(0) {
+                        // `message` / `metadata.uid` cells equal to `raw_data` / `_id` are stored as
+                        // absent with a flag, so presence alone would hide these columns.
+                        if col_meta.null_count == Some(0) || elided {
                             visible.insert(col_name.clone());
                             continue;
                         }
@@ -5699,7 +5714,7 @@ fn reconstruct_row_from_loaded(
     if let Some(meta_chunk) = s_dir.columns.get(COL_JSON_META) {
         if let (Some(Value::String(s)), _) = decode_col_cell(COL_JSON_META, meta_chunk)? {
             if !s.is_empty() {
-                if let Value::Object(m) = serde_json::from_str::<Value>(&s)? {
+                if let Value::Object(m) = crate::storage::json_depth::from_stored_str::<Value>(&s)? {
                     deep_merge_objects(&mut root_map, m);
                 }
             }
@@ -5764,7 +5779,7 @@ fn reconstruct_row_from_loaded(
             decode_col_cell(UNMAPPED_TAIL_COLUMN, tail_meta)?
         {
             if !tail_json.is_empty() {
-                if let Value::Object(mut tmap) = serde_json::from_str::<Value>(&tail_json)? {
+                if let Value::Object(mut tmap) = crate::storage::json_depth::from_stored_str::<Value>(&tail_json)? {
                     if let Some(Value::Object(spilled)) =
                         tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
                     {
@@ -5789,31 +5804,13 @@ fn reconstruct_row_from_loaded(
 
     // 4. Reconstruct all nested arrays in topological depth order (decoding ONLY mini-block leaf slices!).
     let mut array_order: Vec<&String> = s_dir.arrays.keys().collect();
-    array_order.sort_by_key(|k| (k.matches("[]").count(), k.as_str()));
+    array_order.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), k.as_str()));
 
     for arr_path in array_order {
         let arr_dir = &s_dir.arrays[arr_path];
-        let parts: Vec<&str> = arr_path.split("[].").collect();
-        if parts.len() > crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH {
-            return Err(StorageError::Corrupt {
-                kind: "ArrayOffsets",
-                detail: format!(
-                    "array path '{arr_path}' nesting depth {} exceeds maximum {}",
-                    parts.len(),
-                    crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH
-                ),
-            });
-        }
-        if arr_dir.level_offset_chunks.len() != parts.len() {
-            return Err(StorageError::Corrupt {
-                kind: "ArrayOffsets",
-                detail: format!(
-                    "array '{arr_path}' level_offset_chunks len {} != path depth {}",
-                    arr_dir.level_offset_chunks.len(),
-                    parts.len()
-                ),
-            });
-        }
+        let Some(parts) = readable_array_parts(s_dir, arr_path)? else {
+            continue;
+        };
         let mut level_offsets: Vec<Vec<u32>> = Vec::with_capacity(arr_dir.level_offset_chunks.len());
         for off_meta in &arr_dir.level_offset_chunks {
             let off_slice = loaded.slice_for(off_meta.offset, off_meta.len as usize)?;
@@ -5821,8 +5818,12 @@ fn reconstruct_row_from_loaded(
             let raw = zstd_decompress_bounded(off_slice, off_meta.uncompressed_len as usize)?;
             level_offsets.push(decode_u32_offsets(&raw)?);
         }
-        let _total_elems =
-            validate_array_level_offsets(arr_path, s_dir.row_count as usize, &level_offsets)?;
+        if let Err(e) = validate_array_level_offsets(arr_path, s_dir.row_count as usize, &level_offsets) {
+            if mixed_by_v2_7_6(s_dir, arr_path) {
+                continue;
+            }
+            return Err(e);
+        }
 
         let (leaf_start, leaf_end) = follow_level_offsets_range(&level_offsets, row_idx, row_idx + 1);
         if leaf_start == leaf_end {
@@ -5937,7 +5938,7 @@ fn reconstruct_row_from_loaded(
                             continue;
                         }
                         if let Some(raw_json) = m.strip_prefix("__json__") {
-                            if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+                            if let Ok(v) = crate::storage::json_depth::from_stored_str::<Value>(raw_json) {
                                 items.push(v);
                                 continue;
                             }
@@ -5963,7 +5964,7 @@ fn reconstruct_row_from_loaded(
                     })?;
                     mc.as_str(rel)
                         .filter(|s| !s.is_empty() && *s != "__null__" && !s.starts_with("__json__"))
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok())
                         .and_then(|v| match v {
                             Value::Object(m) => Some(m),
                             _ => None,
@@ -6013,10 +6014,67 @@ fn reconstruct_row_from_loaded(
     Ok(Value::Object(root_map))
 }
 
+/// The name under which the stripe has `array_path`. v2.7.6 stored an array under a key that itself
+/// ends in `[]` by that literal name, so the exact name comes before the normalized one (f033).
+fn stored_array_path<'a>(s_dir: &StripeDirectory, array_path: &'a str) -> &'a str {
+    if s_dir.arrays.contains_key(array_path) {
+        array_path
+    } else {
+        normalize_array_path(array_path)
+    }
+}
+
+/// The `[]` levels of a stored array path, checked against the offset lists the stripe has for it.
+fn array_path_parts<'a>(s_dir: &StripeDirectory, path: &'a str) -> Result<Vec<&'a str>> {
+    let levels_of = |p: &str| s_dir.arrays.get(p).map(|a| a.level_offset_chunks.len());
+    let levels = levels_of(path).unwrap_or(0);
+    let max = crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH;
+    if levels > max {
+        return Err(StorageError::Corrupt {
+            kind: "ArrayOffsets",
+            detail: format!("array path '{path}' nesting depth {levels} exceeds maximum {max}"),
+        });
+    }
+    crate::storage::dremel::split_array_path(path, levels, &levels_of).ok_or_else(|| {
+        StorageError::Corrupt {
+            kind: "ArrayOffsets",
+            detail: format!("array '{path}' has {levels} offset levels, which does not match its path"),
+        }
+    })
+}
+
+/// Whether offsets of `path` that do not fit together come from the v2.7.6 encoder and not from a
+/// damaged file.
+///
+/// `{"a": [{"b": [1]}]}` and `{"a[]": {"b": [2]}}` were both stored as `a[].b`, and nothing tells
+/// afterwards which value belonged to which event (f033). v2.7.6 then refused the whole segment.
+/// The chunks have checksums that match, so only this field is given up. Callers ask this only
+/// after a check of the offsets has failed.
+fn mixed_by_v2_7_6(s_dir: &StripeDirectory, path: &str) -> bool {
+    path.contains("[].")
+        && s_dir.arrays.get(path).is_some_and(|a| {
+            let chunks = &a.level_offset_chunks;
+            !chunks.is_empty()
+                && chunks.len() <= crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH
+                && chunks.iter().all(|c| c.xxh3_64.is_some())
+        })
+}
+
+/// [`array_path_parts`], or `None` for an array that [`mixed_by_v2_7_6`] made unreadable.
+pub(crate) fn readable_array_parts<'a>(
+    s_dir: &StripeDirectory,
+    path: &'a str,
+) -> Result<Option<Vec<&'a str>>> {
+    match array_path_parts(s_dir, path) {
+        Err(_) if mixed_by_v2_7_6(s_dir, path) => Ok(None),
+        res => res.map(Some),
+    }
+}
+
 /// Validate Dremel `level_offsets` structural invariants for an array path in a stripe of
 /// `row_count` rows:
-/// - Nesting depth `<= MAX_ARRAY_NESTING_DEPTH` (`16`)
-/// - `level_offsets.len() == parts.len()`
+/// - Nesting depth `<= MAX_ARRAY_NESTING_DEPTH`
+/// - `level_offsets.len()` is possible for the path (see [`array_path_parts`])
 /// - `level_offsets[0].len() == row_count + 1`
 /// - `level_offsets[k].len() == (*level_offsets[k - 1].last().unwrap() as usize) + 1`
 /// - Each level starts at `0`, is monotonically non-decreasing, and ends `<= MAX_COLUMN_DECODE_ROWS`.
@@ -6026,16 +6084,17 @@ fn validate_array_level_offsets(
     level_offsets: &[Vec<u32>],
 ) -> Result<usize> {
     let parts_len = arr_path.split("[].").count();
-    if parts_len > crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH {
+    if level_offsets.len() > crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH {
         return Err(StorageError::Corrupt {
             kind: "ArrayOffsets",
             detail: format!(
-                "array path '{arr_path}' nesting depth {parts_len} exceeds maximum {}",
+                "array path '{arr_path}' nesting depth {} exceeds maximum {}",
+                level_offsets.len(),
                 crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH
             ),
         });
     }
-    if level_offsets.len() != parts_len {
+    if level_offsets.is_empty() || level_offsets.len() > parts_len {
         return Err(StorageError::Corrupt {
             kind: "ArrayOffsets",
             detail: format!(
@@ -7867,7 +7926,7 @@ mod tests {
             "array with missing level_offset_chunks must fail with Corrupt"
         );
 
-        // 5. `validate_array_level_offsets` rejects depth > 16, wrong outer length, and non-chaining levels.
+        // 5. `validate_array_level_offsets` rejects depth above the read limit, wrong outer length, and non-chaining levels.
         let bad_outer = vec![vec![0u32, 1, 2]];
         assert!(matches!(
             validate_array_level_offsets("observables", 4, &bad_outer),
@@ -7878,8 +7937,9 @@ mod tests {
             validate_array_level_offsets("a[].b", 2, &bad_chain),
             Err(StorageError::Corrupt { .. })
         ));
-        let deep_path = (0..17).map(|_| "x").collect::<Vec<_>>().join("[].");
-        let deep_offsets: Vec<Vec<u32>> = (0..17).map(|_| vec![0u32, 1]).collect();
+        let too_deep = crate::storage::dremel::MAX_ARRAY_NESTING_DEPTH + 1;
+        let deep_path = vec!["x"; too_deep].join("[].");
+        let deep_offsets: Vec<Vec<u32>> = vec![vec![0u32, 1]; too_deep];
         assert!(matches!(
             validate_array_level_offsets(&deep_path, 1, &deep_offsets),
             Err(StorageError::Corrupt { .. })
@@ -8781,7 +8841,9 @@ mod tests {
 
         // 4. Remote `SegmentReader::open_source` opens v3 in 1 tail-GET AND `rebuild_catalog_from_object_store` works!
         let inner = Arc::new(InMemoryObjectStore::new());
-        let obj_key = "tenant-t31/2026-12-06/class_1007/seg-t31-parity.seg";
+        // The rebuild reads only names in the writers' own layout (#10862).
+        let obj_key =
+            "tenant=tenant-t31/day=2026-12-06/class=1007/seg_01JEDZ0000000000000000T31A_c1007.seg";
         let obj_meta = inner.put(obj_key, &v3_bytes).unwrap();
         let sim_s3 =
             Arc::new(SimulatedS3Store::new(inner.clone(), Duration::ZERO).with_real_sleep(false));

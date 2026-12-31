@@ -26,15 +26,26 @@
   Upstream clones the whole type state for every function argument and then
   compares the copies, so a parser with many locals compiled in time
   proportional to their number times its calls. What the compiler accepts,
-  reports and returns is unchanged. Changed files:
+  reports and returns is unchanged, except for `alias_sources` below. Changed files:
   - `src/compiler/state.rs`: locals and the event type sit behind an `Arc`;
     comparing or merging two copies of the same `Arc` does no work;
   - `src/value/kind.rs`, `src/value/kind/collection.rs` and
     `src/value/kind/collection/unknown.rs`: `Kind::eq` compares structure first
     and builds canonical copies only when the structures differ. `kind.rs` also
     has tests that this agrees with upstream's comparison.
+  - `src/stdlib/parse_groks.rs`: the `alias_sources` argument, which reads files
+    from the host, is always refused (NAN-6314). Upstream refuses it only with
+    `enable_system_functions` off, and the `stdlib` feature turns that on.
+    `parse_groks_cannot_read_host_files*` in `ocsf-forge` and
+    `nanosiem-parsers` fail when this change is lost;
   - `Cargo.toml`: rustc warnings are allowed, not denied, as Cargo does for a
     crates.io dependency.
+
+  One behavior differs from upstream (NAN-6313): `parse_xml` returns an error
+  when elements are nested more than 64 levels deep
+  (`src/parsing/xml.rs::MAX_XML_DEPTH`). Upstream calls itself once per level,
+  so a small hostile document overflows the stack and aborts the process. Keep
+  this when moving to a newer VRL.
 
   Repository tooling (`docs/`, `scripts/`, `.github/`, lint configs) is left
   out. The changed files stay under MPL-2.0, and every public mirror ships this

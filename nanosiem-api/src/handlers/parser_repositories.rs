@@ -29,7 +29,9 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use futures::StreamExt;
+use std::collections::HashSet;
 
+use super::parsers_forge::log_source_allowed_for_scope;
 use super::AuditExt;
 use crate::handlers::repository_target_authz::{ensure_target_effects, held_target_grants};
 use crate::middleware::{ensure_permission, AuthContext};
@@ -919,7 +921,11 @@ pub async fn remove_all_imported_parsers(
 
     let service = get_parser_repo_service(&state);
     let (removed, failed) = service
-        .remove_all_imported(*id, &held_target_grants(&auth))
+        .remove_all_imported(
+            *id,
+            &held_target_grants(&auth),
+            &hidden_log_sources(&state, &auth).await?,
+        )
         .await?;
 
     // Emit audit event
@@ -962,7 +968,9 @@ pub async fn get_parser_upstream_updates(
     ensure_permission(&auth, permissions::PARSER_REPOSITORIES_VIEW)?;
 
     let service = get_parser_repo_service(&state);
-    let updates = service.get_upstream_updates(*repo_id).await?;
+    let hidden = hidden_log_sources(&state, &auth).await?;
+    let mut updates = service.get_upstream_updates(*repo_id).await?;
+    updates.retain(|update| !hidden.contains(&update.log_source_id));
 
     Ok(Json(ParserUpstreamUpdatesResponse { updates }))
 }
@@ -993,6 +1001,7 @@ pub async fn get_log_source_upstream_diff(
     // upstream/catalog half only — reading the live object is what
     // `GET /api/log-sources/{id}` gates behind `log_sources:view`.
     ensure_target_effects(&auth, &[TargetEffect::LogSourceView])?;
+    ensure_log_source_visible(&state, &auth, *log_source_id).await?;
 
     let service = get_parser_repo_service(&state);
     let diff = service.get_upstream_diff(*log_source_id).await?;
@@ -1021,6 +1030,8 @@ pub async fn dismiss_parser_upstream_changes(
     Path(log_source_id): Path<TypeIdParam>,
 ) -> Result<StatusCode, ApiError> {
     ensure_permission(&auth, permissions::PARSERS_EDIT)?;
+
+    ensure_log_source_visible(&state, &auth, *log_source_id).await?;
 
     let service = get_parser_repo_service(&state);
     service.dismiss_upstream_changes(*log_source_id).await?;
@@ -1054,6 +1065,8 @@ pub async fn apply_upstream_update(
     // description and (now) `match_values` — the routing metadata the global
     // fixup used to churn. Same composite policy as the fixup endpoint.
     ensure_target_effects(&auth, &[TargetEffect::ParserEdit, TargetEffect::LogSourceEdit])?;
+
+    ensure_log_source_visible(&state, &auth, *log_source_id).await?;
 
     let service = get_parser_repo_service(&state);
     let result = service
@@ -1098,7 +1111,11 @@ pub async fn apply_all_upstream_updates(
 
     let service = get_parser_repo_service(&state);
     let result = service
-        .apply_all_upstream_updates(*repo_id, &held_target_grants(&auth))
+        .apply_all_upstream_updates(
+            *repo_id,
+            &held_target_grants(&auth),
+            &hidden_log_sources(&state, &auth).await?,
+        )
         .await?;
 
     state.emit_audit(
@@ -1120,6 +1137,38 @@ pub async fn apply_all_upstream_updates(
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+/// Refuse a log source per-source RBAC hides from the caller, with the answer a missing one gets.
+async fn ensure_log_source_visible(
+    state: &AppState,
+    auth: &AuthContext,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let scope = auth.effective_viewer_scope();
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let missing = || ApiError::NotFound(format!("Log source not found: {id}"));
+    match state.log_source_service.get(id).await.map_err(ApiError::from) {
+        Ok(source) if log_source_allowed_for_scope(&source, &scope) => Ok(()),
+        Ok(_) | Err(ApiError::NotFound(_)) => Err(missing()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The log sources per-source RBAC hides from the caller; the repository-wide actions skip them.
+async fn hidden_log_sources(state: &AppState, auth: &AuthContext) -> Result<HashSet<Uuid>, ApiError> {
+    let scope = auth.effective_viewer_scope();
+    if !scope.is_restricted() {
+        return Ok(HashSet::new());
+    }
+    let sources = state.log_source_service.list(None).await?;
+    Ok(sources
+        .into_iter()
+        .filter(|source| !log_source_allowed_for_scope(source, &scope))
+        .map(|source| source.id)
+        .collect())
+}
 
 fn get_parser_repo_service(state: &AppState) -> ParserRepositoryService {
     ParserRepositoryService::new(state.pool.clone())
@@ -1166,7 +1215,11 @@ pub async fn fixup_match_values(
     let _ = service.get_repository(*id).await?;
 
     let updated = service
-        .fixup_imported_match_values(*id, &held_target_grants(&auth))
+        .fixup_imported_match_values(
+            *id,
+            &held_target_grants(&auth),
+            &hidden_log_sources(&state, &auth).await?,
+        )
         .await?;
 
     // One record per log source that actually changed, under the canonical

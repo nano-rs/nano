@@ -1,6 +1,6 @@
 name: linux_journald_ocsf
 display_name: systemd-journald (OCSF)
-version: "1.0.0"
+version: "1.0.2"
 ocsf_version: "1.10.0"
 description: >
   Parses systemd-journald entries (one JSON object per entry, as emitted by
@@ -22,7 +22,13 @@ product: "journald"
 parser_vrl: |
   # systemd-journald -> OCSF 1.10.0
 
-  raw_log = to_string(.message) ?? ""
+  raw_log = if is_string(.message) {
+      string!(.message)
+  } else if is_null(.message) {
+      ""
+  } else {
+      encode_json(.message)
+  }
   entry = {}
   decoded = false
   if is_object(.message) {
@@ -37,6 +43,8 @@ parser_vrl: |
   }
 
   msg_text = to_string(entry.MESSAGE) ?? ""
+  # What the login patterns read: a name may hold a line break, the end has none.
+  msg_line = replace(msg_text, r'[\r\n]+$', "")
 
   # ---- PRIORITY 0 emerg .. 7 debug ----
   priority_num = to_int(to_string(entry.PRIORITY) ?? "") ?? 6
@@ -82,6 +90,9 @@ parser_vrl: |
 
   user_name = ""
   target_user = ""
+  target_unknown = false
+  ambiguous = false
+  src_host = ""
   src_ip = ""
   src_port = 0
   dst_ip = ""
@@ -93,30 +104,70 @@ parser_vrl: |
   sudo_pwd = ""
   fail_reason = ""
 
+  # A login name and a sudo command line are chosen by the sender and may hold
+  # any text, including a copy of another message. So every pattern below is
+  # anchored to the start of the message, and a copy in
+  # sender text is told apart from the daemon's own words, or left out.
   if ident_l == "sshd" && msg_text != "" {
-      am, ae = parse_regex(msg_text, r'^Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
-      if ae == null && am != null {
+      # What sshd writes: `Accepted|Failed <method> for [invalid user ]<name> from <ip>
+      # port <n>[ ssh2[: <key type> [<fingerprint>] [ID <key id> (serial n) CA ...]
+      # [client user "..." client host "..."]]]`. The sender picks the key ID, the
+      # client user and the client host, and the name too when it is an `invalid user`.
+      #  - No `invalid user`: the name is an account that exists, so the FIRST
+      #    ` from <ip> port <n>` is sshd's own and everything after it is ignored.
+      #  - `invalid user`: the first and the last one may differ. With a password the
+      #    last is sshd's own. With a certificate both the name and the key ID may hold
+      #    a copy, nothing in the line tells which: name and address stay empty, the text goes
+      #    to `unmapped.ambiguous_fields`, and the failure still raises an alert.
+      ssh_v = ""
+      ssh_m, ssh_e = parse_regex(msg_line, r'(?s)^(?P<verdict>Accepted|Failed)\s+(?P<method>\S+)\s+for\s+(?:(?P<inv>invalid user)\s(?P<iuser>.*?)|(?P<user>\S.*?))\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)(?P<tail>(?:\s.*)?)$')
+      ssh_name = ""
+      ssh_addr = ""
+      ssh_from_port = 0
+      ssh_meth = ""
+      if ssh_e == null {
+          ssh_v = to_string(ssh_m.verdict)
+          ssh_meth = to_string(ssh_m.method)
+          ssh_name = to_string(ssh_m.user)
+          ssh_addr = to_string(ssh_m.ip)
+          ssh_from_port = to_int(to_string(ssh_m.port)) ?? 0
+          if to_string(ssh_m.inv) != "" {
+              ssh_name = to_string(ssh_m.iuser)
+              ssh_l, ssh_le = parse_regex(msg_line, r'(?s)^\S+\s+\S+\s+for\s+invalid user\s(?P<user>.*)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)(?P<tail>(?:\s.*)?)$')
+              if ssh_le == null && ssh_l.tail != ssh_m.tail {
+                  plain_end = match(to_string(ssh_l.tail), r'^(?:\s+ssh[12])?(?::\s+[A-Z0-9-]+\s+[A-Za-z0-9+/=:]+)?(?:\s+\[preauth\])?\s*$')
+                  no_key = match(ssh_meth, r'^(?:password|none|keyboard-interactive\S*)$')
+                  no_cert = ssh_meth == "publickey" && !match(to_string(ssh_m.tail), r'\sssh2:\s+\S+\s+(?:\S+\s+)?ID\s')
+                  ssh_name = ""
+                  ssh_addr = ""
+                  ssh_from_port = 0
+                  ambiguous = !(plain_end && (no_key || no_cert))
+                  if !ambiguous {
+                      ssh_name = to_string(ssh_l.user)
+                      ssh_addr = to_string(ssh_l.ip)
+                      ssh_from_port = to_int(to_string(ssh_l.port)) ?? 0
+                  }
+              }
+          }
+      }
+      if ssh_v != "" {
           route = "auth"
-          user_name = string!(am.user)
-          src_ip = string!(am.ip)
-          src_port = to_int(am.port) ?? 0
-          auth_method = string!(am.method)
+          user_name = ssh_name
+          src_ip = ssh_addr
+          # UseDNS makes sshd write a host name.
+          if src_ip != "" && !is_ipv4(src_ip) && !is_ipv6(src_ip) {
+              src_host = downcase(src_ip)
+              src_ip = ""
+          }
+          src_port = ssh_from_port
+          auth_method = ssh_meth
           activity_id = 1
           activity_name = "Logon"
           action_id = 1
           action = "Allowed"
           disposition_id = 1
           disposition = "Allowed"
-      } else {
-          fm, fe = parse_regex(msg_text, r'^Failed\s+(?P<method>\S+)\s+for\s+(?:invalid user\s+)?(?P<user>\S+)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
-          if fe == null && fm != null {
-              route = "auth"
-              user_name = string!(fm.user)
-              src_ip = string!(fm.ip)
-              src_port = to_int(fm.port) ?? 0
-              auth_method = string!(fm.method)
-              activity_id = 1
-              activity_name = "Logon"
+          if ssh_v == "Failed" {
               action_id = 2
               action = "Denied"
               disposition_id = 2
@@ -124,24 +175,24 @@ parser_vrl: |
               status_id = 2
               status_str = "Failure"
               if severity_id < 2 { severity_id = 2; severity = "Low" }
-          } else {
-              dm, de = parse_regex(msg_text, r'^(?:Disconnected from|Connection closed by)\s+(?:authenticating user\s+(?P<user>\S+)\s+)?(?P<ip>[0-9a-fA-F:.]+)\s+port\s+(?P<port>\d+)')
-              if de == null && dm != null {
-                  route = "auth"
-                  src_ip = string!(dm.ip)
-                  src_port = to_int(dm.port) ?? 0
-                  user_name = to_string(dm.user)
-                  activity_id = 2
-                  activity_name = "Logoff"
-                  action_id = 1
-                  action = "Allowed"
-                  disposition_id = 1
-                  disposition = "Allowed"
-              }
+          }
+      } else {
+          dm, de = parse_regex(msg_line, r'(?s)^(?:Disconnected from|Connection closed by)\s+(?:authenticating user\s+(?P<user>\S.*\S|\S)\s+)?(?P<ip>[0-9a-fA-F:.]+)\s+port\s+(?P<port>\d+)(?:\s+\[preauth\])?\s*$')
+          if de == null && dm != null {
+              route = "auth"
+              src_ip = string!(dm.ip)
+              src_port = to_int(dm.port) ?? 0
+              user_name = to_string(dm.user)
+              activity_id = 2
+              activity_name = "Logoff"
+              action_id = 1
+              action = "Allowed"
+              disposition_id = 1
+              disposition = "Allowed"
           }
       }
   } else if ident_l == "sudo" && msg_text != "" {
-      sm, se = parse_regex(msg_text, r'(?P<user>\S+)\s*:\s+TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S+)\s*;\s*USER=(?P<target>\S+)\s*;\s*COMMAND=(?P<command>.*)')
+      sm, se = parse_regex(msg_line, r'(?s)^\s*(?P<user>[^:\s](?:[^:]*[^:\s])?)\s*:\s+TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S.*?)\s*;\s*USER=(?P<target>\S+)\s*;\s*COMMAND=(?P<command>.*)')
       if se == null && sm != null {
           route = "auth"
           user_name = string!(sm.user)
@@ -149,6 +200,16 @@ parser_vrl: |
           sudo_command = string!(sm.command)
           sudo_tty = string!(sm.tty)
           sudo_pwd = string!(sm.pwd)
+          # Sender text (the directory, the command) may hold a second `USER=`.
+          # When they disagree the target is unknown, and no name is reported for
+          # it. The line raises an alert: the other target may be root.
+          targets = parse_regex_all(msg_line, r';\s*USER=(?P<target>\S+)\s*(?:;\s*(?:COMMAND|ENV|GROUP)=|$)') ?? []
+          others = filter(targets) -> |_i, t| { t.target != target_user }
+          if length(others) > 0 {
+              target_user = ""
+              target_unknown = true
+              ambiguous = true
+          }
           activity_id = 7
           activity_name = "Account Switch"
           action_id = 1
@@ -156,7 +217,7 @@ parser_vrl: |
           disposition_id = 1
           disposition = "Allowed"
       } else {
-          sf, sfe = parse_regex(msg_text, r'(?P<user>\S+)\s*:\s+(?P<reason>authentication failure|user NOT in sudoers|command not allowed)')
+          sf, sfe = parse_regex(msg_line, r'^\s*(?P<user>[^:\s](?:[^:]*[^:\s])?|pam_\w+\([^)]*\))\s*:\s+(?P<reason>authentication failure|user NOT in sudoers|command not allowed)')
           if sfe == null && sf != null {
               route = "auth"
               user_name = string!(sf.user)
@@ -198,6 +259,15 @@ parser_vrl: |
       }
   }
 
+  # A line that is none of the messages above but talks about a failure or a block,
+  # an sshd or sudo line about a login result, and a cut record do not say Success.
+  unread_text = ""
+  if !decoded || msg_text == "" { unread_text = raw_log }
+  if route == "base" && ((includes(["sshd", "sshd-session", "sudo"], ident_l) && match(msg_line, r'(?i)\b(?:accepted|error|exceeded|incorrect)\b')) || (!decoded && match(raw_log, r'^\s*\{')) || match(msg_text + " " + unread_text, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?)\b')) {
+      status_id = 0
+      status_str = "Unknown"
+  }
+
   proto_num = 0
   if proto == "tcp" { proto_num = 6 }
   if proto == "udp" { proto_num = 17 }
@@ -205,6 +275,7 @@ parser_vrl: |
 
   src = {}
   if src_ip != "" { src.ip = downcase(src_ip) }
+  if src_host != "" { src.hostname = src_host }
   if src_port > 0 { src.port = src_port }
   dst = {}
   if dst_ip != "" { dst.ip = downcase(dst_ip) }
@@ -259,6 +330,7 @@ parser_vrl: |
   if sudo_tty != "" { unmapped.tty = sudo_tty }
   if sudo_pwd != "" { unmapped.working_directory = sudo_pwd }
   if fail_reason != "" { unmapped.failure_reason = fail_reason }
+  if ambiguous { unmapped.ambiguous_fields = msg_text }
   if !decoded { unmapped.parse_status = "not_json" }
 
   obs = []
@@ -276,6 +348,7 @@ parser_vrl: |
       class_uid = 3002
       subject = user_name
       if target_user != "" { subject = target_user }
+      if target_unknown { subject = "" }
       . = {
           "class_uid": class_uid,
           "class_name": "Authentication",
@@ -312,6 +385,7 @@ parser_vrl: |
           .auth_protocol_id = 0
           .auth_protocol = "Unknown"
       }
+      if ambiguous { .is_alert = true }
       if auth_method != "" { .status_detail = auth_method }
       if fail_reason != "" { .status_detail = fail_reason }
       if audit_session != "" { .session = { "uid": audit_session } }
@@ -451,3 +525,152 @@ samples:
   expect:
     class_uid: 0
     activity_id: 99
+# NAN-6313: text the sender chose must not decide the outcome, name or address.
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed password for invalid user x from 192.0.2.1 port 22 from 198.51.100.66 port 40122 ssh2\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    disposition_id: 2
+    "user.name": "x from 192.0.2.1 port 22"
+    "src_endpoint.ip": "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Connection closed by authenticating user bob 192.0.2.1 port 1 198.51.100.66 port 40122 [preauth]\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    "user.name": "bob 192.0.2.1 port 1"
+    "src_endpoint.ip": "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sudo\", \"MESSAGE\": \"     bob : command not allowed ; TTY=pts/2 ; PWD=/srv ; USER=root ; COMMAND=/bin/echo bob : TTY=pts/2 ; PWD=/srv ; USER=root ; COMMAND=/bin/true\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    disposition_id: 2
+    "actor.user.name": "bob"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID x from 192.0.2.1 port 22 (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    disposition_id: 2
+    "user.name": "root"
+    "src_endpoint.ip": "198.51.100.66"
+# NAN-6313: every format variant, normal and forged.
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT ID x from 192.0.2.1 port 22 (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    src_endpoint.ip: "198.51.100.66"
+    user.name: "root"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed hostbased for root from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc client user \\\"x from 192.0.2.1 port 22\\\" client host \\\"evil\\\"\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    src_endpoint.ip: "198.51.100.66"
+    user.name: "root"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Accepted publickey for CORP\\\\john smith from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID x from 192.0.2.1 port 22 (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    src_endpoint.ip: "198.51.100.66"
+    user.name: "CORP\\john smith"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:q ID x from 192.0.2.1 port 22 ssh2: RSA-CERT SHA256:z ID y (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    src_endpoint.ip: "198.51.100.66"
+    user.name: "root"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Accepted publickey for root from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID me (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "root"
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Accepted password for john from sales from 198.51.100.66 port 40122 ssh2\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  expect:
+    class_uid: 3002
+    status_id: 1
+    user.name: "john from sales"
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed password for root from 198.51.100.66 port 40122 ssh2\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "root"
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed password for invalid user  from 198.51.100.66 port 40122 ssh2\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for invalid user git from 198.51.100.66 port 40122 ssh2: RSA-CERT SHA256:abc ID me (serial 0) CA RSA SHA256:def [preauth]\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "git"
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for a b from 198.51.100.66 port 40122 ssh2: RSA-CERT ID x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "a b"
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for invalid user x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    user.name: "x from 192.0.2.1 port 22 ssh2: RSA SHA256:abc"
+    src_endpoint.ip: "198.51.100.66"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed publickey for invalid user x from 198.51.100.66 port 40122 ssh2: RSA-CERT ID a from 192.0.2.1 port 22 ssh2: RSA SHA256:abc (serial 0) CA RSA SHA256:def\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Failed hostbased for invalid user x from 198.51.100.66 port 40122 ssh2: RSA SHA256:abc client user \\\"a from 192.0.2.1 port 22 ssh2: RSA SHA256:abc\\\" client host \\\"h from 192.0.2.1 port 22 ssh2: RSA abc\\\"\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sudo\", \"MESSAGE\": \"bob : TTY=pts/1 ; PWD=/tmp/x ; USER=nobody ; COMMAND=/bin/ls ; USER=root ; COMMAND=/bin/sh\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  hostile: true
+  expect:
+    actor.user.name: "bob"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"MESSAGE\": \"Invalid user root from 192.0.2.1 port 22\", \"_PID\": \"77\", \"_HOSTNAME\": \"web01\"}"
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "{\"__REALTIME_TIMESTAMP\":\"1785931260000000\",\"PRIORITY\":\"6\",\"SYSLOG_IDENTIFIER\":\"app\",\"_HOSTNAME\":\"web01\",\"MESSAGE\":\"the request was blocked\"}"
+  hostile: true
+  expect:
+    status_id: 0
+- raw: "{\"__REALTIME_TIMESTAMP\":\"1785931260000000\",\"PRIORITY\":\"6\",\"SYSLOG_IDENTIFIER\":\"app\",\"_HOSTNAME\":\"web01\",\"MESSAGE\":\"the request is ready\"}"
+  hostile: true
+  expect:
+    status_id: 1
+# NAN-6313: line breaks, copied fields and plain lines with a word from the failure list.
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"_HOSTNAME\": \"h\", \"MESSAGE\": \"Failed password for invalid user admin\\nfoo from 198.51.100.4 port 5555 ssh2\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 2
+    "src_endpoint.ip": "198.51.100.4"
+    "user.name": "admin\nfoo"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sshd\", \"_HOSTNAME\": \"h\", \"MESSAGE\": \"Failed password for root from 198.51.100.4 port 5555 ssh2\\r\\n\"}"
+  expect:
+    class_uid: 3002
+    status_id: 2
+    "src_endpoint.ip": "198.51.100.4"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sudo\", \"_HOSTNAME\": \"h\", \"MESSAGE\": \"bob : TTY=pts/1 ; PWD=/tmp/a\\nb ; USER=root ; COMMAND=/bin/sh\"}"
+  hostile: true
+  expect:
+    class_uid: 3002
+    status_id: 1
+    "user.name": "root"
+    "actor.user.name": "bob"
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"sudo\", \"_HOSTNAME\": \"h\", \"MESSAGE\": \"bob : 3 incorrect password attempts ; TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=/bin/sh\"}"
+  expect:
+    class_uid: 0
+    status_id: 0
+- raw: "{\"__REALTIME_TIMESTAMP\": \"1785931260000000\", \"PRIORITY\": \"6\", \"SYSLOG_IDENTIFIER\": \"app\", \"_HOSTNAME\": \"h\", \"MESSAGE\": \"failover done\"}"
+  expect:
+    class_uid: 0
+    status_id: 1
+    severity_id: 1

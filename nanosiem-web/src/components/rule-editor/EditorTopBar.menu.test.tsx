@@ -142,4 +142,75 @@ describe('rule editor overflow menu (NAN-5842)', () => {
     fireEvent.click(promoteItem);
     expect(onPromote).toHaveBeenCalledTimes(1);
   });
+
+  it('locks Save, Test rule, Format query, and Discard while comparing versions (NAN-6288)', () => {
+    const onSave = vi.fn();
+    const onOpenTest = vi.fn();
+    const onFormat = vi.fn();
+    const onViewMode = vi.fn();
+
+    render(
+      <EditorTopBar
+        metadata={META}
+        isNewMode={false}
+        apiMode="staging"
+        comparingVersion
+        dirty
+        saving={false}
+        valid
+        viewMode="code"
+        onViewMode={onViewMode}
+        onBack={() => {}}
+        onSave={onSave}
+        onOpenTest={onOpenTest}
+        onFormat={onFormat}
+        onDiscard={() => {}}
+        enabledLenses={new Set(['code', 'flow', 'form'])}
+      />,
+    );
+
+    const saveBtn = screen.getByRole('button', { name: /Save rule/i });
+    const testBtn = screen.getByRole('button', { name: /Test rule/i });
+    expect((saveBtn as HTMLButtonElement).disabled).toBe(true);
+    expect((testBtn as HTMLButtonElement).disabled).toBe(true);
+    // Disabled buttons carry pointer-events-none, so the hoverable title lives
+    // on their wrapper span while aria-description stays on the button itself.
+    expect(saveBtn.parentElement?.getAttribute('title')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+    expect(testBtn.parentElement?.getAttribute('title')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+    expect(saveBtn.getAttribute('aria-description')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+    expect(testBtn.getAttribute('aria-description')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+
+    // Switching to Flow lens remains available so the user can jump back to editing views
+    fireEvent.click(screen.getByRole('button', { name: /flow/i }));
+    expect(onViewMode).toHaveBeenCalledWith('flow');
+
+    // Format query and Discard changes are disabled inside the overflow menu with
+    // hoverable wrapper titles and aria-description.
+    const trigger = screen.getByRole('button', { name: 'Rule actions' });
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    const formatItem = screen.getByRole('menuitem', { name: /Format query/i });
+    const discardItem = screen.getByRole('menuitem', { name: /Discard changes/i });
+    expect(formatItem.getAttribute('aria-disabled')).toBe('true');
+    expect(discardItem.getAttribute('aria-disabled')).toBe('true');
+    expect(formatItem.parentElement?.getAttribute('title')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+    expect(discardItem.parentElement?.getAttribute('title')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+    expect(formatItem.getAttribute('aria-description')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+    expect(discardItem.getAttribute('aria-description')).toBe(
+      'Exit comparison to edit, test, or save',
+    );
+  });
 });

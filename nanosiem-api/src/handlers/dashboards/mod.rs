@@ -40,6 +40,7 @@ use super::AuditExt;
         get_dashboard,
         update_dashboard,
         share_dashboard,
+        reassign_dashboard_owner,
         delete_dashboard,
         panel_query,
         batch_panel_query,
@@ -49,6 +50,7 @@ use super::AuditExt;
     components(schemas(
         CreateDashboardRequest,
         UpdateDashboardRequest,
+        ReassignDashboardRequest,
         DashboardSummary,
         PanelQueryRequest,
         PanelQueryResponse,

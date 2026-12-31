@@ -650,7 +650,10 @@ impl RuleImportsRepository {
             r#"
             SELECT ri.* FROM rule_imports ri
             JOIN detection_rules dr ON dr.id = ri.detection_rule_id
+            JOIN repository_rules rr ON rr.id = ri.repository_rule_id
             WHERE ri.repository_rule_id = $1 AND dr.archived = FALSE
+              AND dr.source_repository_id = rr.repository_id
+            ORDER BY ri.upstream_changed DESC, ri.imported_at, ri.id
             "#,
         )
         .bind(repository_rule_id)

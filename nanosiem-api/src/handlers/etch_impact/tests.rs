@@ -34,6 +34,7 @@ fn build_parser_yaml(name: &str, source_type: &str, vrl: &str, samples: &[&str])
 
 #[test]
 fn diff_detects_added_removed_moved_type_change_and_class_transitions() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let samples = [
         r#"{"src":"10.0.0.1","email":"alice@corp.io","status":"200","extra":"keep"}"#,
         r#"{"src":"10.0.0.2","email":"bob@corp.io","status":"404","extra":"keep2"}"#,
@@ -144,6 +145,7 @@ parsed = parse_json!(.message)
 
 #[test]
 fn diff_marks_non_base_event_class_flip_as_breaking_not_recovery() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let samples = [r#"{"host":"fw01","ip":"1.2.3.4"}"#];
     let prior_vrl = r#"
 parsed = parse_json!(.message)
@@ -524,6 +526,7 @@ fn wire_dtos_match_frontend_json_contract_and_hide_internal_fields() {
         items: vec![item.clone()],
         promoted: true,
         promoted_revision: Some(3),
+        hunts_left_unchanged: vec![],
     })
     .unwrap();
     assert_eq!(approve_val["promoted"], Value::Bool(true));
@@ -534,6 +537,7 @@ fn wire_dtos_match_frontend_json_contract_and_hide_internal_fields() {
         items: vec![item],
         rolled_back_items: 1,
         parser_rolled_back: true,
+        hunts_left_unchanged: vec![],
     })
     .unwrap();
     assert_eq!(rollback_val["rolled_back_items"], Value::from(1));
@@ -557,6 +561,7 @@ fn make_auth_with_perms(user_id: Uuid, perms: &[&str]) -> crate::middleware::Aut
 
 #[test]
 fn p0_1_class_scoped_query_without_source_filter_is_flagged_breaking_and_staged() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // Full end-to-end diff -> classification -> policy gate when class_uid stays 3002 (no class flip!)
     // and `unmapped.auth_method` is removed.
     let samples = [r#"{"auth":"mfa","status":2}"#];
@@ -962,6 +967,7 @@ parsed = parse_json!(.message)
 
 #[test]
 fn p1_11_alias_wildcard_prefix_and_unmapped_case_preservation() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // 1. Diff preserves original case under `unmapped.*` (`unmapped.SrcZone`).
     let samples = [r#"{"zone":"dmz","ip":"10.1.2.3"}"#];
     let prior_vrl = r#"
@@ -1511,4 +1517,120 @@ fn nan_6185_proposal_notification_links_route_clean_promotions_to_forge_revision
             "kind `{kind}` must deep-link to the Etch proposal drawer"
         );
     }
+}
+
+/// NAN-6318: hiding a log source from a parser editor stops them changing
+/// hunts, not parsers. The hunts are skipped and named; everything else is
+/// checked as before.
+#[test]
+fn a_source_restricted_parser_editor_skips_hunts_and_is_told_which() {
+    use super::handlers::{hunts_left_unchanged, leaves_hunt_unchanged, unvalidated_breaking_items};
+    use nanosiem_core::auth::{permissions, ScopeSet};
+
+    let item = |object_type: &str, severity: &str, name: &str| {
+        let mut item = super::types::DraftImpactItem {
+            object_type: object_type.into(),
+            object_id: Uuid::new_v4(),
+            sub_object_id: String::new(),
+            object_name: name.into(),
+            owner_id: None,
+            impact_severity: severity.into(),
+            affected_fields: vec!["unmapped.x".into()],
+            original_query: "unmapped.x=1".into(),
+            original_meta_json: None,
+            needs_review: false,
+        }
+        .into_preview_item(Uuid::new_v4(), "t");
+        item.validation_status = "unvalidated".into();
+        item
+    };
+    let hunt = item("hunt", "breaking", "DNS tunneling");
+    let rule = item("detection_rule", "breaking", "Okta MFA");
+    let mut second_part = hunt.clone();
+    second_part.id = Uuid::new_v4();
+    second_part.sub_object_id = "pivot:0".into();
+    let items = vec![hunt.clone(), second_part, rule.clone(), item("hunt", "beneficial", "Other")];
+
+    let perms = [permissions::PARSERS_EDIT, permissions::HUNTS_MANAGE, permissions::DETECTIONS_EDIT];
+    let full = make_auth_with_perms(Uuid::new_v4(), &perms);
+    let mut restricted = full.clone();
+    restricted.denied_sources = ScopeSet::from_denied(["hr_payroll".to_string()].into());
+
+    // Restricted: the hunt neither blocks the parser nor is touched; the rule still counts.
+    assert_eq!(unvalidated_breaking_items(&restricted, &items), vec![rule.id]);
+    let left = hunts_left_unchanged(&restricted, &items);
+    assert_eq!(left.len(), 1, "one entry per hunt: {left:?}");
+    assert_eq!((left[0].hunt_id, left[0].name.as_str()), (hunt.object_id, "DNS tunneling"));
+    assert!(left[0].reason.contains("access to every log source"));
+    assert!(!leaves_hunt_unchanged(&restricted, &rule));
+
+    // Full access: the hunt is validated and rewritten like any other item.
+    assert_eq!(unvalidated_breaking_items(&full, &items).len(), 3);
+    assert!(hunts_left_unchanged(&full, &items).is_empty());
+    // After a rollback the hunt is still on the new fields.
+    assert!(left[0].reason.contains("still uses the old fields"), "{}", left[0].reason);
+    let mut rolled = items.clone();
+    rolled.iter_mut().for_each(|i| i.apply_status = "rollback_failed".into());
+    let left = hunts_left_unchanged(&restricted, &rolled);
+    assert!(left[0].reason.contains("still uses the new fields"), "{}", left[0].reason);
+
+    // Lacking hunts:manage is still refused, not skipped.
+    let mut no_hunts = make_auth_with_perms(Uuid::new_v4(), &[permissions::PARSERS_EDIT]);
+    no_hunts.denied_sources = restricted.denied_sources.clone();
+    assert!(!leaves_hunt_unchanged(&no_hunts, &hunt));
+}
+
+/// The background repair has no user: it applies and rolls back hunts as before.
+#[test]
+fn automatic_parser_repair_passes_no_caller() {
+    let src = include_str!("../parsers_forge_auto_heal.rs");
+    let apply = src.split_once("migrator::apply_validated_migrations(").unwrap().1;
+    let args: String = apply.split_once(')').unwrap().0.split_whitespace().collect();
+    assert!(args.ends_with("None,None,"), "{args}");
+    let mut rollbacks = 0;
+    for call in src.split("rollback_claimed_proposal_and_items(").skip(1) {
+        let args: Vec<&str> = call.split(',').map(str::trim).collect();
+        assert_eq!(args[2], "None", "{:?}", &args[..4]);
+        rollbacks += 1;
+    }
+    assert!(rollbacks >= 2, "{rollbacks}");
+}
+
+/// NAN-6425 / NAN-2145: API keys holding `search:save` (without `settings:system`)
+/// may mutate ONLY saved searches created by that same API key via Etch impact proposals,
+/// never their human owner's UI searches or sibling API keys' searches.
+#[test]
+fn nan_6425_etch_saved_search_mutation_enforces_api_key_isolation() {
+    use super::handlers::check_saved_search_mutation_permission;
+    use nanosiem_core::auth::permissions;
+
+    let owner = Uuid::new_v4();
+    let key_a = Uuid::new_v4();
+    let key_b = Uuid::new_v4();
+
+    let mut api_key_a = make_auth_with_perms(owner, &[permissions::PARSERS_EDIT, permissions::SEARCH_SAVE]);
+    api_key_a.is_api_key = true;
+    api_key_a.api_key_id = Some(key_a);
+
+    // Key A CAN mutate a saved search stamped with key_a
+    assert!(check_saved_search_mutation_permission(&api_key_a, Some(owner), Some(key_a)).is_ok());
+    // Key A CANNOT mutate its human owner's UI search (created_by_api_key_id = None)
+    assert!(check_saved_search_mutation_permission(&api_key_a, Some(owner), None).is_err());
+    // Key A CANNOT mutate sibling key B's saved search
+    assert!(check_saved_search_mutation_permission(&api_key_a, Some(owner), Some(key_b)).is_err());
+
+    // Fail-closed: is_api_key=true without api_key_id cannot impersonate human owner
+    let mut degraded_key = api_key_a.clone();
+    degraded_key.api_key_id = None;
+    assert!(check_saved_search_mutation_permission(&degraded_key, Some(owner), None).is_err());
+
+    // Human owner session CAN mutate both UI searches and searches created by their API keys
+    let human = make_auth_with_perms(owner, &[permissions::PARSERS_EDIT, permissions::SEARCH_SAVE]);
+    assert!(check_saved_search_mutation_permission(&human, Some(owner), None).is_ok());
+    assert!(check_saved_search_mutation_permission(&human, Some(owner), Some(key_a)).is_ok());
+
+    // Admin API key with settings:system retains system-wide mutation override
+    let mut admin_key = api_key_a.clone();
+    admin_key.claims.permissions.push(permissions::SETTINGS_SYSTEM.to_string());
+    assert!(check_saved_search_mutation_permission(&admin_key, Some(owner), None).is_ok());
 }

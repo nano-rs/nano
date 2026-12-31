@@ -9,6 +9,7 @@
 // Types
 // =============================================================================
 
+import { pathSegment } from './path-segment';
 export interface RuleRepository {
   id: string;
   name: string;
@@ -308,7 +309,7 @@ export class RuleRepositoriesApi {
   }
 
   async getRepository(id: string): Promise<RuleRepository> {
-    return this.request(`/api/rule-repositories/${id}`);
+    return this.request(`/api/rule-repositories/${pathSegment(id)}`);
   }
 
   async createRepository(req: CreateRepositoryRequest): Promise<RuleRepository> {
@@ -319,14 +320,14 @@ export class RuleRepositoriesApi {
   }
 
   async updateRepository(id: string, req: UpdateRepositoryRequest): Promise<RuleRepository> {
-    return this.request(`/api/rule-repositories/${id}`, {
+    return this.request(`/api/rule-repositories/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(req),
     });
   }
 
   async deleteRepository(id: string): Promise<void> {
-    return this.request(`/api/rule-repositories/${id}`, {
+    return this.request(`/api/rule-repositories/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -335,19 +336,19 @@ export class RuleRepositoriesApi {
 
   /** Start syncing a repository (async - returns immediately, sync runs in background) */
   async syncRepository(id: string): Promise<SyncStartResponse> {
-    return this.request(`/api/rule-repositories/${id}/sync`, {
+    return this.request(`/api/rule-repositories/${pathSegment(id)}/sync`, {
       method: 'POST',
     });
   }
 
   async getSyncStatus(id: string): Promise<SyncStatus> {
-    return this.request(`/api/rule-repositories/${id}/sync/status`);
+    return this.request(`/api/rule-repositories/${pathSegment(id)}/sync/status`);
   }
 
   // Folder selection (before sync)
 
   async listFolders(repositoryId: string): Promise<{ folders: FolderInfo[] }> {
-    return this.request(`/api/rule-repositories/${repositoryId}/folders`);
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/folders`);
   }
 
   // Browse rules
@@ -365,21 +366,21 @@ export class RuleRepositoriesApi {
     if (filter?.offset) params.set('offset', String(filter.offset));
 
     const query = params.toString();
-    return this.request(`/api/rule-repositories/${repositoryId}/rules${query ? `?${query}` : ''}`);
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/rules${query ? `?${query}` : ''}`);
   }
 
   async getRule(repositoryId: string, path: string): Promise<RepositoryRule> {
-    return this.request(`/api/rule-repositories/${repositoryId}/rules/by-path/${encodeURIComponent(path)}`);
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/rules/by-path/${encodeURIComponent(path)}`);
   }
 
   // Import
 
   async previewImport(repositoryId: string, path: string): Promise<ImportPreview> {
-    return this.request(`/api/rule-repositories/${repositoryId}/rules/preview/${encodeURIComponent(path)}`);
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/rules/preview/${encodeURIComponent(path)}`);
   }
 
   async importRule(repositoryId: string, path: string, req?: ImportRequest): Promise<ImportResult> {
-    return this.request(`/api/rule-repositories/${repositoryId}/rules/import/${encodeURIComponent(path)}`, {
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/rules/import/${encodeURIComponent(path)}`, {
       method: 'POST',
       body: JSON.stringify(req ?? {}),
     });
@@ -388,14 +389,14 @@ export class RuleRepositoriesApi {
   // Batch operations
 
   async batchImport(repositoryId: string, items: BatchImportItem[]): Promise<BatchImportResponse> {
-    return this.request(`/api/rule-repositories/${repositoryId}/rules/import-batch`, {
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/rules/import-batch`, {
       method: 'POST',
       body: JSON.stringify({ items }),
     });
   }
 
   async removeAllImported(repositoryId: string): Promise<BatchRemoveResponse> {
-    return this.request(`/api/rule-repositories/${repositoryId}/rules/remove-all-imported`, {
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/rules/remove-all-imported`, {
       method: 'POST',
     });
   }
@@ -422,15 +423,15 @@ export class RuleRepositoriesApi {
   // Upstream change tracking
 
   async getUpstreamUpdates(repositoryId: string): Promise<UpstreamUpdatesResponse> {
-    return this.request(`/api/rule-repositories/${repositoryId}/upstream-updates`);
+    return this.request(`/api/rule-repositories/${pathSegment(repositoryId)}/upstream-updates`);
   }
 
   async getUpstreamDiff(detectionRuleId: string): Promise<UpstreamDiff> {
-    return this.request(`/api/detection-rules/${detectionRuleId}/upstream-diff`);
+    return this.request(`/api/detection-rules/${pathSegment(detectionRuleId)}/upstream-diff`);
   }
 
   async dismissUpstreamChanges(detectionRuleId: string): Promise<void> {
-    return this.request(`/api/detection-rules/${detectionRuleId}/upstream-diff/dismiss`, {
+    return this.request(`/api/detection-rules/${pathSegment(detectionRuleId)}/upstream-diff/dismiss`, {
       method: 'POST',
     });
   }

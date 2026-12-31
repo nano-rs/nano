@@ -160,7 +160,7 @@ function DroppedMappingsBanner({ mappings }: { mappings: MitreQuarantinedMapping
                   className="flex flex-wrap items-baseline gap-x-2.5 text-[11px]"
                 >
                   <span className="font-mono text-[10.5px]">
-                    {mapping.rule_name ?? mapping.rule_id}
+                    {mapping.rule_name ?? mapping.rule_id ?? 'Rule name hidden'}
                   </span>
                   <span className="text-muted-foreground">was</span>
                   <span className="font-mono text-[10.5px] text-muted-foreground">

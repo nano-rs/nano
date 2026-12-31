@@ -16,6 +16,7 @@ impl ScratchDb {
         let url = nanosiem_test_db::require_pg_url();
         nanosiem_test_db::assert_destructive_opt_in("scratch database tests");
         let name = format!("nano_rules_{}", Uuid::new_v4().simple());
+        // sql-lint: allow (test only; the name is a fixed prefix and a UUID)
         admin(&url, format!("CREATE DATABASE {name}")).await;
         let pool = nanosiem_test_db::connect_pg(
             nanosiem_test_db::pg_pool_options(30),
@@ -29,6 +30,7 @@ impl ScratchDb {
     /// Call at the end of the test; a panicking test leaves its database behind.
     pub async fn drop(self) {
         self.pool.close().await;
+        // sql-lint: allow (test only; the name `create` built)
         admin(&nanosiem_test_db::require_pg_url(), format!("DROP DATABASE {} WITH (FORCE)", self.name)).await;
     }
 }

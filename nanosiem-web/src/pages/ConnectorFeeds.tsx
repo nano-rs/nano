@@ -34,6 +34,14 @@ import { InfoTip } from '@/components/ui/info-tip';
 import { FormSheet } from '@/components/ui/detail-sheet';
 import { Notice } from '@/components/ui/notice';
 import { StatusText, type StatusTone } from '@/components/ui/status-text';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { cn } from '@/lib/utils';
@@ -384,7 +392,7 @@ export function ConnectorFeeds() {
         </Notice>
       )}
       {canViewFeeds && (
-      <div className="overflow-x-auto" data-testid="pull-feeds-region">
+      <div data-testid="pull-feeds-region">
         {feedsQuery.isLoading ? (
           <div className="py-5 text-[12px] text-muted-foreground">Loading…</div>
         ) : feedsQuery.isError ? (
@@ -394,18 +402,18 @@ export function ConnectorFeeds() {
             No pull feeds yet. Create one with New pull feed; nano sets up the log sources it needs.
           </div>
         ) : (
-          <table className="w-full text-[12px]">
-            <thead>
-              <tr className="border-b border-border text-left">
+          <Table density="compact" bleed>
+            <TableHeader>
+              <TableRow>
                 {['Name', 'Connector', 'Lane', 'Status', 'Credential', 'Schedule', 'Last success', 'Next run', ''].map((h) => (
-                  <th key={h} className={cn(FIELD_LABEL, 'px-3 py-1.5 font-medium')}>{h}</th>
+                  <TableHead key={h} className={FIELD_LABEL}>{h}</TableHead>
                 ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {feeds.map((feed) => (
-                <tr key={feed.id} className="h-8 align-middle hover:bg-card/50">
-                  <td className="px-3">
+                <TableRow key={feed.id}>
+                  <TableCell wrap>
                     <div className="text-[12.5px] font-medium text-foreground">
                       {feed.name}
                       {feed.spec_update_available && (
@@ -423,11 +431,11 @@ export function ConnectorFeeds() {
                         {feed.last_error}
                       </div>
                     )}
-                  </td>
-                  <td className="px-3">{specByName.get(feed.connector)?.display_name ?? feed.connector}</td>
-                  <td className="px-3 font-mono text-[11.5px]">{feed.source_type}</td>
-                  <td className="px-3"><FeedStatus feed={feed} /></td>
-                  <td className="px-3 text-[11.5px]">
+                  </TableCell>
+                  <TableCell>{specByName.get(feed.connector)?.display_name ?? feed.connector}</TableCell>
+                  <TableCell mono>{feed.source_type}</TableCell>
+                  <TableCell><FeedStatus feed={feed} /></TableCell>
+                  <TableCell className="text-[11.5px]">
                     {feed.credential_id ? (
                       <span className="inline-flex items-center gap-1.5">
                         <KeyRound className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
@@ -457,15 +465,15 @@ export function ConnectorFeeds() {
                         )}
                       </span>
                     ) : '-'}
-                  </td>
-                  <td className="px-3 font-mono text-[11px]">{feed.effective_schedule}</td>
-                  <td className="px-3 text-[11px] tabular-nums" title={formatUtcTimestamp(feed.last_success_at)}>
+                  </TableCell>
+                  <TableCell mono className="text-[11px]">{feed.effective_schedule}</TableCell>
+                  <TableCell className="text-[11px]" title={formatUtcTimestamp(feed.last_success_at)}>
                     {relative(feed.last_success_at)}
-                  </td>
-                  <td className="px-3 text-[11px] tabular-nums" title={feed.enabled ? formatUtcTimestamp(feed.next_run_at) : undefined}>
+                  </TableCell>
+                  <TableCell className="text-[11px]" title={feed.enabled ? formatUtcTimestamp(feed.next_run_at) : undefined}>
                     {feed.enabled ? relative(feed.next_run_at) : '-'}
-                  </td>
-                  <td className="px-3 text-right whitespace-nowrap">
+                  </TableCell>
+                  <TableCell className="text-right">
                     {canEdit && (!feed.enabled ? canDeploy : true) && (
                       <Button size="sm" variant="ghost" className="h-7 px-2 text-[11.5px]" onClick={() => toggle.mutate(feed)} disabled={toggle.isPending}>
                         {feed.enabled ? <><Pause className="h-3 w-3 mr-1" />Pause</> : <><Play className="h-3 w-3 mr-1" />Resume</>}
@@ -486,11 +494,11 @@ export function ConnectorFeeds() {
                         <Trash2 className="h-3 w-3 mr-1" />Remove
                       </Button>
                     )}
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         )}
       </div>
       )}

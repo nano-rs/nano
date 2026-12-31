@@ -82,7 +82,10 @@ pub async fn list_log_sources(
 ) -> Result<Json<Vec<LogSource>>, ApiError> {
     ensure_permission(&auth, LOG_SOURCES_VIEW)?;
 
-    let log_sources = state.log_source_service.list(None).await?;
+    let mut log_sources = state.log_source_service.list(None).await?;
+    if auth.is_limited_to_one_tenant() {
+        log_sources.iter_mut().for_each(hide_deployment_settings);
+    }
     Ok(Json(log_sources))
 }
 
@@ -108,8 +111,33 @@ pub async fn get_log_source(
 ) -> Result<Json<LogSource>, ApiError> {
     ensure_permission(&auth, LOG_SOURCES_VIEW)?;
 
-    let log_source = state.log_source_service.get(*id).await?;
+    let mut log_source = state.log_source_service.get(*id).await?;
+    if auth.is_limited_to_one_tenant() {
+        hide_deployment_settings(&mut log_source);
+    }
     Ok(Json(log_source))
+}
+
+/// NAN-6308: every tenant's events come in through the same log sources. A
+/// caller limited to one tenant sees what a source is, not how it is set up:
+/// its parser, its routing or the account and network it is in.
+fn hide_deployment_settings(source: &mut LogSource) {
+    source.description = None;
+    source.namespace = "default".to_string();
+    source.dispatch_source_config_id = None;
+    source.dispatch_source_config_type = None;
+    source.parser_vrl.clear();
+    source.output_fields = None;
+    source.extension_vrl = None;
+    source.match_field = None;
+    source.match_pattern = None;
+    source.match_values = None;
+    source.validation_error = None;
+    source.sampling_ratio = None;
+    source.sampling_exclude_condition = None;
+    source.normalize_vrl = None;
+    source.source_parser_repository_id = None;
+    source.source_parser_path = None;
 }
 
 /// Create a new log source
@@ -225,6 +253,13 @@ pub async fn update_log_source(
     ensure_log_source_in_scope(&before, &auth)?;
     ensure_log_source_in_scope(&projected_update(&before, &request), &auth)?;
     let log_source = state.log_source_service.update(*id, request).await?;
+    // The pushed token list holds each source's switch and its route.
+    if before.enabled != log_source.enabled
+        || (&before.name, &before.source_type, &before.match_values)
+            != (&log_source.name, &log_source.source_type, &log_source.match_values)
+    {
+        crate::handlers::ingest_tokens::sync_ingest_tokens_after_source_change(&state).await;
+    }
     state.spawn_nano_source_timezone_sync();
     let monitoring = monitoring_changes(monitoring_state(&before), monitoring_state(&log_source));
     let removal = deleted_sources::removal_for_transition(
@@ -456,6 +491,9 @@ async fn delete_and_audit(
             }
             if let Some(guard) = batch_lock {
                 guard.release().await;
+            }
+            if !deleted_ids.is_empty() {
+                crate::handlers::ingest_tokens::sync_ingest_tokens_after_source_change(&task_state).await;
             }
             let tombstones =
                 nanosiem_core::siem_health::removed_sources::tombstoned_route_keys(&task_state.pool, &deleted_ids)
@@ -719,6 +757,9 @@ pub async fn toggle_log_source(
         .log_source_service
         .toggle(*id, request.enabled)
         .await?;
+    if before.enabled != log_source.enabled {
+        crate::handlers::ingest_tokens::sync_ingest_tokens_after_source_change(&state).await;
+    }
     // NAN-5785: only a real enabled -> disabled transition flags.
     let flagged: Vec<uuid::Uuid> = match deleted_sources::removal_for_transition(
         (before.enabled, before.stale_alert_enabled),
@@ -796,9 +837,10 @@ pub async fn validate_log_source(
         (status = 200, description = "Deployment result (wait=true)", body = DeploymentResult),
         (status = 202, description = "Deploy job accepted (wait=false, or wait=true still running after 270 s)", body = DeployJob),
         (status = 400, description = "NAN-5789 (wait=true): a fetch source with no existing source configuration of its own type is refused before it is enabled (code SOURCE_CONFIGURATION_REQUIRED)", body = crate::error::ErrorResponse),
-        (status = 422, description = "No OCSF receipt, sample or acknowledgement for a first go-live, or samples over the limits (checked before any job is created); with wait=true also an OCSF sample that failed in the job"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
+        (status = 409, description = "Log source has unpublished working-copy changes compared to its active version; call POST /api/log-sources/{id}/publish instead", body = crate::error::ErrorResponse),
+        (status = 422, description = "No OCSF receipt, sample or acknowledgement for a first go-live, or samples over the limits (checked before any job is created); with wait=true also an OCSF sample that failed in the job"),
     ),
     security(("api_key" = []))
 )]
@@ -816,7 +858,8 @@ pub async fn deploy_log_source(
 
     let id = *id;
     let source = state.log_source_service.get(id).await?;
-    if state.nano_ocsf.is_some() {
+    let is_nanostore = state.nano_ocsf.is_some();
+    if is_nanostore {
         if !crate::handlers::parsers_forge::log_source_allowed_for_scope(
             &source,
             &auth.effective_viewer_scope(),
@@ -824,9 +867,31 @@ pub async fn deploy_log_source(
             return Err(ApiError::NotFound("Log source not found".into()));
         }
         crate::handlers::pipeline_sync::ensure_nanostore_supported_source_kind(&source)?;
+    }
+
+    // NAN-6432: Check unpublished working-copy edits BEFORE compiling, quota checks, or
+    // spawning a deploy job so BOTH `?wait=false` and `?wait=true` fail immediately with
+    // `409 Conflict` without creating a junk `deploy_jobs` row (in both nano/spool and
+    // ClickHouse/Vector modes). `deploy_nanostore_pipeline_locked` and the Vector deploy
+    // closure re-check under lock / before deploy to prevent TOCTOU races.
+    let active = state.log_source_service.get_active_version(id).await?;
+    if is_nanostore {
+        let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+        let ingest_urls =
+            crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool)
+                .await;
+        let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+        precheck_deploy_unpublished_changes(
+            &source,
+            active.as_ref(),
+            true,
+            Some(&tenant_id),
+            &ingest_urls,
+            token.as_deref(),
+        )
+        .await?;
         let identity = crate::handlers::pipeline_sync::resolve_pipeline_identity(&source);
         crate::handlers::pipeline_sync::validate_pipeline_identity_non_privileged(&identity)?;
-        let active = state.log_source_service.get_active_version(id).await?;
         let (eff_parser, eff_ext_en, eff_ext_vrl) = match &active {
             Some(v) => (
                 v.parser_vrl.clone(),
@@ -839,12 +904,15 @@ pub async fn deploy_log_source(
                 source.extension_vrl.clone(),
             ),
         };
-        crate::handlers::pipeline_sync::compile_source_to_nanostore_vrl_async(
-            eff_parser,
+        crate::handlers::pipeline_sync::compile_source_to_nanostore_vrl(
+            &eff_parser,
             eff_ext_en,
-            eff_ext_vrl,
+            eff_ext_vrl.as_deref(),
         )
         .await?;
+    } else {
+        precheck_deploy_unpublished_changes(&source, active.as_ref(), false, None, &[], None)
+            .await?;
     }
 
     // Tier enforcement at the draft→active transition (NAN-1920): a draft is
@@ -922,11 +990,21 @@ pub async fn deploy_log_source(
             }
             res
         } else {
+            // Re-check unpublished edits inside the job to guard against TOCTOU edits
+            // arriving between precheck and Vector deployment.
+            let current_source = state.log_source_service.get(id).await?;
+            let current_active = state.log_source_service.get_active_version(id).await?;
+            crate::handlers::pipeline_sync::ensure_no_unpublished_parser_edits(
+                &current_source,
+                current_active.as_ref(),
+                false,
+            )?;
             state
                 .log_source_service
                 .deploy_with_progress(id, progress.as_ref())
                 .await?
         };
+        crate::handlers::ingest_tokens::sync_ingest_tokens_after_source_change(&state).await;
         if result.success {
             let tenant_id = if state.nano_ocsf.is_some() {
                 Some(crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id())
@@ -940,6 +1018,38 @@ pub async fn deploy_log_source(
         Ok(DeployOk::Result(result))
     })
     .await
+}
+
+/// NAN-6432: Pre-job admission check run by `deploy_log_source` BEFORE compiling or
+/// spawning a deploy job so BOTH `?wait=false` and `?wait=true` fail immediately with
+/// `409 Conflict` without creating a `deploy_jobs` row when the working copy has
+/// unpublished edits relative to its active version.
+async fn precheck_deploy_unpublished_changes(
+    source: &nanosiem_core::LogSource,
+    active: Option<&nanosiem_core::LogSourceVersion>,
+    is_nanostore: bool,
+    tenant_id: Option<&str>,
+    ingest_urls: &[String],
+    internal_token: Option<&str>,
+) -> Result<(), ApiError> {
+    crate::handlers::pipeline_sync::ensure_no_unpublished_parser_edits(
+        source,
+        active,
+        is_nanostore,
+    )?;
+    if is_nanostore {
+        if let (Some(v), Some(tenant_id)) = (active, tenant_id) {
+            crate::handlers::pipeline_sync::ensure_no_unpublished_live_routing_edits(
+                source,
+                v,
+                tenant_id,
+                ingest_urls,
+                internal_token,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Best-effort non-blocking fast 20-minute back-parse triggered after a manual log-source
@@ -1074,6 +1184,7 @@ pub async fn undeploy_log_source(
                 .undeploy_with_progress(id, progress.as_ref())
                 .await?
         };
+        crate::handlers::ingest_tokens::sync_ingest_tokens_after_source_change(&state).await;
         // NAN-5785: undeploying disables the source; its live stale alert is
         // flagged (attributed, left open) like any other disable. The flag only
         // escalates, so undeploying an already-disabled source sends nothing.
@@ -2459,10 +2570,10 @@ pub async fn publish_log_source(
         }
         // Fail closed with HTTP 422 (`NANOSTORE_UNSUPPORTED_PIPE_STAGE`) BEFORE creating any
         // version, enabling the source, or queueing a deploy job.
-        crate::handlers::pipeline_sync::compile_source_to_nanostore_vrl_async(
-            source.parser_vrl.clone(),
+        crate::handlers::pipeline_sync::compile_source_to_nanostore_vrl(
+            &source.parser_vrl,
             source.extension_enabled,
-            source.extension_vrl.clone(),
+            source.extension_vrl.as_deref(),
         )
         .await?;
         if source.lifecycle_status == "draft" {
@@ -2536,6 +2647,7 @@ pub async fn publish_log_source(
                 .publish_with_progress(id, Some(user_id), Some(checked.revision), progress.as_ref())
                 .await?
         };
+        crate::handlers::ingest_tokens::sync_ingest_tokens_after_source_change(&state).await;
         if result.success {
             let tenant_id = if state.nano_ocsf.is_some() {
                 Some(crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id())
@@ -3457,6 +3569,188 @@ mod f036_scope_tests {
         assert!(
             matches!(empty_rejected, Err(LogSourceServiceError::InvalidSourceType(_))),
             "allow_empty=false must preserve InvalidSourceType for pipeline samples, got {empty_rejected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan6432_deploy_precheck_blocks_wait_false_with_409_before_job_creation_in_both_modes() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use utoipa::OpenApi;
+
+        let now = chrono::Utc::now();
+        let id = uuid::Uuid::new_v4();
+        let base_source = nanosiem_core::LogSource {
+            id,
+            name: "Okta Auth".to_string(),
+            description: None,
+            namespace: "default".to_string(),
+            timezone: "UTC".to_string(),
+            source_type: "routed".to_string(),
+            dispatch_source_config_id: None,
+            dispatch_source_config_type: None,
+            parser_vrl: ".class_uid = 3002".to_string(),
+            output_fields: None,
+            extension_vrl: None,
+            extension_enabled: false,
+            category: Some("identity".to_string()),
+            vendor: Some("Okta".to_string()),
+            product: Some("Okta".to_string()),
+            icon: None,
+            color: None,
+            match_field: None,
+            match_pattern: None,
+            match_values: Some(vec!["okta".to_string()]),
+            validated: true,
+            validation_error: None,
+            deployed: true,
+            deployed_at: Some(now),
+            first_deployed_at: Some(now),
+            enabled: true,
+            auto_heal_enabled: false,
+            lifecycle_status: "active".to_string(),
+            stale_alert_enabled: false,
+            stale_threshold_minutes: 60,
+            sampling_ratio: None,
+            sampling_exclude_condition: None,
+            kind: "log".to_string(),
+            enrich_kind: None,
+            enrich_source: None,
+            target_table: None,
+            normalize_vrl: None,
+            source_parser_repository_id: None,
+            source_parser_path: None,
+            source_parser_linked: false,
+            created_at: now,
+            updated_at: now,
+            pipeline_updated_at: None,
+        };
+        let active_version = nanosiem_core::LogSourceVersion {
+            id: 1,
+            log_source_id: id,
+            version_number: 1,
+            parser_vrl: base_source.parser_vrl.clone(),
+            output_fields: None,
+            is_active: true,
+            created_at: now,
+            created_by: None,
+            change_reason: "publish".to_string(),
+            reverted_from_version: None,
+            extension_vrl: None,
+            extension_enabled: false,
+        };
+
+        let jobs_created = Arc::new(AtomicUsize::new(0));
+        let run_wait_false = |source: nanosiem_core::LogSource,
+                              active: Option<nanosiem_core::LogSourceVersion>,
+                              is_nanostore: bool,
+                              ingest_urls: Vec<String>| {
+            let jobs = Arc::clone(&jobs_created);
+            async move {
+                precheck_deploy_unpublished_changes(
+                    &source,
+                    active.as_ref(),
+                    is_nanostore,
+                    is_nanostore.then_some("default"),
+                    &ingest_urls,
+                    None,
+                )
+                .await?;
+                // Simulated `?wait=false` job spawn (only reached if precheck passed!)
+                jobs.fetch_add(1, Ordering::SeqCst);
+                Ok::<axum::http::StatusCode, ApiError>(axum::http::StatusCode::ACCEPTED)
+            }
+        };
+
+        // 1. Unpublished parser edit in nano/spool mode -> immediate 409, zero deploy jobs spawned.
+        let mut edited = base_source.clone();
+        edited.parser_vrl = ".class_uid = 3002\n.edited = true".to_string();
+        let err_nano = run_wait_false(edited.clone(), Some(active_version.clone()), true, vec![])
+            .await
+            .expect_err("nano/spool unpublished parser edit must fail 409 before spawning job");
+        assert_eq!(err_nano.status_code(), axum::http::StatusCode::CONFLICT);
+        assert!(err_nano.to_string().contains("nano/spool"));
+        assert!(err_nano.to_string().contains("/publish"));
+        assert_eq!(jobs_created.load(Ordering::SeqCst), 0);
+
+        // 2. Unpublished parser edit in ClickHouse/Vector mode -> immediate 409 with Vector wording, zero jobs!
+        let err_vec = run_wait_false(edited, Some(active_version.clone()), false, vec![])
+            .await
+            .expect_err("ClickHouse/Vector unpublished parser edit must fail 409 before spawning job");
+        assert_eq!(err_vec.status_code(), axum::http::StatusCode::CONFLICT);
+        assert!(err_vec.to_string().contains("Vector"));
+        assert!(err_vec.to_string().contains("/publish"));
+        assert_eq!(jobs_created.load(Ordering::SeqCst), 0);
+
+        // 3. Normalized `extension_vrl`: Some("") vs active None must NOT conflict!
+        let mut empty_ext = base_source.clone();
+        empty_ext.extension_vrl = Some(String::new());
+        let ok_empty = run_wait_false(empty_ext, Some(active_version.clone()), false, vec![])
+            .await
+            .expect("Some(\"\") vs None extension_vrl must not trigger 409");
+        assert_eq!(ok_empty, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(jobs_created.load(Ordering::SeqCst), 1);
+
+        // 4. Live routing drift in nano/spool mode -> immediate 409 before spawning job!
+        let tid = nanosiem_core::typeid::encode(nanosiem_core::typeid::log_source::PREFIX, &id);
+        let tid_resp = tid.clone();
+        let status_app = Router::new().route(
+            "/internal/parsers/pipeline/status",
+            get(move || {
+                let tid_resp = tid_resp.clone();
+                async move {
+                    Json(nano_spool::ingest::pipeline_control::PipelineStatusResponse {
+                        ok: true,
+                        pipelines: vec![nano_spool::ingest::pipeline_control::PipelineStatusItem {
+                            tenant_id: "default".to_string(),
+                            name: "okta".to_string(),
+                            match_values: vec!["okta".to_string()],
+                            ocsf_version: "1.10.0".to_string(),
+                            revision: Some(1),
+                            log_source_id: Some(tid_resp),
+                            vrl_sha256: "abc".to_string(),
+                            vrl_bytes: 16,
+                            updated_at_ms: 1000,
+                        }],
+                        pipeline_dropped_events: 0,
+                        warnings: Vec::new(),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, status_app).await;
+        });
+        let mut drifted_routing = base_source.clone();
+        drifted_routing.match_values = Some(vec!["aws_cloudtrail".to_string()]);
+        let err_route = run_wait_false(
+            drifted_routing,
+            Some(active_version.clone()),
+            true,
+            vec![url.clone()],
+        )
+        .await
+        .expect_err("live routing drift must fail 409 before spawning wait=false job");
+        assert_eq!(err_route.status_code(), axum::http::StatusCode::CONFLICT);
+        assert!(err_route.to_string().contains("/publish"));
+        assert_eq!(jobs_created.load(Ordering::SeqCst), 1);
+
+        // 5. Clean re-deploy (matching live routing & parser) passes precheck -> 202 Accepted!
+        let ok_clean = run_wait_false(base_source, Some(active_version), true, vec![url])
+            .await
+            .expect("clean re-deploy must pass precheck");
+        assert_eq!(ok_clean, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(jobs_created.load(Ordering::SeqCst), 2);
+        h.abort();
+
+        // 6. OpenAPI contract: `POST /api/log-sources/{id}/deploy` documents 409 Conflict!
+        let spec = serde_json::to_value(LogSourcesApiDoc::openapi()).unwrap();
+        let resp_409 = &spec["paths"]["/api/log-sources/{id}/deploy"]["post"]["responses"]["409"];
+        assert!(
+            resp_409.is_object(),
+            "deploy_log_source OpenAPI spec must document 409 Conflict: {resp_409}"
         );
     }
 }

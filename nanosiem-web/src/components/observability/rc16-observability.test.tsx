@@ -265,7 +265,11 @@ describe('RC16 Observability UI fixes', () => {
 
   it('TraceWaterfall surfaces truncation banner, nested JSON, span events, and normalized correlation_uid pivot', () => {
     const href = buildTraceLogsHref('ABCDEF0123456789"bad', Date.parse('2026-10-18T00:30:00Z'), 150);
-    expect(href).toContain('trace_id%3D%22abcdef0123456789%5C%22bad%22+OR+metadata.correlation_uid%3D%22abcdef0123456789%5C%22bad%22');
+    expect(href).toContain('trace_id%3D%27abcdef0123456789%22bad%27+OR+metadata.correlation_uid%3D%27abcdef0123456789%22bad%27');
+    // A `*` in the id is text, not a wildcard (the parser side is nanosiem-query/tests/npl_pivots.rs).
+    expect(new URLSearchParams(buildTraceLogsHref('ABC*', 0, 0).split('#')[1]).get('q')).toBe(
+      'trace_id IN ("abc*") OR metadata.correlation_uid IN ("abc*")',
+    );
     expect(formatAttrValue({ nested: [1, 2] })).toBe('{"nested":[1,2]}');
 
     const events = parseSpanEvents(JSON.stringify([

@@ -156,6 +156,11 @@ export function EditUserDialog({ open, user, groups, onClose, onUpdated }: EditU
               Authenticated via <span className="font-mono">{user.oidc_provider}</span>. Email and password are read-only here.
             </Notice>
           )}
+          {user?.invite_pending && !ssoLocked && (
+            <Notice tone="warning" icon={<AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} />}>
+              This user has a pending invite. Changing their email revokes the current link so you can generate a fresh invite link; setting a password cancels the invite.
+            </Notice>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>

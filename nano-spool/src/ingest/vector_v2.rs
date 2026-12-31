@@ -124,6 +124,14 @@ pub const MAX_VECTOR_V2_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_VECTOR_V2_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// Hard upper bound on events unpacked from a single `PushEventsRequest` (anti-OOM).
 pub const MAX_VECTOR_V2_EVENTS_PER_REQUEST: usize = 200_000;
+/// Ceiling on the estimated heap of the per-quantile points one push expands to (f010).
+const MAX_SUMMARY_FANOUT_BYTES: usize = 512 * 1024 * 1024;
+/// Heap of one JSON map entry (key and value) in a tree node, not counting text.
+const JSON_FIELD_BYTES: usize = std::mem::size_of::<String>() + std::mem::size_of::<serde_json::Value>();
+/// Heap of a non-empty JSON map: its first node always has room for 11 entries.
+const JSON_OBJECT_COST_BYTES: usize = 11 * JSON_FIELD_BYTES + 16;
+/// Heap of each entry: tree nodes are at least about half full.
+const JSON_ENTRY_COST_BYTES: usize = 2 * JSON_FIELD_BYTES;
 /// Maximum protobuf `Value` nesting depth converted to JSON (stack-overflow DoS guard).
 const MAX_PROTO_VALUE_DEPTH: usize = 32;
 /// Maximum HTTP/2 concurrent streams permitted per client connection.
@@ -2673,6 +2681,33 @@ fn finite_or_zero(v: f64) -> f64 {
     }
 }
 
+/// f010: estimated heap of the EXTRA points [`metric_proto_to_otel_points`] builds for a summary:
+/// one per quantile, each with its own copy of the whole tag map. All other metrics become one
+/// point, whose size the wire limits already bound, and cost nothing here.
+fn summary_fanout_heap_bytes(metric: &Metric) -> usize {
+    let quantiles = match &metric.value {
+        Some(metric_value::Value::AggregatedSummary1(s)) => s.quantiles.len().min(s.values.len()),
+        Some(metric_value::Value::AggregatedSummary2(s)) => s.quantiles.len(),
+        Some(metric_value::Value::AggregatedSummary3(s)) => s.quantiles.len(),
+        _ => return 0,
+    };
+    // A value can also be copied out as the service or host name.
+    let tag = |k: &str, v: usize| JSON_ENTRY_COST_BYTES + k.len() + 2 * v;
+    let v1: usize = metric.tags_v1.iter().map(|(k, v)| tag(k, v.len())).sum();
+    let v2: usize = metric
+        .tags_v2
+        .iter()
+        .flat_map(|(k, vs)| {
+            let more = vs.values.iter().map(|t| tag("", t.value.as_ref().map_or(0, String::len)));
+            std::iter::once(tag(k, 0)).chain(more)
+        })
+        .sum();
+    let name = metric.name.len() + metric.namespace.as_ref().map_or(0, String::len);
+    // Both forms go into one map. Vector sends the same tags in both, but a sender may not.
+    (std::mem::size_of::<OtelMetricPoint>() + JSON_OBJECT_COST_BYTES + name + v1.saturating_add(v2))
+        .saturating_mul(quantiles)
+}
+
 /// Convert an upstream Vector v2 protobuf [`Metric`] (including tags `8..=17`: `Distribution1/2`,
 /// `AggregatedHistogram1/2/3`, `AggregatedSummary1/2/3`, and `Sketch`) into native
 /// [`OtelMetricPoint`]s so no Vector `0.3x–0.6x` metrics are silently dropped (Push P1-5).
@@ -3325,10 +3360,24 @@ async fn handle_push_events(
         let mut records: Vec<OcsfRecord> = Vec::with_capacity(push_req.events.len());
         let mut otel_metrics: Vec<OtelMetricPoint> = Vec::new();
         let mut accepted_metrics = 0u64;
+        let mut summary_heap_bytes = 0usize;
         let mut oversize_count = 0usize;
         for wrapper in &push_req.events {
             if worker_state.otel_store.is_some() {
                 if let Some(event_wrapper::Event::Metric(metric)) = &wrapper.event {
+                    summary_heap_bytes =
+                        summary_heap_bytes.saturating_add(summary_fanout_heap_bytes(metric));
+                    if summary_heap_bytes > MAX_SUMMARY_FANOUT_BYTES {
+                        // INVALID_ARGUMENT: Vector does not retry it, and counts it as an error.
+                        return Err(PushError::Status(
+                            GrpcStatusCode::InvalidArgument,
+                            format!(
+                                "PushEvents summary metrics expand to more than {} MiB (tags times summary quantiles); \
+                                 send smaller batches (batch.max_bytes or batch.max_events on the Vector sink)",
+                                MAX_SUMMARY_FANOUT_BYTES >> 20
+                            ),
+                        ));
+                    }
                     let pts = metric_proto_to_otel_points(
                         metric,
                         &worker_state.tenant_id,
@@ -5189,6 +5238,83 @@ mod tests {
             "revoked client cert MUST fail TLS handshake on reconnect"
         );
 
+        handle.shutdown().await;
+    }
+
+    /// f010: tags sent only in one of the two forms all end up in the map, so all of them count.
+    #[test]
+    fn f010_fanout_estimate_covers_both_tag_forms() {
+        let tags = |p: &str| (0..500).map(|i| (format!("{p}{i}"), "v".repeat(100))).collect::<Vec<_>>();
+        let metric = |v1: Vec<(String, String)>, v2: Vec<(String, String)>| Metric {
+            name: "m".to_string(),
+            tags_v1: v1.into_iter().collect(),
+            tags_v2: v2
+                .into_iter()
+                .map(|(k, v)| (k, MetricTagValues { values: vec![MetricTagValue { value: Some(v) }] }))
+                .collect(),
+            value: Some(metric_value::Value::AggregatedSummary3(AggregatedSummary3 {
+                quantiles: vec![SummaryQuantile { quantile: 0.5, value: 1.0 }; 3],
+                count: 1,
+                sum: 1.0,
+            })),
+            ..Default::default()
+        };
+        let one = summary_fanout_heap_bytes(&metric(tags("a"), vec![]));
+        let both = metric(tags("a"), tags("b"));
+        assert_eq!(metric_proto_to_otel_points(&both, "t", 0)[0].attributes.len(), 1_000);
+        assert!(summary_fanout_heap_bytes(&both) > one * 19 / 10);
+    }
+
+    /// f010: one small summary metric used to expand to gigabytes (tag map times quantiles).
+    #[tokio::test]
+    async fn f010_summary_fanout_is_refused_before_it_is_built() {
+        use crate::storage::otel_store::OtelStore;
+
+        let pki = generate_ephemeral_pki();
+        let data_dir = TempDir::new().unwrap();
+        let otel_store = Arc::new(OtelStore::open_under_data_dir(data_dir.path()).unwrap());
+        let mut cfg = VectorV2Config::new("127.0.0.1:0".parse().unwrap());
+        cfg.crt_file = pki.server_crt_path.clone();
+        cfg.key_file = pki.server_key_path.clone();
+        cfg.ca_file = pki.client_ca_path.clone();
+        cfg.otel_store = Some(otel_store);
+        cfg.fallible_sink = Some(Arc::new(|_| Ok(())));
+        let handle = start_vector_v2_listener(Arc::new(ParserRegistry::new()), cfg).await.unwrap();
+        let connector = build_mtls_client_connector(
+            &pki.server_ca_pem,
+            &pki.valid_client_cert_pem,
+            &pki.valid_client_key_pem,
+        );
+        let push = |tags: usize, quantiles: usize| PushEventsRequest {
+            events: vec![EventWrapper {
+                event: Some(event_wrapper::Event::Metric(Metric {
+                    name: "m".to_string(),
+                    tags_v1: (0..tags).map(|i| (format!("t{i}"), "v".repeat(20))).collect(),
+                    value: Some(metric_value::Value::AggregatedSummary3(AggregatedSummary3 {
+                        quantiles: vec![SummaryQuantile { quantile: 0.5, value: 1.0 }; quantiles],
+                        count: 1,
+                        sum: 1.0,
+                    })),
+                    ..Default::default()
+                })),
+            }],
+        };
+        for (tags, quantiles, want) in [(20, 9, "0"), (2_000, 50_000, "3")] {
+            let res = send_grpc_h2_request(
+                handle.addr,
+                &connector,
+                "/vector.Vector/PushEvents",
+                encode_grpc_frame(&push(tags, quantiles)),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.grpc_status.as_deref(), Some(want), "{tags} tags, {quantiles} quantiles");
+            if want == "3" {
+                let answer = res.grpc_message.unwrap_or_default();
+                assert!(answer.contains("512") && answer.contains("smaller"), "{answer}");
+            }
+        }
         handle.shutdown().await;
     }
 

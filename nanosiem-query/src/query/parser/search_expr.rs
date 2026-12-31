@@ -9,7 +9,7 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, tag_no_case, take_while1},
     character::complete::{char, multispace0, multispace1},
-    combinator::{map, opt, value},
+    combinator::{map, opt, value, verify},
     multi::{many0, separated_list0, separated_list1},
     sequence::{delimited, pair, preceded, terminated},
     Parser,
@@ -33,60 +33,73 @@ pub(super) fn where_expr(input: &str) -> ParseResult<'_, SearchExpr> {
     or_expr(input)
 }
 
+/// Where the bracket opened just before `input` closes, stepping over nested
+/// brackets, quoted text, escaped vendor keys and regex literals.
+///
+/// A `/` can also be a path or a division. When reading it as a regex leaves
+/// the bracket open, it was not one.
+pub(super) fn closing_bracket(input: &str, open: u8, close: u8) -> Option<usize> {
+    scan_to_close(input, open, close, true).or_else(|| scan_to_close(input, open, close, false))
+}
+
+fn scan_to_close(input: &str, open: u8, close: u8, regexes: bool) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            // The matching quote always closes; a backslash is literal inside
+            // strings, so a trailing `\` doesn't swallow the close (NAN-1157).
+            quote @ (b'"' | b'\'') => {
+                i += 1 + bytes[i + 1..].iter().position(|b| *b == quote)?;
+            }
+            b'u' => {
+                if let Some(len) = super::escaped_key_len(&input[i..], input[..i].chars().next_back()) {
+                    i += len;
+                    continue;
+                }
+            }
+            // A regex keeps its `\/` escape and ends at the next bare `/`.
+            b'/' if regexes && starts_regex(&input[..i]) => {
+                i += 1;
+                while *bytes.get(i)? != b'/' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a `/` after `before` opens a regex: it follows `=`, `<>` or a
+/// space. After an operand and a space it is a division (`a / 2`), and after
+/// `<=` or `>=` a plain value.
+fn starts_regex(before: &str) -> bool {
+    let after_operand = |c: char| c.is_alphanumeric() || matches!(c, '_' | ')' | '"' | '\'' | '/');
+    (before.ends_with('=') && !before.ends_with("<=") && !before.ends_with(">="))
+        || before.ends_with("<>")
+        || (before.ends_with(' ') && !before.trim_end().ends_with(after_operand))
+}
+
 /// Parse a parenthesized search expression: (action="login") or (action="login" status="failure")
 /// Used by transaction startswith=/endswith= and funnel step= parameters.
 pub(super) fn parse_paren_search_expr(input: &str) -> ParseResult<'_, SearchExpr> {
     let (input, _) = char('(').parse(input)?;
-    // Find matching closing paren, respecting nested parens, quotes, and regex literals
-    let mut depth = 1;
-    let mut i = 0;
-    let bytes = input.as_bytes();
-    let mut in_quote = false;
-    let mut quote_char = b'"';
-    let mut in_regex = false;
-    while i < bytes.len() && depth > 0 {
-        if in_regex {
-            if bytes[i] == b'\\' {
-                i += 1; // skip escaped char in regex
-            } else if bytes[i] == b'/' {
-                in_regex = false;
-            }
-        } else if in_quote {
-            // The matching quote always closes; backslash is literal inside
-            // strings (no escape), so a trailing `\` doesn't swallow the close.
-            // Regex (above) keeps its `\/` escape. NAN-1157.
-            if bytes[i] == quote_char {
-                in_quote = false;
-            }
-        } else {
-            match bytes[i] {
-                b'"' | b'\'' => {
-                    in_quote = true;
-                    quote_char = bytes[i];
-                }
-                b'/' => {
-                    // Regex literal: must follow =, <>, or space (e.g., field=/pattern/, field<>/pattern/)
-                    if (i > 0 && (bytes[i - 1] == b'=' || bytes[i - 1] == b' '))
-                        || (i >= 2 && bytes[i - 2] == b'<' && bytes[i - 1] == b'>')
-                    {
-                        in_regex = true;
-                    }
-                }
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
-            }
-        }
-        if depth > 0 {
-            i += 1;
-        }
-    }
-    if depth != 0 {
+    let Some(i) = closing_bracket(input, b'(', b')') else {
         return Err(nom::Err::Error(nom::error::Error::new(
             input,
             nom::error::ErrorKind::Char,
         )));
-    }
+    };
     let content = &input[..i];
     let remaining = &input[i + 1..]; // skip closing paren
     let (leftover, expr) = where_expr(content)?;
@@ -240,7 +253,7 @@ fn not_expr(input: &str) -> ParseResult<'_, SearchExpr> {
 /// Parse primary expressions (field filters, keywords, groups, function calls)
 fn primary_expr(input: &str) -> ParseResult<'_, SearchExpr> {
     alt((
-        arithmetic_predicate_expr,
+        |i| arithmetic_predicate_expr(i, false),
         grouped_where_expr,
         unparenthesized_arithmetic_or_leaf,
     ))
@@ -285,7 +298,7 @@ fn unparenthesized_arithmetic_or_leaf(input: &str) -> ParseResult<'_, SearchExpr
 
 fn search_primary_expr(input: &str) -> ParseResult<'_, SearchExpr> {
     alt((
-        arithmetic_predicate_expr,
+        |i| arithmetic_predicate_expr(i, true),
         grouped_expr,
         |i| primary_leaf_expr(i, true),
     ))
@@ -359,23 +372,65 @@ fn primary_leaf_expr(input: &str, is_search: bool) -> ParseResult<'_, SearchExpr
 /// entry point and require arithmetic beneath its root comparator so it cannot
 /// consume adjacent normal filters. The opening parenthesis keeps existing
 /// field/function comparisons on their established index-aware variants.
-fn arithmetic_predicate_expr(input: &str) -> ParseResult<'_, SearchExpr> {
-    if !input.trim_start().starts_with('(') {
-        return Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Verify,
-        )));
+///
+/// `(total > a + b)` is such a comparison, so it stays the same filter it is
+/// without the parentheses. The source-scope rewrite puts parentheses around
+/// what a restricted user typed, and that must not change the filter
+/// (NAN-6307).
+fn arithmetic_predicate_expr(input: &str, is_search: bool) -> ParseResult<'_, SearchExpr> {
+    let not_one = || nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Verify));
+    let start = input.len() - input.trim_start().len();
+    if !input[start..].starts_with('(') {
+        return Err(not_one());
     }
+    let is_predicate = |e: &EvalExpression| eval_contains_arithmetic(e) && eval_is_boolean(e);
+    let group_end = || Some(start + 2 + closing_bracket(&input[start + 1..], b'(', b')')?);
 
-    let (remaining, expression) = eval_predicate_expression(input)?;
-    if eval_contains_arithmetic(&expression) && eval_is_boolean(&expression) {
-        Ok((remaining, SearchExpr::EvalPredicate(expression)))
-    } else {
-        Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Verify,
-        )))
+    let (mut rest, mut expression) = eval_predicate_expression(input)?;
+    if !is_predicate(&expression) {
+        // `(a > b + c) NOT in(x, 1)`: the eval grammar takes the next term as
+        // `… NOT IN (…)`. What follows must not change how the group reads.
+        // Only then is the group worth a second look: a parse that stopped at
+        // its end has already said what is in it.
+        if !eval_contains_arithmetic(&expression) {
+            return Err(not_one());
+        }
+        let end = group_end().filter(|end| input.len() - rest.len() > *end).ok_or_else(not_one)?;
+        let (after, group) = super::uncharged(|| eval_predicate_expression(&input[start..end]))?;
+        if !after.trim().is_empty() || !is_predicate(&group) {
+            return Err(not_one());
+        }
+        (rest, expression) = (&input[end..], group);
     }
+    // Only a comparison with a plain left side can be an ordinary filter.
+    let plain_left = matches!(
+        &expression,
+        EvalExpression::BinaryOp { left, .. }
+            if matches!(**left, EvalExpression::Field(_) | EvalExpression::Literal(Value::String(_)))
+    );
+    if plain_left {
+        let end = group_end().ok_or_else(not_one)?;
+        if input[end..].trim_start() == rest.trim_start()
+            && super::uncharged(|| is_grouped_comparison(&input[start..end], is_search))
+        {
+            return Err(not_one());
+        }
+    }
+    Ok((rest, SearchExpr::EvalPredicate(expression)))
+}
+
+/// Whether `text` is one `field <op> <expression>` filter inside one or more
+/// pairs of parentheses.
+fn is_grouped_comparison(text: &str, is_search: bool) -> bool {
+    // A pair that does not match leaves a `(` or `)` that `field_filter` stops at.
+    let mut text = text.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        text = inner.trim();
+    }
+    matches!(
+        field_filter(text, is_search),
+        Ok(("", SearchExpr::FieldFunctionFilter { .. }))
+    )
 }
 
 fn eval_contains_arithmetic(expr: &EvalExpression) -> bool {
@@ -964,7 +1019,7 @@ fn ioc_single_value(input: &str) -> ParseResult<'_, Value> {
     alt((
         map(quoted_string, Value::String),
         map(
-            take_while1(|c: char| !c.is_whitespace() && c != '|'),
+            verify(take_while1(|c: char| !c.is_whitespace() && c != '|'), closed_quotes),
             |s: &str| Value::String(s.to_string()),
         ),
     ))
@@ -977,14 +1032,17 @@ fn ioc_list_value(input: &str) -> ParseResult<'_, Value> {
     alt((
         map(quoted_string, Value::String),
         map(
-            take_while1(|c: char| {
-                !c.is_whitespace()
-                    && c != ','
-                    && c != ']'
-                    && c != ')'
-                    && c != '['
-                    && c != '('
-            }),
+            verify(
+                take_while1(|c: char| {
+                    !c.is_whitespace()
+                        && c != ','
+                        && c != ']'
+                        && c != ')'
+                        && c != '['
+                        && c != '('
+                }),
+                closed_quotes,
+            ),
             |s: &str| Value::String(s.to_string()),
         ),
     ))
@@ -1215,6 +1273,7 @@ fn word_comparator_filter(input: &str, is_search: bool) -> ParseResult<'_, Searc
 /// eval operand grammar, which stops before a following AND/OR (NAN-3384).
 /// Supports quoted field names for fields with spaces.
 fn field_filter(input: &str, is_search: bool) -> ParseResult<'_, SearchExpr> {
+    let started_quoted = input.starts_with(['"', '\'']);
     let (input, field) = lhs_field_name(input, is_search)?;
     let (input, _) = multispace0(input)?;
     let (input, op) = comparator(input)?;
@@ -1341,8 +1400,34 @@ fn field_filter(input: &str, is_search: bool) -> ParseResult<'_, SearchExpr> {
         ));
     }
 
+    // `"a b"=("/x")`: with a quoted name, `where` reads `"a b"="/x"` as two
+    // strings and `"a b"=/x` may be the start of a regex. The printer needs a
+    // spelling that can only be the filter (NAN-6307).
+    if !is_search && started_quoted && !is_comparison_op && first_char == Some('(') {
+        let (input, text) = delimited(
+            pair(char('('), multispace0),
+            quoted_string,
+            pair(multispace0, char(')')),
+        )
+        .parse(input)?;
+        return Ok((
+            input,
+            SearchExpr::FieldFilter { field: field_str, op, value: Value::String(text) },
+        ));
+    }
+
     // Otherwise, parse as a simple filter value (number, IP, bool, interval, quoted string)
+    let from_value = input;
     let (input, value) = filter_value(input)?;
+    // `"a b"=/x\/` is a regex with no closing `/`. As a plain value it could
+    // not be printed back: a quoted name takes no quoted value in `where`.
+    let written = &from_value[..from_value.len() - input.len()];
+    if !is_search && started_quoted && written.starts_with('/') && written.contains("\\/") {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
 
     Ok((
         input,
@@ -1534,12 +1619,21 @@ pub(super) fn keyword(input: &str) -> ParseResult<'_, String> {
     alt((quoted_string, url_keyword_string, unquoted_keyword)).parse(input)
 }
 
+/// A bare IOC value or URL with both kinds of quote holds a quoted value that
+/// was never closed (`ioc="'`), and no quoted form could write it back.
+fn closed_quotes(value: &str) -> bool {
+    !(value.contains('"') && value.contains('\''))
+}
+
 /// Parse a URL as a keyword string (http:// or https:// followed by URL characters)
 fn url_keyword_string(input: &str) -> ParseResult<'_, String> {
     let (remaining, scheme) = alt((tag("https://"), tag("http://"))).parse(input)?;
-    let (remaining, rest) = nom::bytes::complete::take_while(|c: char| {
-        !c.is_whitespace() && c != '|' && c != ')' && c != '('
-    })
+    let (remaining, rest) = verify(
+        nom::bytes::complete::take_while(|c: char| {
+            !c.is_whitespace() && c != '|' && c != ')' && c != '('
+        }),
+        closed_quotes,
+    )
     .parse(remaining)?;
     Ok((remaining, format!("{}{}", scheme, rest)))
 }

@@ -21,7 +21,8 @@ use crate::detection::{Tier0DetectionEngine, Tier0RuleFloodBreaker, Tier0SignalR
 use crate::ingest::enrich::{EnrichmentGrant, IngestEnricher};
 use crate::ingest::fingerprint::DEFAULT_TENANT_ID;
 use crate::ingest::registry::{
-    parse_ingest_timezone, parse_rfc3164_with_tz_ms, IngestTimeZone, ParserRegistry,
+    is_pipeline_failure_record, parse_ingest_timezone, parse_rfc3164_with_tz_ms, IngestTimeZone,
+    ParserRegistry,
 };
 use crate::ingest::server::{FallibleIngestSink, IngestPauseGate, IngestSink};
 use crate::ingest::{
@@ -1171,7 +1172,7 @@ pub fn syslog_line_to_ocsf_record_with_tz(
     // Push P0-5 / NAN-4907: Use the untrusted parse path (disables `try_direct_ocsf`) so raw
     // syslog senders cannot spoof arbitrary OCSF `class_uid` / `metadata.log_source` / `source_type`
     // by sending pre-formed OCSF JSON on `:514`.
-    let parsed_outcome = registry.try_parse_raw_for_tenant_untrusted_outcome(
+    let parsed_outcome = registry.try_parse_raw_for_tenant_untrusted_with_origin(
         tenant_id,
         None,
         trimmed,
@@ -1182,8 +1183,15 @@ pub fn syslog_line_to_ocsf_record_with_tz(
     if matches!(parsed_outcome, Ok(None)) {
         return None;
     }
-    if let Ok(Some(mut rec)) = parsed_outcome {
-        if rec.class_uid != 0 {
+    if let Ok(Some((mut rec, from_pipeline))) = parsed_outcome {
+        // f149: a tenant pipeline may mask this line, so its result is final. Rebuilding the event
+        // from the raw line, as done below for unparsed lines, would store what it withheld.
+        if is_pipeline_failure_record(&rec) {
+            strip_reserved_and_tag_syslog(&mut rec, registry, transport, peer_addr);
+            stamp_record_authoritative_tenant(&mut rec, tenant_id);
+            return Some(rec);
+        }
+        if rec.class_uid != 0 || from_pipeline {
             let is_priv_src = |s: &str| {
                 let t = s.trim();
                 t.eq_ignore_ascii_case("detection_finding")
@@ -1225,7 +1233,10 @@ pub fn syslog_line_to_ocsf_record_with_tz(
                     rec.remint_id_if_routing_stale();
                 }
             }
-            ensure_syslog_metadata(&mut rec, registry, &parsed, transport, peer_addr);
+            strip_reserved_and_tag_syslog(&mut rec, registry, transport, peer_addr);
+            if !from_pipeline {
+                add_syslog_header_fields(&mut rec, &parsed);
+            }
             stamp_record_authoritative_tenant(&mut rec, tenant_id);
             return Some(rec);
         }
@@ -1358,10 +1369,11 @@ pub fn syslog_line_to_ocsf_record_with_tz(
     Some(rec)
 }
 
-fn ensure_syslog_metadata(
+/// Stamp the listener's own facts (source, transport, peer) on a parsed record. Adds nothing taken
+/// from the line itself, so it is safe on records a tenant pipeline masked or withheld.
+fn strip_reserved_and_tag_syslog(
     rec: &mut OcsfRecord,
     registry: &ParserRegistry,
-    parsed: &ParsedSyslogMessage,
     transport: &str,
     peer_addr: SocketAddr,
 ) {
@@ -1379,11 +1391,6 @@ fn ensure_syslog_metadata(
     if let Some(Value::Object(ref mut m)) = payload.get_mut("metadata") {
         m.insert("log_source".to_string(), json!(SYSLOG_LOG_SOURCE));
     }
-    if payload.get("device").is_none() {
-        if let Some(ref host) = parsed.hostname {
-            payload.insert("device".to_string(), json!({ "hostname": host }));
-        }
-    }
     if payload.get("src_endpoint").is_none() {
         payload.insert(
             "src_endpoint".to_string(),
@@ -1397,16 +1404,38 @@ fn ensure_syslog_metadata(
         // Strip untrusted `_nano_*` fields on external syslog input.
         u.retain(|k, _| !k.starts_with("_nano_"));
         u.insert("syslog_transport".to_string(), json!(transport));
-        if !parsed.structured_data.is_empty() {
-            u.insert(
-                "syslog_structured_data".to_string(),
-                Value::Object(parsed.structured_data.clone()),
-            );
-        }
     }
     rec.wire_bytes = serde_json::to_vec(&rec.payload)
         .map(|b| b.len())
         .unwrap_or(rec.wire_bytes);
+}
+
+/// Add fields read from the syslog header (host, structured data) that the parser left out.
+fn add_syslog_header_fields(rec: &mut OcsfRecord, parsed: &ParsedSyslogMessage) {
+    let Value::Object(ref mut payload) = rec.payload else {
+        return;
+    };
+    let mut changed = false;
+    if payload.get("device").is_none() {
+        if let Some(ref host) = parsed.hostname {
+            payload.insert("device".to_string(), json!({ "hostname": host }));
+            changed = true;
+        }
+    }
+    if !parsed.structured_data.is_empty() {
+        if let Some(Value::Object(u)) = payload.get_mut("unmapped") {
+            u.insert(
+                "syslog_structured_data".to_string(),
+                Value::Object(parsed.structured_data.clone()),
+            );
+            changed = true;
+        }
+    }
+    if changed {
+        rec.wire_bytes = serde_json::to_vec(&rec.payload)
+            .map(|b| b.len())
+            .unwrap_or(rec.wire_bytes);
+    }
 }
 
 /// Alias for [`SyslogListenerConfig`] for concise call-site imports.

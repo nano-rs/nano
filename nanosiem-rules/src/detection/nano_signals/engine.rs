@@ -23,7 +23,7 @@ use nanosiem_core::extensions::{
     AlertCasePermissions, CaseGroupingHook, NoopCaseGroupingHook, NoopShadowInvestigationHook,
     ShadowInvestigationHook,
 };
-use nanosiem_core::models::{Alert, AlertMode, DetectionRule, RuleMode};
+use nanosiem_core::models::{Alert, AlertMode, DetectionMode, DetectionRule, RuleMode};
 use nanosiem_core::schema::entities::alert_primary_entity;
 use nanosiem_core::webhooks::WebhookService;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ use super::hooks::{
 use super::pg_store::{
     batch_insert_alerts_in_tx, batch_insert_alerts_on_pool, batch_persist_findings_outbox_in_tx,
     batch_persist_review_rows_in_tx, batch_preload_rules,
-    batch_record_alert_hook_obligations_in_tx, flush_review_rows, insert_alert_in_tx,
+    batch_record_alert_hook_obligations_in_tx, claim_live_matches, flush_review_rows, insert_alert_in_tx,
     is_anyhow_pool_or_io_error, is_pool_or_io_error, load_global_risk_weight,
     lookup_existing_alert, lookup_existing_alert_in_tx, lookup_existing_alerts,
     persist_finding_outbox_idempotent_in_tx,
@@ -56,6 +56,7 @@ use super::pg_store::{
     upsert_tier0_gap_in_tx, GdprBatchCache, ALERT_BATCH_CHUNK_SIZE, OUTBOX_STORE_BATCH_CHUNK_SIZE,
     TIER0_TX_ALERT_BATCH_SIZE, TIER0_TX_NON_ALERT_BATCH_SIZE,
 };
+use super::alerted::{look_up, AlertKey, SlowLookups, LOOKUP_TIMEOUT};
 use super::scope::{
     estimate_tier0_gap_start_ms, live_finding_dedup_key, severity_label,
     signal_tenant_in_rule_scope, NanoSignalProcessorConfig, DEFAULT_FINDINGS_RETRY_ATTEMPTS,
@@ -320,6 +321,7 @@ pub struct NanoSignalEngine {
     case_grouping: Arc<dyn CaseGroupingHook>,
     shadow_investigation: Arc<dyn ShadowInvestigationHook>,
     webhook_service: Option<WebhookService>,
+    slow_lookups: Mutex<SlowLookups>,
     /// Shared process-local semaphore bounding total concurrent post-alert hook lanes across
     /// Tier-0, Tier-1, and pending hook drain so parallel callers cannot multiply PG pool demand
     /// (`Wave 2 P1 #7`).
@@ -368,8 +370,18 @@ impl NanoSignalEngine {
             case_grouping: Arc::new(NoopCaseGroupingHook),
             shadow_investigation: Arc::new(NoopShadowInvestigationHook),
             webhook_service: None,
+            slow_lookups: Mutex::default(),
             alert_hook_sem: Arc::new(tokio::sync::Semaphore::new(alert_hook_permits)),
         }
+    }
+
+    /// See [`NanoSignalEvaluator::with_risk_stage_reader`].
+    pub fn with_risk_stage_reader(
+        self,
+        reader: crate::detection::risk::RiskStageReader,
+    ) -> Self {
+        self.with_evaluator(|e| e.set_risk_stage_reader(reader));
+        self
     }
 
     pub fn pg_pool(&self) -> &PgPool {
@@ -3397,6 +3409,81 @@ impl NanoSignalEngine {
         // until the holder commits suppression (or fails/drops) so suppression semantics
         // remain 100% identical to serial evaluation with zero double-alerting.
         let mut remaining_indices: Vec<usize> = (0..alerts.len()).collect();
+        // Matches that have an alert under another key than the one they would get now: from
+        // v2.7.6 and older, from before a change of the rule, or from another window (NAN-6345).
+        let earlier: Vec<(usize, Uuid, AlertKey)> = alerts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, alert)| {
+                let rule = rules_by_id.get(&alert.rule_id)?;
+                let key = AlertKey::of(alert, rule.alert_mode)
+                    .without_own(rule.detection_mode == DetectionMode::RealTime);
+                (matches!(rule.mode, RuleMode::Alerting) && !key.is_empty())
+                    .then_some((idx, rule.id, key))
+            })
+            .collect();
+        if !earlier.is_empty() {
+            let keys: Vec<(Uuid, &AlertKey)> = earlier.iter().map(|(_, r, k)| (*r, k)).collect();
+            let slow = || self.slow_lookups.lock().unwrap_or_else(|e| e.into_inner());
+            let without_groups = slow().skipped(std::time::Instant::now());
+            let lookup = look_up(&self.pg_pool, &keys, &without_groups);
+            let lookup = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the lookup timed out")));
+            let (mut skip, held): (HashSet<usize>, Vec<usize>) = match lookup {
+                Ok(lookup) => {
+                    slow().note(&lookup, std::time::Instant::now());
+                    let known = earlier.iter().zip(&lookup.found).filter(|(_, hit)| **hit);
+                    let known: HashSet<usize> = known.map(|((idx, _, _), _)| *idx).collect();
+                    report.pg_deduped += known.len();
+                    (known, lookup.undecided.iter().map(|&i| earlier[i].0).collect())
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Could not look up existing alerts");
+                    (HashSet::new(), earlier.iter().map(|(idx, _, _)| *idx).collect())
+                }
+            };
+            if !held.is_empty() {
+                tracing::warn!(
+                    alerts = held.len(),
+                    "Not known whether these alerts are new; holding them for the next run"
+                );
+            }
+            for idx in held {
+                report.transient_errors += 1;
+                report.failed_alerts += 1;
+                report.failed_rule_ids.insert(alerts[idx].rule_id.clone());
+                skip.insert(idx);
+            }
+            remaining_indices.retain(|idx| !skip.contains(idx));
+        }
+        let live: Vec<(usize, &DetectionRule, &NanoDetectionAlert)> = remaining_indices
+            .iter()
+            .filter_map(|&idx| {
+                let rule = rules_by_id.get(&alerts[idx].rule_id).copied()?;
+                (rule.mode == RuleMode::Live
+                    && rule.detection_mode != DetectionMode::RealTime
+                    && !alerts[idx].dedup_hash.is_empty())
+                .then_some((idx, rule, &alerts[idx]))
+            })
+            .collect();
+        // Live matches that are stored already.
+        let mut stored_live: HashSet<usize> = HashSet::new();
+        if !live.is_empty() {
+            match claim_live_matches(&self.pg_pool, &live).await {
+                Ok(new) => {
+                    let known: HashSet<usize> =
+                        live.iter().map(|(idx, ..)| *idx).filter(|idx| !new.contains(idx)).collect();
+                    report.pg_deduped += known.len();
+                    remaining_indices.retain(|idx| !known.contains(idx));
+                    stored_live = new;
+                }
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "Could not store live matches; their findings may repeat in the next run"
+                ),
+            }
+        }
         while !remaining_indices.is_empty() {
             let mut deferred_indices: Vec<usize> = Vec::new();
             let mut wave_cooldown_guard = InflightCooldownKeysGuard {
@@ -3450,7 +3537,9 @@ impl NanoSignalEngine {
                             }
                         }
                         NanoSignalOutcome::WindowDeduped => {
-                            buffer_review_events(&mut review_rows, rule, &plan.matched_events);
+                            if !stored_live.contains(&idx) {
+                                buffer_review_events(&mut review_rows, rule, &plan.matched_events);
+                            }
                             report.window_deduped += 1;
                             match rule.mode {
                                 RuleMode::Alerting => {
@@ -3466,7 +3555,9 @@ impl NanoSignalEngine {
                             }
                         }
                         NanoSignalOutcome::LiveMatchReady => {
-                            buffer_review_events(&mut review_rows, rule, &plan.matched_events);
+                            if !stored_live.contains(&idx) {
+                                buffer_review_events(&mut review_rows, rule, &plan.matched_events);
+                            }
                             if let Some(finding) = plan.finding_2004.take() {
                                 pending_findings
                                     .entry(plan.tenant_id.clone())

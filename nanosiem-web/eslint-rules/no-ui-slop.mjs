@@ -16,6 +16,11 @@
 //     raw `<button>`s are capped per file (NAN-6262). Whole-row click targets,
 //     menu rows and tree toggles may opt out with a comment:
 //     `{/* deslop-allow: raw-button - <why> */}`.
+//   - `nano/no-raw-table`: use <Table> from @/components/ui/table so rows keep
+//     guaranteed 12px outer edge padding on hover/selection (NAN-6290). Existing
+//     raw `<table>`s are capped per file; `src/components/ui/table.tsx` and
+//     `src/components/search/**` are exempt. Specialized grids may opt out with
+//     `{/* deslop-allow: raw-table - <why> */}`.
 //   - `nano/no-fixed-palette-color`: fixed Tailwind colors (`violet-500`) skip
 //     the theme engine; use theme tokens. Existing uses are capped per file.
 //   - `nano/no-mid-dot-separator`: warns on bare JSX middle-dot (`>·<` / `{'·'}`)
@@ -62,6 +67,7 @@ const PALETTE_COLOR_RE =
   /(?<![\w-])(?:bg|text|border(?:-[xytrblse])?|ring(?:-offset)?|outline|divide|fill|stroke|from|via|to|decoration|accent|caret|shadow|placeholder)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|[1-9]00|950)(?![\w-])/g;
 
 const ALLOW_RAW_BUTTON_RE = /deslop-allow:\s*raw-button\b/;
+const ALLOW_RAW_TABLE_RE = /deslop-allow:\s*raw-table\b/;
 const ALLOW_PALETTE_RE = /deslop-allow:\s*palette\b/;
 const ALLOW_INDENT_RE = /deslop-allow:\s*indent\b/;
 const ALLOW_MID_DOT_RE = /deslop-allow:\s*mid-dot\b/;
@@ -268,6 +274,32 @@ const noRawButton = {
       },
       'Program:exit'() {
         reportOverLimit(context, violations, 'noRawButton');
+      },
+    };
+  },
+};
+
+const noRawTable = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Use the shared <Table> from @/components/ui/table instead of a raw <table>.' },
+    schema: RATCHET_SCHEMA,
+    messages: {
+      noRawTable:
+        'Use <Table> from @/components/ui/table (`density="comfortable"` or `"compact"` with optional `bleed`) so rows keep 12px outer edge padding on hover/selection. This file has {{count}} raw <table>, the cap is {{max}}. For specialized spreadsheet/markdown tables add `deslop-allow: raw-table`.',
+    },
+  },
+  create(context) {
+    const sourceCode = context.sourceCode;
+    const violations = [];
+    return {
+      JSXOpeningElement(node) {
+        if (node.name.type !== 'JSXIdentifier' || node.name.name !== 'table') return;
+        if (hasAllowComment(sourceCode, node, ALLOW_RAW_TABLE_RE)) return;
+        violations.push({ node });
+      },
+      'Program:exit'() {
+        reportOverLimit(context, violations, 'noRawTable');
       },
     };
   },
@@ -545,6 +577,7 @@ export default {
     'no-sparkle-icons': noSparkleIcons,
     'no-colored-left-accent': noColoredLeftAccent,
     'no-raw-button': noRawButton,
+    'no-raw-table': noRawTable,
     'no-fixed-palette-color': noFixedPaletteColor,
     'no-mid-dot-separator': noMidDotSeparator,
     'no-uppercase-eyebrow': noUppercaseEyebrow,

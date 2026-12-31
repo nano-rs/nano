@@ -1277,6 +1277,60 @@ pub fn effective_daily_cap_for_attempt(max_heals_per_day: i32, prior_failures: u
     }
 }
 
+/// [`effective_daily_cap_for_attempt`] for a target that may only draw from the first half of the
+/// day's attempts even without a failure (`NAN-6317`): one that already had its attempt today, or
+/// one that only its sender names. The other half stays free for sources a person set up.
+pub(crate) fn daily_cap_for_target(
+    max_heals_per_day: i32,
+    prior_failures: u32,
+    attempted_today: bool,
+    named_by_sender: bool,
+) -> i32 {
+    let first_half_only = attempted_today || named_by_sender;
+    effective_daily_cap_for_attempt(max_heals_per_day, prior_failures.max(u32::from(first_half_only)))
+}
+
+/// Whether nano/etch registered this source itself, from a name a sender declared.
+fn is_auto_registered(source: &LogSource) -> bool {
+    source
+        .description
+        .as_deref()
+        .is_some_and(|d| d.starts_with(AUTO_REGISTERED_DESCRIPTION_MARKER))
+}
+
+/// Whether only a sender vouches for a target: no log source that a person set up matches `keys`.
+/// `false` while there is no such source at all, because then there is nobody to keep attempts for.
+pub(crate) fn named_only_by_sender(sources: &[LogSource], keys: &[&str]) -> bool {
+    let mut person_made =
+        sources.iter().filter(|s| s.kind != "enrichment" && !is_auto_registered(s)).peekable();
+    person_made.peek().is_some() && !person_made.any(|s| log_source_matches_any_key(s, keys))
+}
+
+/// `(tenant_id, target_key)` of every target that already asked for an attempt today (UTC). A
+/// deferred target counts too: its lease row no longer tells whether it had an attempt before.
+async fn load_targets_attempted_today(pool: &PgPool) -> HashSet<(String, String)> {
+    let res: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        r#"
+        SELECT tenant_id, target_key
+        FROM etch_auto_heal_leases
+        WHERE started_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+          AND status <> 'reserve_failed'
+        LIMIT 10000
+        "#,
+    )
+    .fetch_all(pool)
+    .await;
+    match res {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(err) => {
+            if !is_pg_undefined_table(&err) {
+                tracing::warn!(error = ?err, "failed loading today's auto-heal targets");
+            }
+            HashSet::new()
+        }
+    }
+}
+
 /// Maximum number of `cycle_budget` slots Phase 1 retrying targets (`prior_failures > 0`) may
 /// consume within a single cycle so untried Phase 1b / Phase 2 sources always retain cycle headroom
 /// (`NAN-6226`).
@@ -2043,7 +2097,8 @@ pub fn is_never_deployed_unfinished_with_history(
 ///   `ever_deployed_ids`) bypass `custom_handwritten_vrl` ONLY when ALL of:
 ///   1. `!ls.source_parser_linked` (not a catalog-linked parser)
 ///   2. NOT a `# nano-pipe-v2` visual plan
-///   3. Provably broken/unvalidated (`!ls.validated && compile_vrl_safe(&ls.parser_vrl).is_err()`)
+///   3. Provably broken/unvalidated (`!ls.validated` and the compiler rejects `ls.parser_vrl`; a
+///      program that could not be checked is not broken)
 ///
 /// Valid/compilable custom VRLs staged via Terraform, API, CLI, or catalog import are
 /// strictly protected and never hijacked by Phase 1b.
@@ -2067,7 +2122,11 @@ fn is_broken_never_deployed_placeholder_vrl(
     {
         return false;
     }
-    !ls.validated && ocsf_forge::verifier::compile_vrl_safe(&ls.parser_vrl).is_err()
+    !ls.validated
+        && matches!(
+            ocsf_forge::verifier::compile_vrl_checked(&ls.parser_vrl),
+            Err(ocsf_forge::verifier::CompileError::Rejected(_))
+        )
 }
 
 /// Returns `true` when a single PostgreSQL `log_sources` row opts out of autonomous Etch
@@ -2309,7 +2368,13 @@ pub(crate) fn candidate_beats_live_vrl_non_base_rate(
         .map_err(|e| format!("candidate parser.yaml parse failed: {e:#}"))?;
     let cand_prog = ocsf_forge::verifier::compile_vrl_safe(&parsed_cand.parser_vrl)
         .map_err(|e| format!("candidate VRL compile failed: {e}"))?;
-    let live_prog = ocsf_forge::verifier::compile_vrl_safe(live_vrl).ok();
+    let live_prog = match ocsf_forge::verifier::compile_vrl_checked(live_vrl) {
+        Ok(program) => Some(program),
+        Err(ocsf_forge::verifier::CompileError::Rejected(_)) => None,
+        Err(ocsf_forge::verifier::CompileError::NotChecked(error)) => {
+            return Err(format!("the live VRL could not be checked: {error}"));
+        }
+    };
 
     let is_clean_non_base = |out: &Value| -> bool {
         let class_uid = out.get("class_uid").and_then(Value::as_i64).unwrap_or(0);
@@ -2328,11 +2393,11 @@ pub(crate) fn candidate_beats_live_vrl_non_base_rate(
     let mut retained_from_live = 0usize;
     for sample in eval_samples {
         let l_ok = live_prog.as_ref().is_some_and(|lp| {
-            ocsf_forge::verifier::execute_vrl_on_sample(&lp.program, sample)
+            ocsf_forge::verifier::execute_vrl_on_sample(lp, sample)
                 .ok()
                 .is_some_and(|out| is_clean_non_base(&out))
         });
-        let c_ok = ocsf_forge::verifier::execute_vrl_on_sample(&cand_prog.program, sample)
+        let c_ok = ocsf_forge::verifier::execute_vrl_on_sample(&cand_prog, sample)
             .ok()
             .is_some_and(|out| is_clean_non_base(&out));
         if l_ok {
@@ -2346,6 +2411,10 @@ pub(crate) fn candidate_beats_live_vrl_non_base_rate(
         }
     }
 
+    // A sample that a limit stopped says nothing about how much a parser parses (NAN-6314).
+    if let Some(error) = live_prog.as_ref().and_then(|p| p.stopped()).or_else(|| cand_prog.stopped()) {
+        return Err(format!("the non-regression check did not run on every sample: {error}"));
+    }
     if cand_ok <= live_ok {
         return Err(format!(
             "candidate non-Base parse rate ({cand_ok}/{}) did not strictly beat live generated VRL ({live_ok}/{})",
@@ -2573,10 +2642,14 @@ pub fn classify_phase1b_candidate_with_version_and_history(
     }
 
     // Never forge over an already-active, deployed source whose events are cleanly parsed OCSF.
+    // Exception (`NAN-6433`): an active `. = .` passthrough source with unmatched catalog shapes
+    // (e.g. an unresolved `source_type` hint hitting `hint_unresolved_fallback` to another parser)
+    // is NOT natively parsed OCSF and must fall through to `passthrough_vrl` eligibility.
     if source.deployed
         && source.lifecycle_status == "active"
         && typed_ocsf_24h > 0
         && unclassified_24h == 0
+        && !(is_passthrough && has_unmatched_catalog_samples)
     {
         return Phase1bEligibility::Skip("already_parsed_ocsf");
     }
@@ -2603,6 +2676,29 @@ pub fn classify_phase1b_candidate_with_version_and_history(
     Phase1bEligibility::Skip("healthy_active_source")
 }
 
+/// Auto-heal's name in the worker queue: it gets one user's share.
+pub(crate) const AUTO_HEAL: &str = "auto-heal";
+
+/// Run parser execution off the async threads: a stored program runs in a worker process and can
+/// take seconds (NAN-6314). `None` when it panicked.
+async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    match ocsf_forge::vrl_sandbox::run_job_for(AUTO_HEAL, work).await {
+        Ok(result) => Some(result),
+        Err(error) => {
+            tracing::error!(%error, "auto-heal parser check failed");
+            None
+        }
+    }
+}
+
+/// [`filter_unparsed_rare_shape_exemplars`]; keeps every sample when the check fails.
+async fn blocking_filter_unparsed(live_yaml: &str, samples: Vec<String>) -> Vec<String> {
+    let (yaml, checked) = (live_yaml.to_string(), samples.clone());
+    run_blocking(move || filter_unparsed_rare_shape_exemplars(&yaml, checked))
+        .await
+        .unwrap_or(samples)
+}
+
 /// NAN-6208 P1-2: Pre-filter rare-shape exemplars against the live parser's VRL BEFORE
 /// reserving daily budget or running repair. Drops any exemplar that the live parser ALREADY
 /// parses to a valid non-zero OCSF `class_uid` without `unmapped.parse_fallback` or
@@ -2623,7 +2719,7 @@ pub(crate) fn filter_unparsed_rare_shape_exemplars(
     samples
         .into_iter()
         .filter(|sample| {
-            match ocsf_forge::verifier::execute_vrl_on_sample(&compiled.program, sample) {
+            match ocsf_forge::verifier::execute_vrl_on_sample(&compiled, sample) {
                 Ok(out) => {
                     let class_uid = out.get("class_uid").and_then(Value::as_i64).unwrap_or(0);
                     let is_fallback = out
@@ -2663,7 +2759,7 @@ pub(crate) fn candidate_has_effective_change_for_samples(
         let compiled = ocsf_forge::verifier::compile_vrl_safe(&parsed.parser_vrl).ok()?;
         let mut clean = 0usize;
         for sample in samples {
-            if let Ok(out) = ocsf_forge::verifier::execute_vrl_on_sample(&compiled.program, sample)
+            if let Ok(out) = ocsf_forge::verifier::execute_vrl_on_sample(&compiled, sample)
             {
                 let class_uid = out.get("class_uid").and_then(Value::as_i64).unwrap_or(0);
                 let is_fallback = out
@@ -2886,12 +2982,88 @@ pub fn should_trigger_rare_unseen_shape(catalog: Option<&ForgeLiveSamplesRespons
 pub fn count_auto_registered_sources(sources: &[LogSource]) -> usize {
     sources
         .iter()
-        .filter(|s| {
-            s.description
-                .as_deref()
-                .is_some_and(|d| d.starts_with(AUTO_REGISTERED_DESCRIPTION_MARKER))
-        })
+        .filter(|s| is_auto_registered(s))
         .count()
+}
+
+/// Walk `builtin_dirs` once and collect every lowercased route key owned by a built-in parser:
+/// directory stems, `name`, `source_type`, and all `match_values` entries (plus `_ocsf` /
+/// stripped-`_ocsf` variants). Intended to run inside `tokio::task::spawn_blocking` once per
+/// auto-heal cycle so Phase 2b checks built-in collisions in O(1) without blocking Tokio workers
+/// and covers multi-alias built-ins (e.g. `zeek_dns`, `okta_system_log`, `gws_admin`; `NAN-6433`).
+pub fn collect_builtin_parser_keys(builtin_dirs: &[std::path::PathBuf]) -> HashSet<String> {
+    const MAX_BUILTIN_DIR_SCAN: usize = 512;
+    const MAX_BUILTIN_YAML_BYTES: u64 = 2 * 1024 * 1024;
+
+    let mut keys = HashSet::new();
+    let mut insert_variants = |raw: &str| {
+        let lc = raw.trim().to_ascii_lowercase();
+        if lc.is_empty() {
+            return;
+        }
+        if let Some(base) = lc.strip_suffix("_ocsf") {
+            if !base.is_empty() {
+                keys.insert(base.to_string());
+            }
+        } else {
+            keys.insert(format!("{lc}_ocsf"));
+        }
+        keys.insert(lc);
+    };
+
+    for builtin_dir in builtin_dirs {
+        if !builtin_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(builtin_dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(MAX_BUILTIN_DIR_SCAN) {
+            let entry_path = entry.path();
+            let yaml_path = entry_path.join("parser.yaml");
+            let Ok(meta) = std::fs::metadata(&yaml_path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_BUILTIN_YAML_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&yaml_path) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Some(stem) = entry_path.file_name().and_then(|s| s.to_str()) {
+                insert_variants(stem);
+            }
+            let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+                continue;
+            };
+            let Some(map) = doc.as_mapping() else {
+                continue;
+            };
+            for field in ["name", "source_type"] {
+                if let Some(val) = map
+                    .get(serde_yaml::Value::String(field.to_string()))
+                    .and_then(|v| v.as_str())
+                {
+                    insert_variants(val);
+                }
+            }
+            if let Some(seq) = map
+                .get(serde_yaml::Value::String("match_values".to_string()))
+                .and_then(|v| v.as_sequence())
+            {
+                for item in seq {
+                    if let Some(val) = item.as_str() {
+                        insert_variants(val);
+                    }
+                }
+            }
+        }
+    }
+
+    keys
 }
 
 /// Select bounded, security-validated unassigned route keys eligible for Phase 2b autonomous
@@ -2904,6 +3076,33 @@ pub fn select_auto_register_candidates<'a>(
     max_per_cycle: usize,
     max_per_tenant: usize,
 ) -> Vec<&'a UnassignedSource> {
+    let empty_builtins = HashSet::new();
+    select_auto_register_candidates_excluding_builtins(
+        offered,
+        existing_auto_registered,
+        now_ms,
+        settle_secs,
+        max_per_cycle,
+        max_per_tenant,
+        &empty_builtins,
+    )
+}
+
+/// Built-in-aware variant of [`select_auto_register_candidates`] (`NAN-6433`):
+/// skips route keys present in `builtin_keys` (collected once per cycle via
+/// [`collect_builtin_parser_keys`]) in O(1) BEFORE applying `max_per_cycle`, so built-in sources
+/// (e.g. `linux_journald` emitting `class_uid = 0` for non-security systemd messages, or multi-alias
+/// built-ins like `zeek_dns` / `okta_system_log`) neither create orphan disabled `draft`
+/// `log_sources` rows nor starve real unassigned feeds.
+pub fn select_auto_register_candidates_excluding_builtins<'a>(
+    offered: &'a [UnassignedSource],
+    existing_auto_registered: usize,
+    now_ms: i64,
+    settle_secs: i64,
+    max_per_cycle: usize,
+    max_per_tenant: usize,
+    builtin_keys: &HashSet<String>,
+) -> Vec<&'a UnassignedSource> {
     let remaining_tenant_cap = max_per_tenant.saturating_sub(existing_auto_registered);
     let cap = max_per_cycle.min(remaining_tenant_cap);
     if cap == 0 {
@@ -2915,6 +3114,14 @@ pub fn select_auto_register_candidates<'a>(
             break;
         }
         if !cand.convertible || !is_valid_auto_register_slug(&cand.route_key) {
+            continue;
+        }
+        let key_lc = cand.route_key.trim().to_ascii_lowercase();
+        if builtin_keys.contains(&key_lc)
+            || key_lc
+                .strip_suffix("_ocsf")
+                .is_some_and(|base| builtin_keys.contains(base))
+        {
             continue;
         }
         let count_usize = usize::try_from(cand.events_24h).unwrap_or(usize::MAX);
@@ -2936,14 +3143,17 @@ pub fn is_unassigned_route_key_already_parsed_ocsf(
     unclassified_24h: u64,
     catalog_probe: Option<&ForgeLiveSamplesResponse>,
 ) -> bool {
-    if typed_ocsf_24h > 0 && unclassified_24h == 0 {
+    if is_native_signals_route_key(route_key) && unclassified_24h == 0 {
         return true;
     }
-    if matches!(
-        route_key.trim().to_ascii_lowercase().as_str(),
-        "signals" | "signal"
-    ) && unclassified_24h == 0
-    {
+    // NAN-6433: If SourceShapeCatalog recorded ANY unmatched/drifted shape for this route key
+    // (including `hint_unresolved_fallback` events where a fallback parser emitted a non-zero
+    // `class_uid` so `typed_ocsf_24h > 0 && unclassified_24h == 0`), it is NOT natively parsed
+    // OCSF — leave it as a `draft` so Phase 1b forges a dedicated parser for it.
+    if catalog_probe.is_some_and(|probe| probe.unmatched_shapes_seen > 0) {
+        return false;
+    }
+    if typed_ocsf_24h > 0 && unclassified_24h == 0 {
         return true;
     }
     if let Some(probe) = catalog_probe {
@@ -3717,6 +3927,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
     let mut pg_parsers_cache: HashMap<String, TenantForgedParserIndex> = HashMap::new();
     let mut attempts_done = 0usize;
     let pg_backoff_counts = load_pg_backoff_failure_counts(&state.pool).await;
+    let attempted_today = load_targets_attempted_today(&state.pool).await;
     let mut attempted_slugs_this_cycle: HashSet<(String, String)> = HashSet::new();
     let mut phase1_retry_attempts = 0usize;
 
@@ -4102,7 +4313,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                     }
                 }
                 match pre_repair_row.as_ref() {
-                    Some(row) => filter_unparsed_rare_shape_exemplars(&row.yaml_body, out),
+                    Some(row) => blocking_filter_unparsed(&row.yaml_body, out).await,
                     None => out,
                 }
             } else {
@@ -4171,7 +4382,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                                 let bounded = select_auto_heal_samples(&raw_lines);
                                 let unparsed_only = match pre_repair_row.as_ref() {
                                     Some(row) => {
-                                        filter_unparsed_rare_shape_exemplars(&row.yaml_body, bounded)
+                                        blocking_filter_unparsed(&row.yaml_body, bounded).await
                                     }
                                     None => bounded,
                                 };
@@ -4255,8 +4466,12 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
         };
 
         let started_msg = format!("Auto-heal repair started for {}", snap.parser_name);
-        let effective_daily_cap =
-            effective_daily_cap_for_attempt(stored.max_heals_per_day, prior_pg_failures);
+        let effective_daily_cap = daily_cap_for_target(
+            stored.max_heals_per_day,
+            prior_pg_failures,
+            attempted_today.contains(&(tenant_id.clone(), cooldown_key.clone())),
+            tenant_id == deployment_tenant && named_only_by_sender(&all_log_sources, &opt_out_keys),
+        );
         match try_reserve_etch_auto_heal_attempt(
             &state.pool,
             effective_daily_cap,
@@ -4272,11 +4487,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                     &tenant_id,
                     &cooldown_key,
                     &lease_claim_token,
-                    if is_retry_reserve {
-                        "retry_budget_reserved"
-                    } else {
-                        "budget_exhausted"
-                    },
+                    "budget_exhausted",
                 )
                 .await;
                 if let Ok(mut t) = tracker.lock() {
@@ -4294,7 +4505,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                         prior_pg_failures,
                         effective_daily_cap,
                         max_heals_per_day = stored.max_heals_per_day,
-                        "deferring retrying Phase 1 target to reserve remaining daily cap for untried sources (NAN-6226)"
+                        "deferring Phase 1 target that may only use the first half of the daily cap (NAN-6226, NAN-6317)"
                     );
                     continue;
                 }
@@ -4497,11 +4708,13 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
 
                 // NAN-6208 P1-2 + NAN-6222 P3-6: Never promote a no-op revision when the candidate
                 // YAML produces zero effective change OR fails to improve a 0%-parsed Base Event parser.
-                if !candidate_has_effective_change_for_samples(
-                    prior_yaml.as_deref(),
-                    &candidate_yaml,
-                    &samples,
-                ) {
+                let (prior, candidate, on) = (prior_yaml.clone(), candidate_yaml.clone(), samples.clone());
+                let has_effective_change = run_blocking(move || {
+                    candidate_has_effective_change_for_samples(prior.as_deref(), &candidate, &on)
+                })
+                .await
+                .unwrap_or(false);
+                if !has_effective_change {
                     let prior_noop_failures =
                         noop_pg_backoff.as_ref().map_or(0, |r| r.entry.consecutive_failures);
                     let noop_entry = tracker
@@ -4526,7 +4739,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                         &tenant_id,
                         &cooldown_key,
                         &lease_claim_token,
-                        "noop",
+                        "rejected",
                     )
                     .await;
                     persist_pg_backoff_failure(
@@ -4570,7 +4783,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                             &tenant_id,
                             &cooldown_key,
                             &lease_claim_token,
-                            "aborted_manual_mode",
+                            "aborted_stale",
                         )
                         .await;
                         tracing::info!(
@@ -5442,6 +5655,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
             &deployment_tenant,
             &base_urls,
             token.as_deref(),
+            &builtin_dirs,
             &mut all_log_sources,
             &activity,
             &parse_by_key,
@@ -5460,6 +5674,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                 &log_source_store,
                 &mut pg_parsers_cache,
                 &pg_backoff_counts,
+                &attempted_today,
                 &mut attempted_slugs_this_cycle,
                 &all_log_sources,
                 &ever_deployed_source_ids,
@@ -5718,8 +5933,17 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
         let started_msg = format!("Auto-heal synth started for source {source_hint}");
         let effective_prior_failures =
             effective_phase2_prior_failures(prior_pg_failures, finish_prior_failures);
-        let effective_daily_cap =
-            effective_daily_cap_for_attempt(stored.max_heals_per_day, effective_prior_failures);
+        // Log sources belong to the deployment tenant; another tenant's names come from its senders.
+        let effective_daily_cap = daily_cap_for_target(
+            stored.max_heals_per_day,
+            effective_prior_failures,
+            attempted_today.contains(&(tenant_id.clone(), cooldown_key.clone())),
+            if tenant_id == deployment_tenant {
+                named_only_by_sender(&all_log_sources, &[&source_hint, &canonical_ocsf_name])
+            } else {
+                named_only_by_sender(&all_log_sources, &[])
+            },
+        );
         match try_reserve_etch_auto_heal_attempt(
             &state.pool,
             effective_daily_cap,
@@ -5735,11 +5959,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                     &tenant_id,
                     &cooldown_key,
                     &lease_claim_token,
-                    if is_retry_reserve {
-                        "retry_budget_reserved"
-                    } else {
-                        "budget_exhausted"
-                    },
+                    "budget_exhausted",
                 )
                 .await;
                 if let Ok(mut t) = tracker.lock() {
@@ -5752,7 +5972,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                         prior_pg_failures,
                         effective_daily_cap,
                         max_heals_per_day = stored.max_heals_per_day,
-                        "deferring retrying Phase 2 target to reserve remaining daily cap for untried sources (NAN-6226)"
+                        "deferring Phase 2 target that may only use the first half of the daily cap (NAN-6226, NAN-6317)"
                     );
                     continue;
                 }
@@ -6018,7 +6238,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                     &tenant_id,
                     &cooldown_key,
                     &lease_claim_token,
-                    "conflict_backoff",
+                    "failed",
                 )
                 .await;
                 persist_pg_backoff_failure(
@@ -6273,6 +6493,7 @@ async fn run_phase_2b_auto_register_unassigned(
     deployment_tenant: &str,
     base_urls: &[String],
     token: Option<&str>,
+    builtin_dirs: &[std::path::PathBuf],
     all_log_sources: &mut Vec<LogSource>,
     activity: &[SourceActivity],
     parse_by_key: &HashMap<String, (u64, u64)>,
@@ -6296,14 +6517,26 @@ async fn run_phase_2b_auto_register_unassigned(
 
     let removed = removed_unassigned_keys(&state.pool, activity).await;
     let (offered, _) = set_aside_removed(unassigned_sources(all_log_sources, activity), &removed);
+    if offered.is_empty() {
+        return;
+    }
     let existing_auto_registered = count_auto_registered_sources(all_log_sources);
-    let candidates = select_auto_register_candidates(
+    let builtin_keys = if builtin_dirs.is_empty() {
+        HashSet::new()
+    } else {
+        let dirs = builtin_dirs.to_vec();
+        tokio::task::spawn_blocking(move || collect_builtin_parser_keys(&dirs))
+            .await
+            .unwrap_or_default()
+    };
+    let candidates = select_auto_register_candidates_excluding_builtins(
         &offered,
         existing_auto_registered,
         now_ms,
         settle_secs,
         MAX_AUTO_REGISTER_PER_CYCLE,
         MAX_AUTO_REGISTERED_PER_TENANT,
+        &builtin_keys,
     );
 
     for cand in candidates {
@@ -6318,7 +6551,14 @@ async fn run_phase_2b_auto_register_unassigned(
                 let key_lc = cand.route_key.trim().to_ascii_lowercase();
                 let (typed_24h, unclassified_24h) =
                     parse_by_key.get(&key_lc).copied().unwrap_or((0, 0));
-                let catalog_probe = if typed_24h == 0 && unclassified_24h == 0 {
+                // NAN-6433: Probe SourceShapeCatalog whenever `unclassified_24h == 0` (for
+                // non-`signals` keys), including when `typed_24h > 0`, because an unresolved
+                // explicit `source_type` hint hitting `hint_unresolved_fallback` can emit non-zero
+                // OCSF `class_uid` events while recording `unmatched_shapes_seen > 0` in the
+                // in-RAM shape catalog. Probing avoids rubber-stamping it as `. = .` passthrough.
+                let catalog_probe = if unclassified_24h == 0
+                    && !is_native_signals_route_key(&cand.route_key)
+                {
                     collect_node_catalog_samples(
                         base_urls,
                         deployment_tenant,
@@ -6409,6 +6649,7 @@ async fn run_phase_1b_auto_finish_log_sources(
     log_source_store: &ServiceLogSourceStore<'_>,
     pg_parsers_cache: &mut HashMap<String, TenantForgedParserIndex>,
     pg_backoff_counts: &HashMap<(String, String), u32>,
+    attempted_today: &HashSet<(String, String)>,
     attempted_slugs_this_cycle: &mut HashSet<(String, String)>,
     all_log_sources: &[LogSource],
     ever_deployed_source_ids: &HashSet<Uuid>,
@@ -6517,9 +6758,12 @@ async fn run_phase_1b_auto_finish_log_sources(
             .any(|k| is_builtin_parser_name(k, deployment_tenant, builtin_dirs))
             || is_builtin_parser_name(&ls.name, deployment_tenant, builtin_dirs);
 
-        // NAN-6208 P1-4: For an already-deployed active passthrough source with no 24h parse-rate
-        // breakdown (e.g. ClickHouse or quiet window), probe SourceShapeCatalog `mode=unmatched`
-        // BEFORE declaring eligibility so natively-OCSF passthrough feeds are never clobbered.
+        // NAN-6208 P1-4 + NAN-6433: For an already-deployed active passthrough source with
+        // `unclassified_24h == 0` (either ClickHouse / quiet `typed_ocsf_24h == 0` OR fallback-
+        // parsed unresolved hints where a fallback parser emitted non-zero `class_uid` so
+        // `typed_ocsf_24h > 0`), probe SourceShapeCatalog `mode=unmatched` BEFORE declaring
+        // eligibility so natively-OCSF passthrough feeds are never clobbered while fallback-parsed
+        // unresolved hints ARE forged into dedicated parsers.
         let mut pre_probed_unmatched_samples: Option<Vec<String>> = None;
         let mut has_unmatched_catalog_samples = false;
         let is_active_deployed_passthrough = ls.deployed
@@ -6530,7 +6774,6 @@ async fn run_phase_1b_auto_finish_log_sources(
             && !has_builtin
             && !is_native_signals_route_key(&route_key)
             && is_blank_or_passthrough_vrl(&ls.parser_vrl)
-            && typed_ocsf_24h == 0
             && unclassified_24h == 0;
         if is_active_deployed_passthrough {
             if let Some(resp) = collect_node_catalog_samples(
@@ -6829,8 +7072,12 @@ async fn run_phase_1b_auto_finish_log_sources(
             "Auto-heal Phase 1b synth started for log source {} ({})",
             ls.name, eligibility_reason
         );
-        let effective_daily_cap =
-            effective_daily_cap_for_attempt(stored.max_heals_per_day, prior_pg_failures);
+        let effective_daily_cap = daily_cap_for_target(
+            stored.max_heals_per_day,
+            prior_pg_failures,
+            attempted_today.contains(&(deployment_tenant.to_string(), cooldown_key.clone())),
+            is_auto_registered(ls) && named_only_by_sender(all_log_sources, &[&ls.name, &route_key]),
+        );
         match try_reserve_etch_auto_heal_attempt(
             &state.pool,
             effective_daily_cap,
@@ -6846,11 +7093,7 @@ async fn run_phase_1b_auto_finish_log_sources(
                     deployment_tenant,
                     &cooldown_key,
                     &lease_claim_token,
-                    if is_retry_reserve {
-                        "retry_budget_reserved"
-                    } else {
-                        "budget_exhausted"
-                    },
+                    "budget_exhausted",
                 )
                 .await;
                 if let Ok(mut t) = tracker.lock() {
@@ -6872,7 +7115,7 @@ async fn run_phase_1b_auto_finish_log_sources(
                         prior_pg_failures,
                         effective_daily_cap,
                         max_heals_per_day = stored.max_heals_per_day,
-                        "deferring retrying Phase 1b source to reserve remaining daily cap for untried sources (NAN-6226)"
+                        "deferring Phase 1b source that may only use the first half of the daily cap (NAN-6226, NAN-6317)"
                     );
                     continue;
                 }
@@ -7026,7 +7269,7 @@ async fn run_phase_1b_auto_finish_log_sources(
                         deployment_tenant,
                         &cooldown_key,
                         &lease_claim_token,
-                        "aborted_manual_mode",
+                        "aborted_stale",
                     )
                     .await;
                     tracing::info!(
@@ -7051,11 +7294,14 @@ async fn run_phase_1b_auto_finish_log_sources(
                     } else {
                         &samples
                     };
-                    if let Err(reason) = candidate_beats_live_vrl_non_base_rate(
-                        &fresh_live_vrl,
-                        &candidate_yaml,
-                        eval_batch,
-                    ) {
+                    let (live, candidate, on) =
+                        (fresh_live_vrl.clone(), candidate_yaml.clone(), eval_batch.clone());
+                    let beats_live = run_blocking(move || {
+                        candidate_beats_live_vrl_non_base_rate(&live, &candidate, &on)
+                    })
+                    .await
+                    .unwrap_or_else(|| Err("the non-regression check did not finish".to_string()));
+                    if let Err(reason) = beats_live {
                         let attempt_now = Utc::now().timestamp();
                         report.attempted_failed += 1;
                         let backoff_entry = tracker
@@ -7079,7 +7325,7 @@ async fn run_phase_1b_auto_finish_log_sources(
                             deployment_tenant,
                             &cooldown_key,
                             &lease_claim_token,
-                            "rejected_non_regression",
+                            "rejected",
                         )
                         .await;
                         persist_pg_backoff_failure(
@@ -7336,7 +7582,7 @@ async fn run_phase_1b_auto_finish_log_sources(
                     deployment_tenant,
                     &cooldown_key,
                     &lease_claim_token,
-                    "conflict_backoff",
+                    "failed",
                 )
                 .await;
                 persist_pg_backoff_failure(
@@ -8361,6 +8607,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_tier_gate_purely_additive_drift_repair_proceeds_to_auto_promote() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -8484,6 +8731,7 @@ parsed = parse_json!(.message)
 
     #[tokio::test]
     async fn two_tier_gate_breaking_drift_repair_stages_for_review_without_calling_promote() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -9852,10 +10100,10 @@ parsed = parse_json!(.message)
         // Verify BOTH the original shape_a AND the rare unseen shape_b_rare parse cleanly on v2!
         let compiled_v2 = ocsf_forge::verifier::compile_vrl_safe(&v2_parsed.parser_vrl)
             .expect("compile v2 VRL");
-        let out_a = ocsf_forge::verifier::execute_vrl_on_sample(&compiled_v2.program, shape_a)
+        let out_a = ocsf_forge::verifier::execute_vrl_on_sample(&compiled_v2, shape_a)
             .expect("v2 must still parse prior shape_a");
         let out_b =
-            ocsf_forge::verifier::execute_vrl_on_sample(&compiled_v2.program, shape_b_rare)
+            ocsf_forge::verifier::execute_vrl_on_sample(&compiled_v2, shape_b_rare)
                 .expect("v2 must parse rare unseen shape_b_rare");
         assert!(
             out_a.get("class_uid").and_then(Value::as_i64).unwrap_or(0) > 0,
@@ -10467,6 +10715,7 @@ parsed = parse_json!(.message)
 
     #[test]
     fn nan6222_auto_heal_generated_vrl_adoption_unlinked_linking_and_backoff_reset() {
+        ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
         // 1. Timeout budgets raised cleanly for oversized webhooks.
         assert_eq!(MAX_AUTO_HEAL_ATTEMPT_SECS, 360);
         assert_eq!(ETCH_AUTO_HEAL_CYCLE_DEADLINE_SECS, 420);
@@ -11519,6 +11768,398 @@ if err == null && p.kind == "http" {
                 &["manual_legacy_mssp"],
             )
             .await
+        );
+    }
+
+    fn nan6317_source(name: &str, auto_registered: bool) -> LogSource {
+        let mut source = nan_6208_make_log_source(name, name, "active", true, true, true, "");
+        if auto_registered {
+            source.description =
+                Some(format!("{AUTO_REGISTERED_DESCRIPTION_MARKER} route key `{name}`."));
+        }
+        source
+    }
+
+    /// NAN-6317: one source, or one sender that makes up names, cannot use the whole day's attempts.
+    #[test]
+    fn nan6317_one_source_or_sender_cannot_spend_the_daily_cap_of_the_others() {
+        const MAX: i32 = 20;
+        // Reservations as `try_reserve_etch_auto_heal_attempt` counts them.
+        let mut used = 0;
+        let mut attempt = |cap: i32| {
+            let granted = used < cap;
+            used += i32::from(granted);
+            granted
+        };
+
+        // A source heals, drifts and heals again all day: no failure is ever recorded.
+        let again = (0..100)
+            .filter(|n| attempt(daily_cap_for_target(MAX, 0, *n > 0, false)))
+            .count();
+        assert_eq!(again, 10);
+        // A sender invents names next to a source that a person set up.
+        let sources = [nan6317_source("okta_prod", false), nan6317_source("made_up_1", true)];
+        let flood = (0..100)
+            .map(|n| format!("made_up_{n}"))
+            .filter(|name| {
+                let by_sender = named_only_by_sender(&sources, &[name.as_str()]);
+                attempt(daily_cap_for_target(MAX, 0, false, by_sender))
+            })
+            .count();
+        assert_eq!(flood, 0, "the first half is gone");
+        // The person's source still gets its first attempt, up to the full cap.
+        assert!(!named_only_by_sender(&sources, &["okta_prod"]));
+        assert!(!named_only_by_sender(&sources, &["okta_prod_ocsf"]));
+        assert!(attempt(daily_cap_for_target(MAX, 0, false, false)));
+    }
+
+    #[test]
+    fn nan6317_normal_healing_keeps_the_full_daily_cap() {
+        assert_eq!(daily_cap_for_target(20, 0, false, false), 20);
+        assert_eq!(daily_cap_for_target(20, 2, false, false), 10, "retries as before");
+        assert_eq!(daily_cap_for_target(1, 0, true, true), 1, "a cap of one still allows one");
+        // Nobody set up a source by hand: everything arrives by name, and nothing is held back.
+        assert!(!named_only_by_sender(&[], &["new_feed"]));
+        assert!(!named_only_by_sender(&[nan6317_source("new_feed", true)], &["other_feed"]));
+    }
+
+    /// The lease table refuses any other status, and the lease then stays open until it expires.
+    #[test]
+    fn nan6317_every_lease_status_is_allowed_by_the_table() {
+        let migration = include_str!(
+            "../../../migrations/postgres/426_forged_parsers_canonical_and_heal_leases.sql"
+        );
+        let allowed = migration.split_once("CHECK (status IN (").unwrap().1.split_once("))").unwrap().0;
+        let source = include_str!("parsers_forge_auto_heal.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        for call in code.split("finish_pg_heal_lease(").skip(1) {
+            let args = call.split_once(".await").map_or(call, |(args, _)| args);
+            for status in args.split('"').skip(1).step_by(2).filter(|s| !s.contains(' ')) {
+                assert!(allowed.contains(&format!("'{status}'")), "{status}");
+            }
+        }
+        assert_eq!(code.matches("= daily_cap_for_target(").count(), 3, "every phase uses the share");
+    }
+
+    /// Uses a temporary table, so any Postgres will do.
+    #[tokio::test]
+    #[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+    async fn nan6317_todays_targets_are_read_from_the_leases() {
+        let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").expect("NANOSIEM_TEST_DATABASE_URL");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect(&url)
+            .await
+            .unwrap();
+        let migration = include_str!(
+            "../../../migrations/postgres/426_forged_parsers_canonical_and_heal_leases.sql"
+        );
+        let table = migration
+            .split_once("CREATE TABLE IF NOT EXISTS etch_auto_heal_leases")
+            .unwrap()
+            .1
+            .split_once("\n);")
+            .unwrap()
+            .0;
+        // The text is our own migration file.
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TEMP TABLE etch_auto_heal_leases{table}\n)")))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (key, status) in [
+            ("healed", "succeeded"),
+            ("deferred", "budget_exhausted"),
+            ("not_reserved", "reserve_failed"),
+            ("yesterday", "succeeded"),
+        ] {
+            let claim = try_acquire_pg_heal_lease(&pool, "t", key, "drift", 60).await.unwrap();
+            assert!(finish_pg_heal_lease(&pool, "t", key, &claim, status).await, "{key}");
+        }
+        try_acquire_pg_heal_lease(&pool, "t", "running", "drift", 60).await.unwrap();
+        sqlx::query(
+            "UPDATE etch_auto_heal_leases SET started_at = started_at - INTERVAL '1 day' \
+             WHERE target_key = 'yesterday'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let today = load_targets_attempted_today(&pool).await;
+        let expected = ["healed", "deferred", "running"].map(|k| ("t".to_string(), k.to_string()));
+        assert_eq!(today, HashSet::from(expected));
+
+        sqlx::query("DROP TABLE etch_auto_heal_leases").execute(&pool).await.unwrap();
+    }
+
+    #[test]
+    fn nan_6433_unassigned_already_parsed_ocsf_rejects_unmatched_catalog_fallback() {
+        let unmatched_probe = ForgeLiveSamplesResponse {
+            source_type: "proxmox_journald".to_string(),
+            mode: "all".to_string(),
+            source: "live_catalog".to_string(),
+            total_shapes_seen: 2,
+            unmatched_shapes_seen: 1,
+            samples: vec![r#"{"_SYSTEMD_UNIT":"pvedaemon.service","MESSAGE":"auth ok"}"#.to_string()],
+            shapes: Vec::new(),
+        };
+        let clean_probe = ForgeLiveSamplesResponse {
+            source_type: "custom_ocsf_feed".to_string(),
+            mode: "all".to_string(),
+            source: "live_catalog".to_string(),
+            total_shapes_seen: 2,
+            unmatched_shapes_seen: 0,
+            samples: vec![r#"{"class_uid":3002,"time":1797900000000}"#.to_string()],
+            shapes: Vec::new(),
+        };
+
+        // Unresolved explicit hint hitting fallback parser (`typed_ocsf_24h > 0 && unclassified_24h == 0`)
+        // MUST return `false` when `catalog_probe.unmatched_shapes_seen > 0` so Phase 2b leaves it
+        // as `draft` instead of rubber-stamping `. = .` passthrough!
+        assert!(
+            !is_unassigned_route_key_already_parsed_ocsf(
+                "proxmox_journald",
+                120,
+                0,
+                Some(&unmatched_probe),
+            ),
+            "unmatched_shapes_seen > 0 must override typed_ocsf_24h > 0 && unclassified_24h == 0"
+        );
+        assert!(
+            !is_unassigned_route_key_already_parsed_ocsf(
+                "proxmox_journald",
+                0,
+                0,
+                Some(&unmatched_probe),
+            ),
+            "unmatched_shapes_seen > 0 with quiet/ClickHouse 24h counts must also return false"
+        );
+
+        // Genuine natively-OCSF feeds (0 unmatched shapes in catalog, or probe absent) stay `true`.
+        assert!(is_unassigned_route_key_already_parsed_ocsf(
+            "custom_ocsf_feed",
+            120,
+            0,
+            Some(&clean_probe),
+        ));
+        assert!(is_unassigned_route_key_already_parsed_ocsf(
+            "custom_ocsf_feed",
+            0,
+            0,
+            Some(&clean_probe),
+        ));
+        assert!(is_unassigned_route_key_already_parsed_ocsf(
+            "custom_ocsf_feed",
+            120,
+            0,
+            None,
+        ));
+
+        // Native detection `signals` stays protected as already-parsed OCSF when unclassified == 0.
+        assert!(is_unassigned_route_key_already_parsed_ocsf(
+            "signals",
+            24,
+            0,
+            Some(&unmatched_probe),
+        ));
+        assert!(!is_unassigned_route_key_already_parsed_ocsf(
+            "signals",
+            0,
+            5,
+            None,
+        ));
+    }
+
+    #[test]
+    fn nan_6433_phase1b_forges_fallback_parsed_unresolved_hint_draft_and_passthrough() {
+        let no_history = HashSet::new();
+
+        // 1. Newly Phase-2b auto-registered `draft` for `proxmox_journald` where fallback parser
+        //    emitted non-zero `class_uid` (`typed_ocsf_24h > 0`, `unclassified_24h == 0`) MUST be
+        //    Eligible with BOTH `has_unmatched_catalog_samples == false` (matching runtime Phase 1b,
+        //    which only pre-probes active deployed passthroughs) AND `true`!
+        let mut auto_draft = nan_6208_make_log_source(
+            "proxmox_journald",
+            "proxmox_journald",
+            "draft",
+            false,
+            false,
+            true,
+            "",
+        );
+        auto_draft.description = Some(AUTO_REGISTERED_DESCRIPTION_MARKER.to_string());
+        for has_unmatched in [false, true] {
+            assert_eq!(
+                classify_phase1b_candidate_with_version_and_history(
+                    &auto_draft,
+                    "proxmox_journald",
+                    None,
+                    false,
+                    250,
+                    0,
+                    has_unmatched,
+                    None,
+                    None,
+                    &no_history,
+                ),
+                Phase1bEligibility::Eligible("draft_source"),
+                "auto-registered draft with typed_ocsf_24h > 0 (has_unmatched={has_unmatched}) must be forged by Phase 1b"
+            );
+        }
+
+        // 2. Previously rubber-stamped active deployed `. = .` passthrough `proxmox_journald`
+        //    hitting `hint_unresolved_fallback` (`typed_ocsf_24h > 0`, `unclassified_24h == 0`,
+        //    `has_unmatched_catalog_samples == true`) MUST also recover via `Eligible("passthrough_vrl")`.
+        let deployed_passthrough = nan_6208_make_log_source(
+            "proxmox_journald",
+            "proxmox_journald",
+            "active",
+            true,
+            true,
+            true,
+            ". = .",
+        );
+        assert_eq!(
+            classify_phase1b_candidate_with_version_and_history(
+                &deployed_passthrough,
+                "proxmox_journald",
+                None,
+                false,
+                250,
+                0,
+                true,
+                Some(1),
+                Some("auto-activated"),
+                &no_history,
+            ),
+            Phase1bEligibility::Eligible("passthrough_vrl"),
+            "active deployed passthrough with typed_ocsf_24h > 0 and unmatched catalog samples must be forged"
+        );
+
+        // 3. Genuine native-OCSF deployed `. = .` passthrough (`has_unmatched_catalog_samples == false`)
+        //    MUST still be skipped cleanly as `already_parsed_ocsf`!
+        assert_eq!(
+            classify_phase1b_candidate_with_version_and_history(
+                &deployed_passthrough,
+                "custom_ocsf_feed",
+                None,
+                false,
+                250,
+                0,
+                false,
+                Some(1),
+                Some("auto-activated"),
+                &no_history,
+            ),
+            Phase1bEligibility::Skip("already_parsed_ocsf"),
+            "genuine native-OCSF passthrough without unmatched catalog shapes must never be clobbered"
+        );
+    }
+
+    #[test]
+    fn nan_6433_phase2b_skips_builtin_parsers_and_does_not_starve_unassigned_feeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builtin_dir = tmp.path().to_path_buf();
+
+        // Seed built-in parsers covering:
+        // - directory-name lookup (`linux_journald`)
+        // - `match_values[0]` primary slug lookup (`apache_access` inside `apache/parser.yaml`)
+        // - `match_values[1..]` multi-alias built-ins (`zeek_dns`, `okta_system_log`, `gws_admin`)
+        let journald_dir = builtin_dir.join("linux_journald");
+        std::fs::create_dir_all(&journald_dir).unwrap();
+        std::fs::write(
+            journald_dir.join("parser.yaml"),
+            "name: linux_journald_ocsf\nocsf_version: \"1.10.0\"\nmatch_values:\n  - linux_journald\nparser_vrl: |\n  . = { \"class_uid\": 0, \"time\": 1700000000000 }\n",
+        )
+        .unwrap();
+
+        let apache_dir = builtin_dir.join("apache");
+        std::fs::create_dir_all(&apache_dir).unwrap();
+        std::fs::write(
+            apache_dir.join("parser.yaml"),
+            "name: apache_ocsf\nocsf_version: \"1.10.0\"\nmatch_values:\n  - apache_access\nparser_vrl: |\n  . = { \"class_uid\": 4002, \"time\": 1700000000000 }\n",
+        )
+        .unwrap();
+
+        let zeek_dir = builtin_dir.join("zeek");
+        std::fs::create_dir_all(&zeek_dir).unwrap();
+        std::fs::write(
+            zeek_dir.join("parser.yaml"),
+            "name: zeek_ocsf\nocsf_version: \"1.10.0\"\nmatch_values:\n  - zeek\n  - zeek_dns\n  - zeek_conn\nparser_vrl: |\n  . = { \"class_uid\": 4003, \"time\": 1700000000000 }\n",
+        )
+        .unwrap();
+
+        let okta_dir = builtin_dir.join("okta");
+        std::fs::create_dir_all(&okta_dir).unwrap();
+        std::fs::write(
+            okta_dir.join("parser.yaml"),
+            "name: okta_ocsf\nocsf_version: \"1.10.0\"\nmatch_values:\n  - okta\n  - okta_system_log\n  - okta_logs\nparser_vrl: |\n  . = { \"class_uid\": 3002, \"time\": 1700000000000 }\n",
+        )
+        .unwrap();
+
+        for extra in ["syslog", "aws_cloudtrail", "nginx_access"] {
+            let d = builtin_dir.join(extra);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("parser.yaml"),
+                format!(
+                    "name: {extra}_ocsf\nocsf_version: \"1.10.0\"\nmatch_values:\n  - {extra}\nparser_vrl: |\n  . = {{ \"class_uid\": 6003, \"time\": 1700000000000 }}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let builtin_keys = collect_builtin_parser_keys(std::slice::from_ref(&builtin_dir));
+        assert!(builtin_keys.contains("linux_journald"));
+        assert!(builtin_keys.contains("linux_journald_ocsf"));
+        assert!(builtin_keys.contains("apache_access"));
+        assert!(builtin_keys.contains("zeek_dns"));
+        assert!(builtin_keys.contains("okta_system_log"));
+        assert!(!builtin_keys.contains("proxmox_journald"));
+
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let make_offered = |route_key: &str| UnassignedSource {
+            route_key: route_key.to_string(),
+            events_24h: 100,
+            first_seen: Some(now - chrono::Duration::minutes(30)),
+            last_seen: Some(now),
+            convertible: true,
+        };
+
+        // Put more than MAX_AUTO_REGISTER_PER_CYCLE (5) built-in parser route keys (including
+        // `match_values[1..]` aliases `zeek_dns` and `okta_system_log`) BEFORE `proxmox_journald`
+        // to verify built-ins are excluded BEFORE the per-cycle cap and neither spawn orphan
+        // disabled drafts nor starve genuine unassigned sources!
+        let offered = vec![
+            make_offered("linux_journald"),
+            make_offered("linux_journald_ocsf"),
+            make_offered("apache_access"),
+            make_offered("zeek_dns"),
+            make_offered("okta_system_log"),
+            make_offered("syslog"),
+            make_offered("aws_cloudtrail"),
+            make_offered("nginx_access"),
+            make_offered("proxmox_journald"),
+            make_offered("custom_pve_backup"),
+        ];
+
+        let picked = select_auto_register_candidates_excluding_builtins(
+            &offered,
+            0,
+            now_ms,
+            300,
+            MAX_AUTO_REGISTER_PER_CYCLE,
+            MAX_AUTO_REGISTERED_PER_TENANT,
+            &builtin_keys,
+        );
+        let keys: Vec<&str> = picked.iter().map(|c| c.route_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["proxmox_journald", "custom_pve_backup"],
+            "Phase 2b must skip all built-in parser route keys and aliases without starving real unassigned feeds"
         );
     }
 }

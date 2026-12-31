@@ -41,6 +41,8 @@
 //! the common fragments from those primitives. [`escape_sql_identifier`]
 //! (backtick form) remains for callers that already emit backticks.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 
 /// Escape a string for a ClickHouse string literal: backslashes first, then
@@ -332,6 +334,11 @@ fn expand_sql_time_macros_with_bounds(sql: &str, start_lit: &str, end_lit: &str)
     let mut out = String::with_capacity(sql.len() + 64);
     let mut chars = sql.char_indices().peekable();
     let mut quote: Option<char> = None;
+    let closing = if sql.contains("$__timeFilter(") {
+        matching_parens(sql)
+    } else {
+        HashMap::new()
+    };
 
     while let Some((i, c)) = chars.next() {
         // Inside a string / quoted-identifier literal: copy verbatim, never
@@ -361,7 +368,7 @@ fn expand_sql_time_macros_with_bounds(sql: &str, start_lit: &str, end_lit: &str)
         }
 
         if c == '$' {
-            if let Some((consumed, replacement)) = match_time_macro(&sql[i..], &start_lit, &end_lit)
+            if let Some((consumed, replacement)) = match_time_macro(sql, i, &closing, start_lit, end_lit)
             {
                 out.push_str(&replacement);
                 let target = i + consumed;
@@ -381,52 +388,64 @@ fn expand_sql_time_macros_with_bounds(sql: &str, start_lit: &str, end_lit: &str)
     out
 }
 
-/// Match a single `$__time*` macro at the start of `rest` (which begins with
-/// `$`). Returns `(bytes_consumed, replacement)`, or `None` when it is not a
-/// recognised macro.
-fn match_time_macro(rest: &str, start_lit: &str, end_lit: &str) -> Option<(usize, String)> {
+/// The byte offset of the `)` closing each `(` outside string and
+/// quoted-identifier literals. Read in one pass: scanning ahead from every
+/// macro made a run of unclosed `$__timeFilter(` quadratic (NAN-6307).
+fn matching_parens(sql: &str) -> HashMap<usize, usize> {
+    let mut closing = HashMap::new();
+    let mut open = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = sql.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                if chars.peek().map(|&(_, n)| n) == Some(q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            '(' => open.push(i),
+            ')' => {
+                if let Some(start) = open.pop() {
+                    closing.insert(start, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    closing
+}
+
+/// Match a single `$__time*` macro at byte `at` of `sql` (a `$`). `closing` is
+/// [`matching_parens`] of `sql`. Returns `(bytes_consumed, replacement)`, or
+/// `None` when it is not a recognised macro.
+fn match_time_macro(
+    sql: &str,
+    at: usize,
+    closing: &HashMap<usize, usize>,
+    start_lit: &str,
+    end_lit: &str,
+) -> Option<(usize, String)> {
+    let rest = &sql[at..];
     const FILTER: &str = "$__timeFilter";
     const FROM: &str = "$__timeFrom";
     const TO: &str = "$__timeTo";
 
     if let Some(after) = rest.strip_prefix(FILTER) {
         if let Some(arg) = after.strip_prefix('(') {
-            // Balanced-paren scan so a function-call column arg
-            // (e.g. `toDateTime(ts)`) is captured whole. QUOTE-AWARE: a paren
-            // inside a string / quoted-identifier literal in the arg (e.g.
-            // `JSONExtractString(ext, 'a)b')`) must NOT be treated as the macro's
-            // closing paren — same quote handling as the outer scanner.
-            let mut depth = 1usize;
-            let mut close = None;
-            let mut quote: Option<char> = None;
-            let mut it = arg.char_indices().peekable();
-            while let Some((bi, ch)) = it.next() {
-                if let Some(q) = quote {
-                    if ch == '\\' {
-                        it.next();
-                    } else if ch == q {
-                        if it.peek().map(|&(_, n)| n) == Some(q) {
-                            it.next();
-                        } else {
-                            quote = None;
-                        }
-                    }
-                    continue;
-                }
-                match ch {
-                    '\'' | '"' | '`' => quote = Some(ch),
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(bi);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let close = close?;
+            // The matching paren, so a function-call column arg (e.g.
+            // `toDateTime(ts)`) is captured whole and a paren inside a quoted
+            // literal in the arg (`JSONExtractString(ext, 'a)b')`) is not
+            // taken for the macro's own.
+            let open = at + FILTER.len();
+            let close = closing.get(&open)? - (open + 1);
             let col = arg[..close].trim();
             let col = if col.is_empty() { "timestamp" } else { col };
             // consumed = "$__timeFilter" + "(" + arg + ")"

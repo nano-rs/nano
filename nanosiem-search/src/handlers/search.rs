@@ -147,6 +147,36 @@ pub(crate) async fn acquire_agent_companion_permit(
     Ok(Some(permit))
 }
 
+/// Run the work of a companion endpoint. For an agent credential it runs in the background class
+/// with the Agent Lane timeout, and holds its admission permit until the work has really ended,
+/// also when the caller has gone away. `cancel` tells the work to stop.
+pub(crate) async fn run_companion<T, Fut>(
+    state: &SearchState,
+    auth: &crate::AuthContext,
+    prefix: &str,
+    nano: &std::sync::Arc<crate::nano_ocsf::NanoOcsfBackend>,
+    cancel: std::sync::Arc<crate::nano_ocsf::agentlane::AgentLaneCancelToken>,
+    work: impl FnOnce(std::sync::Arc<crate::nano_ocsf::NanoOcsfBackend>) -> Fut,
+) -> Result<T, SearchError>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = Result<T, SearchError>> + Send + 'static,
+{
+    let nano = nano.for_search_lane_and_cancel(
+        nano.default_search_lane(),
+        Some(std::sync::Arc::clone(&cancel)),
+    );
+    if !auth.agent_credential {
+        return work(nano).await;
+    }
+    let permit = acquire_agent_companion_permit(state, auth, prefix).await?;
+    run_with_agent_class_if_needed(
+        auth,
+        state.agentlane.run_to_its_end(permit, cancel, work(nano)),
+    )
+    .await
+}
+
 /// Ensure companion queries run under `QueryClass::Agent` (clamping `nano_ocsf` lanes to
 /// `QueryLane::Background`) whenever `auth.agent_credential` is `true`, even if invoked
 /// directly without HTTP middleware.
@@ -368,6 +398,45 @@ impl ParsedSearchQuery {
             extra_allowed,
             entry_point,
         )
+    }
+}
+
+/// Refuse an AI caller's `query` when it uses a command AI searches may not use (AI calls, outside
+/// URLs, writes). Every endpoint that runs a caller's nPL calls this right after its permission
+/// checks, before any cache read; `query_route_policy_tests` fails for a route that does not.
+pub(crate) async fn enforce_ai_query_policy(
+    state: &SearchState,
+    query: &str,
+    entry_point: &str,
+) -> Result<(), SearchError> {
+    let limits = state.search.query_limits();
+    let allowed = limits.read().await.ai_allowed_commands().to_vec();
+    ParsedSearchQuery::parse(query).enforce_ai_command_policy(&allowed, entry_point)?;
+    Ok(())
+}
+
+/// The search API error for a failed Agent Lane nPL run (`/api/search`, tree previews).
+pub(crate) fn agentlane_search_error(
+    err: crate::nano_ocsf::agentlane::AgentLaneError,
+    cancelled: bool,
+) -> SearchError {
+    use crate::nano_ocsf::agentlane::AgentLaneError;
+    match err {
+        AgentLaneError::BadRequest(m) | AgentLaneError::SqlRejected(m) => {
+            SearchError::BadRequest(m)
+        }
+        AgentLaneError::PermissionDenied(m) => SearchError::Forbidden(m),
+        AgentLaneError::RateLimited { .. }
+        | AgentLaneError::PoolBusy { .. }
+        | AgentLaneError::SqlCheckerBusy => {
+            SearchError::AdmissionDenied(err.to_string())
+        }
+        AgentLaneError::QueryTimeout { .. } => SearchError::QueryTimeout(err.to_string()),
+        AgentLaneError::QueryFailed(_) if cancelled => SearchError::Cancelled,
+        AgentLaneError::QueryFailed(m) => SearchError::QueryError(m),
+        AgentLaneError::BackendUnavailable | AgentLaneError::Internal(_) => {
+            SearchError::InternalError(err.to_string())
+        }
     }
 }
 
@@ -995,30 +1064,8 @@ pub async fn search(
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
             record_search_query("nano_ocsf_agentlane", duration_ms, exec_res.is_ok());
 
-            let mut resp = exec_res.map_err(|err| match err {
-                crate::nano_ocsf::agentlane::AgentLaneError::BadRequest(m)
-                | crate::nano_ocsf::agentlane::AgentLaneError::SqlRejected(m) => {
-                    SearchError::BadRequest(m)
-                }
-                crate::nano_ocsf::agentlane::AgentLaneError::RateLimited { .. }
-                | crate::nano_ocsf::agentlane::AgentLaneError::PoolBusy { .. } => {
-                    SearchError::AdmissionDenied(err.to_string())
-                }
-                crate::nano_ocsf::agentlane::AgentLaneError::QueryTimeout { .. } => {
-                    SearchError::QueryTimeout(err.to_string())
-                }
-                crate::nano_ocsf::agentlane::AgentLaneError::QueryFailed(m) => {
-                    if cancel_token.is_cancelled() {
-                        SearchError::Cancelled
-                    } else {
-                        SearchError::QueryError(m)
-                    }
-                }
-                crate::nano_ocsf::agentlane::AgentLaneError::BackendUnavailable
-                | crate::nano_ocsf::agentlane::AgentLaneError::Internal(_) => {
-                    SearchError::InternalError(err.to_string())
-                }
-            })?;
+            let mut resp =
+                exec_res.map_err(|err| agentlane_search_error(err, cancel_token.is_cancelled()))?;
             nanosiem_core::search::external_executor::redact_search_response_for_tenant(
                 &mut resp,
                 caller_tenant.as_deref(),
@@ -1844,7 +1891,7 @@ pub async fn cancel_search(
         return Ok(Json(CancelSearchResponse { cancelled: false }));
     }
 
-    let can_admin_cancel = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
+    let can_admin_cancel = auth.administers_every_tenant();
     if !can_admin_cancel {
         // NAN-2100: compare the CREDENTIAL that started the query, resolved
         // through the named accessor rather than raw `claims.sub` (see
@@ -1929,29 +1976,6 @@ pub async fn search_sql(
         request.time_range.validate().map_err(SearchError::from)?;
         let scope = effective_scope_for_caller(&auth);
         let allow_enrichment_views = auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
-        if scope.signals_denied()
-            && matches!(
-                crate::nano_ocsf::agentlane::sql_references_detection_finding(&request.sql),
-                Ok(true)
-            )
-        {
-            return Err(SearchError::Forbidden(
-                "Permission 'detections:view' is required to query ocsf_detection_finding"
-                    .to_string(),
-            ));
-        }
-        if !allow_enrichment_views
-            && matches!(
-                crate::nano_ocsf::agentlane::sql_references_entity_directory(&request.sql),
-                Ok(true)
-            )
-        {
-            return Err(SearchError::Forbidden(
-                "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
-                    .to_string(),
-            ));
-        }
-
         let admission_user = super::admission_user(&auth)?;
         let adm_started = Instant::now();
         let sql_priority = if auth.agent_credential {
@@ -2044,8 +2068,12 @@ pub async fn search_sql(
             | crate::nano_ocsf::agentlane::AgentLaneError::BadRequest(m) => {
                 SearchError::BadRequest(m)
             }
+            crate::nano_ocsf::agentlane::AgentLaneError::PermissionDenied(m) => {
+                SearchError::Forbidden(m)
+            }
             crate::nano_ocsf::agentlane::AgentLaneError::RateLimited { .. }
-            | crate::nano_ocsf::agentlane::AgentLaneError::PoolBusy { .. } => {
+            | crate::nano_ocsf::agentlane::AgentLaneError::PoolBusy { .. }
+            | crate::nano_ocsf::agentlane::AgentLaneError::SqlCheckerBusy => {
                 SearchError::AdmissionDenied(err.to_string())
             }
             crate::nano_ocsf::agentlane::AgentLaneError::QueryTimeout { .. }
@@ -2205,6 +2233,7 @@ pub async fn explain(
     require_search_execute(&auth)?;
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    enforce_ai_query_policy(&state, &request.query, "explain").await?;
     // NAN-1799: pass the composed scope so "Inspect SQL" renders the exact
     // gated SQL the executed path runs for this caller.
     let scope = effective_scope(&auth);
@@ -2396,24 +2425,26 @@ pub async fn fetch_log(
     // composed ScopeSet is applied at the SQL layer to match the rest of the
     // search surface.
     let scope = effective_scope(&auth);
-    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-log").await?;
 
     if let Some(ref nano) = state.nano_ocsf {
         let start = Instant::now();
         let caller_tenant = auth.explicit_tenant_id();
-        let result = run_with_agent_class_if_needed(
-            &auth,
+        let (id, tenant) = (request.id.clone(), caller_tenant.clone());
+        let window = request
+            .time_range
+            .as_ref()
+            .map(|tr| (tr.start.timestamp_millis(), tr.end.timestamp_millis()));
+        let source_type = source_type_hint.map(str::to_string);
+        let result = run_companion(&state, &auth, "agent-log", nano, Default::default(), |nano| async move {
             nano.fetch_log_by_id_with_hints_for_tenant(
-                &request.id,
+                &id,
                 &scope,
-                caller_tenant.as_deref(),
-                request
-                    .time_range
-                    .as_ref()
-                    .map(|tr| (tr.start.timestamp_millis(), tr.end.timestamp_millis())),
-                source_type_hint,
-            ),
-        )
+                tenant.as_deref(),
+                window,
+                source_type.as_deref(),
+            )
+            .await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("fetch_log", duration_ms, result.is_ok());
@@ -2428,6 +2459,7 @@ pub async fn fetch_log(
         return Ok(Json(FetchLogResponse { event }));
     }
 
+    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-log").await?;
     if matches!(dataset, nanosiem_core::query::Dataset::Deviations) {
         return Err(clickhouse_deviations_unsupported_error());
     }
@@ -2485,6 +2517,7 @@ pub async fn prevalence_artifacts(
     require_search_execute(&auth)?;
     // Carbon-15 P1-6: enforce dataset=signals access gate consistently with /api/search.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    enforce_ai_query_policy(&state, &request.query, "prevalence_artifacts").await?;
     if state.nano_ocsf.is_none() {
         reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
     }
@@ -2529,14 +2562,12 @@ pub async fn prevalence_artifacts(
         }
     }
 
-    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-prevart").await?;
-
     if let Some(ref nano) = state.nano_ocsf {
         let start = Instant::now();
-        let result = run_with_agent_class_if_needed(
-            &auth,
-            nano.prevalence_artifacts_for_tenant(&request, &scope, caller_tenant.as_deref()),
-        )
+        let tenant = caller_tenant.clone();
+        let result = run_companion(&state, &auth, "agent-prevart", nano, Default::default(), |nano| async move {
+            nano.prevalence_artifacts_for_tenant(&request, &scope, tenant.as_deref()).await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("prevalence_artifacts", duration_ms, result.is_ok());
@@ -2556,6 +2587,7 @@ pub async fn prevalence_artifacts(
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
+    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-prevart").await?;
     let start = Instant::now();
     let result = state.search.get_prevalence_artifacts(&request, &scope).await;
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -2608,6 +2640,7 @@ pub async fn field_stats_for_query(
     require_search_execute(&auth)?;
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    enforce_ai_query_policy(&state, &request.query, "field_stats").await?;
     // NAN-1799: the service injects the composed deny-set into the nPL path
     // itself — no more pre-rewrite of the query here.
     let scope = effective_scope(&auth);
@@ -2661,7 +2694,6 @@ pub async fn field_stats_for_query(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
-        let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-fstats").await?;
         let cancel_token =
             std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
         let cancel_id = if let Some(rid) = request.request_id.clone() {
@@ -2677,15 +2709,11 @@ pub async fn field_stats_for_query(
             cancel_token: std::sync::Arc::clone(&cancel_token),
         };
         let start = Instant::now();
-        let result = run_with_agent_class_if_needed(
-            &auth,
-            nano.field_stats_for_query_for_tenant_with_cancel(
-                &request,
-                &scope,
-                caller_tenant.as_deref(),
-                Some(cancel_token),
-            ),
-        )
+        let tenant = caller_tenant.clone();
+        let result = run_companion(&state, &auth, "agent-fstats", nano, cancel_token, |nano| async move {
+            nano.field_stats_for_query_for_tenant_with_cancel(&request, &scope, tenant.as_deref(), None)
+                .await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_stats", duration_ms, result.is_ok());
@@ -2784,6 +2812,7 @@ pub async fn field_values(
     require_search_execute(&auth)?;
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    enforce_ai_query_policy(&state, &request.query, "field_values").await?;
     if state.nano_ocsf.is_none() {
         reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
     }
@@ -2841,8 +2870,6 @@ pub async fn field_values(
         }
     }
 
-    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-fvalues").await?;
-
     if let Some(ref nano) = state.nano_ocsf {
         let cancel_token =
             std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
@@ -2853,15 +2880,10 @@ pub async fn field_values(
             cancel_id,
             cancel_token: std::sync::Arc::clone(&cancel_token),
         };
-        let result = run_with_agent_class_if_needed(
-            &auth,
-            nano.field_values_for_tenant_with_cancel(
-                &request,
-                &scope,
-                caller_tenant.as_deref(),
-                Some(cancel_token),
-            ),
-        )
+        let tenant = caller_tenant.clone();
+        let result = run_companion(&state, &auth, "agent-fvalues", nano, cancel_token, |nano| async move {
+            nano.field_values_for_tenant_with_cancel(&request, &scope, tenant.as_deref(), None).await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_values", duration_ms, result.is_ok());
@@ -2881,6 +2903,7 @@ pub async fn field_values(
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
+    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-fvalues").await?;
     let result = state
         .search
         .get_field_values(
@@ -2986,17 +3009,12 @@ async fn redact_field_values_response_for_tenant(
     if resp.field == "tenant_id" || resp.field == "metadata.tenant_uid" {
         return;
     }
-    let Some((tombstones, salt)) = load_active_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_active_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
     for item in &mut resp.values {
-        let scrubbed = nanosiem_core::search::external_executor::redact_string(
-            &item.value,
-            &tombstones,
-            salt.as_deref(),
-        );
-        if scrubbed != item.value {
-            item.value = scrubbed;
+        if let Some(masked) = redactor.mask(&item.value) {
+            item.value = masked;
         }
     }
 }
@@ -3007,7 +3025,7 @@ async fn redact_field_stats_response_for_tenant(
     resp: &mut FieldStatsResponse,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_active_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_active_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
     for field in &mut resp.fields {
@@ -3015,13 +3033,8 @@ async fn redact_field_stats_response_for_tenant(
             continue;
         }
         for (val, _) in &mut field.top_values {
-            let scrubbed = nanosiem_core::search::external_executor::redact_string(
-                val,
-                &tombstones,
-                salt.as_deref(),
-            );
-            if scrubbed != *val {
-                *val = scrubbed;
+            if let Some(masked) = redactor.mask(val) {
+                *val = masked;
             }
         }
     }
@@ -3033,7 +3046,7 @@ async fn redact_prevalence_scatter_for_tenant(
     resp: &mut PrevalenceScatterData,
     tenant_id: Option<&str>,
 ) {
-    let Some((tombstones, salt)) = load_active_gdpr_tombstones_for_tenant(tenant_id).await else {
+    let Some(redactor) = load_active_gdpr_redactor_for_tenant(tenant_id).await else {
         return;
     };
     for list in [
@@ -3047,24 +3060,16 @@ async fn redact_prevalence_scatter_for_tenant(
         &mut resp.parent_child_points,
     ] {
         for pt in list.iter_mut() {
-            let scrubbed = nanosiem_core::search::external_executor::redact_string(
-                &pt.artifact,
-                &tombstones,
-                salt.as_deref(),
-            );
-            if scrubbed != pt.artifact {
-                pt.artifact = scrubbed;
+            if let Some(masked) = redactor.mask(&pt.artifact) {
+                pt.artifact = masked;
             }
         }
     }
 }
 
-async fn load_active_gdpr_tombstones_for_tenant(
+async fn load_active_gdpr_redactor_for_tenant(
     tenant_id: Option<&str>,
-) -> Option<(
-    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
-    Option<String>,
-)> {
+) -> Option<nanosiem_core::search::external_executor::GdprRedactor> {
     use nanosiem_core::search::external_executor::{
         current_gdpr_tenant, global_gdpr_redaction_cache, normalize_gdpr_tenant_id,
         resolve_default_gdpr_tenant_id,
@@ -3078,7 +3083,7 @@ async fn load_active_gdpr_tombstones_for_tenant(
     if tombstones.is_empty() {
         return None;
     }
-    Some((tombstones, cache.salt()))
+    Some(nanosiem_core::search::external_executor::GdprRedactor::new(&tombstones, cache.salt().as_deref()))
 }
 
 fn field_values_response(
@@ -3261,6 +3266,7 @@ pub async fn field_inventory(
     require_search_execute(&auth)?;
     // NAN-5612 / NAN-6084: dataset=signals requires detections:view on field-inventory too.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    enforce_ai_query_policy(&state, &request.query, "field_inventory").await?;
     let scope = effective_scope(&auth);
     if let Some(ref nano) = state.nano_ocsf {
         let caller_tenant = auth.explicit_tenant_id();
@@ -3283,7 +3289,6 @@ pub async fn field_inventory(
                 }
             }
         }
-        let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-finv").await?;
         let cancel_token =
             std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
         let cancel_id = if let Some(rid) = request.request_id.clone() {
@@ -3303,15 +3308,10 @@ pub async fn field_inventory(
             cancel_token: std::sync::Arc::clone(&cancel_token),
         };
         let start = Instant::now();
-        let result = run_with_agent_class_if_needed(
-            &auth,
-            nano.field_inventory_for_tenant_with_cancel(
-                &request,
-                &scope,
-                caller_tenant.as_deref(),
-                Some(cancel_token),
-            ),
-        )
+        let result = run_companion(&state, &auth, "agent-finv", nano, cancel_token, |nano| async move {
+            nano.field_inventory_for_tenant_with_cancel(&request, &scope, caller_tenant.as_deref(), None)
+                .await
+        })
         .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_inventory", duration_ms, result.is_ok());

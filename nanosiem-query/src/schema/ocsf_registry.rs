@@ -25,7 +25,7 @@
 //!
 //! Single tenant: the registry is process-wide and immutable.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::OnceLock;
 
@@ -315,6 +315,23 @@ pub fn lookup(path: &str) -> OcsfLookup {
         .map(|v| suggest(v, &segments, fail_at))
         .unwrap_or_default();
     OcsfLookup::Unknown { suggestions }
+}
+
+/// Whether every segment of the dotted `name` is an attribute name of some OCSF object or class.
+///
+/// Unlike [`is_known`] this ignores where the name sits, so it also fits the keys of a nested
+/// object (`name` inside `user`).
+pub fn is_attribute_vocabulary(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        registry()
+            .versions
+            .iter()
+            .flat_map(|v| v.objects.values().chain(std::iter::once(&v.top)))
+            .flat_map(|attrs| attrs.keys().map(String::as_str))
+            .collect()
+    });
+    !name.is_empty() && name.split('.').all(|segment| names.contains(segment))
 }
 
 /// Convenience: `Some(info)` when `path` is a known OCSF attribute.

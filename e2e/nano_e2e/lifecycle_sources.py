@@ -23,7 +23,9 @@ from nano_e2e.soar_ui import Cleanup
 from nano_e2e.stack import Stack
 from nano_e2e.waits import INGEST_VISIBLE, eventually
 
+# nano/spool hands a parser the raw event in .message only, so read the JSON first.
 PARSER = """
+. = merge(., object(parse_json(string(.message) ?? "") ?? {{}}) ?? {{}})
 .class_uid = 3002
 .category_uid = 3
 .activity_id = 1

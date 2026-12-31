@@ -255,7 +255,7 @@ impl DetectionService {
         rule: &DetectionRule,
         time_range: &TimeRangeInput,
     ) -> Result<Vec<Value>, DetectionError> {
-        let scope = nanosiem_core::auth::ScopeSet::unrestricted();
+        let scope = nanosiem_core::search::tenant_findings::rule_run_scope(&rule.tags);
         let cap = self.config.max_matches_per_run.max(1);
         let parsed = parse_query(&rule.query).ok();
         let boundable = parsed.as_ref().is_some_and(is_boundable_raw_query);
@@ -323,7 +323,7 @@ impl DetectionService {
         time_range: &TimeRangeInput,
         cap: usize,
     ) -> Result<Vec<Value>, DetectionError> {
-        let scope = nanosiem_core::auth::ScopeSet::unrestricted();
+        let scope = nanosiem_core::search::tenant_findings::rule_run_scope(&rule.tags);
         let mut rows = Box::pin(self.evaluate_window_with_limit(
             &rule.query,
             time_range.clone(),
@@ -355,7 +355,7 @@ impl DetectionService {
         cap: usize,
         rows: &mut Vec<Value>,
     ) -> Result<Option<Vec<String>>, DetectionError> {
-        let scope = nanosiem_core::auth::ScopeSet::unrestricted();
+        let scope = nanosiem_core::search::tenant_findings::rule_run_scope(&rule.tags);
         let fields = self.entity_fields(rule);
         let limit = per_field_limit(cap);
         let mut budget = expansion_budget(cap);

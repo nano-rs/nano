@@ -97,7 +97,7 @@ export function SettingsLayout({ children }: SettingsLayoutProps) {
             <CapacityWarningBanner />
             <DemoBanner />
 
-            <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[244px_1fr] grid-rows-[42px_1fr_22px] relative overflow-hidden">
+            <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[244px_1fr] grid-rows-[42px_1fr] md:grid-rows-[42px_1fr_22px] relative overflow-hidden">
               {/* Left rail spans all 3 rows of column 1 on desktop; collapses into a drawer on mobile */}
               <SettingsRail onBackToApp={onBackToApp} className="hidden md:flex" />
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { pathSegment } from './path-segment';
 import type {
   Dashboard,
   DashboardSummary,
@@ -89,7 +90,7 @@ export class DashboardsApi {
   }
 
   async getDashboard(id: string): Promise<Dashboard> {
-    return this.request(`/api/dashboards/${id}`);
+    return this.request(`/api/dashboards/${pathSegment(id)}`);
   }
 
   async createDashboard(request: CreateDashboardRequest): Promise<Dashboard> {
@@ -114,20 +115,20 @@ export class DashboardsApi {
       expectedUpdatedAt !== undefined
         ? { ...request, expected_updated_at: expectedUpdatedAt }
         : request;
-    return this.request(`/api/dashboards/${id}`, {
+    return this.request(`/api/dashboards/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(body),
     });
   }
 
   async deleteDashboard(id: string): Promise<{ success: boolean }> {
-    return this.request(`/api/dashboards/${id}`, {
+    return this.request(`/api/dashboards/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async shareDashboard(id: string, request: ShareDashboardRequest): Promise<DashboardShareResult> {
-    return this.request(`/api/dashboards/${id}/share`, {
+    return this.request(`/api/dashboards/${pathSegment(id)}/share`, {
       method: 'POST',
       body: JSON.stringify(request),
     });
@@ -152,7 +153,7 @@ export class DashboardsApi {
   }
 
   async exportDashboard(id: string): Promise<DashboardExport> {
-    return this.request(`/api/dashboards/export/${id}`, {
+    return this.request(`/api/dashboards/export/${pathSegment(id)}`, {
       method: 'POST',
     });
   }

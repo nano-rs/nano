@@ -41,6 +41,7 @@ use nanosiem_api_lib::AuditExt;
 #[cfg(feature = "enterprise")]
 use nanosiem_core::audit::CASE_CREATED;
 use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, RULE_CREATED};
+use nanosiem_core::auth::hidden_rules::{HiddenRules, PLATFORM_RULE_LABEL};
 use nanosiem_core::auth::{deny_bind_values, permissions};
 use nanosiem_behavior::{
     build_recommended_rule_query, filter_cross_source_evidence_for_denied_sources,
@@ -298,6 +299,8 @@ pub struct BaselineEpisodeSummary {
     pub auto_suppressed_by_ai: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_source_evidence: Option<CrossSourceEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_ai_provenance: Option<nanosiem_core::decision_ai::DecisionAiProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -384,6 +387,8 @@ pub struct BaselineEpisodeDetailResponse {
     pub agent_suppression_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_source_evidence: Option<CrossSourceEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_ai_provenance: Option<nanosiem_core::decision_ai::DecisionAiProvenance>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
@@ -600,6 +605,8 @@ struct EpisodeRow {
     entity_cohort: Option<String>,
     revision: i64,
     cross_source_evidence_json: Option<serde_json::Value>,
+    #[sqlx(default)]
+    decision_ai_provenance: Option<serde_json::Value>,
 }
 
 /// Fail-closed per-field RBAC check for `front_door_attribution`: if ANY
@@ -799,6 +806,30 @@ pub(crate) fn filter_fused_exemplar_uids_for_scope(
         .collect()
 }
 
+/// The event ids of an episode's fused signals.
+fn fused_event_uids(raw_fused_signals: &serde_json::Value) -> BTreeSet<String> {
+    raw_fused_signals
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("eventUid").or_else(|| item.get("event_uid")))
+        .filter_map(|v| v.as_str())
+        .map(|uid| uid.trim().to_string())
+        .filter(|uid| !uid.is_empty())
+        .collect()
+}
+
+/// The rules the caller may not read (`None`: all are readable).
+async fn hidden_rules_for(
+    auth: &AuthContext,
+    pool: &sqlx::PgPool,
+) -> Result<Option<HiddenRules>, BaselinesApiError> {
+    HiddenRules::load(&auth.rule_read_scope(), pool).await.map_err(|error| {
+        tracing::error!(%error, "load the caller's readable rules failed");
+        BaselinesApiError::internal("Failed to load baseline episodes")
+    })
+}
+
 /// Extract an optional AI-authored `hunt_suppressions` ID from `triage_packet_json`.
 pub(crate) fn extract_agent_suppression_id_from_packet(
     triage_packet_json: Option<&serde_json::Value>,
@@ -923,6 +954,39 @@ pub(crate) fn extract_calibration_rulings_used(
 }
 
 impl EpisodeRow {
+    /// Fused signals are detection results: which rule matched, and when. A
+    /// caller without `detections:view` gets none of them, nor the event ids
+    /// they added to the exemplars. A caller limited to one tenant does not get
+    /// the names of rules it may not read (NAN-6317).
+    fn scope_fused_signals(&mut self, auth: &AuthContext, hidden: Option<&HiddenRules>) {
+        if !auth.has_permission(permissions::DETECTIONS_VIEW) {
+            let uids = fused_event_uids(&self.fused_signals_json);
+            self.exemplar_event_uids.retain(|uid| !uids.contains(uid.trim()));
+            self.fused_signals_json = serde_json::json!([]);
+            return;
+        }
+        let (Some(hidden), Some(signals)) = (hidden, self.fused_signals_json.as_array_mut()) else {
+            return;
+        };
+        for signal in signals.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            let text = |keys: [&str; 2]| {
+                keys.iter()
+                    .find_map(|key| signal.get(*key).and_then(|v| v.as_str()))
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let (id, name) = (text(["ruleId", "rule_id"]), text(["ruleName", "rule_name"]));
+            // One of the two can stand in for the other when a rule had only one.
+            let name = if name.trim().is_empty() { id.clone() } else { name };
+            if hidden.hides(&id, &name) {
+                signal.remove("rule_id");
+                signal.remove("rule_name");
+                signal.insert("ruleId".into(), "".into());
+                signal.insert("ruleName".into(), PLATFORM_RULE_LABEL.into());
+            }
+        }
+    }
+
     fn into_summary_for_scope(self, denied_sources: &BTreeSet<String>) -> BaselineEpisodeSummary {
         let benign_checks: Vec<BaselineBenignCheckRecord> =
             serde_json::from_value(self.benign_checks_json).unwrap_or_default();
@@ -961,6 +1025,9 @@ impl EpisodeRow {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let decision_ai_provenance = self
+            .decision_ai_provenance
+            .and_then(|val| serde_json::from_value::<nanosiem_core::decision_ai::DecisionAiProvenance>(val).ok());
         BaselineEpisodeSummary {
             id: self.id.to_string(),
             fingerprint: self.fingerprint,
@@ -993,6 +1060,7 @@ impl EpisodeRow {
             fused_signal_count,
             auto_suppressed_by_ai,
             cross_source_evidence,
+            decision_ai_provenance,
         }
     }
 }
@@ -1091,6 +1159,15 @@ pub(crate) fn build_promoted_case_packet(
             shadow,
             origin_source_types.to_vec(),
         )
+    }
+}
+
+/// Write the owning tenant into the packet. `cases` has no tenant column, and
+/// the episode can be gone by the time a GDPR erasure has to know the owner.
+#[cfg(feature = "enterprise")]
+fn stamp_packet_tenant(packet: &mut serde_json::Value, tenant_id: &str) {
+    if let Some(envelope) = packet.as_object_mut() {
+        envelope.insert("tenant_id".to_string(), serde_json::json!(tenant_id));
     }
 }
 
@@ -1838,21 +1915,32 @@ macro_rules! episode_page_sql {
 
 const LIST_BASELINE_EPISODES_SQL: &str = episode_page_sql!(
     "fused_signals_json, asset_tier, entity_cohort, \
-     COALESCE(revision, 1) AS revision, cross_source_evidence_json"
+     COALESCE(revision, 1) AS revision, cross_source_evidence_json, \
+     decision_ai_provenance"
+);
+
+/// Pre-453 N-1 fallback query when `decision_ai_provenance` has not yet been
+/// added (avoids `to_jsonb(baseline_episodes)` full-row serialization on hot list queries).
+const LIST_BASELINE_EPISODES_PRE_453_SQL: &str = episode_page_sql!(
+    "fused_signals_json, asset_tier, entity_cohort, \
+     COALESCE(revision, 1) AS revision, cross_source_evidence_json, \
+     NULL::jsonb AS decision_ai_provenance"
 );
 
 /// Pre-444 N-1 fallback query when `cross_source_evidence_json` has not yet been added
 /// (preserves `fused_signals_json`, `asset_tier`, and `entity_cohort` during rolling upgrades!).
 const LIST_BASELINE_EPISODES_PRE_444_SQL: &str = episode_page_sql!(
     "fused_signals_json, asset_tier, entity_cohort, \
-     COALESCE(revision, 1) AS revision, NULL::jsonb AS cross_source_evidence_json"
+     COALESCE(revision, 1) AS revision, NULL::jsonb AS cross_source_evidence_json, \
+     NULL::jsonb AS decision_ai_provenance"
 );
 
 /// Pre-441 N-1 fallback query when `fused_signals_json` / `asset_tier` / `entity_cohort`
 /// have not yet been added to `baseline_episodes`.
 const LIST_BASELINE_EPISODES_LEGACY_SQL: &str = episode_page_sql!(
     "'[]'::jsonb AS fused_signals_json, NULL::text AS asset_tier, NULL::text AS entity_cohort, \
-     1::bigint AS revision, NULL::jsonb AS cross_source_evidence_json"
+     1::bigint AS revision, NULL::jsonb AS cross_source_evidence_json, \
+     NULL::jsonb AS decision_ai_provenance"
 );
 
 /// `total` (what the page is cut from) and `shadowCount` in one read. Uses no
@@ -1915,7 +2003,11 @@ async fn load_episode_page(
             .fetch_all(pool)
     };
     let mut rows = fetch(LIST_BASELINE_EPISODES_SQL).await;
-    for fallback in [LIST_BASELINE_EPISODES_PRE_444_SQL, LIST_BASELINE_EPISODES_LEGACY_SQL] {
+    for fallback in [
+        LIST_BASELINE_EPISODES_PRE_453_SQL,
+        LIST_BASELINE_EPISODES_PRE_444_SQL,
+        LIST_BASELINE_EPISODES_LEGACY_SQL,
+    ] {
         if matches!(&rows, Err(e) if is_undefined_column_error(e)) {
             rows = fetch(fallback).await;
         }
@@ -2008,7 +2100,11 @@ pub async fn list_baseline_episodes(
     let items: Vec<BaselineEpisodeSummary> = page
         .rows
         .into_iter()
-        .map(|r| r.into_summary_for_scope(denied))
+        .map(|mut r| {
+            // The list shows a count only, so there are no names to hide.
+            r.scope_fused_signals(&auth, None);
+            r.into_summary_for_scope(denied)
+        })
         .collect();
 
     Ok(Json(BaselineEpisodesListResponse {
@@ -2049,7 +2145,8 @@ pub async fn get_baseline_episode(
     let tenant = caller_tenant(&auth);
     let viewer_scope = auth.effective_viewer_scope();
     let denied = viewer_scope.artifact_deny_set();
-    let row = load_visible_episode(&state.pool, id, &tenant, denied).await?;
+    let mut row = load_visible_episode(&state.pool, id, &tenant, denied).await?;
+    row.scope_fused_signals(&auth, hidden_rules_for(&auth, &state.pool).await?.as_ref());
 
     let measurements: Vec<BaselineMeasurementRecord> =
         serde_json::from_value(row.measurements_json.clone()).unwrap_or_default();
@@ -2104,6 +2201,7 @@ pub async fn get_baseline_episode(
     let entity_tier = episode.entity_tier.clone();
     let entity_cohort = episode.entity_cohort.clone();
     let cross_source_evidence = episode.cross_source_evidence.clone();
+    let decision_ai_provenance = episode.decision_ai_provenance.clone();
 
     Ok(Json(BaselineEpisodeDetailResponse {
         episode,
@@ -2121,6 +2219,7 @@ pub async fn get_baseline_episode(
         calibration_rulings_used,
         agent_suppression_id,
         cross_source_evidence,
+        decision_ai_provenance,
     }))
 }
 
@@ -2177,7 +2276,13 @@ async fn load_visible_episode(
     tenant: &str,
     denied: &BTreeSet<String>,
 ) -> Result<EpisodeRow, BaselinesApiError> {
-    let row: Option<EpisodeRow> = match sqlx::query_as(
+    let fetch_detail = |sql: &'static str| {
+        sqlx::query_as::<_, EpisodeRow>(sql)
+            .bind(id)
+            .bind(tenant)
+            .fetch_optional(pool)
+    };
+    let mut row_res = fetch_detail(
         "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
                 families, relations, deviation_count, max_surprise_bits, priority_score, \
                 coverage, active_days, shadow, privileged, status, origin_source_types, \
@@ -2185,71 +2290,60 @@ async fn load_visible_episode(
                 benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
                 triaged_at, case_id, suggested_rule_id, baseline_version, \
                 front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
-                COALESCE(revision, 1) AS revision, cross_source_evidence_json \
+                COALESCE(revision, 1) AS revision, cross_source_evidence_json, \
+                decision_ai_provenance \
            FROM baseline_episodes \
           WHERE id = $1 AND tenant_id = $2",
     )
-    .bind(id)
-    .bind(tenant)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(err) if is_undefined_column_error(&err) => {
-            let pre_444: Result<Option<EpisodeRow>, sqlx::Error> = sqlx::query_as(
-                "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-                        families, relations, deviation_count, max_surprise_bits, priority_score, \
-                        coverage, active_days, shadow, privileged, status, origin_source_types, \
-                        exemplar_event_uids, first_seen, last_seen, measurements_json, \
-                        benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-                        triaged_at, case_id, suggested_rule_id, baseline_version, \
-                        front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
-                        COALESCE(revision, 1) AS revision, \
-                        NULL::jsonb AS cross_source_evidence_json \
-                   FROM baseline_episodes \
-                  WHERE id = $1 AND tenant_id = $2",
-            )
-            .bind(id)
-            .bind(tenant)
-            .fetch_optional(pool)
-            .await;
-            match pre_444 {
-                Ok(r) => r,
-                Err(err2) if is_undefined_column_error(&err2) => sqlx::query_as(
-                    "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-                            families, relations, deviation_count, max_surprise_bits, priority_score, \
-                            coverage, active_days, shadow, privileged, status, origin_source_types, \
-                            exemplar_event_uids, first_seen, last_seen, measurements_json, \
-                            benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-                            triaged_at, case_id, suggested_rule_id, baseline_version, \
-                            front_door_attribution_json, \
-                            '[]'::jsonb AS fused_signals_json, \
-                            NULL::text AS asset_tier, \
-                            NULL::text AS entity_cohort, \
-                            1::bigint AS revision, \
-                            NULL::jsonb AS cross_source_evidence_json \
-                       FROM baseline_episodes \
-                      WHERE id = $1 AND tenant_id = $2",
-                )
-                .bind(id)
-                .bind(tenant)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode (legacy) failed");
-                    BaselinesApiError::internal("Failed to load baseline episode")
-                })?,
-                Err(e) => {
-                    tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode (pre-444) failed");
-                    return Err(BaselinesApiError::internal("Failed to load baseline episode"));
-                }
-            }
+    .await;
+    for fallback_sql in [
+        "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                families, relations, deviation_count, max_surprise_bits, priority_score, \
+                coverage, active_days, shadow, privileged, status, origin_source_types, \
+                exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                triaged_at, case_id, suggested_rule_id, baseline_version, \
+                front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                COALESCE(revision, 1) AS revision, cross_source_evidence_json, \
+                NULL::jsonb AS decision_ai_provenance \
+           FROM baseline_episodes \
+          WHERE id = $1 AND tenant_id = $2",
+        "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                families, relations, deviation_count, max_surprise_bits, priority_score, \
+                coverage, active_days, shadow, privileged, status, origin_source_types, \
+                exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                triaged_at, case_id, suggested_rule_id, baseline_version, \
+                front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                COALESCE(revision, 1) AS revision, \
+                NULL::jsonb AS cross_source_evidence_json, \
+                NULL::jsonb AS decision_ai_provenance \
+           FROM baseline_episodes \
+          WHERE id = $1 AND tenant_id = $2",
+        "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                families, relations, deviation_count, max_surprise_bits, priority_score, \
+                coverage, active_days, shadow, privileged, status, origin_source_types, \
+                exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                triaged_at, case_id, suggested_rule_id, baseline_version, \
+                front_door_attribution_json, \
+                '[]'::jsonb AS fused_signals_json, \
+                NULL::text AS asset_tier, \
+                NULL::text AS entity_cohort, \
+                1::bigint AS revision, \
+                NULL::jsonb AS cross_source_evidence_json, \
+                NULL::jsonb AS decision_ai_provenance \
+           FROM baseline_episodes \
+          WHERE id = $1 AND tenant_id = $2",
+    ] {
+        if matches!(&row_res, Err(e) if is_undefined_column_error(e)) {
+            row_res = fetch_detail(fallback_sql).await;
         }
-        Err(e) => {
-            tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode failed");
-            return Err(BaselinesApiError::internal("Failed to load baseline episode"));
-        }
-    };
+    }
+    let row: Option<EpisodeRow> = row_res.map_err(|e| {
+        tracing::error!(error = %e, episode_id = %id, tenant = %tenant, "load baseline episode failed");
+        BaselinesApiError::internal("Failed to load baseline episode")
+    })?;
 
     let Some(row) = row else {
         return Err(BaselinesApiError::not_found("Baseline episode not found"));
@@ -2525,11 +2619,7 @@ pub async fn promote_baseline_episode(
         })?;
 
         let locked_row: Option<EpisodeRow> = {
-            let mut sp = sqlx::Connection::begin(&mut *tx).await.map_err(|e| {
-                tracing::error!(error = %e, episode_id = %id, "begin lock episode savepoint failed");
-                BaselinesApiError::internal("Failed to promote baseline episode")
-            })?;
-            let lock_res: Result<Option<EpisodeRow>, sqlx::Error> = sqlx::query_as(
+            let lock_queries = [
                 "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
                         families, relations, deviation_count, max_surprise_bits, priority_score, \
                         coverage, active_days, shadow, privileged, status, origin_source_types, \
@@ -2537,100 +2627,99 @@ pub async fn promote_baseline_episode(
                         benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
                         triaged_at, case_id, suggested_rule_id, baseline_version, \
                         front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
-                        COALESCE(revision, 1) AS revision, cross_source_evidence_json \
+                        COALESCE(revision, 1) AS revision, cross_source_evidence_json, \
+                        decision_ai_provenance \
                    FROM baseline_episodes \
                   WHERE id = $1 AND tenant_id = $2 \
                   FOR UPDATE",
-            )
-            .bind(id)
-            .bind(&tenant)
-            .fetch_optional(&mut *sp)
-            .await;
-
-            match lock_res {
-                Ok(r) => {
-                    sp.commit().await.map_err(|e| {
-                        tracing::error!(error = %e, episode_id = %id, "commit lock episode savepoint failed");
-                        BaselinesApiError::internal("Failed to promote baseline episode")
-                    })?;
-                    r
-                }
-                Err(err) if is_undefined_column_error(&err) => {
-                    sp.rollback().await.map_err(|e| {
-                        tracing::error!(error = %e, episode_id = %id, "rollback lock episode savepoint failed");
-                        BaselinesApiError::internal("Failed to promote baseline episode")
-                    })?;
-                    let mut sp2 = sqlx::Connection::begin(&mut *tx).await.map_err(|e| {
-                        tracing::error!(error = %e, episode_id = %id, "begin lock episode pre-444 savepoint failed");
-                        BaselinesApiError::internal("Failed to promote baseline episode")
-                    })?;
-                    let pre_444: Result<Option<EpisodeRow>, sqlx::Error> = sqlx::query_as(
-                        "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-                                families, relations, deviation_count, max_surprise_bits, priority_score, \
-                                coverage, active_days, shadow, privileged, status, origin_source_types, \
-                                exemplar_event_uids, first_seen, last_seen, measurements_json, \
-                                benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-                                triaged_at, case_id, suggested_rule_id, baseline_version, \
-                                front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
-                                COALESCE(revision, 1) AS revision, \
-                                NULL::jsonb AS cross_source_evidence_json \
-                           FROM baseline_episodes \
-                          WHERE id = $1 AND tenant_id = $2 \
-                          FOR UPDATE",
-                    )
+                "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                        families, relations, deviation_count, max_surprise_bits, priority_score, \
+                        coverage, active_days, shadow, privileged, status, origin_source_types, \
+                        exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                        benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                        triaged_at, case_id, suggested_rule_id, baseline_version, \
+                        front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                        COALESCE(revision, 1) AS revision, cross_source_evidence_json, \
+                        NULL::jsonb AS decision_ai_provenance \
+                   FROM baseline_episodes \
+                  WHERE id = $1 AND tenant_id = $2 \
+                  FOR UPDATE",
+                "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                        families, relations, deviation_count, max_surprise_bits, priority_score, \
+                        coverage, active_days, shadow, privileged, status, origin_source_types, \
+                        exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                        benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                        triaged_at, case_id, suggested_rule_id, baseline_version, \
+                        front_door_attribution_json, fused_signals_json, asset_tier, entity_cohort, \
+                        COALESCE(revision, 1) AS revision, \
+                        NULL::jsonb AS cross_source_evidence_json, \
+                        NULL::jsonb AS decision_ai_provenance \
+                   FROM baseline_episodes \
+                  WHERE id = $1 AND tenant_id = $2 \
+                  FOR UPDATE",
+            ];
+            let mut locked_opt: Option<Option<EpisodeRow>> = None;
+            for sql in lock_queries {
+                let mut sp_try = sqlx::Connection::begin(&mut *tx).await.map_err(|e| {
+                    tracing::error!(error = %e, episode_id = %id, "begin lock episode savepoint failed");
+                    BaselinesApiError::internal("Failed to promote baseline episode")
+                })?;
+                let res: Result<Option<EpisodeRow>, sqlx::Error> = sqlx::query_as(sql)
                     .bind(id)
                     .bind(&tenant)
-                    .fetch_optional(&mut *sp2)
+                    .fetch_optional(&mut *sp_try)
                     .await;
-                    match pre_444 {
-                        Ok(r) => {
-                            sp2.commit().await.map_err(|e| {
-                                tracing::error!(error = %e, episode_id = %id, "commit lock episode pre-444 savepoint failed");
-                                BaselinesApiError::internal("Failed to promote baseline episode")
-                            })?;
-                            r
-                        }
-                        Err(err2) if is_undefined_column_error(&err2) => {
-                            sp2.rollback().await.map_err(|e| {
-                                tracing::error!(error = %e, episode_id = %id, "rollback lock episode pre-444 savepoint failed");
-                                BaselinesApiError::internal("Failed to promote baseline episode")
-                            })?;
-                            sqlx::query_as(
-                                "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
-                                        families, relations, deviation_count, max_surprise_bits, priority_score, \
-                                        coverage, active_days, shadow, privileged, status, origin_source_types, \
-                                        exemplar_event_uids, first_seen, last_seen, measurements_json, \
-                                        benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
-                                        triaged_at, case_id, suggested_rule_id, baseline_version, \
-                                        front_door_attribution_json, \
-                                        '[]'::jsonb AS fused_signals_json, \
-                                        NULL::text AS asset_tier, \
-                                        NULL::text AS entity_cohort, \
-                                        1::bigint AS revision, \
-                                        NULL::jsonb AS cross_source_evidence_json \
-                                   FROM baseline_episodes \
-                                  WHERE id = $1 AND tenant_id = $2 \
-                                  FOR UPDATE",
-                            )
-                            .bind(id)
-                            .bind(&tenant)
-                            .fetch_optional(&mut *tx)
-                            .await
-                            .map_err(|e| {
-                                tracing::error!(error = %e, episode_id = %id, "lock baseline episode (legacy) failed");
-                                BaselinesApiError::internal("Failed to promote baseline episode")
-                            })?
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, episode_id = %id, "lock baseline episode (pre-444) failed");
-                            return Err(BaselinesApiError::internal("Failed to promote baseline episode"));
-                        }
+                match res {
+                    Ok(r) => {
+                        sp_try.commit().await.map_err(|e| {
+                            tracing::error!(error = %e, episode_id = %id, "commit lock episode savepoint failed");
+                            BaselinesApiError::internal("Failed to promote baseline episode")
+                        })?;
+                        locked_opt = Some(r);
+                        break;
+                    }
+                    Err(err) if is_undefined_column_error(&err) => {
+                        sp_try.rollback().await.map_err(|e| {
+                            tracing::error!(error = %e, episode_id = %id, "rollback lock episode savepoint failed");
+                            BaselinesApiError::internal("Failed to promote baseline episode")
+                        })?;
+                    }
+                    Err(e) => {
+                        let _ = sp_try.rollback().await;
+                        tracing::error!(error = %e, episode_id = %id, "lock baseline episode failed");
+                        return Err(BaselinesApiError::internal("Failed to promote baseline episode"));
                     }
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, episode_id = %id, "lock baseline episode failed");
-                    return Err(BaselinesApiError::internal("Failed to promote baseline episode"));
-                }
+            }
+            if let Some(r) = locked_opt {
+                r
+            } else {
+                sqlx::query_as(
+                    "SELECT id, tenant_id, fingerprint, title, primary_subject, primary_subject_kind, \
+                            families, relations, deviation_count, max_surprise_bits, priority_score, \
+                            coverage, active_days, shadow, privileged, status, origin_source_types, \
+                            exemplar_event_uids, first_seen, last_seen, measurements_json, \
+                            benign_checks_json, triage_summary, triage_verdict, triage_packet_json, \
+                            triaged_at, case_id, suggested_rule_id, baseline_version, \
+                            front_door_attribution_json, \
+                            '[]'::jsonb AS fused_signals_json, \
+                            NULL::text AS asset_tier, \
+                            NULL::text AS entity_cohort, \
+                            1::bigint AS revision, \
+                            NULL::jsonb AS cross_source_evidence_json, \
+                            NULL::jsonb AS decision_ai_provenance \
+                       FROM baseline_episodes \
+                      WHERE id = $1 AND tenant_id = $2 \
+                      FOR UPDATE",
+                )
+                .bind(id)
+                .bind(&tenant)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, episode_id = %id, "lock baseline episode (legacy) failed");
+                    BaselinesApiError::internal("Failed to promote baseline episode")
+                })?
             }
         };
 
@@ -2656,7 +2745,7 @@ pub async fn promote_baseline_episode(
 
         let measurements: Vec<BaselineMeasurementRecord> =
             serde_json::from_value(row.measurements_json.clone()).unwrap_or_default();
-        let packet_val = build_promoted_case_packet(
+        let mut packet_val = build_promoted_case_packet(
             row.id,
             u32::try_from(row.baseline_version.max(1)).unwrap_or(BEHAVIOR_BASELINE_VERSION),
             &row.primary_subject,
@@ -2674,6 +2763,7 @@ pub async fn promote_baseline_episode(
             row.triaged_at,
             Utc::now(),
         );
+        stamp_packet_tenant(&mut packet_val, &row.tenant_id);
 
         let created = prepared
             .insert_in_tx(&mut tx, &packet_val, &row.origin_source_types)
@@ -3080,6 +3170,14 @@ pub async fn record_baseline_ruling(
     };
 
     let wants_suppression = verdict == "benign" && body.create_suppression == Some(true);
+    if wants_suppression && auth.is_limited_to_one_tenant() {
+        // A suppression carries no tenant: it would silence every tenant's hunts.
+        return Err(BaselinesApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "TENANT_FORBIDDEN",
+            message: "Only the team that runs this deployment can create a suppression".into(),
+        });
+    }
     let suppression_ttl_days = wants_suppression.then(|| clamp_suppression_ttl_days(body.suppression_ttl_days));
     let noise_category = normalize_noise_category(body.noise_category.as_deref());
 
@@ -5827,6 +5925,9 @@ pub async fn cancel_baseline_change_window(
         BaselineChangeWindow,
         BaselineChangeWindowsListResponse,
         CreateBaselineChangeWindowRequest,
+        nanosiem_core::decision_ai::DecisionAiProvenance,
+        nanosiem_core::decision_ai::DecisionAiVerdict,
+        nanosiem_core::decision_ai::DecisionAiProbabilities,
     ))
 )]
 pub struct BaselinesApiDoc;
@@ -6152,6 +6253,15 @@ mod tests {
             BaselinePacketFastPath::Untriaged
         );
         assert_eq!(untriaged_val["origin_source_types"], serde_json::json!(["hr_audit"]));
+
+        // The owner is written into the packet and does not change how it reads.
+        let mut stamped = untriaged_val.clone();
+        stamp_packet_tenant(&mut stamped, "tenant-b");
+        assert_eq!(stamped["tenant_id"], "tenant-b");
+        assert_eq!(
+            evaluate_baseline_packet_fast_path(Some(&stamped), now),
+            BaselinePacketFastPath::Untriaged
+        );
 
         // 2. Stale triaged episode (`triaged_at = now - 25m`) -> MUST preserve
         //    `triaged_at` as `attached_at` and evaluate as `Stale` (NEVER reset to `now`)!
@@ -6876,6 +6986,7 @@ mod tests {
             entity_cohort: Some("secops".into()),
             revision: 1,
             cross_source_evidence_json: None,
+            decision_ai_provenance: None,
         };
 
         // 1. Unrestricted viewer sees episode + all 3 fused signals + all exemplar UIDs.
@@ -7408,6 +7519,7 @@ mod tests {
             entity_cohort: None,
             revision,
             cross_source_evidence_json: cs_json,
+            decision_ai_provenance: None,
         };
 
         // 1. Authoritative correlator-persisted CrossSourceEvidence with matching revision surfaces cleanly.
@@ -7559,5 +7671,112 @@ mod tests {
         );
         assert_eq!(unrestricted_hydrated.len(), 2);
         assert_eq!(unrestricted_hydrated[1].event_uid, "uid-aged-out");
+    }
+
+    /// NAN-6317: fused signals are detection results, so they need `detections:view`, and a caller
+    /// limited to one tenant does not read the names of rules it may not see.
+    #[test]
+    fn fused_signals_follow_detections_view_and_rule_visibility() {
+        let make_row = || EpisodeRow {
+            id: Uuid::new_v4(),
+            tenant_id: "acme".into(),
+            fingerprint: "fp".into(),
+            title: "Unusual API call".into(),
+            primary_subject: "jdoe".into(),
+            primary_subject_kind: "user".into(),
+            families: vec!["cloud_iam".into()],
+            relations: vec!["cloud.principal_api_operation".into()],
+            deviation_count: 1,
+            max_surprise_bits: 10.5,
+            priority_score: 0.85,
+            coverage: "established".into(),
+            active_days: 20,
+            shadow: false,
+            privileged: false,
+            status: "open".into(),
+            origin_source_types: vec!["aws_cloudtrail".into()],
+            exemplar_event_uids: vec!["evt-raw".into(), "evt-signal".into(), "evt-hr".into()],
+            first_seen: Utc::now(),
+            last_seen: Utc::now(),
+            measurements_json: serde_json::json!([]),
+            benign_checks_json: serde_json::json!([]),
+            triage_summary: None,
+            triage_verdict: None,
+            triage_packet_json: None,
+            triaged_at: None,
+            case_id: None,
+            suggested_rule_id: None,
+            baseline_version: 2,
+            front_door_attribution_json: None,
+            fused_signals_json: serde_json::json!([
+                { "ruleId": Uuid::from_u128(7).to_string(), "ruleName": "secret_rule",
+                  "severity": "low", "eventUid": "evt-signal", "sourceType": "okta" },
+                { "ruleId": "hr_rule", "ruleName": "hr_rule",
+                  "severity": "low", "eventUid": "evt-hr", "sourceType": "hr_audit" }
+            ]),
+            asset_tier: None,
+            entity_cohort: None,
+            revision: 1,
+            cross_source_evidence_json: None,
+            decision_ai_provenance: None,
+        };
+        let caller = |perms: &[&str], denied: &[&str]| {
+            let mut auth = AuthContext::from_api_key(&nanosiem_core::auth::api_key::ApiKeyInfo {
+                id: Uuid::now_v7(),
+                user_id: Some(Uuid::now_v7()),
+                name: "test".into(),
+                permissions: perms.iter().map(ToString::to_string).collect(),
+                agent_lane: false,
+            });
+            auth.denied_sources = nanosiem_core::auth::ScopeSet::from_denied(
+                denied.iter().map(ToString::to_string).collect(),
+            );
+            auth
+        };
+        let (view, rules) = (permissions::PREVALENCE_VIEW, permissions::DETECTIONS_VIEW);
+        let all = ["evt-raw", "evt-signal", "evt-hr"];
+        for (who, auth, count, uids) in [
+            ("admin", caller(&[view, rules, permissions::AUDIT_VIEW], &[]), Some(2), &all[..]),
+            ("viewer", caller(&[view, rules], &[]), Some(2), &all[..]),
+            ("restricted", caller(&[view, rules], &["hr_audit"]), Some(1), &all[..2]),
+            ("prevalence:view only", caller(&[view], &[]), None, &all[..1]),
+            ("restricted, prevalence:view only", caller(&[view], &["hr_audit"]), None, &all[..1]),
+        ] {
+            let scope = auth.effective_viewer_scope();
+            let denied = scope.artifact_deny_set();
+            let mut row = make_row();
+            row.scope_fused_signals(&auth, None);
+            assert_eq!(
+                filter_fused_exemplar_uids_for_scope(
+                    &row.exemplar_event_uids,
+                    &row.fused_signals_json,
+                    denied
+                ),
+                uids,
+                "{who}"
+            );
+            let signals = filter_fused_signals_for_scope(&row.fused_signals_json, denied);
+            assert_eq!(signals.len(), count.unwrap_or(0) as usize, "{who}");
+            assert!(signals.iter().all(|s| s["ruleName"] != PLATFORM_RULE_LABEL), "{who}");
+            let summary = row.into_summary_for_scope(denied);
+            assert_eq!(summary.fused_signal_count, count, "{who}");
+            assert_eq!(summary.title, "Unusual API call", "{who}: the episode itself stays");
+        }
+
+        // An empty `HiddenRules` hides every rule.
+        let mut row = make_row();
+        row.scope_fused_signals(&caller(&[view, rules], &[]), Some(&HiddenRules::default()));
+        let text = row.fused_signals_json.to_string();
+        assert!(!text.contains("secret_rule") && !text.contains("hr_rule"), "{text}");
+        assert!(!text.contains(&Uuid::from_u128(7).to_string()), "{text}");
+        assert_eq!(row.fused_signals_json[0]["ruleName"], PLATFORM_RULE_LABEL);
+        assert_eq!(row.fused_signals_json[0]["eventUid"], "evt-signal");
+
+        let source = include_str!("baselines.rs");
+        for handler in ["list_baseline_episodes", "get_baseline_episode"] {
+            let body = source.split_once(&format!("pub async fn {handler}(")).unwrap().1;
+            let body = body.split_once("\n}\n").unwrap().0;
+            assert!(body.contains(".scope_fused_signals(&auth, "), "{handler}");
+        }
     }
 }

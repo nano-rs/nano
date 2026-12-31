@@ -191,9 +191,19 @@ pub(crate) fn is_pure_dict_eval_function(name: &str) -> bool {
             | "to_string"
             | "tonumber"
             | "to_number"
+            | "tofloat"
+            | "to_float"
+            | "tofloatorzero"
+            | "tofloat64orzero"
+            | "to_float_or_zero"
             | "tolong"
             | "toint"
             | "to_int"
+            | "tointorzero"
+            | "to_int_or_zero"
+            | "toint64orzero"
+            | "toint32orzero"
+            | "to_int32_or_zero"
             | "typeof"
             | "type"
             // Math
@@ -280,6 +290,7 @@ pub(crate) fn is_pure_dict_eval_function(name: &str) -> bool {
             | "date_part"
             | "datepart"
             | "strftime"
+            | "to_char"
             | "strptime"
     )
 }

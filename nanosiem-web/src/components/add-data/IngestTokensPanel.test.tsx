@@ -406,6 +406,7 @@ it('flags unbound tokens as refused and binds them to a source', async () => {
   const alert = await screen.findByTestId('unbound-tokens-alert');
   expect(alert.textContent).toContain('2 tokens are not bound to a source');
   expect(alert.textContent).toContain('HTTP 401');
+  expect(alert.textContent).toContain('may still accept the install token for now');
   const rows = screen.getAllByTestId('ingest-token-row');
   expect(within(rows[0]).getByText('unbound')).toBeTruthy();
   expect(within(rows[0]).getByText('no source')).toBeTruthy();
@@ -481,7 +482,9 @@ it('flags a publicly known install token as refused and offers no install-token 
   renderPage();
   const alert = await screen.findByTestId('public-install-token-alert');
   expect(alert.textContent).toContain('publicly known default');
+  expect(alert.textContent).toContain('VECTOR_AUTH_TOKEN');
   expect(alert.textContent).toContain('HTTP 401');
+  expect(alert.textContent).toContain('may still accept the install token for now');
   expect(screen.queryByTestId('legacy-multiplex-alert')).toBeNull();
   const row = screen.getByTestId('install-token-row');
   expect(within(row).getByText('public refused')).toBeTruthy();

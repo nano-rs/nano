@@ -994,6 +994,7 @@ impl From<nanosiem_core::MarketplaceError> for ApiError {
             MarketplaceError::AlreadyInstalled(slug) => {
                 ApiError::Conflict(format!("Enrichment already installed: {}", slug))
             }
+            MarketplaceError::Conflict(msg) => ApiError::Conflict(msg.clone()),
             MarketplaceError::CredentialRequired => {
                 ApiError::ValidationError("Credential required for this enrichment".to_string())
             }

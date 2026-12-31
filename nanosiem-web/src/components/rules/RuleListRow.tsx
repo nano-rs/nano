@@ -184,7 +184,7 @@ function RuleListRowDetail({
     <div
       className={cn(
         'pt-1 pb-4 pr-6 flex flex-wrap gap-x-10 gap-y-4',
-        selectable ? 'pl-8' : 'pl-2',
+        selectable ? 'pl-8' : 'pl-0',
       )}
     >
       {/* Left column: syntax-highlighted logic, silent prompt, action links */}
@@ -347,12 +347,13 @@ export const RuleListRow = memo(function RuleListRow({
     <div
       data-testid={`rule-row-${rule.id}`}
       data-expanded={expanded ? 'true' : 'false'}
+      data-state={selected ? 'selected' : undefined}
       className={cn(
-        'border-b border-border transition-colors',
+        '-mx-3 px-3 border-b border-border/60 transition-colors',
         expanded
           ? 'bg-card'
           : selected
-            ? 'bg-primary/5'
+            ? 'bg-primary/[0.08] hover:bg-primary/[0.10]'
             : 'hover:bg-card/50',
       )}
     >
@@ -363,7 +364,7 @@ export const RuleListRow = memo(function RuleListRow({
         )}
       >
         {selectable && (
-          <div className="pl-1.5 flex items-center">
+          <div className="flex items-center">
             <Checkbox
               checked={selected}
               onCheckedChange={() => onSelect(rule.id)}

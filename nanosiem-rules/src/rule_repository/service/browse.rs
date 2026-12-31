@@ -13,6 +13,7 @@ use super::super::models::{
     ImportPreview, RepositoryRule, RepositoryRuleFilter, RuleImport, SourceTypeSuggestion,
 };
 use nanosiem_core::npl_parser::{parse_npl, validate_source_types};
+use super::import::resolve_import_name;
 use super::RuleRepositoryService;
 
 impl RuleRepositoryService {
@@ -99,12 +100,22 @@ impl RuleRepositoryService {
         let repo_rule = self.get_rule(repo_id, path).await?;
 
         // Check if already imported
-        let existing_import = self
-            .imports_repository
-            .find_by_repository_rule(repo_rule.id)
-            .await
-            .ok()
-            .and_then(|imports| imports.into_iter().next());
+        let scope = nanosiem_core::auth::RuleReadScope::current();
+        let existing_import = self.find_own_import(repo_rule.id, &scope).await?;
+
+        // What the import itself would say: a rule that is not the caller's has the name.
+        let mut conversion_warnings = repo_rule.conversion_warnings.clone().unwrap_or_default();
+        if existing_import.as_ref().is_none_or(|import| import.upstream_changed) {
+            let name = resolve_import_name(None, repo_rule.title.as_deref(), path);
+            let target = self
+                .find_import_target(existing_import.as_ref(), &Default::default(), name, repo_id, &scope)
+                .await;
+            match target {
+                Ok(_) => {}
+                Err(RuleRepositoryError::ConversionFailed(message)) => conversion_warnings.push(message),
+                Err(error) => return Err(error),
+            }
+        }
 
         let (already_imported, existing_import_type, existing_detection_rule_id) =
             if let Some(import) = existing_import {
@@ -178,7 +189,7 @@ impl RuleRepositoryService {
             proposed_mitre_techniques: repo_rule.mitre_techniques.clone().unwrap_or_default(),
             conversion_status: repo_rule.conversion_status,
             conversion_confidence: repo_rule.conversion_confidence,
-            conversion_warnings: repo_rule.conversion_warnings.clone().unwrap_or_default(),
+            conversion_warnings,
             field_mappings: repo_rule.conversion_field_mappings.clone(),
             coverage_status: Some(coverage.status),
             missing_fields: coverage.missing_fields,

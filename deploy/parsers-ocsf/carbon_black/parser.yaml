@@ -1,6 +1,6 @@
 name: carbon_black_ocsf
 display_name: VMware Carbon Black (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 description: >
   Parses VMware Carbon Black Cloud / EDR JSON into complete OCSF 1.10.0
   records, routed by payload shape:
@@ -145,12 +145,15 @@ parser_vrl: |
       if is_array(p.ttps) { ttp_source = array(p.ttps) ?? [] }
       report_tags = []
       if is_array(p.report.tags) { report_tags = array(p.report.tags) ?? [] }
-      for_each(report_tags) -> |_i, tag| { ttp_source = push(ttp_source, tag) }
-      for_each(ttp_source) -> |_i, ttp| {
+      ttp_source = append(ttp_source, report_tags)
+      rows = map_values(ttp_source) -> |ttp| {
+          row = null
           ttp_str = to_string(ttp) ?? ""
           m, merr = parse_regex(ttp_str, r'(?P<tid>[tT]\d{4}(?:\.\d{3})?)')
-          if merr == null { mitre_ids = push(mitre_ids, upcase(string(m.tid) ?? "")) }
+          if merr == null { row = upcase(string(m.tid) ?? "") }
+          row
       }
+      mitre_ids = filter(rows) -> |_ri, row| { row != null }
       mitre_ids = unique(mitre_ids)
 
       # ---- defaults; overridden per branch below ----
@@ -251,10 +254,12 @@ parser_vrl: |
           if status_detail != "" { ocsf.status_detail = status_detail }
 
           if length(mitre_ids) > 0 {
-              attacks = []
-              for_each(mitre_ids) -> |_i, tid| {
-                  attacks = push(attacks, { "technique": { "uid": tid } })
+              rows = map_values(mitre_ids) -> |tid| {
+                  row = null
+                  row = { "technique": { "uid": tid } }
+                  row
               }
+              attacks = filter(rows) -> |_ri, row| { row != null }
               ocsf.attacks = attacks
           }
 
@@ -306,6 +311,11 @@ parser_vrl: |
           ocsf.device = device
           ocsf.status_id = 1
           ocsf.status = "Success"
+          # An unread record that talks about a failure or a block does not say Success.
+          if activity_id == 99 && !starts_with(downcase(cb_type), "endpoint.event") && match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+              ocsf.status_id = 0
+              ocsf.status = "Unknown"
+          }
           ocsf.unmapped = {
               "cb_type": cb_type,
               "org_key": to_string(p.org_key) ?? null,
@@ -367,3 +377,23 @@ samples:
       "class_uid": 2004
       "activity_id": 1
       "metadata.version": "1.10.0"
+  - raw: "{\"type\":\"custom\",\"note\":\"the request was blocked\"}"
+    hostile: true
+    expect:
+      status_id: 0
+  - raw: "{\"type\":\"custom\",\"note\":\"the request is ready\"}"
+    hostile: true
+    expect:
+      status_id: 1
+  # NAN-6313: a known record with a word from the failure list.
+  - raw: "{\"type\": \"procstart\", \"device_name\": \"h1\", \"process_path\": \"/bin/x\", \"process_cmdline\": \"grep failed log\"}"
+    expect:
+      class_uid: 1007
+      status_id: 1
+      severity_id: 1
+  - raw: "{\"type\": \"other\", \"message\": \"it failed\"}"
+    hostile: true
+    expect:
+      class_uid: 1007
+      status_id: 0
+      severity_id: 1

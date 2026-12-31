@@ -188,6 +188,22 @@ MIRROR_PID=$!
 export API_HOST="127.0.0.1"
 export API_PORT="8081"
 export PORT="8081"
+# The only peer of this loopback listener that forwards a client is the nginx below, and it
+# overwrites X-Forwarded-For with the address the Edge Worker saw (NAN-6322).
+export TRUSTED_PROXY_CIDRS="127.0.0.1/32"
+export TRUSTED_CLIENT_IP_HEADERS="x-forwarded-for"
+# Earlier releases saw every hosted user as 127.0.0.1 and made admins allow that address, so a
+# list with nothing else says nothing about who may connect.
+export NANO_IP_ALLOWLIST_IGNORE_LOOPBACK_ONLY="true"
+# client-ip-proof: begin
+: > /tmp/nginx/client-ip-proof.conf
+if [[ "${NANO_CLIENT_IP_PROOF_TOKEN:-}" =~ ^[0-9a-f]{64}$ ]]; then
+  printf '"%s" 1;\n' "$NANO_CLIENT_IP_PROOF_TOKEN" > /tmp/nginx/client-ip-proof.conf
+else
+  echo "WARNING: the Edge Worker is older than this image and does not prove client addresses. The IP allowlist is not enforced here until the Worker is updated." >&2
+fi
+unset NANO_CLIENT_IP_PROOF_TOKEN
+# client-ip-proof: end
 export NANO_OCSF_URL="http://127.0.0.1:18081"
 export NANO_SPOOL_INGEST_URL="http://127.0.0.1:18081"
 export NANO_OCSF_INGEST_URL="http://127.0.0.1:18081"

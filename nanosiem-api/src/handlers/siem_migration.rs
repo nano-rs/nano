@@ -5,7 +5,7 @@
 //! | Method | Path                           | Permission                                   |
 //! |--------|--------------------------------|----------------------------------------------|
 //! | GET    | `/api/siem-migration/vendors`  | `detections:view`                            |
-//! | POST   | `/api/siem-migration/pull`     | `detections:create`                          |
+//! | POST   | `/api/siem-migration/pull`     | `detections:create` (+ `settings:system` for a private address) |
 //! | POST   | `/api/siem-migration/convert`  | `detections:create`                          |
 //! | POST   | `/api/siem-migration/import`   | `detections:create` (+ `detections:promote` if activating) |
 //! | GET    | `/api/siem-migration/sessions` | `detections:view`                            |
@@ -170,17 +170,53 @@ fn fixture_verified_passed(has_npl_override: bool) -> bool {
     !has_npl_override
 }
 
-fn resolve_pull_network_policy(state: &AppState) -> PullNetworkPolicy {
+fn server_pull_policy(state: &AppState) -> PullNetworkPolicy {
     let is_hosted = state.config.deployment_mode != crate::config::DeploymentMode::SelfHosted
         || nano_migrate::pullers::is_hosted_enclave();
     PullNetworkPolicy::for_deployment(is_hosted)
+}
+
+/// The server's policy as it applies to this caller: a SIEM at an internal
+/// address needs `settings:system` (NAN-6317).
+fn pull_policy_for(auth: &AuthContext, server: PullNetworkPolicy) -> PullNetworkPolicy {
+    if auth.has_permission(permissions::SETTINGS_SYSTEM) {
+        server
+    } else {
+        server.public_addresses_only()
+    }
+}
+
+/// The audit log's name for why a live pull failed.
+fn pull_failure_reason(err: &PullError) -> &'static str {
+    match err {
+        PullError::InvalidRequest(_) => "invalid_request",
+        PullError::PolicyDenied(_) => "policy_denied",
+        PullError::SsrfBlocked(_) => "address_blocked",
+        PullError::NameNotResolved(_)
+        | PullError::AddressRefused {
+            unresolved: true, ..
+        } => "name_not_resolved",
+        PullError::AddressRefused {
+            admin_can_pull: true,
+            ..
+        } => "private_address_needs_admin",
+        PullError::AddressRefused { .. } => "address_blocked",
+        PullError::Upstream(_) => "vendor_request_failed",
+        PullError::ResponseTooLarge(_) => "response_too_large",
+        PullError::ParseError(_) => "unreadable_rules",
+    }
 }
 
 fn map_pull_err(err: PullError) -> ApiError {
     match err {
         PullError::InvalidRequest(m) | PullError::ParseError(m) => ApiError::ValidationError(m),
         PullError::PolicyDenied(m) => ApiError::Forbidden(m),
-        PullError::SsrfBlocked(m) => ApiError::BadRequest(format!("Blocked by SSRF guard: {m}")),
+        err @ PullError::AddressRefused {
+            admin_can_pull: true,
+            ..
+        } => ApiError::Forbidden(err.to_string()),
+        err @ PullError::AddressRefused { .. } => ApiError::BadRequest(err.to_string()),
+        PullError::SsrfBlocked(m) | PullError::NameNotResolved(m) => ApiError::BadRequest(format!("Blocked by SSRF guard: {m}")),
         PullError::ResponseTooLarge(m) => ApiError::BadRequest(m),
         PullError::Upstream(m) => ApiError::BadRequest(m),
     }
@@ -303,7 +339,7 @@ pub struct ListMigrationVendorsResponse {
     #[serde(default)]
     pub allow_insecure_tls_permitted: bool,
     /// Whether server policy permits RFC 1918 / IPv6-ULA private-network pulls
-    /// for self-managed on-prem vendors.
+    /// for self-managed on-prem vendors. The caller also needs `settings:system`.
     #[serde(default)]
     pub private_networks_permitted: bool,
     pub vendors: Vec<VendorCatalogEntry>,
@@ -592,7 +628,7 @@ pub async fn list_siem_migration_vendors(
 ) -> Result<Json<ListMigrationVendorsResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
     let skill = current_skill();
-    let policy = resolve_pull_network_policy(&state);
+    let policy = server_pull_policy(&state);
     Ok(Json(ListMigrationVendorsResponse {
         skill_version: skill.version.clone(),
         ocsf_version: skill.ocsf_version.clone(),
@@ -608,6 +644,7 @@ pub async fn list_siem_migration_vendors(
 /// Pull detection rules (read-only, rules-only) from a source SIEM REST API via
 /// SSRF-pinned HTTPS, OR ingest pasted/uploaded rules in any of the 9 supported
 /// vendor formats. Credentials and custom CA PEMs are never logged or persisted.
+/// A SIEM at a private address also needs `settings:system`.
 #[utoipa::path(
     post,
     path = "/api/siem-migration/pull",
@@ -616,7 +653,7 @@ pub async fn list_siem_migration_vendors(
     responses(
         (status = 200, description = "Pulled or parsed vendor rules saved into a new migration session", body = PullMigrationRulesResponse),
         (status = 400, description = "Invalid request, SSRF block, or vendor API error", body = ErrorResponse),
-        (status = 403, description = "Missing permission: detections:create, or TLS/network policy denied", body = ErrorResponse),
+        (status = 403, description = "Missing permission: detections:create; or the SIEM address does not resolve or is private (a private address also needs settings:system); or TLS/network policy denied", body = ErrorResponse),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
 )]
@@ -629,7 +666,7 @@ pub async fn pull_siem_migration_rules(
     ensure_permission(&auth, permissions::DETECTIONS_CREATE)?;
     let tenant_id = resolve_tenant_id(&auth)?;
     let skill = current_skill();
-    let policy = resolve_pull_network_policy(&state);
+    let policy = pull_policy_for(&auth, server_pull_policy(&state));
 
     let has_custom_ca_used = request.mode == IngestMethod::ApiPull
         && request
@@ -654,18 +691,50 @@ pub async fn pull_siem_migration_rules(
                 ca_pem: request.ca_pem,
                 allow_insecure_tls: request.allow_insecure_tls,
             };
-            tokio::time::timeout(
+            let pulled = tokio::time::timeout(
                 std::time::Duration::from_secs(MIGRATION_PULL_TIMEOUT_SECS),
                 pull_vendor_rules_with_policy(&live_req, &policy),
             )
-            .await
-            .map_err(|_| {
+            .await;
+            let failure = match &pulled {
+                Ok(Ok(_)) => None,
+                Ok(Err(err)) => Some(pull_failure_reason(err)),
+                Err(_) => Some("timed_out"),
+            };
+            if let Some(reason) = failure {
+                // NAN-6317: a live pull can reach the private network, so a failed one
+                // leaves a trace too. Origin only, never credentials or the error text.
+                state
+                    .emit_audit_durable(
+                        AuditEvent::builder(AuditSource::Detection, "siem_migration_pull_failed")
+                            .actor(Some(auth.user_id()), None)
+                            .api_key(auth.api_key_id, auth.api_key_name.clone())
+                            .resource("siem_migration_session", None, None)
+                            .client_context(&client)
+                            .details(serde_json::json!({
+                                "vendor": request.vendor.as_str(),
+                                "redacted_endpoint": redacted_target,
+                                "reason": reason,
+                                "allow_insecure_tls": allow_insecure_tls_used,
+                                "has_custom_ca": has_custom_ca_used,
+                            }))
+                            .build(),
+                    )
+                    .await;
+            }
+            pulled.map_err(|_| {
                 ApiError::Timeout(format!(
                     "SIEM migration rule pull timed out after {MIGRATION_PULL_TIMEOUT_SECS} seconds"
                 ))
             })?
             .map_err(|err| {
-                if matches!(err, PullError::PolicyDenied(_) | PullError::SsrfBlocked(_)) {
+                if matches!(
+                    err,
+                    PullError::PolicyDenied(_)
+                        | PullError::SsrfBlocked(_)
+                        | PullError::NameNotResolved(_)
+                        | PullError::AddressRefused { .. }
+                ) {
                     tracing::warn!(
                         target: "nano_security_egress",
                         event_type = "siem_migration_pull_blocked",
@@ -1921,5 +1990,124 @@ mod tests {
             extract_reference_url(&meta).as_deref(),
             Some("https://attack.mitre.org/techniques/T1059/001/")
         );
+    }
+
+    /// NAN-6317: a failed live pull is audited, without the error text (it can quote the target).
+    #[test]
+    fn failed_live_pulls_are_audited_by_reason_only() {
+        for (err, reason) in [
+            (PullError::InvalidRequest("x".into()), "invalid_request"),
+            (PullError::PolicyDenied("x".into()), "policy_denied"),
+            (PullError::SsrfBlocked("x".into()), "address_blocked"),
+            (PullError::NameNotResolved("x".into()), "name_not_resolved"),
+            (
+                PullError::AddressRefused { unresolved: true, admin_can_pull: true },
+                "name_not_resolved",
+            ),
+            (
+                PullError::AddressRefused { unresolved: false, admin_can_pull: true },
+                "private_address_needs_admin",
+            ),
+            (
+                PullError::AddressRefused { unresolved: false, admin_can_pull: false },
+                "address_blocked",
+            ),
+            (PullError::Upstream("x".into()), "vendor_request_failed"),
+            (PullError::ResponseTooLarge("x".into()), "response_too_large"),
+            (PullError::ParseError("x".into()), "unreadable_rules"),
+        ] {
+            assert_eq!(pull_failure_reason(&err), reason);
+        }
+        let handler = include_str!("siem_migration.rs")
+            .split_once("pub async fn pull_siem_migration_rules(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let audit = handler
+            .split_once("\"siem_migration_pull_failed\"")
+            .expect("failed pulls are audited")
+            .1
+            .split_once(".build()")
+            .unwrap()
+            .0;
+        for secret in ["credentials", "ca_pem", "endpoint_url", "err"] {
+            assert!(!audit.contains(secret), "{secret}");
+        }
+    }
+
+    /// NAN-6317: a SIEM at an internal address needs `settings:system`.
+    #[tokio::test]
+    async fn live_pulls_from_internal_addresses_need_settings_system() {
+        use nanosiem_core::auth::{api_key::ApiKeyInfo, types::TokenClaims};
+        let session = |perms: &[&str]| {
+            AuthContext::from_jwt(TokenClaims {
+                sid: None,
+                iss: "test".into(),
+                aud: "test".into(),
+                sub: Uuid::now_v7(),
+                roles: Vec::new(),
+                permissions: perms.iter().map(ToString::to_string).collect(),
+                exp: i64::MAX,
+                iat: 0,
+                jti: Uuid::now_v7(),
+                purpose: "access".into(),
+            })
+        };
+        let api_key = |perms: &[&str]| {
+            AuthContext::from_api_key(&ApiKeyInfo {
+                id: Uuid::now_v7(),
+                user_id: Some(Uuid::now_v7()),
+                name: "test".into(),
+                permissions: perms.iter().map(ToString::to_string).collect(),
+                agent_lane: false,
+            })
+        };
+        let server = PullNetworkPolicy::production_with_private_networks();
+        let unchanged = format!("{server:?}");
+        let (create, view, system) = (
+            permissions::DETECTIONS_CREATE,
+            permissions::DETECTIONS_VIEW,
+            permissions::SETTINGS_SYSTEM,
+        );
+        for (who, auth, may_pull, private) in [
+            ("admin", session(&[view, create, system]), true, true),
+            ("editor", session(&[view, create]), true, false),
+            ("view-only", session(&[view]), false, false),
+            ("settings only", session(&[system]), false, true),
+            ("API key with settings:system", api_key(&[create, system]), true, true),
+            ("API key without", api_key(&[create]), true, false),
+        ] {
+            assert_eq!(ensure_permission(&auth, create).is_ok(), may_pull, "{who}");
+            let policy = pull_policy_for(&auth, server.clone());
+            assert_eq!(format!("{policy:?}") == unchanged, private, "{who}");
+            if private {
+                continue;
+            }
+            for target in ["https://10.0.0.5:8089", "https://localhost:8089", "https://[::ffff:10.0.0.5]", "https://siem.invalid"] {
+                let request = LivePullRequest {
+                    vendor: VendorKind::Splunk,
+                    endpoint_url: Some(target.into()),
+                    credentials: PullCredentials::bearer("tok"),
+                    options: VendorPullOptions::default(),
+                    max_rules: 1,
+                    ca_pem: None,
+                    allow_insecure_tls: false,
+                };
+                let err = pull_vendor_rules_with_policy(&request, &policy).await.unwrap_err();
+                match map_pull_err(err) {
+                    ApiError::Forbidden(message) => {
+                        assert_eq!(message, nano_migrate::pullers::ADDRESS_NEEDS_ADMIN)
+                    }
+                    other => panic!("{who} {target}: {other:?}"),
+                }
+            }
+        }
+        // The only route that starts a live pull applies the caller's policy.
+        let source = include_str!("siem_migration.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        assert_eq!(code.matches("pull_vendor_rules_with_policy(&").count(), 1);
+        assert!(code.contains("let policy = pull_policy_for(&auth, server_pull_policy(&state));"));
     }
 }

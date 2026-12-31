@@ -119,6 +119,24 @@ describe('TestDrawer errors', () => {
     expect(screen.queryByTestId('test-rule-error')).toBeNull();
     expect(screen.getByText('No matches in this window.')).toBeTruthy();
   });
+
+  it('renders an inline caveat banner when result.warning is present and clears it on a subsequent warning-free run', async () => {
+    const caveat =
+      'Query uses | prevalence: inline *_first_seen conditions are anchored to each backtest window\'s end time against the current rolling prevalence snapshot.';
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce({ ...result([]), warning: caveat })
+      .mockResolvedValueOnce(result([]));
+    renderDrawer(run);
+
+    await clickRun();
+    const banner = screen.getByTestId('test-rule-warning');
+    expect(banner.getAttribute('role')).toBe('status');
+    expect(banner.textContent).toContain(caveat);
+
+    await clickRun();
+    expect(screen.queryByTestId('test-rule-warning')).toBeNull();
+  });
 });
 
 describe('TestDrawer rows', () => {

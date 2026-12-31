@@ -58,10 +58,11 @@ fn sample_args(canonical: &str) -> Option<Vec<Value>> {
         "ceil" | "floor" => vec![n(1.2)],
         "round" => vec![n(1.26), n(1.0)],
         "sqrt" | "log" | "log10" => vec![n(4.0)],
-        "tonumber" | "toint" => vec![s("3")],
+        "tonumber" | "toint" | "toint32orzero" => vec![s("3")],
         "tostring" => vec![n(3.0)],
         "now" => vec![],
         "dayofweek" => vec![s("2026-11-02T00:00:00Z")],
+        "strftime" => vec![s("2026-11-02T00:00:00Z"), s("%Y-%m-%d")],
         _ => return None,
     })
 }
@@ -122,5 +123,40 @@ fn unknown_functions_are_not_capabilities() {
     for name in ["strlen", "relative_time"] {
         assert!(lookup_function(name).is_none(), "{name}");
         assert_eq!(call(name, &[s("x")]), None, "{name}");
+    }
+}
+
+#[test]
+fn to_int_or_zero_and_to_float_or_zero_work_after_post_processing_stages() {
+    use super::condition::validate_post_stage_expression;
+
+    for (fn_name, arg, expected) in [
+        ("toIntOrZero", s("42"), serde_json::json!(42)),
+        ("toIntOrZero", s("not_a_number"), serde_json::json!(0)),
+        ("toInt64OrZero", s("-7"), serde_json::json!(-7)),
+        ("toInt32OrZero", s("15"), serde_json::json!(15)),
+        ("toInt32OrZero", s("9999999999"), serde_json::json!(0)),
+        ("to_int_or_zero", s("99"), serde_json::json!(99)),
+        ("toLong", s("123"), serde_json::json!(123)),
+        ("toFloatOrZero", s("3.5"), serde_json::json!(3.5)),
+        ("toFloatOrZero", s("bad"), serde_json::json!(0.0)),
+        ("toFloatOrZero", s("NaN"), serde_json::json!(0.0)),
+        ("toFloatOrZero", s("inf"), serde_json::json!(0.0)),
+        ("toFloat64OrZero", s("1.25"), serde_json::json!(1.25)),
+        ("to_float_or_zero", s("2.75"), serde_json::json!(2.75)),
+        ("toFloat", s("4.5"), serde_json::json!(4.5)),
+        ("to_float", s("5.5"), serde_json::json!(5.5)),
+    ] {
+        let expr = EvalExpression::FunctionCall {
+            name: fn_name.to_owned(),
+            args: vec![EvalExpression::Literal(arg)],
+        };
+        validate_post_stage_expression(&expr)
+            .unwrap_or_else(|e| panic!("{fn_name} should validate after post-processing: {e}"));
+        assert_eq!(
+            evaluate_eval_expression(&expr, &serde_json::Map::new()),
+            Some(expected),
+            "{fn_name}"
+        );
     }
 }

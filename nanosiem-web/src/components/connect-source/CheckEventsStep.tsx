@@ -21,6 +21,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible';
 import { Notice } from '@/components/ui/notice';
+import { Term } from '@/components/ui/term';
 import { api, type TestPullSourceResponse } from '@/lib/api';
 import type {
   ConnectorTestCheck,
@@ -853,7 +854,7 @@ export function CheckEventsStep({
                       </div>
                     ) : (
                       <p className="text-[12.5px] text-muted-foreground">
-                        Raw sample retrieved cleanly. OCSF normalization runs on ingest once this source goes live.
+                        Raw sample retrieved cleanly. <Term id="ocsf">OCSF</Term> normalization runs on ingest once this source goes live.
                       </p>
                     );
                   })()
@@ -891,7 +892,7 @@ export function CheckEventsStep({
                   </div>
                 ) : (
                   <p className="text-[12.5px] text-muted-foreground">
-                    Live event retrieved cleanly. Normalized OCSF fields populate as events ingest.
+                    Live event retrieved cleanly. Normalized <Term id="ocsf">OCSF</Term> fields populate as events ingest.
                   </p>
                 )}
               </section>
@@ -950,7 +951,7 @@ export function CheckEventsStep({
                 </div>
               ) : (
                 <p className="text-[13px] text-muted-foreground leading-relaxed">
-                  Events are normalized to OCSF under{' '}
+                  Events are normalized to <Term id="ocsf">OCSF</Term> under{' '}
                   <span className="font-mono text-foreground">{result.sourceType}</span> and become searchable immediately.
                 </p>
               )}

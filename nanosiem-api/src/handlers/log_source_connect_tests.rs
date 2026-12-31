@@ -248,3 +248,77 @@ async fn nano_ingestion_history_one_hour_uses_exact_rolling_60m_window() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// NAN-6317: a bound token's usage says how much a source receives and when,
+/// so it follows the source scope like the rest of the page.
+#[test]
+fn token_usage_is_blank_only_for_a_caller_denied_the_source() {
+    use chrono::Utc;
+    use nanosiem_core::auth::ScopeSet;
+    use nanosiem_parsers::log_sources::LogSource;
+    use serde_json::json;
+
+    let id = Uuid::now_v7();
+    let now = Utc::now();
+    let source: LogSource = serde_json::from_value(json!({
+        "id": nanosiem_core::typeid::encode(nanosiem_core::typeid::log_source::PREFIX, &id),
+        "name": "hr_payroll",
+        "description": null,
+        "namespace": "default",
+        "timezone": "UTC",
+        "source_type": "routed",
+        "parser_vrl": "",
+        "output_fields": null,
+        "extension_vrl": null,
+        "extension_enabled": false,
+        "category": null, "vendor": null, "product": null, "icon": null, "color": null,
+        "match_field": null, "match_pattern": null, "match_values": ["HR_Payroll"],
+        "validated": true, "validation_error": null,
+        "deployed": true, "deployed_at": now, "first_deployed_at": now,
+        "enabled": true, "auto_heal_enabled": true, "lifecycle_status": "active",
+        "stale_alert_enabled": false, "stale_threshold_minutes": 60,
+        "sampling_ratio": null, "sampling_exclude_condition": null,
+        "kind": "log",
+        "source_parser_repository_id": null, "source_parser_path": null,
+        "created_at": now, "updated_at": now,
+    }))
+    .unwrap();
+    let token: super::IngestToken = serde_json::from_value(json!({
+        "credential_id": Uuid::now_v7(), "name": "hr", "token_prefix": "nit_abcdefgh",
+        "state": "active", "source_id": id, "source_name": "hr_payroll",
+        "route_key": "hr_payroll", "source_bound_at": now, "rotated_from": null,
+        "request_count": 41, "created_at": now, "created_by": null, "last_used_at": now,
+        "revoked_at": null, "revoked_by": null, "revocable": true,
+    }))
+    .unwrap();
+
+    let caller = |perms: &[&str], denied: &[&str]| {
+        let mut auth = api_key(perms);
+        auth.denied_sources = ScopeSet::from_denied(denied.iter().map(ToString::to_string).collect());
+        auth
+    };
+    let view = permissions::LOG_SOURCES_VIEW;
+    for (who, auth, sees_usage) in [
+        ("admin", caller(&[view, permissions::AUDIT_VIEW, permissions::LOG_SOURCES_EDIT], &[]), true),
+        ("view-only", caller(&[view], &[]), true),
+        ("restricted on another source", caller(&[view], &["okta"]), true),
+        // The deny set is lowercase; the route key of the source above is not.
+        ("restricted on this source", caller(&[view], &["hr_payroll"]), false),
+    ] {
+        let mut tokens = vec![token.clone()];
+        super::blank_denied_usage(&auth.effective_viewer_scope(), &source, &mut tokens);
+        assert_eq!(tokens.len(), 1, "{who}: the token itself is configuration");
+        assert_eq!(tokens[0].token_prefix, token.token_prefix, "{who}");
+        assert_eq!(tokens[0].request_count, if sees_usage { 41 } else { 0 }, "{who}");
+        assert_eq!(tokens[0].last_used_at.is_some(), sees_usage, "{who}");
+    }
+
+    let handler = include_str!("log_source_connect.rs")
+        .split_once("pub async fn get_connect_status(")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    assert!(handler.contains("blank_denied_usage(&scope, &source, &mut tokens)"));
+}

@@ -141,22 +141,24 @@ impl SessionRepository {
         Ok(sessions)
     }
 
-    /// Get all active sessions (admin view)
+    /// Get all active sessions (admin view), or only those of the accounts `among`
     pub async fn get_all_sessions(
         &self,
         limit: i64,
         offset: i64,
+        among: Option<&[Uuid]>,
     ) -> Result<Vec<Session>, SessionRepositoryError> {
         let sessions = sqlx::query_as::<_, Session>(
             r#"
             SELECT * FROM sessions
-            WHERE expires_at > NOW()
+            WHERE expires_at > NOW() AND ($3::uuid[] IS NULL OR user_id = ANY($3))
             ORDER BY last_used_at DESC
             LIMIT $1 OFFSET $2
             "#,
         )
         .bind(limit)
         .bind(offset)
+        .bind(among)
         .fetch_all(&self.pool)
         .await?;
 
@@ -397,12 +399,16 @@ impl SessionRepository {
         Ok(count)
     }
 
-    /// Count total active sessions
-    pub async fn count_all_sessions(&self) -> Result<i64, SessionRepositoryError> {
+    /// Count total active sessions, or only those of the accounts `among`
+    pub async fn count_all_sessions(&self, among: Option<&[Uuid]>) -> Result<i64, SessionRepositoryError> {
         let count =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE expires_at > NOW()")
-                .fetch_one(&self.pool)
-                .await?;
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sessions WHERE expires_at > NOW() \
+                 AND ($1::uuid[] IS NULL OR user_id = ANY($1))",
+            )
+            .bind(among)
+            .fetch_one(&self.pool)
+            .await?;
 
         Ok(count)
     }

@@ -196,22 +196,26 @@ function ServiceListRow({ s, onOpen }: { s: ServiceSummary; onOpen: (svc: string
 function ServicesList({ services, onOpen }: { services: ServiceSummary[]; onOpen: (svc: string) => void }) {
   return (
     <div className="rounded-lg border border-border bg-card overflow-hidden">
-      <div
-        className={cn(
-          'grid gap-3 px-3 py-2 border-b border-border bg-panel/50 font-mono text-[9.5px] uppercase tracking-[0.1em] text-fg-3 font-semibold',
-          LIST_COLS
-        )}
-      >
-        <span />
-        <span>Service</span>
-        <span>Request rate</span>
-        <span>Errors</span>
-        <span>Latency</span>
-        <span />
+      <div className="overflow-x-auto">
+        <div className="min-w-[680px]">
+          <div
+            className={cn(
+              'grid gap-3 px-3 py-2 border-b border-border bg-panel/50 font-mono text-[9.5px] uppercase tracking-[0.1em] text-fg-3 font-semibold',
+              LIST_COLS
+            )}
+          >
+            <span />
+            <span>Service</span>
+            <span>Request rate</span>
+            <span>Errors</span>
+            <span>Latency</span>
+            <span />
+          </div>
+          {services.map((s) => (
+            <ServiceListRow key={s.service} s={s} onOpen={onOpen} />
+          ))}
+        </div>
       </div>
-      {services.map((s) => (
-        <ServiceListRow key={s.service} s={s} onOpen={onOpen} />
-      ))}
     </div>
   );
 }

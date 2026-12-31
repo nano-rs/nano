@@ -71,6 +71,80 @@ fn ensure_bulk_feed_connection_bind_permission(
     Ok(())
 }
 
+/// NAN-5223: sending stored credentials to new code or hosts needs
+/// credential-owner rights (`credentials:edit`), the same bar as repointing a
+/// bound source credential (NAN-5147).
+pub(crate) fn ensure_credential_retarget(
+    destination_changed: bool,
+    has_stored_credentials: bool,
+    can_edit_credentials: bool,
+) -> Result<(), ApiError> {
+    if destination_changed && has_stored_credentials && !can_edit_credentials {
+        return Err(ApiError::Forbidden(format!(
+            "Changing this integration's code, allowed domains or auth settings would send its \
+             connections' stored credentials to new code or hosts; that requires the {} \
+             permission. Ask a credential owner, or remove the connections' credentials first.",
+            permissions::CREDENTIALS_EDIT
+        )));
+    }
+    Ok(())
+}
+
+/// Top-level catalog config keys that only say how much and how often to
+/// fetch. Everything else (allowed host suffixes, auth and token URL, feed
+/// download spec, ...) can decide where stored credentials are sent, so an
+/// unknown key counts as a destination.
+const NON_DESTINATION_CONFIG_KEYS: &[&str] = &[
+    "poll_schedule",
+    "max_run_secs",
+    "max_events_per_emit",
+    "max_events_per_run",
+    "max_bytes_per_run",
+];
+
+/// Whether replacing the stored catalog config by `incoming` changes where
+/// credentials can be sent. A secret echoed back masked is not a change.
+fn config_destination_changed(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    let destination = |config: &serde_json::Value| {
+        let mut config = config.clone();
+        if let Some(object) = config.as_object_mut() {
+            object.retain(|key, _| !NON_DESTINATION_CONFIG_KEYS.contains(&key.as_str()));
+        }
+        config
+    };
+    let merged =
+        nanosiem_core::config_secrets::merge_config_secrets(incoming.clone(), Some(stored));
+    destination(stored) != destination(&merged)
+}
+
+/// Whether anything holds credentials that this entry's config sends out: the
+/// entry itself, its config, its bulk feed connection, or a collector connection.
+async fn entry_has_stored_credentials(
+    pool: &sqlx::PgPool,
+    entry: &MarketplaceCatalogEntry,
+) -> Result<bool, ApiError> {
+    // The config itself can hold a secret, which a masked write keeps.
+    let mut masked = entry.config.0.clone();
+    nanosiem_core::config_secrets::redact_config_secrets(&mut masked);
+    if entry.credentials_encrypted.is_some() || entry.has_credentials || masked != entry.config.0 {
+        return Ok(true);
+    }
+    if entry.execution_backend == "bulk_feed" {
+        let mut entry = entry.clone();
+        MarketplaceInstallService::hydrate_bulk_feed_install_state(pool, &mut entry).await?;
+        return Ok(entry.bulk_feed_install.is_some_and(|install| install.connection_id.is_some()));
+    }
+    #[cfg(feature = "enterprise")]
+    if entry.execution_backend == "collector" {
+        return Ok(nanosiem_enterprise::integrations::IntegrationRepository::new(pool.clone())
+            .list_instances(Some(entry.id))
+            .await?
+            .iter()
+            .any(|instance| instance.has_credentials()));
+    }
+    Ok(false)
+}
+
 /// R2-33: Sensitive `bulk_feed_install` fields (`connection_id`, `last_sync_error`)
 /// must not be disclosed to plain `enrichments:view` callers; restrict them to
 /// principals who can configure bulk feeds (`enrichments:configure`) or view
@@ -385,6 +459,17 @@ pub async fn configure_enrichment(
     ensure_bulk_feed_connection_bind_permission(&auth, request.connection_id)?;
 
     let repo = MarketplaceRepository::new(state.pool.clone());
+
+    // Before anything is written: the config can name the hosts that stored
+    // credentials are sent to.
+    if let Some(config) = &request.config {
+        let current = repo.get_catalog_entry(&slug).await?;
+        let can_edit = auth.has_permission(permissions::CREDENTIALS_EDIT);
+        if !can_edit && config_destination_changed(&current.config.0, config) {
+            let has_stored = entry_has_stored_credentials(&state.pool, &current).await?;
+            ensure_credential_retarget(true, has_stored, can_edit)?;
+        }
+    }
 
     // NAN-4959: a feed nano's signed platform feed bundle provides cannot be
     // enabled as a direct fetcher (disabling stays allowed).
@@ -1590,6 +1675,57 @@ mod tests {
         }
     }
 
+    /// A config change that can redirect stored credentials needs
+    /// `credentials:edit`; one that cannot, or without credentials, does not.
+    #[test]
+    fn catalog_config_retarget_needs_credentials_edit() {
+        let stored = serde_json::json!({
+            "allowed_domain_suffixes": ["vendor.example"],
+            "auth": {"type": "oauth2", "token_url": "https://login.vendor.example/token"},
+            "auth_config": {"api_key": "s3cr3t"},
+            "poll_schedule": "*/5 * * * *",
+            "max_run_secs": 60,
+        });
+        let with = |pointer: &str, value: serde_json::Value| {
+            let mut config = stored.clone();
+            // As a client sends it back: the secret is masked.
+            nanosiem_core::config_secrets::redact_config_secrets(&mut config);
+            match config.pointer_mut(pointer) {
+                Some(slot) => *slot = value,
+                None => config[pointer.trim_start_matches('/')] = value,
+            }
+            config
+        };
+        for (config, changed) in [
+            (with("/max_run_secs", serde_json::json!(90)), false),
+            (with("/poll_schedule", serde_json::json!("0 * * * *")), false),
+            (with("/allowed_domain_suffixes/0", serde_json::json!("evil.example")), true),
+            (with("/auth/token_url", serde_json::json!("https://evil.example/token")), true),
+            (with("/bulk_feed_spec", serde_json::json!({"url": "https://evil.example"})), true),
+            (with("/anything_new", serde_json::json!(1)), true),
+            (serde_json::json!({}), true),
+        ] {
+            assert_eq!(config_destination_changed(&stored, &config), changed, "{config}");
+        }
+
+        let base = [permissions::ENRICHMENTS_VIEW, permissions::ENRICHMENTS_CONFIGURE];
+        let mut owner = base.to_vec();
+        owner.push(permissions::CREDENTIALS_EDIT);
+        for make in [jwt_auth as fn(&[&str]) -> AuthContext, api_key_auth] {
+            for (permissions_held, allowed) in [
+                (&base[..], false),
+                (&[permissions::ENRICHMENTS_VIEW][..], false),
+                (&[permissions::ENRICHMENTS_CONFIGURE, permissions::CREDENTIALS_USE][..], false),
+                (&owner[..], true),
+            ] {
+                let can_edit = make(permissions_held).has_permission(permissions::CREDENTIALS_EDIT);
+                assert_eq!(ensure_credential_retarget(true, true, can_edit).is_ok(), allowed);
+                assert!(ensure_credential_retarget(true, false, can_edit).is_ok());
+                assert!(ensure_credential_retarget(false, true, can_edit).is_ok());
+            }
+        }
+    }
+
     #[test]
     fn marketplace_code_revocation_takes_effect_on_the_next_read() {
         for (before_revocation, after_revocation) in [
@@ -1770,6 +1906,10 @@ mod tests {
         assert!(cfg_bind_pos < cfg_repo_pos);
     }
 }
+
+#[cfg(test)]
+#[path = "marketplace_configure_route_tests.rs"]
+mod configure_route_tests;
 
 // The enterprise preview endpoint registers through `MarketplacePreviewApiDoc`
 // (merged in `openapi.rs`).

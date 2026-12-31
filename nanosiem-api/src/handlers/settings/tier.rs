@@ -161,12 +161,13 @@ pub async fn get_tier_status(
     let today = chrono::Utc::now().date_naive();
     let today_usage = tier_settings.get_daily_usage(today).await?;
 
-    // Count current resources
+    // Count current resources; rules only as far as the caller may read them.
+    let read_scope = auth.rule_read_scope();
     let rules = state
         .detection_service
         .list_rules()
         .await
-        .map(|r| r.len() as u32)
+        .map(|r| r.iter().filter(|r| read_scope.allows(&r.tags)).count() as u32)
         .unwrap_or(0);
 
     let data_sources = state

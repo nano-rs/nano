@@ -16,6 +16,7 @@ pub mod contract;
 pub mod contract_binder;
 pub mod deterministic_synth;
 pub mod egress_scrub;
+pub mod identity_guard;
 pub mod ir;
 pub mod ir_normalize;
 pub mod linter;
@@ -28,6 +29,7 @@ pub mod recipe_yaml;
 pub mod types;
 pub mod verifier;
 pub mod vrl_compiler;
+pub mod vrl_sandbox;
 pub mod vrl_tz;
 
 pub use backend::{

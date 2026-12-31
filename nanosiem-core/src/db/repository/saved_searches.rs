@@ -22,9 +22,51 @@ struct SavedSearchWithOwner {
     pub time_range: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub user_id: Option<Uuid>,
+    #[sqlx(default)]
+    pub created_by_api_key_id: Option<Uuid>,
     pub visibility: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
     pub owner_name: Option<String>,
+}
+
+/// Caller identity for saved-search ownership and visibility checks (NAN-6425).
+///
+/// - [`SavedSearchPrincipal::User`] is a human JWT session (`claims.sub == users.id`).
+///   It owns rows where `saved_searches.user_id = uid` (including rows created by its
+///   own API keys, so owners can manage them in the UI) and inherits group shares.
+/// - [`SavedSearchPrincipal::ApiKey`] is an API key (`api_key_id == api_keys.id`).
+///   It owns ONLY rows stamped with its own `created_by_api_key_id` and sees only
+///   those rows plus `public` searches — preserving NAN-2145 isolation so a key never
+///   inherits its human owner's UI-created or group-shared saved searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedSearchPrincipal {
+    User(Uuid),
+    ApiKey(Uuid),
+}
+
+impl SavedSearchPrincipal {
+    /// Build a saved-search principal from the authenticated subject, API-key flag, and key id.
+    ///
+    /// Fails closed to [`Self::ApiKey`] whenever `is_api_key` is true (even if `api_key_id`
+    /// were ever omitted), so an API key can never silently downgrade to a human `User` principal.
+    pub fn from_parts(subject_id: Uuid, is_api_key: bool, api_key_id: Option<Uuid>) -> Self {
+        if is_api_key {
+            Self::ApiKey(api_key_id.unwrap_or(subject_id))
+        } else {
+            match api_key_id {
+                Some(key_id) => Self::ApiKey(key_id),
+                None => Self::User(subject_id),
+            }
+        }
+    }
+
+    /// Whether this principal owns a saved search with the given `(user_id, created_by_api_key_id)`.
+    pub fn owns_row(&self, user_id: Option<Uuid>, created_by_api_key_id: Option<Uuid>) -> bool {
+        match *self {
+            Self::User(uid) => user_id == Some(uid),
+            Self::ApiKey(kid) => created_by_api_key_id == Some(kid),
+        }
+    }
 }
 
 #[derive(Error, Debug)]
@@ -112,6 +154,16 @@ impl SavedSearchRepository {
         search: &NewSavedSearch,
         user_id: Uuid,
     ) -> Result<SavedSearch, SavedSearchRepositoryError> {
+        self.create_with_api_key(search, user_id, None).await
+    }
+
+    /// Create a new saved search with ownership and optional creating API key ID (NAN-6425).
+    pub async fn create_with_api_key(
+        &self,
+        search: &NewSavedSearch,
+        user_id: Uuid,
+        created_by_api_key_id: Option<Uuid>,
+    ) -> Result<SavedSearch, SavedSearchRepositoryError> {
         let visibility = search.visibility.as_deref().unwrap_or("private");
         validate_saved_search_visibility(visibility)?;
         let description = normalize_saved_search_description(search.description.as_deref())?;
@@ -123,8 +175,8 @@ impl SavedSearchRepository {
 
         let result = sqlx::query_as::<_, SavedSearch>(
             r#"
-            INSERT INTO saved_searches (name, query, time_range, user_id, visibility, description, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            INSERT INTO saved_searches (name, query, time_range, user_id, created_by_api_key_id, visibility, description, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
             RETURNING *
             "#,
         )
@@ -132,6 +184,7 @@ impl SavedSearchRepository {
         .bind(&search.query)
         .bind(&search.time_range)
         .bind(user_id)
+        .bind(created_by_api_key_id)
         .bind(visibility)
         .bind(&description)
         .fetch_one(&self.pool)
@@ -179,18 +232,28 @@ impl SavedSearchRepository {
         }
     }
 
-    /// Find a saved search by ID with access check
+    /// Find a saved search by ID with access check for a user session
     pub async fn find_by_id_for_user(
         &self,
         id: Uuid,
         user_id: Uuid,
+    ) -> Result<SavedSearchWithContext, SavedSearchRepositoryError> {
+        self.find_by_id_for_principal(id, SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// Find a saved search by ID with access check for a user or API-key principal (NAN-6425).
+    pub async fn find_by_id_for_principal(
+        &self,
+        id: Uuid,
+        principal: SavedSearchPrincipal,
     ) -> Result<SavedSearchWithContext, SavedSearchRepositoryError> {
         // Get the search with owner info
         let row = sqlx::query_as::<_, SavedSearchWithOwner>(
             r#"
             SELECT
                 ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
-                ss.user_id, ss.visibility, ss.updated_at,
+                ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
                 u.name as owner_name
             FROM saved_searches ss
             LEFT JOIN users u ON u.id = ss.user_id
@@ -211,14 +274,16 @@ impl SavedSearchRepository {
             time_range: row.time_range.clone(),
             created_at: row.created_at,
             user_id: row.user_id,
+            created_by_api_key_id: row.created_by_api_key_id,
             visibility: row.visibility.clone(),
             updated_at: row.updated_at,
         };
 
-        // Check access
-        let has_access = self.check_user_access(&search, user_id).await?;
+        // Check access — return NotFound (not AccessDenied) when hidden to avoid an
+        // existence oracle across private/group searches (NAN-5695 / NAN-6425).
+        let has_access = self.check_principal_access(&search, principal).await?;
         if !has_access {
-            return Err(SavedSearchRepositoryError::AccessDenied);
+            return Err(SavedSearchRepositoryError::NotFound(id));
         }
 
         // Get shared groups
@@ -234,7 +299,7 @@ impl SavedSearchRepository {
             user_id: row.user_id,
             visibility: row.visibility.unwrap_or_else(|| "public".to_string()),
             updated_at: row.updated_at,
-            is_owner: row.user_id == Some(user_id),
+            is_owner: principal.owns_row(row.user_id, row.created_by_api_key_id),
             owner_name: row.owner_name,
             shared_groups,
         })
@@ -245,27 +310,60 @@ impl SavedSearchRepository {
         &self,
         user_id: Uuid,
     ) -> Result<Vec<SavedSearchWithContext>, SavedSearchRepositoryError> {
-        // Get all searches the user can see
-        let searches = sqlx::query_as::<_, SavedSearchWithOwner>(
-            r#"
-            SELECT DISTINCT
-                ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
-                ss.user_id, ss.visibility, ss.updated_at,
-                u.name as owner_name
-            FROM saved_searches ss
-            LEFT JOIN users u ON u.id = ss.user_id
-            LEFT JOIN saved_search_groups ssg ON ssg.saved_search_id = ss.id
-            LEFT JOIN user_groups ug ON ug.group_id = ssg.group_id AND ug.user_id = $1
-            WHERE
-                ss.user_id = $1  -- User owns it
-                OR ss.visibility = 'public'  -- It's public
-                OR (ss.visibility = 'group' AND ug.user_id IS NOT NULL)  -- User is in a shared group
-            ORDER BY ss.created_at DESC
-            "#,
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
+        self.list_for_principal(SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// List all saved searches visible to a user or API-key principal (NAN-6425).
+    pub async fn list_for_principal(
+        &self,
+        principal: SavedSearchPrincipal,
+    ) -> Result<Vec<SavedSearchWithContext>, SavedSearchRepositoryError> {
+        let searches = match principal {
+            SavedSearchPrincipal::User(user_id) => {
+                sqlx::query_as::<_, SavedSearchWithOwner>(
+                    r#"
+                    SELECT DISTINCT
+                        ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
+                        ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
+                        u.name as owner_name
+                    FROM saved_searches ss
+                    LEFT JOIN users u ON u.id = ss.user_id
+                    LEFT JOIN saved_search_groups ssg ON ssg.saved_search_id = ss.id
+                    LEFT JOIN user_groups ug ON ug.group_id = ssg.group_id AND ug.user_id = $1
+                    WHERE
+                        ss.user_id = $1  -- User owns it
+                        OR ss.visibility = 'public'  -- It's public
+                        OR (ss.visibility = 'group' AND ug.user_id IS NOT NULL)  -- User is in a shared group
+                    ORDER BY ss.created_at DESC
+                    "#,
+                )
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            SavedSearchPrincipal::ApiKey(api_key_id) => {
+                // NAN-2145 + NAN-6425: an API key sees searches IT created plus public searches;
+                // it never inherits its human owner's private or group-shared UI searches.
+                sqlx::query_as::<_, SavedSearchWithOwner>(
+                    r#"
+                    SELECT
+                        ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
+                        ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
+                        u.name as owner_name
+                    FROM saved_searches ss
+                    LEFT JOIN users u ON u.id = ss.user_id
+                    WHERE
+                        ss.created_by_api_key_id = $1
+                        OR ss.visibility = 'public'
+                    ORDER BY ss.created_at DESC
+                    "#,
+                )
+                .bind(api_key_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
 
         let mut result = Vec::new();
         for row in searches {
@@ -280,7 +378,7 @@ impl SavedSearchRepository {
                 user_id: row.user_id,
                 visibility: row.visibility.unwrap_or_else(|| "public".to_string()),
                 updated_at: row.updated_at,
-                is_owner: row.user_id == Some(user_id),
+                is_owner: principal.owns_row(row.user_id, row.created_by_api_key_id),
                 owner_name: row.owner_name,
                 shared_groups,
             });
@@ -294,28 +392,60 @@ impl SavedSearchRepository {
         &self,
         user_id: Uuid,
     ) -> Result<Vec<SavedSearchWithContext>, SavedSearchRepositoryError> {
-        let searches = sqlx::query_as::<_, SavedSearchWithOwner>(
-            r#"
-            SELECT DISTINCT
-                ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
-                ss.user_id, ss.visibility, ss.updated_at,
-                u.name as owner_name
-            FROM saved_searches ss
-            LEFT JOIN users u ON u.id = ss.user_id
-            LEFT JOIN saved_search_groups ssg ON ssg.saved_search_id = ss.id
-            LEFT JOIN user_groups ug ON ug.group_id = ssg.group_id AND ug.user_id = $1
-            WHERE
-                (ss.user_id IS NULL OR ss.user_id != $1)  -- Not owned by user
-                AND (
-                    ss.visibility = 'public'  -- It's public
-                    OR (ss.visibility = 'group' AND ug.user_id IS NOT NULL)  -- User is in a shared group
+        self.list_shared_with_principal(SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// List only searches shared with principal (not owned by principal) (NAN-6425).
+    pub async fn list_shared_with_principal(
+        &self,
+        principal: SavedSearchPrincipal,
+    ) -> Result<Vec<SavedSearchWithContext>, SavedSearchRepositoryError> {
+        let searches = match principal {
+            SavedSearchPrincipal::User(user_id) => {
+                sqlx::query_as::<_, SavedSearchWithOwner>(
+                    r#"
+                    SELECT DISTINCT
+                        ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
+                        ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
+                        u.name as owner_name
+                    FROM saved_searches ss
+                    LEFT JOIN users u ON u.id = ss.user_id
+                    LEFT JOIN saved_search_groups ssg ON ssg.saved_search_id = ss.id
+                    LEFT JOIN user_groups ug ON ug.group_id = ssg.group_id AND ug.user_id = $1
+                    WHERE
+                        (ss.user_id IS NULL OR ss.user_id != $1)  -- Not owned by user
+                        AND (
+                            ss.visibility = 'public'  -- It's public
+                            OR (ss.visibility = 'group' AND ug.user_id IS NOT NULL)  -- User is in a shared group
+                        )
+                    ORDER BY ss.created_at DESC
+                    "#,
                 )
-            ORDER BY ss.created_at DESC
-            "#,
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            SavedSearchPrincipal::ApiKey(api_key_id) => {
+                sqlx::query_as::<_, SavedSearchWithOwner>(
+                    r#"
+                    SELECT
+                        ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
+                        ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
+                        u.name as owner_name
+                    FROM saved_searches ss
+                    LEFT JOIN users u ON u.id = ss.user_id
+                    WHERE
+                        (ss.created_by_api_key_id IS NULL OR ss.created_by_api_key_id != $1)
+                        AND ss.visibility = 'public'
+                    ORDER BY ss.created_at DESC
+                    "#,
+                )
+                .bind(api_key_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
 
         let mut result = Vec::new();
         for row in searches {
@@ -344,21 +474,51 @@ impl SavedSearchRepository {
         &self,
         user_id: Uuid,
     ) -> Result<Vec<SavedSearchWithContext>, SavedSearchRepositoryError> {
-        let searches = sqlx::query_as::<_, SavedSearchWithOwner>(
-            r#"
-            SELECT
-                ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
-                ss.user_id, ss.visibility, ss.updated_at,
-                u.name as owner_name
-            FROM saved_searches ss
-            LEFT JOIN users u ON u.id = ss.user_id
-            WHERE ss.user_id = $1
-            ORDER BY ss.created_at DESC
-            "#,
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
+        self.list_owned_by_principal(SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// List only saved searches owned by the given user or API-key principal (NAN-6425).
+    pub async fn list_owned_by_principal(
+        &self,
+        principal: SavedSearchPrincipal,
+    ) -> Result<Vec<SavedSearchWithContext>, SavedSearchRepositoryError> {
+        let searches = match principal {
+            SavedSearchPrincipal::User(user_id) => {
+                sqlx::query_as::<_, SavedSearchWithOwner>(
+                    r#"
+                    SELECT
+                        ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
+                        ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
+                        u.name as owner_name
+                    FROM saved_searches ss
+                    LEFT JOIN users u ON u.id = ss.user_id
+                    WHERE ss.user_id = $1
+                    ORDER BY ss.created_at DESC
+                    "#,
+                )
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            SavedSearchPrincipal::ApiKey(api_key_id) => {
+                sqlx::query_as::<_, SavedSearchWithOwner>(
+                    r#"
+                    SELECT
+                        ss.id, ss.name, ss.query, ss.description, ss.time_range, ss.created_at,
+                        ss.user_id, ss.created_by_api_key_id, ss.visibility, ss.updated_at,
+                        u.name as owner_name
+                    FROM saved_searches ss
+                    LEFT JOIN users u ON u.id = ss.user_id
+                    WHERE ss.created_by_api_key_id = $1
+                    ORDER BY ss.created_at DESC
+                    "#,
+                )
+                .bind(api_key_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
 
         let mut result = Vec::new();
         for row in searches {
@@ -428,21 +588,29 @@ impl SavedSearchRepository {
     /// - missing, or not visible to the caller → `NotFound` (404);
     /// - visible (public / shared with the caller's group) but owned by
     ///   someone else → `AccessDenied` (403).
-    async fn find_owned(&self, id: Uuid, user_id: Uuid) -> Result<SavedSearch, SavedSearchRepositoryError> {
+    async fn find_owned(
+        &self,
+        id: Uuid,
+        principal: SavedSearchPrincipal,
+    ) -> Result<SavedSearch, SavedSearchRepositoryError> {
         let existing = self.find_by_id(id).await?;
-        if existing.user_id == Some(user_id) {
+        if principal.owns_row(existing.user_id, existing.created_by_api_key_id) {
             return Ok(existing);
         }
-        let visible = self.check_user_access(&existing, user_id).await?;
+        let visible = self.check_principal_access(&existing, principal).await?;
         Err(owned_mutation_denied_error(id, visible))
     }
 
-    /// Why an owner-scoped write (`... WHERE id = $1 AND user_id = $2`) matched
+    /// Why an owner-scoped write (`... WHERE id = $1 AND ...`) matched
     /// no row: the search is gone, hidden from the caller, or someone else's.
     /// Probed only after the write misses, so the owner's path stays one
     /// statement and a concurrent delete reads as `NotFound`, not a 500.
-    async fn owned_write_miss(&self, id: Uuid, user_id: Uuid) -> SavedSearchRepositoryError {
-        match self.find_owned(id, user_id).await {
+    async fn owned_write_miss(
+        &self,
+        id: Uuid,
+        principal: SavedSearchPrincipal,
+    ) -> SavedSearchRepositoryError {
+        match self.find_owned(id, principal).await {
             Err(e) => e,
             // Owned now but the write missed: the row changed hands or
             // vanished and came back between the two statements. Treat it
@@ -451,12 +619,23 @@ impl SavedSearchRepository {
         }
     }
 
-    /// Update a saved search (owner only)
+    /// Update a saved search (owner only, human user session)
     pub async fn update(
         &self,
         id: Uuid,
         update: &UpdateSavedSearch,
         user_id: Uuid,
+    ) -> Result<SavedSearch, SavedSearchRepositoryError> {
+        self.update_for_principal(id, update, SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// Update a saved search (owner only, human user or creating API key) (NAN-6425).
+    pub async fn update_for_principal(
+        &self,
+        id: Uuid,
+        update: &UpdateSavedSearch,
+        principal: SavedSearchPrincipal,
     ) -> Result<SavedSearch, SavedSearchRepositoryError> {
         // NAN-5695: `None` keeps the description; `Some("")` clears it.
         // Validated first: a 400 for bad input says nothing about the row.
@@ -464,31 +643,48 @@ impl SavedSearchRepository {
         let description = normalize_saved_search_description(update.description.as_deref())?;
 
         // Ownership is part of the write (atomic); a miss is explained after.
-        let result = sqlx::query_as::<_, SavedSearch>(
-            r#"
-            UPDATE saved_searches SET
-                name = COALESCE($2, name),
-                query = COALESCE($3, query),
-                time_range = COALESCE($4, time_range),
-                description = CASE WHEN $5 THEN $6 ELSE description END,
-                updated_at = NOW()
-            WHERE id = $1 AND user_id = $7
-            RETURNING *
-            "#,
-        )
-        .bind(id)
-        .bind(&update.name)
-        .bind(&update.query)
-        .bind(&update.time_range)
-        .bind(description_supplied)
-        .bind(&description)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let (owner_sql, owner_id) = match principal {
+            SavedSearchPrincipal::User(uid) => (
+                r#"
+                UPDATE saved_searches SET
+                    name = COALESCE($2, name),
+                    query = COALESCE($3, query),
+                    time_range = COALESCE($4, time_range),
+                    description = CASE WHEN $5 THEN $6 ELSE description END,
+                    updated_at = NOW()
+                WHERE id = $1 AND user_id = $7
+                RETURNING *
+                "#,
+                uid,
+            ),
+            SavedSearchPrincipal::ApiKey(kid) => (
+                r#"
+                UPDATE saved_searches SET
+                    name = COALESCE($2, name),
+                    query = COALESCE($3, query),
+                    time_range = COALESCE($4, time_range),
+                    description = CASE WHEN $5 THEN $6 ELSE description END,
+                    updated_at = NOW()
+                WHERE id = $1 AND created_by_api_key_id = $7
+                RETURNING *
+                "#,
+                kid,
+            ),
+        };
+        let result = sqlx::query_as::<_, SavedSearch>(owner_sql)
+            .bind(id)
+            .bind(&update.name)
+            .bind(&update.query)
+            .bind(&update.time_range)
+            .bind(description_supplied)
+            .bind(&description)
+            .bind(owner_id)
+            .fetch_optional(&self.pool)
+            .await?;
 
         match result {
             Some(updated) => Ok(updated),
-            None => Err(self.owned_write_miss(id, user_id).await),
+            None => Err(self.owned_write_miss(id, principal).await),
         }
     }
 
@@ -558,31 +754,61 @@ impl SavedSearchRepository {
         id: Uuid,
         user_id: Uuid,
     ) -> Result<bool, SavedSearchRepositoryError> {
+        self.principal_can_view_by_id(id, SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// Check whether `principal` (user or API key) has read access to saved search `id` (NAN-6425).
+    pub async fn principal_can_view_by_id(
+        &self,
+        id: Uuid,
+        principal: SavedSearchPrincipal,
+    ) -> Result<bool, SavedSearchRepositoryError> {
         let search = match self.find_by_id(id).await {
             Ok(s) => s,
             Err(SavedSearchRepositoryError::NotFound(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        self.check_user_access(&search, user_id).await
+        self.check_principal_access(&search, principal).await
     }
 
-    /// Delete a saved search (owner only)
+    /// Delete a saved search (owner only, human user session)
     pub async fn delete(&self, id: Uuid, user_id: Uuid) -> Result<(), SavedSearchRepositoryError> {
+        self.delete_for_principal(id, SavedSearchPrincipal::User(user_id))
+            .await
+    }
+
+    /// Delete a saved search (owner only, human user or creating API key) (NAN-6425).
+    pub async fn delete_for_principal(
+        &self,
+        id: Uuid,
+        principal: SavedSearchPrincipal,
+    ) -> Result<(), SavedSearchRepositoryError> {
         // Ownership is part of the delete (atomic); a miss is explained after.
-        let result = sqlx::query(r#"DELETE FROM saved_searches WHERE id = $1 AND user_id = $2"#)
+        let (delete_sql, owner_id) = match principal {
+            SavedSearchPrincipal::User(uid) => (
+                r#"DELETE FROM saved_searches WHERE id = $1 AND user_id = $2"#,
+                uid,
+            ),
+            SavedSearchPrincipal::ApiKey(kid) => (
+                r#"DELETE FROM saved_searches WHERE id = $1 AND created_by_api_key_id = $2"#,
+                kid,
+            ),
+        };
+        let result = sqlx::query(delete_sql)
             .bind(id)
-            .bind(user_id)
+            .bind(owner_id)
             .execute(&self.pool)
             .await?;
 
         if result.rows_affected() == 0 {
-            return Err(self.owned_write_miss(id, user_id).await);
+            return Err(self.owned_write_miss(id, principal).await);
         }
 
         Ok(())
     }
 
-    /// Share a saved search (change visibility and groups)
+    /// Share a saved search (change visibility and groups, human user session)
     /// Returns the updated search and a list of users who lost access
     pub async fn share(
         &self,
@@ -590,16 +816,27 @@ impl SavedSearchRepository {
         request: &ShareSavedSearchRequest,
         user_id: Uuid,
     ) -> Result<ShareResult, SavedSearchRepositoryError> {
-        self.find_owned(id, user_id).await?;
+        self.share_for_principal(id, request, SavedSearchPrincipal::User(user_id))
+            .await
+    }
 
-        // NAN-5162: validate before any write, so a bad request neither leaks
-        // constraint text nor leaves the search half-updated.
+    /// Share a saved search (owner only, human user or creating API key) (NAN-6425).
+    pub async fn share_for_principal(
+        &self,
+        id: Uuid,
+        request: &ShareSavedSearchRequest,
+        principal: SavedSearchPrincipal,
+    ) -> Result<ShareResult, SavedSearchRepositoryError> {
+        // NAN-5162: validate before any lookup or write, so a bad request neither
+        // leaks row existence/constraint text nor leaves the search half-updated.
         validate_saved_search_visibility(&request.visibility)?;
         if request.visibility == "group" {
             if let Some(ref group_ids) = request.group_ids {
                 self.ensure_groups_exist(group_ids).await?;
             }
         }
+
+        let existing = self.find_owned(id, principal).await?;
 
         // Get current groups BEFORE the change (to track who loses access)
         let old_groups = self.get_shared_groups(id).await?;
@@ -621,31 +858,55 @@ impl SavedSearchRepository {
         let removed_group_ids: Vec<Uuid> =
             old_group_ids.difference(&new_group_ids).copied().collect();
 
-        // Get users in removed groups who will lose access (excluding the owner)
+        // Get users in removed groups who will lose access (excluding the owning user)
+        let owner_user_id = existing.user_id.unwrap_or(Uuid::nil());
         let users_who_lost_access = if !removed_group_ids.is_empty() {
-            self.get_users_in_groups(&removed_group_ids, user_id)
+            self.get_users_in_groups(&removed_group_ids, owner_user_id)
                 .await?
         } else {
             Vec::new()
         };
 
-        // Update visibility
-        sqlx::query(
-            r#"
-            UPDATE saved_searches
-            SET visibility = $2, updated_at = NOW()
-            WHERE id = $1
-            "#,
-        )
-        .bind(id)
-        .bind(&request.visibility)
-        .execute(&self.pool)
-        .await?;
+        // Run visibility update + group rewrite + post-state read in one transaction so a
+        // mid-flight FK failure or concurrent API-key deletion cannot leave partial state.
+        let mut tx = self.pool.begin().await?;
+
+        // Update visibility atomically guarded by ownership
+        let (vis_sql, owner_id) = match principal {
+            SavedSearchPrincipal::User(uid) => (
+                r#"
+                UPDATE saved_searches
+                SET visibility = $2, updated_at = NOW()
+                WHERE id = $1 AND user_id = $3
+                RETURNING *
+                "#,
+                uid,
+            ),
+            SavedSearchPrincipal::ApiKey(kid) => (
+                r#"
+                UPDATE saved_searches
+                SET visibility = $2, updated_at = NOW()
+                WHERE id = $1 AND created_by_api_key_id = $3
+                RETURNING *
+                "#,
+                kid,
+            ),
+        };
+        let Some(updated) = sqlx::query_as::<_, SavedSearch>(vis_sql)
+            .bind(id)
+            .bind(&request.visibility)
+            .bind(owner_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            drop(tx);
+            return Err(self.owned_write_miss(id, principal).await);
+        };
 
         // Clear existing group associations
         sqlx::query(r#"DELETE FROM saved_search_groups WHERE saved_search_id = $1"#)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         // Add new group associations if visibility is 'group'
@@ -661,15 +922,55 @@ impl SavedSearchRepository {
                     )
                     .bind(id)
                     .bind(group_id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(map_group_fk)?;
                 }
             }
         }
 
-        // Return updated search with context and affected users
-        let search = self.find_by_id_for_user(id, user_id).await?;
+        let owner_name: Option<String> = if let Some(uid) = updated.user_id {
+            sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            None
+        };
+        let shared_groups: Vec<SharedGroup> = sqlx::query_as::<_, (Uuid, String)>(
+            r#"
+            SELECT g.id, g.name
+            FROM groups g
+            JOIN saved_search_groups ssg ON ssg.group_id = g.id
+            WHERE ssg.saved_search_id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(gid, gname)| SharedGroup {
+            id: gid,
+            name: gname,
+        })
+        .collect();
+
+        tx.commit().await?;
+
+        let search = SavedSearchWithContext {
+            id: updated.id,
+            name: updated.name,
+            query: updated.query,
+            description: updated.description,
+            time_range: updated.time_range,
+            created_at: updated.created_at,
+            user_id: updated.user_id,
+            visibility: updated.visibility.unwrap_or_else(|| "public".to_string()),
+            updated_at: updated.updated_at,
+            is_owner: principal.owns_row(updated.user_id, updated.created_by_api_key_id),
+            owner_name,
+            shared_groups,
+        };
         Ok(ShareResult {
             search,
             users_who_lost_access,
@@ -709,14 +1010,14 @@ impl SavedSearchRepository {
             .collect())
     }
 
-    /// Check if a user has access to a saved search
-    async fn check_user_access(
+    /// Check if a principal (user session or API key) has read access to a saved search (NAN-6425).
+    async fn check_principal_access(
         &self,
         search: &SavedSearch,
-        user_id: Uuid,
+        principal: SavedSearchPrincipal,
     ) -> Result<bool, SavedSearchRepositoryError> {
         // Owner always has access
-        if search.user_id == Some(user_id) {
+        if principal.owns_row(search.user_id, search.created_by_api_key_id) {
             return Ok(true);
         }
 
@@ -725,25 +1026,28 @@ impl SavedSearchRepository {
             return Ok(true);
         }
 
-        // For group visibility, check if user is in any shared group
+        // For group visibility, check if human user is in any shared group.
+        // API keys never inherit their owning user's group shares (NAN-2145).
         if search.visibility.as_deref() == Some("group") {
-            let count: (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*)
-                FROM saved_search_groups ssg
-                JOIN user_groups ug ON ug.group_id = ssg.group_id
-                WHERE ssg.saved_search_id = $1 AND ug.user_id = $2
-                "#,
-            )
-            .bind(search.id)
-            .bind(user_id)
-            .fetch_one(&self.pool)
-            .await?;
+            if let SavedSearchPrincipal::User(user_id) = principal {
+                let count: (i64,) = sqlx::query_as(
+                    r#"
+                    SELECT COUNT(*)
+                    FROM saved_search_groups ssg
+                    JOIN user_groups ug ON ug.group_id = ssg.group_id
+                    WHERE ssg.saved_search_id = $1 AND ug.user_id = $2
+                    "#,
+                )
+                .bind(search.id)
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await?;
 
-            return Ok(count.0 > 0);
+                return Ok(count.0 > 0);
+            }
         }
 
-        // Private searches - only owner has access
+        // Private searches (or group-shared searches viewed by an API key) — denied
         Ok(false)
     }
 

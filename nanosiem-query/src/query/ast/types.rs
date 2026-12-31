@@ -338,7 +338,8 @@ impl std::fmt::Display for Value {
                 }
             }
             Value::Number(n) => {
-                if n.fract() == 0.0 {
+                // Past i64 the cast saturates and prints a different number.
+                if n.fract() == 0.0 && n.abs() < i64::MAX as f64 {
                     write!(f, "{}", *n as i64)
                 } else {
                     write!(f, "{}", n)
@@ -357,13 +358,19 @@ impl std::fmt::Display for Value {
                     match c {
                         '\\' => {
                             out.push(c);
-                            if let Some(next) = chars.next() {
-                                out.push(next);
-                            }
+                            // A trailing lone backslash (`=~ "x\\"`) would escape
+                            // the closing slash and leave the regex open, so
+                            // the text after it became query structure
+                            // (NAN-6307). Double it.
+                            out.push(chars.next().unwrap_or('\\'));
                         }
                         '/' => out.push_str("\\/"),
                         _ => out.push(c),
                     }
+                }
+                // `//` starts a comment.
+                if out.is_empty() {
+                    out.push_str("(?:)");
                 }
                 write!(f, "/{}/", out)
             }
@@ -375,7 +382,13 @@ impl std::fmt::Display for Value {
                 // `INTERVAL 86400 HOURS`, almost ten years.
                 let secs = duration.as_secs();
                 let per_unit = unit.to_seconds(1);
-                if per_unit > 0 && secs % per_unit == 0 {
+                if per_unit == 0 {
+                    // Sub-second units: the parser keeps whole seconds.
+                    let per_second: u64 =
+                        if *unit == IntervalUnit::Millisecond { 1_000 } else { 1_000_000 };
+                    let count = secs.saturating_mul(per_second);
+                    write!(f, "INTERVAL {count} {}", unit.as_plural_str().to_uppercase())
+                } else if secs % per_unit == 0 {
                     write!(f, "INTERVAL {} {}", secs / per_unit, unit.as_plural_str().to_uppercase())
                 } else {
                     write!(f, "INTERVAL {secs} SECONDS")

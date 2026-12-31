@@ -6,7 +6,7 @@
 // a bookmark) loads the query and asks for an explicit Run.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Router } from 'react-router-dom';
+import { MemoryRouter, Router, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Search } from './Search';
 import { OUTSIDE_ARRIVAL_STATE, grantSearchAutoRun, isSearchAutoRunGranted, rememberTabSearch } from '@/lib/search-auto-run';
@@ -193,4 +193,27 @@ it('a shared ?s= link followed inside the app still runs', async () => {
   mocks.mutation.mockResolvedValue({ query: 'error', query_mode: 'piped', time_range_preset: 'Last hour' });
   mountAt('/search#s=abc123', { inApp: true });
   await waitFor(() => expect(mocks.stream).toHaveBeenCalledTimes(1));
+}, 20_000);
+
+// NAN-6321: the page drops `run` from the URL, which used to give the entry an
+// in-app key, so reloading it ran the query without the prompt.
+it('reloading a linked query after the page rewrote its URL still asks first', async () => {
+  let location: { pathname: string; hash: string; state: unknown; key: string } | null = null;
+  function Spy() { location = useLocation(); return null; }
+  const page = (entry: unknown) => (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={[entry as string]}><Spy /><Search /></MemoryRouter>
+    </QueryClientProvider>
+  );
+  render(page('/search#q=error&run=true'));
+  await screen.findByTestId('linked-query-run-prompt');
+  await settle();
+  expect(location!.hash).not.toContain('run=');
+  const rewritten = { pathname: location!.pathname, hash: location!.hash, state: location!.state, key: 'k1' };
+
+  cleanup();
+  render(page(rewritten));
+  await screen.findByTestId('linked-query-run-prompt');
+  await settle();
+  expect(searches()).toBe(0);
 }, 20_000);

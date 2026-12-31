@@ -1,3 +1,4 @@
+import { constantTimeEqual } from "./auth.js";
 import type { ConsoleAccessMode, EnclaveConsoleAccessPolicy } from "./types.js";
 
 const VALID_MODES = new Set<ConsoleAccessMode>([
@@ -501,7 +502,16 @@ function checkVerifiedMtlsForConsole(
     typeof tls.certFingerprintSHA256 === "string"
       ? tls.certFingerprintSHA256.trim().toLowerCase().replace(/:/g, "")
       : "";
-  return fp.length === 64 && allowedFingerprints.includes(fp);
+  if (fp.length !== 64) {
+    return false;
+  }
+  let matched = false;
+  for (const allowed of allowedFingerprints) {
+    if (constantTimeEqual(fp, allowed.trim().toLowerCase().replace(/:/g, ""))) {
+      matched = true;
+    }
+  }
+  return matched;
 }
 
 export interface ConsoleAccessDecision {

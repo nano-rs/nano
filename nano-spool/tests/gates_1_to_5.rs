@@ -12,9 +12,10 @@
 #[allow(deprecated)]
 use nano_spool::ingest::synthesizer::{synthesize_and_hotswap, synthesize_parser_from_samples};
 use nano_spool::ingest::{
-    classify_raw, serve, structural_fingerprint, EnrichmentGrant, IngestEnricher, IngestResponse, IngestSink,
+    classify_raw, serve_with_config, structural_fingerprint, EnrichmentGrant, IngestEnricher, IngestResponse,
+    IngestServerConfig, IngestServerHandle, IngestSink,
     IngestStatsSnapshot, IocEntry, IocMatcher, ParserRegistry, PrevalenceBuilder,
-    DEFAULT_PARSERS_DIR,
+    resolve_default_parsers_dir,
 };
 use nano_spool::query::{
     eval_filters_batch_in_duckdb, optimize_plan, parse_and_optimize, resolve_by_uuidv8,
@@ -652,6 +653,8 @@ fn gate_2_dual_ocsf_1_9_and_2_0_seam_with_unmapped_promotion() {
 
 #[test]
 fn gate_3_gear1_h4_c16_and_gear2_duckdb_stats_spill_and_asof_join() {
+    // The limit grows with the memory of the machine; its minimum makes 300k groups spill anywhere.
+    std::env::set_var("NANO_GEAR1_MAX_GROUPS", "65536");
     let (records, oracle) = generate_corpus(60_000, 0.5, 5_000, 2026_0003);
     let tmp = tempfile::tempdir().unwrap();
     let (metas, readers) = write_segments(tmp.path(), records);
@@ -1276,10 +1279,36 @@ struct ParserYamlDoc {
     parser_vrl: String,
 }
 
+const SENDER_TOKEN: &str = "gate-sender-token";
+const INTERNAL_TOKEN: &str = "gate-internal-token";
+
+/// The front door as deployed: events need a sender token, `/stats` the internal one.
+async fn serve_with_tokens(
+    registry: &Arc<ParserRegistry>,
+    sink: IngestSink,
+) -> anyhow::Result<IngestServerHandle> {
+    let config = IngestServerConfig {
+        ingest_tokens: vec![SENDER_TOKEN.to_string()],
+        internal_control_token: Some(INTERNAL_TOKEN.to_string()),
+        ..IngestServerConfig::default()
+    };
+    let addr = "127.0.0.1:0".parse().unwrap();
+    serve_with_config(addr, Arc::clone(registry), Some(sink), config).await
+}
+
+/// A log sender: its token is in the `Authorization` header of every request.
+fn sender() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let value = format!("Bearer {SENDER_TOKEN}").parse().unwrap();
+    headers.insert(reqwest::header::AUTHORIZATION, value);
+    reqwest::Client::builder().default_headers(headers).build().unwrap()
+}
+
 #[tokio::test]
 async fn gate_5_64_parsers_live_front_door_hotswap_and_200_predicate_zero_drift() {
     // 5A. Load & compile ALL 64 real parsers + auto-fingerprint samples/*.json
-    let (reg, rep) = ParserRegistry::load_from_dir(DEFAULT_PARSERS_DIR).unwrap();
+    let parsers_dir = resolve_default_parsers_dir();
+    let (reg, rep) = ParserRegistry::load_from_dir(&parsers_dir).unwrap();
     assert_eq!(rep.total_found, 64);
     // Honest VRL 0.38 reality: 63/64 compile verbatim; `windows_event_text/parser.yaml:71` hits
     // upstream VRL 0.38 E651 (`join(remaining, "\t") ?? ""`). Verify & patch via hot_swap -> 64/64!
@@ -1289,7 +1318,7 @@ async fn gate_5_64_parsers_live_front_door_hotswap_and_200_predicate_zero_drift(
         assert!(rep.failures[0].error.contains("E651"));
         let wet_doc: ParserYamlDoc = serde_yaml::from_str(
             &std::fs::read_to_string(
-                Path::new(DEFAULT_PARSERS_DIR).join("windows_event_text/parser.yaml"),
+                parsers_dir.join("windows_event_text/parser.yaml"),
             )
             .unwrap(),
         )
@@ -1310,7 +1339,7 @@ async fn gate_5_64_parsers_live_front_door_hotswap_and_200_predicate_zero_drift(
     }
     assert_eq!(reg.parser_count(), 64);
 
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(DEFAULT_PARSERS_DIR)
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&parsers_dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
@@ -1344,11 +1373,11 @@ async fn gate_5_64_parsers_live_front_door_hotswap_and_200_predicate_zero_drift(
     let sink_buf: Arc<Mutex<Vec<OcsfRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sb = Arc::clone(&sink_buf);
     let sink: IngestSink = Arc::new(move |b| sb.lock().unwrap().extend(b));
-    let srv = serve("127.0.0.1:0".parse().unwrap(), Arc::clone(&reg), Some(sink), 0)
+    let srv = serve_with_tokens(&reg, sink)
         .await
         .unwrap();
     let base = srv.base_url();
-    let client = reqwest::Client::new();
+    let client = sender();
 
     let sysmon = r#"{"event_id":1,"record_id":91234,"channel":"Microsoft-Windows-Sysmon/Operational","provider_name":"Microsoft-Windows-Sysmon","computer":"WKS-01","timestamp":"2026-08-18T10:15:00Z","event_data":{"Image":"C:\\Windows\\System32\\cmd.exe","CommandLine":"cmd.exe /c whoami","ProcessId":"4321","ProcessGuid":"{aaaa}","ParentImage":"C:\\Windows\\explorer.exe","ParentProcessId":"1200","User":"CORP\\alice"}}"#;
     let winevt = r#"{"event_id":4624,"record_id":5001,"channel":"Security","provider_name":"Microsoft-Windows-Security-Auditing","computer":"DC-01","timestamp":"2026-08-18T11:00:00Z","event_data":{"TargetUserName":"alice","TargetDomainName":"CORP","LogonType":"10","IpAddress":"10.2.3.4"}}"#;
@@ -1366,7 +1395,7 @@ async fn gate_5_64_parsers_live_front_door_hotswap_and_200_predicate_zero_drift(
         .json()
         .await
         .unwrap();
-    assert_eq!(r1.accepted, 6);
+    assert_eq!(r1.accepted, 6, "{r1:?}");
     assert_eq!(r1.unknown_quarantined, 1);
 
     let r2: IngestResponse = client
@@ -1403,6 +1432,7 @@ async fn gate_5_64_parsers_live_front_door_hotswap_and_200_predicate_zero_drift(
 
     let st: IngestStatsSnapshot = client
         .get(format!("{base}/stats"))
+        .header("X-Nano-Internal-Token", INTERNAL_TOKEN)
         .send()
         .await
         .unwrap()
@@ -1836,7 +1866,8 @@ p = parse_json!(raw)
                 PipeStage::Table(vec!["metadata.uid".into()]),
             ],
         });
-        let (g2p, _) = qeng.execute_plan(&plan, &dsegs, &open_rbac).unwrap();
+        // The planner may run `eventstats` on Gear-1; this loop checks DuckDB.
+        let (g2p, _) = qeng.execute_plan_forced_gear2(&plan, &dsegs, &open_rbac).unwrap();
         assert_eq!(g2p.gear, ExecutionGear::Gear2DuckDb);
         let g2: BTreeSet<String> = g2p.rows.iter().map(|r| r["metadata.uid"].as_str().unwrap().to_string()).collect();
         if t0 != g2 {
@@ -1878,7 +1909,7 @@ p = parse_json!(raw)
             .unwrap();
         let g1: BTreeSet<String> = g1_res.rows.iter().map(|r| r["metadata.uid"].as_str().unwrap().to_string()).collect();
         let (g2_res, _) = qeng
-            .execute_plan(
+            .execute_plan_forced_gear2(
                 &optimize_plan(NplPlan {
                     search: mexpr.clone(),
                     stages: vec![
@@ -2085,12 +2116,12 @@ async fn gate_6_round4_enrichments_gear1_fast_path_and_zero_dollar_synthesizer()
     assert!(g1_tot < g2_tot, "Gear-1 fast-path must beat forced Gear-2 DuckDB");
 
     // 6C. $0 Tier-1/Tier-2 Deterministic Auto-OCSF Synthesizer End-to-End (ZERO LLM calls!)
-    let (sreg, _) = ParserRegistry::load_from_dir(DEFAULT_PARSERS_DIR).unwrap();
+    let (sreg, _) = ParserRegistry::load_from_dir(resolve_default_parsers_dir()).unwrap();
     let sreg = Arc::new(sreg);
     let sbuf: Arc<Mutex<Vec<OcsfRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sb = Arc::clone(&sbuf);
-    let srv = serve("127.0.0.1:0".parse().unwrap(), Arc::clone(&sreg), Some(Arc::new(move |b| sb.lock().unwrap().extend(b))), 0).await.unwrap();
-    let client = reqwest::Client::new();
+    let srv = serve_with_tokens(&sreg, Arc::new(move |b| sb.lock().unwrap().extend(b))).await.unwrap();
+    let client = sender();
     let base = srv.base_url();
 
     let unseen: [(&str, u32, Vec<String>); 4] = [
@@ -2101,7 +2132,7 @@ async fn gate_6_round4_enrichments_gear1_fast_path_and_zero_dollar_synthesizer()
     ];
     let body: String = unseen.iter().flat_map(|(_, _, ls)| ls.iter().cloned()).collect::<Vec<_>>().join("\n");
     let r_init: IngestResponse = client.post(format!("{base}/ingest")).body(body).send().await.unwrap().json().await.unwrap();
-    assert_eq!(r_init.accepted, 24);
+    assert_eq!(r_init.accepted, 24, "{r_init:?}");
     assert_eq!(r_init.unknown_quarantined, 24);
 
     for (label, exp_cuid, ls) in &unseen {

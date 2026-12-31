@@ -47,6 +47,14 @@ import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -626,234 +634,235 @@ export function CloudPull() {
                 </button>
               </div>
             ) : (
-              <div
-                tabIndex={0}
-                role="region"
-                aria-label="Cloud pull sources table"
-                className="overflow-x-auto @container/table focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              <Table
+                density="comfortable"
+                bleed
+                containerQuery
+                wrapperClassName="focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                wrapperProps={{
+                  tabIndex: 0,
+                  role: 'region',
+                  'aria-label': 'Cloud pull sources table',
+                }}
               >
-                <table className="w-full text-[12px]">
-                  <thead>
-                    <tr className="border-b border-border text-left">
-                      <th
-                        scope="col"
-                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground"
-                      >
-                        Source
-                      </th>
-                      <th
-                        scope="col"
-                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[140px] @max-[780px]/table:hidden"
-                      >
-                        Provider
-                      </th>
-                      <th
-                        scope="col"
-                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[190px] @max-[980px]/table:hidden"
-                      >
-                        Credential
-                      </th>
-                      <th
-                        scope="col"
-                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[96px]"
-                      >
-                        Status
-                      </th>
-                      <th
-                        scope="col"
-                        className="px-3 py-1.5 font-medium text-[11.5px] text-muted-foreground w-[110px] @max-[1120px]/table:hidden"
-                      >
-                        24h volume
-                      </th>
-                      <th scope="col" className="px-3 py-1.5 w-[180px]" aria-label="Actions" />
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/60">
-                    {filtered.map((config) => {
-                      const meta = pullProviderMeta(config.config_type);
-                      const Icon = meta?.icon === 'database' ? Database : Cloud;
-                      const status = pullStatusOf(config);
-                      const failure = deployFailure(config);
-                      const cred = config.credential_id
-                        ? credentialById.get(config.credential_id)
-                        : undefined;
-                      const isTesting = testingId === config.id;
-                      const isToggling = togglingId === config.id;
+                <TableHeader>
+                  <TableRow>
+                    <TableHead scope="col">
+                      Source
+                    </TableHead>
+                    <TableHead
+                      scope="col"
+                      className="w-[140px] @max-[780px]/table:hidden"
+                    >
+                      Provider
+                    </TableHead>
+                    <TableHead
+                      scope="col"
+                      className="w-[190px] @max-[980px]/table:hidden"
+                    >
+                      Credential
+                    </TableHead>
+                    <TableHead
+                      scope="col"
+                      className="w-[96px]"
+                    >
+                      Status
+                    </TableHead>
+                    <TableHead
+                      scope="col"
+                      className="w-[110px] @max-[1120px]/table:hidden"
+                    >
+                      24h volume
+                    </TableHead>
+                    <TableHead scope="col" className="w-[180px]" aria-label="Actions" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filtered.map((config) => {
+                    const meta = pullProviderMeta(config.config_type);
+                    const Icon = meta?.icon === 'database' ? Database : Cloud;
+                    const status = pullStatusOf(config);
+                    const failure = deployFailure(config);
+                    const cred = config.credential_id
+                      ? credentialById.get(config.credential_id)
+                      : undefined;
+                    const isTesting = testingId === config.id;
+                    const isToggling = togglingId === config.id;
 
-                      return (
-                        <tr
-                          key={config.id}
-                          onClick={() => openEdit(config)}
-                          data-testid={`pull-source-row-${config.id}`}
-                          className="align-middle cursor-pointer hover:bg-card/50 transition-colors"
-                        >
-                          <td className="px-3 py-2">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <Icon
-                                className="w-3.5 h-3.5 mt-0.5 text-muted-foreground shrink-0"
+                    return (
+                      <TableRow
+                        key={config.id}
+                        interactive
+                        onClick={() => openEdit(config)}
+                        data-testid={`pull-source-row-${config.id}`}
+                        className="align-middle"
+                      >
+                        <TableCell>
+                          <div className="flex items-start gap-2 min-w-0">
+                            <Icon
+                              className="w-3.5 h-3.5 mt-0.5 text-muted-foreground shrink-0"
+                              strokeWidth={1.5}
+                            />
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-medium text-foreground truncate">
+                                {config.name}
+                              </div>
+                              <div
+                                className="font-mono text-[11.5px] text-muted-foreground truncate max-w-[640px]"
+                                title={summarizePullTarget(config)}
+                              >
+                                {summarizePullTarget(config)}
+                              </div>
+                              {failure && (
+                                <div
+                                  className="flex items-center gap-1 text-[11.5px] text-destructive truncate max-w-[640px] mt-0.5"
+                                  title={failure}
+                                >
+                                  <AlertCircle className="w-3 h-3 shrink-0" />
+                                  <span className="truncate">{failure}</span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-foreground/90 whitespace-nowrap @max-[780px]/table:hidden">
+                          {meta?.label ?? config.config_type}
+                        </TableCell>
+                        <TableCell className="text-[11.5px] @max-[980px]/table:hidden">
+                          {config.credential_id ? (
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <KeyRound
+                                className="w-3 h-3 text-muted-foreground shrink-0"
                                 strokeWidth={1.5}
                               />
-                              <div className="min-w-0">
-                                <div className="text-[12.5px] font-medium text-foreground truncate">
-                                  {config.name}
-                                </div>
-                                <div
-                                  className="font-mono text-[11.5px] text-muted-foreground truncate max-w-[640px]"
-                                  title={summarizePullTarget(config)}
+                              {canCredentials ? (
+                                <Link
+                                  to={`${INGEST_CREDENTIALS_PATH}?cred=${encodeURIComponent(config.credential_id)}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="truncate max-w-[130px] text-foreground/90 hover:text-primary hover:underline"
+                                  title={cred?.name ?? config.credential_id}
                                 >
-                                  {summarizePullTarget(config)}
-                                </div>
-                                {failure && (
-                                  <div
-                                    className="flex items-center gap-1 text-[11.5px] text-destructive truncate max-w-[640px] mt-0.5"
-                                    title={failure}
-                                  >
-                                    <AlertCircle className="w-3 h-3 shrink-0" />
-                                    <span className="truncate">{failure}</span>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 text-foreground/90 whitespace-nowrap @max-[780px]/table:hidden">
-                            {meta?.label ?? config.config_type}
-                          </td>
-                          <td className="px-3 py-2 text-[11.5px] @max-[980px]/table:hidden">
-                            {config.credential_id ? (
-                              <span className="inline-flex items-center gap-1.5 min-w-0">
-                                <KeyRound
-                                  className="w-3 h-3 text-muted-foreground shrink-0"
-                                  strokeWidth={1.5}
-                                />
-                                {canCredentials ? (
-                                  <Link
-                                    to={`${INGEST_CREDENTIALS_PATH}?cred=${encodeURIComponent(config.credential_id)}`}
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="truncate max-w-[130px] text-foreground/90 hover:text-primary hover:underline"
-                                    title={cred?.name ?? config.credential_id}
-                                  >
-                                    {cred?.name ?? config.credential_id}
-                                  </Link>
-                                ) : (
-                                  <span
-                                    className="truncate max-w-[130px] text-foreground/90"
-                                    title={cred?.name ?? config.credential_id}
-                                  >
-                                    {cred?.name ?? config.credential_id}
-                                  </span>
-                                )}
+                                  {cred?.name ?? config.credential_id}
+                                </Link>
+                              ) : (
                                 <span
-                                  className="text-muted-foreground"
-                                  aria-label="Secret hidden"
+                                  className="truncate max-w-[130px] text-foreground/90"
+                                  title={cred?.name ?? config.credential_id}
                                 >
-                                  ••••
+                                  {cred?.name ?? config.credential_id}
                                 </span>
+                              )}
+                              <span
+                                className="text-muted-foreground"
+                                aria-label="Secret hidden"
+                              >
+                                ••••
                               </span>
-                            ) : (
-                              <span className="text-muted-foreground">
-                                {ambientAuthLabel(config.config_type)}
-                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">
+                              {ambientAuthLabel(config.config_type)}
+                            </span>
+                          )}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <PullStatusText status={status} />
+                        </TableCell>
+                        <TableCell className="text-[11px] tabular-nums text-muted-foreground whitespace-nowrap @max-[1120px]/table:hidden">
+                          {config.events_24h && config.events_24h > 0
+                            ? `${fmtCount(config.events_24h)} events`
+                            : '-'}
+                        </TableCell>
+                        <TableCell
+                          className="text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-0.5">
+                            {(canEdit || canCreate) &&
+                              (!config.credential_id || canUseCredentials) && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-[11.5px] gap-1"
+                                disabled={isTesting}
+                                onClick={() => void handleQuickTest(config)}
+                                data-testid={`test-row-${config.id}`}
+                              >
+                                {isTesting ? (
+                                  <LoadingIcon className="w-3 h-3" />
+                                ) : (
+                                  <Play className="w-3 h-3" />
+                                )}
+                                Test
+                              </Button>
                             )}
-                          </td>
-                          <td className="px-3 py-2 whitespace-nowrap">
-                            <PullStatusText status={status} />
-                          </td>
-                          <td className="px-3 py-2 text-[11px] tabular-nums text-muted-foreground whitespace-nowrap @max-[1120px]/table:hidden">
-                            {config.events_24h && config.events_24h > 0
-                              ? `${fmtCount(config.events_24h)} events`
-                              : '-'}
-                          </td>
-                          <td
-                            className="px-3 py-2 text-right whitespace-nowrap"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <div className="inline-flex items-center gap-0.5">
-                              {(canEdit || canCreate) &&
-                                (!config.credential_id || canUseCredentials) && (
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  className="h-7 px-2 text-[11.5px] gap-1"
-                                  disabled={isTesting}
-                                  onClick={() => void handleQuickTest(config)}
-                                  data-testid={`test-row-${config.id}`}
-                                >
-                                  {isTesting ? (
-                                    <LoadingIcon className="w-3 h-3" />
-                                  ) : (
+                            {canEdit &&
+                              (status === 'pulling'
+                                ? !config.deployed || canDeploy
+                                : !canDeploy || !config.credential_id || canUseCredentials) && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-[11.5px] gap-1"
+                                disabled={isToggling}
+                                onClick={() => void handleTogglePull(config)}
+                                data-testid={`toggle-row-${config.id}`}
+                              >
+                                {status === 'pulling' ? (
+                                  <>
+                                    <Pause className="w-3 h-3" />
+                                    Pause
+                                  </>
+                                ) : (
+                                  <>
                                     <Play className="w-3 h-3" />
-                                  )}
-                                  Test
-                                </Button>
-                              )}
-                              {canEdit &&
-                                (status === 'pulling'
-                                  ? !config.deployed || canDeploy
-                                  : !canDeploy || !config.credential_id || canUseCredentials) && (
+                                    Start
+                                  </>
+                                )}
+                              </Button>
+                            )}
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  className="h-7 px-2 text-[11.5px] gap-1"
-                                  disabled={isToggling}
-                                  onClick={() => void handleTogglePull(config)}
-                                  data-testid={`toggle-row-${config.id}`}
+                                  className="h-7 w-7 p-0"
+                                  aria-label={`More actions for ${config.name}`}
                                 >
-                                  {status === 'pulling' ? (
-                                    <>
-                                      <Pause className="w-3 h-3" />
-                                      Pause
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Play className="w-3 h-3" />
-                                      Start
-                                    </>
-                                  )}
+                                  <MoreHorizontal className="w-3.5 h-3.5" />
                                 </Button>
-                              )}
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    size="sm"
-                                    variant="ghost"
-                                    className="h-7 w-7 p-0"
-                                    aria-label={`More actions for ${config.name}`}
-                                  >
-                                    <MoreHorizontal className="w-3.5 h-3.5" />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end" className="w-48">
-                                  <DropdownMenuItem onClick={() => openEdit(config)}>
-                                    <Pencil className="w-3.5 h-3.5 mr-2" />
-                                    Edit &amp; test samples
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem asChild>
-                                    <Link to={sourceConfigPath(config.id)}>
-                                      <ArrowUpRight className="w-3.5 h-3.5 mr-2" />
-                                      Advanced routing &amp; history
-                                    </Link>
-                                  </DropdownMenuItem>
-                                  {canDelete && (
-                                    <>
-                                      <DropdownMenuSeparator />
-                                      <DropdownMenuItem className="text-destructive focus:text-destructive"
-                                        onClick={() => setDeleteTarget(config)}
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5 mr-2" />
-                                        Delete
-                                      </DropdownMenuItem>
-                                    </>
-                                  )}
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end" className="w-48">
+                                <DropdownMenuItem onClick={() => openEdit(config)}>
+                                  <Pencil className="w-3.5 h-3.5 mr-2" />
+                                  Edit &amp; test samples
+                                </DropdownMenuItem>
+                                <DropdownMenuItem asChild>
+                                  <Link to={sourceConfigPath(config.id)}>
+                                    <ArrowUpRight className="w-3.5 h-3.5 mr-2" />
+                                    Advanced routing &amp; history
+                                  </Link>
+                                </DropdownMenuItem>
+                                {canDelete && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem className="text-destructive focus:text-destructive"
+                                      onClick={() => setDeleteTarget(config)}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 mr-2" />
+                                      Delete
+                                    </DropdownMenuItem>
+                                  </>
+                                )}
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
             )}
           </section>
         )}

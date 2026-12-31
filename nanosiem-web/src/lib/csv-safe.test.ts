@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { csvCell, csvCellQuoted, neutralizeCsvFormula } from './csv-safe.ts';
 
@@ -12,12 +13,23 @@ const PAYLOADS = [
   '-cmd',
   '  =1+1',
   ' @SUM(A1)',
-  '\t=1+1',
-  '\r=1+1',
-  '\n=1+1',
   '\tplain',
   "'=already",
 ];
+
+/** Shared with nanosiem-core/src/csv_safe.rs, so both sides stay the same. */
+const EMBEDDED: Array<{ value: string; csv: string }> = JSON.parse(
+  readFileSync(new URL('../../../nanosiem-core/src/csv_safe_cases.json', import.meta.url), 'utf8')
+).cases;
+
+test('a formula after an embedded separator is neutralized (NAN-6321)', () => {
+  assert.ok(EMBEDDED.length > 20);
+  for (const { value, csv } of EMBEDDED) assert.equal(neutralizeCsvFormula(value), csv, JSON.stringify(value));
+});
+
+test('many tabs stay linear', () => {
+  assert.equal(neutralizeCsvFormula(`x${'\t-a'.repeat(100_000)}|`), `x${"\t'-a".repeat(100_000)}|`);
+});
 
 test('every formula lead is neutralized, behind whitespace and control characters too', () => {
   for (const p of PAYLOADS) {

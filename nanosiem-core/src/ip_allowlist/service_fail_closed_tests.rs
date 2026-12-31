@@ -98,6 +98,22 @@ async fn the_disable_switch_still_bypasses_an_unloadable_allowlist() {
         svc.is_allowed_client(UNLISTED, false, IpAllowlistScope::Api).await,
         AllowlistDecision::Allowed
     );
+    let tested = svc.test_ip(UNLISTED, None).await.unwrap();
+    assert!(tested.allowed && !tested.allowlist_active);
+}
+
+/// NAN-6322: the "test IP" endpoint must not say that rules are enforced while they are not.
+#[tokio::test]
+async fn test_ip_says_the_allowlist_is_off_while_it_is_switched_off() {
+    let mut svc = IpAllowlistService::with_cached_rules(&[("203.0.113.0/24", IpAllowlistScope::Global)]);
+    for disabled in [false, true] {
+        svc.disabled = disabled;
+        for scope in [None, Some(IpAllowlistScope::Api)] {
+            let unlisted = svc.test_ip(UNLISTED, scope).await.unwrap();
+            assert_eq!((unlisted.allowed, unlisted.allowlist_active), (disabled, !disabled));
+            assert_eq!(svc.test_ip(LISTED, scope).await.unwrap().matched_rules.len(), 1);
+        }
+    }
 }
 
 fn streak(

@@ -556,6 +556,17 @@ export function TestDrawer({
         </div>
       )}
 
+      {!runError && run?.warning && (
+        <div
+          role="status"
+          data-testid="test-rule-warning"
+          className="px-4 py-2 border-b border-border bg-[var(--warning)]/10 text-[12px] text-[var(--warning-fg,var(--foreground))]"
+        >
+          <span className="font-medium">Backtest note.</span>{' '}
+          <span>{run.warning}</span>
+        </div>
+      )}
+
       <TestSparkline result={run} />
 
       <div className="flex-1 min-h-0 flex">

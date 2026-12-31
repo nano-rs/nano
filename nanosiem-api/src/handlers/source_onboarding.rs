@@ -181,6 +181,7 @@ async fn build_overview(
 
     // Count active (live/alerting) detection rules visible within the caller's tenant scope
     // so cross-tenant rule counts never leak.
+    let read_scope = auth.rule_read_scope();
     let active_rules: Vec<ActiveRuleUsage> = state
         .detection_service
         .list_rules()
@@ -190,6 +191,7 @@ async fn build_overview(
         .filter(|r| {
             !r.archived
                 && matches!(r.mode, RuleMode::Live | RuleMode::Alerting)
+                && read_scope.allows(&r.tags)
                 && rule_visible_to_onboarding_caller(
                     &r.tags,
                     effective_nano_tenant.as_deref(),

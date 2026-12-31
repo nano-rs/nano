@@ -37,6 +37,7 @@ import type {
   CloudflareWorkerEnv,
   ContainerIngestCommitAck,
   WalAppendRequest,
+  WalBatchAuth,
   WalFlushBatchItem,
 } from "../src/types.js";
 
@@ -85,6 +86,7 @@ class InMemoryWalStorage implements WalStorageAdapter {
       created_at_ms: createdAtMs,
       attempts: 0,
       last_error: null,
+      auth_json: req.auth ? JSON.stringify(req.auth) : null,
     });
     return seq;
   }
@@ -159,6 +161,7 @@ class InMemoryWalStorage implements WalStorageAdapter {
         reason,
         created_at_ms: r.created_at_ms,
         dead_lettered_at_ms: deadLetteredAtMs,
+        auth_json: r.auth_json,
       });
     }
     this.rows = this.rows.filter((r) => !set.has(r.seq));
@@ -195,6 +198,7 @@ class InMemoryWalStorage implements WalStorageAdapter {
           created_at_ms: row.created_at_ms || (opts?.nowMs ?? Date.now()),
           attempts: 0,
           last_error: null,
+          auth_json: row.auth_json,
         });
       }
       replayedIds.add(row.id);
@@ -228,182 +232,33 @@ class MockAlarmScheduler implements AlarmScheduler {
   }
 }
 
-/**
- * Lightweight SQL mock for testing the real `EnclaveWalDO` HTTP endpoints
- * (`/__internal/stats`, `/__internal/dead-letter`, `/__internal/dead-letter/replay`, `/append`, `/flush`).
- */
-function makeFakeWalDoSql() {
-  const meta = new Map<string, string>();
-  let batches: WalBatchRow[] = [];
-  const acked = new Map<string, WalAckedIdRecord>();
-  let dlq: WalDeadLetterRow[] = [];
-  let nextSeq = 1;
-  let nextDlqId = 1;
-
-  const exec = (rawQuery: string, ...args: unknown[]) => {
-    const q = rawQuery.replace(/\s+/g, " ").trim();
-    if (q.startsWith("CREATE TABLE") || q.startsWith("ALTER TABLE")) {
+/** The real `EnclaveWalDO` SQL on a real (in-memory) SQLite, as Durable Objects run it. */
+function makeSqliteWalDoSql(existingSchema = "") {
+  const { DatabaseSync } = (
+    globalThis as unknown as {
+      process: { getBuiltinModule(id: "node:sqlite"): { DatabaseSync: new (path: string) => SqliteDb } };
+    }
+  ).process.getBuiltinModule("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  if (existingSchema) db.exec(existingSchema);
+  const exec = (query: string, ...args: unknown[]) => {
+    if (args.length === 0 && query.includes(";")) {
+      db.exec(query);
       return { toArray: () => [] };
     }
-    if (q.startsWith("PRAGMA table_info(wal_batches)")) {
-      return { toArray: () => [{ name: "source_type" }] };
-    }
-    if (q.startsWith("PRAGMA table_info(wal_dead_letter)")) {
-      return {
-        toArray: () => [
-          { name: "payload_base64" },
-          { name: "content_type" },
-          { name: "content_encoding" },
-          { name: "source_type" },
-          { name: "event_count" },
-          { name: "error_status" },
-          { name: "created_at_ms" },
-          { name: "dead_lettered_at_ms" },
-        ],
-      };
-    }
-    if (q.startsWith("SELECT value FROM wal_meta WHERE key = ?")) {
-      const v = meta.get(String(args[0]));
-      return { toArray: () => (v !== undefined ? [{ value: v }] : []) };
-    }
-    if (q.startsWith("INSERT INTO wal_meta")) {
-      meta.set(String(args[0]), String(args[1]));
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("SELECT seq, payload_sha256 FROM wal_batches WHERE batch_id = ?")) {
-      const f = batches.find((b) => b.batch_id === String(args[0]));
-      return { toArray: () => (f ? [{ seq: f.seq, payload_sha256: f.payload_sha256 }] : []) };
-    }
-    if (q.startsWith("SELECT batch_id, payload_sha256, acked_at_ms FROM wal_acked_ids WHERE batch_id = ?")) {
-      const f = acked.get(String(args[0]));
-      return { toArray: () => (f ? [f] : []) };
-    }
-    if (q.startsWith("INSERT INTO wal_acked_ids")) {
-      acked.set(String(args[0]), {
-        batch_id: String(args[0]),
-        payload_sha256: String(args[1]),
-        acked_at_ms: Number(args[2]),
-      });
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("DELETE FROM wal_acked_ids WHERE batch_id = ?")) {
-      acked.delete(String(args[0]));
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("DELETE FROM wal_acked_ids")) {
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("INSERT INTO wal_batches")) {
-      const seq = nextSeq++;
-      batches.push({
-        seq,
-        batch_id: String(args[0]),
-        endpoint: String(args[1]),
-        content_type: String(args[2]),
-        content_encoding: String(args[3]),
-        source_type: args[4] === null || args[4] === undefined ? null : String(args[4]),
-        event_count: Number(args[5]),
-        byte_len: Number(args[6]),
-        payload_sha256: String(args[7]),
-        created_at_ms: Number(args[8]),
-        attempts: 0,
-        last_error: null,
-        payload_b64: String(args[9]),
-      });
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("SELECT seq FROM wal_batches WHERE batch_id = ?")) {
-      const f = batches.find((b) => b.batch_id === String(args[0]));
-      return { toArray: () => (f ? [{ seq: f.seq }] : []) };
-    }
-    if (q.startsWith("SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_len), 0) AS total_bytes FROM wal_batches")) {
-      return {
-        toArray: () => [
-          { cnt: batches.length, total_bytes: batches.reduce((s, b) => s + b.byte_len, 0) },
-        ],
-      };
-    }
-    if (q.startsWith("SELECT COUNT(*) AS cnt FROM wal_dead_letter")) {
-      return { toArray: () => [{ cnt: dlq.length }] };
-    }
-    if (q.startsWith("SELECT seq, byte_len FROM wal_batches ORDER BY seq ASC LIMIT ?")) {
-      const lim = Number(args[0]);
-      return {
-        toArray: () =>
-          batches.slice(0, lim).map((b) => ({ seq: b.seq, byte_len: b.byte_len })),
-      };
-    }
-    if (q.startsWith("SELECT ") && q.includes("FROM wal_batches WHERE seq = ?")) {
-      const f = batches.find((b) => b.seq === Number(args[0]));
-      return { toArray: () => (f ? [{ ...f }] : []) };
-    }
-    if (q.startsWith("DELETE FROM wal_batches WHERE seq = ?")) {
-      batches = batches.filter((b) => b.seq !== Number(args[0]));
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("UPDATE wal_batches SET attempts = attempts + 1")) {
-      const f = batches.find((b) => b.seq === Number(args[1]));
-      if (f) {
-        f.attempts += 1;
-        f.last_error = String(args[0]);
-      }
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("INSERT INTO wal_dead_letter")) {
-      dlq.push({
-        id: nextDlqId++,
-        seq: Number(args[0]),
-        batch_id: String(args[1]),
-        endpoint: String(args[2]),
-        content_type: String(args[3]),
-        content_encoding: String(args[4]),
-        source_type: args[5] === null || args[5] === undefined ? null : String(args[5]),
-        event_count: Number(args[6]),
-        byte_len: Number(args[7]),
-        payload_base64: String(args[8]),
-        payload_sha256: String(args[9]),
-        attempts: Number(args[10]),
-        error_status: args[11] === null || args[11] === undefined ? null : Number(args[11]),
-        reason: String(args[12]),
-        created_at_ms: Number(args[13]),
-        dead_lettered_at_ms: Number(args[15]),
-      });
-      return { toArray: () => [] };
-    }
-    if (q.includes("FROM wal_dead_letter ORDER BY id DESC LIMIT ?")) {
-      const lim = Number(args[0]);
-      return { toArray: () => [...dlq].reverse().slice(0, lim).map((r) => ({ ...r })) };
-    }
-    if (q.includes("FROM wal_dead_letter ORDER BY id ASC")) {
-      return { toArray: () => dlq.map((r) => ({ ...r })) };
-    }
-    if (q.startsWith("DELETE FROM wal_dead_letter WHERE id = ?")) {
-      dlq = dlq.filter((r) => r.id !== Number(args[0]));
-      return { toArray: () => [] };
-    }
-    if (q.startsWith("DELETE FROM wal_dead_letter WHERE id IN")) {
-      return { toArray: () => [] };
-    }
-    if (q === "DELETE FROM wal_batches") {
-      batches = [];
-      return { toArray: () => [] };
-    }
-    if (q === "DELETE FROM wal_dead_letter") {
-      dlq = [];
-      return { toArray: () => [] };
-    }
-    if (q === "DELETE FROM wal_meta") {
-      meta.clear();
-      return { toArray: () => [] };
-    }
-    return { toArray: () => [] };
+    const rows = db.prepare(query).all(...args);
+    return { toArray: () => rows };
   };
-
   return {
     sql: { exec } as unknown as SqlStorage,
-    getBatches: () => batches,
-    getDlq: () => dlq,
+    getBatches: () => exec("SELECT * FROM wal_batches ORDER BY seq").toArray() as WalBatchRow[],
+    getDlq: () => exec("SELECT * FROM wal_dead_letter ORDER BY id").toArray() as WalDeadLetterRow[],
   };
+}
+
+interface SqliteDb {
+  exec(sql: string): void;
+  prepare(sql: string): { all(...args: unknown[]): unknown[] };
 }
 
 const DRIVER_SECRET = "driver-secret-0123456789abcdef0123456789abcdef";
@@ -933,7 +788,7 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
   });
 
   it("EnclaveWalDO exposes authenticated /__internal/stats, /__internal/dead-letter, /__internal/dead-letter/replay and forwards source_type", async () => {
-    const { sql } = makeFakeWalDoSql();
+    const { sql } = makeSqliteWalDoSql();
     let scheduledAlarm: number | null = null;
     const flushedEnvelopes: Array<{ enclave_id: string; batches: WalFlushBatchItem[] }> = [];
     let rejectPoison = true;
@@ -1004,6 +859,12 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
       ).status,
     ).toBe(200);
 
+    const poisonAuth: WalBatchAuth = {
+      credential: "app",
+      ingest_mode: "standard",
+      bound_source_type: "splunk:hec:pan",
+    };
+
     // Append 1 healthy + 1 poison batch carrying x-nano-source-type header!
     await walDo.fetch(
       new Request("https://wal.internal/append", {
@@ -1017,7 +878,11 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
         method: "POST",
         headers: { ...authHeaders, "x-nano-source-type": "splunk:hec:pan" },
         body: JSON.stringify(
-          makeBatchReq("do-poison", { source_type: undefined, payload_sha256: SHA_B }),
+          makeBatchReq("do-poison", {
+            source_type: undefined,
+            payload_sha256: SHA_B,
+            auth: poisonAuth,
+          }),
         ),
       }),
     );
@@ -1078,10 +943,16 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
     );
     expect(replayFlush.status).toBe(200);
     const lastEnvelope = flushedEnvelopes[flushedEnvelopes.length - 1]!;
+    // NAN-6309: the sender's token details survive the WAL, the dead letter and a replay.
     expect(lastEnvelope.batches[0]).toMatchObject({
       batch_id: "do-poison",
       source_type: "splunk:hec:pan",
+      auth: poisonAuth,
     });
+    // A row queued without them (older Worker) is sent without them.
+    const healthy = flushedEnvelopes.flatMap((e) => e.batches).find((b) => b.batch_id === "do-healthy");
+    expect(healthy).toBeDefined();
+    expect(healthy).not.toHaveProperty("auth");
   });
 
   it("blocks cross-enclave access, enforces maxWalBytes backpressure, and shreds completely", async () => {
@@ -1142,6 +1013,8 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
     adapter.initSchema();
 
     expect(executedSql).toContain("ALTER TABLE wal_batches ADD COLUMN source_type TEXT");
+    expect(executedSql).toContain("ALTER TABLE wal_batches ADD COLUMN auth_json TEXT");
+    expect(executedSql).toContain("ALTER TABLE wal_dead_letter ADD COLUMN auth_json TEXT");
     expect(executedSql).toContain(
       "ALTER TABLE wal_dead_letter ADD COLUMN payload_base64 TEXT NOT NULL DEFAULT ''",
     );
@@ -1236,4 +1109,113 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
     expect(alarms.scheduledAt).toBe(clock + 300_000);
     expect(wal.status(ACME_ID).container_awake).toBe(false);
   });
+});
+
+describe("NAN-6309: the token details survive the WAL", () => {
+  const auth: WalBatchAuth = {
+    credential: "app",
+    ingest_mode: "standard",
+    bound_source_type: "okta_system_log",
+    claimed_source_type: "aws_cloudtrail",
+  };
+  const req = { source_type: "okta_system_log", auth };
+  const stored = { source_type: "okta_system_log", auth_json: JSON.stringify(auth) };
+  // Tables as created by the release before this one.
+  const PREVIOUS_SCHEMA = `
+    CREATE TABLE wal_batches (seq INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT UNIQUE NOT NULL,
+      endpoint TEXT NOT NULL, content_type TEXT NOT NULL, content_encoding TEXT NOT NULL, source_type TEXT,
+      event_count INTEGER NOT NULL, byte_len INTEGER NOT NULL, payload_sha256 TEXT NOT NULL DEFAULT '',
+      created_at_ms INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, payload_b64 TEXT NOT NULL);
+    CREATE TABLE wal_dead_letter (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL,
+      batch_id TEXT NOT NULL, endpoint TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/x-ndjson',
+      content_encoding TEXT NOT NULL DEFAULT 'identity', source_type TEXT, event_count INTEGER NOT NULL DEFAULT 1,
+      byte_len INTEGER NOT NULL, payload_base64 TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL,
+      attempts INTEGER NOT NULL, error_status INTEGER, reason TEXT NOT NULL, created_at_ms INTEGER NOT NULL DEFAULT 0,
+      failed_at_ms INTEGER NOT NULL DEFAULT 0, dead_lettered_at_ms INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO wal_batches (batch_id, endpoint, content_type, content_encoding, source_type, event_count,
+      byte_len, created_at_ms, payload_b64) VALUES ('old', '/ingest', 'a', 'identity', 'my_app', 1, 1, 1, 'eA==');`;
+
+  it.each(["", PREVIOUS_SCHEMA])("through storage, dead letter and replay (existing schema: %#)", (schema) => {
+    const adapter = new DurableObjectSqlWalAdapter(makeSqliteWalDoSql(schema).sql);
+    adapter.initSchema();
+    adapter.initSchema();
+    adapter.insertBatch(makeBatchReq("b1", req), 1);
+    const row = () => adapter.listPendingBatches(10, 1 << 20, 1 << 20).find((r) => r.batch_id === "b1")!;
+    expect(row()).toMatchObject(stored);
+    adapter.moveBatchesToDeadLetter([row()], "poison", 400, 2);
+    expect(adapter.listDeadLetters()[0]).toMatchObject({ ...stored, error_status: 400, attempts: 1 });
+    expect(adapter.replayDeadLetters().replayed).toBe(1);
+    expect(row()).toMatchObject({ ...stored, attempts: 0, byte_len: 1024, event_count: 10 });
+    if (schema) {
+      const old = adapter.listPendingBatches(10, 1 << 20, 1 << 20).find((r) => r.batch_id === "old");
+      expect(old).toMatchObject({ source_type: "my_app", auth_json: null });
+    }
+  });
+
+  it("reaches the container on flush", async () => {
+    const sent: WalFlushBatchItem[] = [];
+    const engine = new EnclaveWalEngine(
+      new InMemoryWalStorage(),
+      {
+        flushToContainer: async (_enclave: string, _slug: string, batches: WalFlushBatchItem[]) => {
+          sent.push(...batches);
+          throw new Error("stop here");
+        },
+      },
+      { getAlarm: async () => null, setAlarm: async () => {}, deleteAlarm: async () => {} },
+    );
+    engine.configure(ACME_ID, "acme", "pro");
+    await engine.append(makeBatchReq("b1", req));
+    await engine.append(makeBatchReq("b2", { source_type: "my_app", payload_sha256: SHA_B }));
+    await engine.flushNow(ACME_ID).catch(() => undefined);
+    expect(sent.find((b) => b.batch_id === "b1")).toMatchObject(req);
+    expect(sent.find((b) => b.batch_id === "b2")).not.toHaveProperty("auth");
+  });
+
+  it.each(["{broken", "null", "[]", "{}", ""])(
+    "a row with damaged token details (%j) is dead-lettered with its payload and never sent; the rest flush",
+    async (damaged) => {
+      const db = makeSqliteWalDoSql();
+      const adapter = new DurableObjectSqlWalAdapter(db.sql);
+      adapter.initSchema();
+      const sent: string[] = [];
+      const engine = new EnclaveWalEngine(
+        adapter,
+        {
+          flushToContainer: async (_enclave: string, _slug: string, batches: WalFlushBatchItem[]) => {
+            sent.push(...batches.map((b) => b.batch_id));
+            return {
+              ack: {
+                committed: true,
+                segment_id: "seg-1",
+                acked_seqs: batches.map((b) => b.seq),
+                r2_key: `enclaves/${ACME_ID}/segments/seg-1.seg`,
+                sha256: SHA_A,
+              },
+              wakeLatencyMs: 0,
+            };
+          },
+        },
+        { getAlarm: async () => null, setAlarm: async () => {}, deleteAlarm: async () => {} },
+      );
+      engine.configure(ACME_ID, "acme", "pro");
+      for (const id of ["b1", "b2", "b3"]) {
+        await engine.append(makeBatchReq(id, req));
+      }
+      db.sql.exec("UPDATE wal_batches SET auth_json = ? WHERE batch_id = 'b2'", damaged);
+
+      const res = await engine.flushNow(ACME_ID);
+      expect(sent).toEqual(["b1", "b3"]);
+      expect(res).toMatchObject({ flushed_batches: 2, pending_batches: 0, dead_lettered: 1 });
+      const payload = makeBatchReq("b2", req).payload_b64;
+      const dead = () => db.getDlq().map((r) => [r.batch_id, r.payload_base64, r.auth_json]);
+      expect(dead()).toEqual([["b2", payload, damaged]]);
+
+      // A replay cannot send it without its binding either.
+      expect((await engine.replayDeadLetters(ACME_ID)).replayed).toBe(1);
+      await engine.flushNow(ACME_ID);
+      expect(sent).toEqual(["b1", "b3"]);
+      expect(dead()).toEqual([["b2", payload, damaged]]);
+    },
+  );
 });

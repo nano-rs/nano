@@ -1,6 +1,6 @@
 name: proofpoint_ocsf
 display_name: Proofpoint Email Security (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Proofpoint Email Protection and TAP records into complete OCSF 1.10.0
@@ -112,11 +112,13 @@ parser_vrl: |
 
           sender = string(envelope.from) ?? ""
           if match(sender, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj = set!(email_obj, ["from"], downcase(sender)) }
-          rcpts = []
-          for_each(array(envelope.rcpts) ?? []) -> |_i, rv| {
+          rows = map_values(array(envelope.rcpts) ?? []) -> |rv| {
+              row = null
               r = to_string(rv) ?? ""
-              if match(r, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { rcpts = push(rcpts, downcase(r)) }
+              if match(r, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { row = downcase(r) }
+              row
           }
+          rcpts = filter(rows) -> |_ri, row| { row != null }
           if length(rcpts) > 0 { email_obj = set!(email_obj, ["to"], rcpts) }
 
           subj_arr = array(msg_o.normalizedHeader.subject) ?? []
@@ -173,11 +175,13 @@ parser_vrl: |
 
           sender = string(p.sender) ?? ""
           if match(sender, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj = set!(email_obj, ["from"], downcase(sender)) }
-          rcpts = []
-          for_each(array(p.recipient) ?? []) -> |_i, rv| {
+          rows = map_values(array(p.recipient) ?? []) -> |rv| {
+              row = null
               r = to_string(rv) ?? ""
-              if match(r, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { rcpts = push(rcpts, downcase(r)) }
+              if match(r, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { row = downcase(r) }
+              row
           }
+          rcpts = filter(rows) -> |_ri, row| { row != null }
           if length(rcpts) > 0 { email_obj = set!(email_obj, ["to"], rcpts) }
           subj = string(p.subject) ?? ""
           if subj != "" { email_obj = set!(email_obj, ["subject"], subj) }
@@ -189,8 +193,8 @@ parser_vrl: |
           if match(hfrom, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') { email_obj = set!(email_obj, ["sender"], downcase(hfrom)) }
 
           # Attachments -> email.files[] (OCSF 1.9 replacement for 4011).
-          files = []
-          for_each(array(p.messageParts) ?? []) -> |_i, mp| {
+          rows = map_values(array(p.messageParts) ?? []) -> |mp| {
+              row = null
               part = object(mp) ?? {}
               fn = string(part.filename) ?? ""
               if fn != "" {
@@ -203,19 +207,23 @@ parser_vrl: |
                   if length(hashes) > 0 { fobj = set!(fobj, ["hashes"], hashes) }
                   ctype = string(part.contentType) ?? ""
                   if ctype != "" { fobj = set!(fobj, ["mime_type"], ctype) }
-                  files = push(files, fobj)
+                  row = fobj
               }
+              row
           }
+          files = filter(rows) -> |_ri, row| { row != null }
           if length(files) > 0 { email_obj = set!(email_obj, ["files"], files) }
 
           # Threat URLs -> email.urls[] (OCSF 1.9 replacement for 4012).
-          urls = []
-          for_each(array(p.threatsInfoMap) ?? []) -> |_i, tv| {
+          rows = map_values(array(p.threatsInfoMap) ?? []) -> |tv| {
+              row = null
               th = object(tv) ?? {}
               tu = string(th.threatUrl) ?? ""
               tt = downcase(string(th.threatType) ?? "")
-              if tu != "" && tt == "url" { urls = push(urls, { "url_string": tu }) }
+              if tu != "" && tt == "url" { row = { "url_string": tu } }
+              row
           }
+          urls = filter(rows) -> |_ri, row| { row != null }
           if length(urls) > 0 { email_obj = set!(email_obj, ["urls"], urls) }
 
           # The worst of the TAP classifier scores drives risk_score.
@@ -287,6 +295,11 @@ parser_vrl: |
           # the sender IP is kept in unmapped so the two are never confused.
           src_ip = string(p.clickIP) ?? ""
       } else {
+          # An unread record that talks about a failure or a block does not say Success.
+          if match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+              status_id = 0
+              status_str = "Unknown"
+          }
           ocsf.activity_id = 99
           ocsf.activity_name = "Other"
           sender = string(p.sender) ?? ""
@@ -415,3 +428,11 @@ samples:
       "class_uid": 4009
       "activity_id": 99
       "metadata.version": "1.10.0"
+  - raw: "{\"type\":\"custom\",\"note\":\"the request was blocked\"}"
+    hostile: true
+    expect:
+      status_id: 0
+  - raw: "{\"type\":\"custom\",\"note\":\"the request is ready\"}"
+    hostile: true
+    expect:
+      status_id: 1

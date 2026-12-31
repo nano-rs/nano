@@ -141,6 +141,13 @@ export const STRIPPED_INBOUND_HEADERS: readonly string[] = [
   "x-nano-access-blocked",
   "x-nano-source-type",
   "x-nano-ai-agent",
+  // Client address: only the Worker says who is connecting (NAN-6322).
+  "x-nano-client-ip",
+  "x-nano-client-ip-proof",
+  "x-forwarded-for",
+  "x-real-ip",
+  "true-client-ip",
+  "forwarded",
   "x-client-cert",
   "x-client-cert-san",
   "ssl-client-cert",
@@ -533,8 +540,9 @@ export async function verifyEnclaveIngestCredential(
   activeCredentials: readonly EnclaveIngestCredential[],
   providedToken: string,
   verifiedMtlsFingerprintSha256: string | undefined,
+  precomputedTokenSha256?: string,
 ): Promise<EnclaveIngestCredential | null> {
-  const providedHash = await sha256Hex(providedToken);
+  const providedHash = precomputedTokenSha256 ?? (await sha256Hex(providedToken));
   let matched: EnclaveIngestCredential | null = null;
   for (const cred of activeCredentials) {
     const tokenOk = constantTimeEqual(providedHash, cred.token_sha256.toLowerCase());
@@ -597,6 +605,30 @@ export async function verifyInternalDoSecret(
   if (!provided) return false;
   const [a, b] = await Promise.all([sha256Hex(provided), sha256Hex(secret)]);
   return constantTimeEqual(a, b);
+}
+
+/** The client address the Worker measured, and proof that the current Worker measured it. */
+export const CLIENT_IP_HEADER = "x-nano-client-ip";
+export const CLIENT_IP_PROOF_HEADER = "x-nano-client-ip-proof";
+
+/**
+ * What the Worker sends with the client address (NAN-6322). An older Worker passes a client's own
+ * `x-nano-client-ip` through, so the enclave must not believe the address without this. It is
+ * derived from the shared secret, not the secret itself: an older Durable Object would hand it on
+ * to the customer's container. `null` when the secret is not configured.
+ */
+export async function clientIpProof(
+  configuredSecret: string | undefined,
+  enclaveId: string,
+  clientIp: string,
+): Promise<string | null> {
+  const secret = configuredSecret?.trim() ?? "";
+  if (secret.length < MIN_DRIVER_TOKEN_LEN) return null;
+  const enc = new TextEncoder();
+  const algorithm = { name: "HMAC", hash: "SHA-256" };
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), algorithm, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(`client-ip\n${enclaveId}\n${clientIp}`));
+  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Copies inbound headers while stripping all client-spoofable internal/mTLS headers. */

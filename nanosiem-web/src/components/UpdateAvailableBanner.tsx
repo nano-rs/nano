@@ -41,11 +41,11 @@ export function UpdateAvailableBanner() {
   return (
     <div
       role="status"
-      className={`mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12px] ${security
+      className={`mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border px-3 py-2 text-[12px] ${security
         ? 'border-warning/30 bg-warning/10'
         : 'border-border bg-muted/40'}`}
     >
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
         <Icon className={`h-4 w-4 shrink-0 ${security ? 'text-warning' : 'text-primary'}`} strokeWidth={1.5} />
         <span className="font-medium">
           Update available: <span className="font-mono">v{version}</span>

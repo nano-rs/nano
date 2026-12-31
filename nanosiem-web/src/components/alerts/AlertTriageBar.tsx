@@ -174,7 +174,7 @@ export function AlertTriageBar({
 
   return (
     <>
-      <div className="flex items-center gap-2 mt-2">
+      <div className="flex flex-wrap items-center gap-2 mt-2">
         {isOpen && canAck && (
           <button
             type="button"

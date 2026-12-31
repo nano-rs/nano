@@ -53,7 +53,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::AuditExt;
-use super::connector_feeds::ensure_identity_permission;
+use super::connector_feeds::{connector_denied_by_scope, ensure_identity_permission};
 use crate::error::{ApiError, ErrorResponse};
 use crate::middleware::{AuthContext, ensure_permission};
 use crate::state::AppState;
@@ -413,22 +413,6 @@ fn emit_test_audit(
     );
 }
 
-fn lane_denied_by_scope(lane: &str, scope: &nanosiem_core::auth::ScopeSet) -> bool {
-    if !scope.is_restricted() {
-        return false;
-    }
-    let lc = lane.trim().to_ascii_lowercase();
-    if lc.is_empty() {
-        return false;
-    }
-    let base = lc.strip_suffix("_ocsf").unwrap_or(lc.as_str());
-    scope.deny_set().iter().any(|d| {
-        let d_lc = d.trim().to_ascii_lowercase();
-        let d_base = d_lc.strip_suffix("_ocsf").unwrap_or(d_lc.as_str());
-        !d_lc.is_empty() && (d_lc == lc || d_base == base)
-    })
-}
-
 fn admin_error(error: AdminError) -> ApiError {
     match error {
         AdminError::Backend(e) => {
@@ -681,33 +665,25 @@ pub async fn test_connector_feed(
             let plan = first_party::plan(&saved.connector).map_err(admin_error)?;
             let target_host = infer_configured_host(&saved.connector, &saved.config);
             let lanes = admin::lanes(&plan, &saved.config);
-            if viewer_scope.is_restricted() {
-                let denied_base = !plan.source_type.contains("{{")
-                    && lane_denied_by_scope(&plan.source_type, &viewer_scope);
-                let denied_lanes = match &lanes {
-                    Ok(ls) => ls.iter().any(|l| lane_denied_by_scope(l, &viewer_scope)),
-                    Err(_) => true,
-                };
-                if denied_base || denied_lanes {
-                    emit_test_audit(
-                        &state,
-                        &auth,
-                        &client,
-                        Some(feed_id),
-                        Some(&saved.connector),
-                        Some(&plan.source_type),
-                        mode,
-                        saved.credential_id,
-                        target_host.as_deref(),
-                        "denied",
-                        Some("viewer_scope_denied"),
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    return Err(ApiError::NotFound("Connector feed not found".to_string()));
-                }
+            if connector_denied_by_scope(&plan.source_type, lanes.as_ref().ok(), &viewer_scope) {
+                emit_test_audit(
+                    &state,
+                    &auth,
+                    &client,
+                    Some(feed_id),
+                    Some(&saved.connector),
+                    Some(&plan.source_type),
+                    mode,
+                    saved.credential_id,
+                    target_host.as_deref(),
+                    "denied",
+                    Some("viewer_scope_denied"),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                return Err(ApiError::NotFound("Connector feed not found".to_string()));
             }
             if let Err(err) = ensure_identity_permission(&auth, &saved.connector) {
                 emit_test_audit(
@@ -939,33 +915,28 @@ pub async fn test_connector_feed(
                     "Connector configuration resolved zero active streams".to_string(),
                 ));
             }
-            if viewer_scope.is_restricted() {
-                let denied_base = !plan.source_type.contains("{{")
-                    && lane_denied_by_scope(&plan.source_type, &viewer_scope);
-                let denied_lanes = lanes.iter().any(|l| lane_denied_by_scope(l, &viewer_scope));
-                if denied_base || denied_lanes {
-                    emit_test_audit(
-                        &state,
-                        &auth,
-                        &client,
-                        None,
-                        Some(spec.slug),
-                        Some(&plan.source_type),
-                        mode,
-                        request.credential_id,
-                        target_host.as_deref(),
-                        "denied",
-                        Some("viewer_scope_denied"),
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    return Err(ApiError::Forbidden(
-                        "Access denied for one or more log source lanes of this connector"
-                            .to_string(),
-                    ));
-                }
+            if connector_denied_by_scope(&plan.source_type, Some(&lanes), &viewer_scope) {
+                emit_test_audit(
+                    &state,
+                    &auth,
+                    &client,
+                    None,
+                    Some(spec.slug),
+                    Some(&plan.source_type),
+                    mode,
+                    request.credential_id,
+                    target_host.as_deref(),
+                    "denied",
+                    Some("viewer_scope_denied"),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                return Err(ApiError::Forbidden(
+                    "Access denied for one or more log source lanes of this connector"
+                        .to_string(),
+                ));
             }
             (
                 spec.slug.to_string(),

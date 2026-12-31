@@ -12,6 +12,7 @@ pub use nanosiem_query::detections_source;
 pub mod error;
 pub mod event_envelope;
 pub mod health;
+pub mod late_event;
 pub mod query_enrichment;
 pub mod risk;
 pub mod scheduler_config;

@@ -19,7 +19,7 @@ pub const RETIRED_MODELS: &[(&str, &str)] = &[
     // and recommends DeepSeek V4.1 Flash for the same fast tier.
     (
         "workers-ai/@cf/zai-org/glm-5.3-flash",
-        "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+        "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214",
     ),
 ];
 
@@ -28,7 +28,8 @@ pub const RETIRED_MODELS: &[(&str, &str)] = &[
 /// default, too slow for the fast tier; the catalog sets `low` for it.
 pub fn replacement_default_effort(replacement: &str) -> Option<&'static str> {
     match replacement.trim().to_ascii_lowercase().as_str() {
-        "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017" => Some("low"),
+        "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214"
+        | "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017" => Some("low"),
         _ => None,
     }
 }

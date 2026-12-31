@@ -2,7 +2,7 @@
 
 nPL = a search term, then `|`-separated commands. Runs over OCSF `1.10.0`
 events via `POST /api/search`. All examples below were validated against a
-live nano 2.7.4 stack.
+live nano 2.7.7 stack.
 
 ## Search terms (before the first pipe)
 
@@ -63,11 +63,14 @@ class_uid=3002 | rare 10 user.name
 ```
 class_uid=4001 | eval internal = if(is_private_ip(src_endpoint.ip), "yes", "no") | stats count by internal
 class_uid=4002 | eval dom = extract_domain(http_request.url.url_string) | top 10 dom
+class_uid=4003 | eval regdom = lower(registered_domain(query.hostname)) | where isnotnull(regdom) AND regdom != "" | top 10 regdom
 class_uid=4001 | where cidr_match(src_endpoint.ip, "10.0.0.0/8")
 ... | rex field=message '"user":"(?<u>[^"]+)"' | stats count by u
 ```
 
-Eval functions: `cidr_match`, `is_private_ip`, `extract_domain`, `defang`,
+Eval functions: `cidr_match`, `is_private_ip`, `extract_domain`,
+`registered_domain` (alias `extract_root_domain`, public-suffix-aware eTLD+1),
+`extract_subdomain`, `domain_depth`, `extract_tld`, `defang`,
 `base64_decode`, `base64_encode`, `urldecode`, `md5`, `sha1`, `sha256`,
 `if`, `case`, `coalesce`, `isnull`, `isnotnull`, `lower`, `upper`, `len`,
 `substr`, `replace`, `split`, `mvindex`, `mvcount`, `match`, `like`, `round`,
@@ -78,15 +81,34 @@ Eval functions: `cidr_match`, `is_private_ip`, `extract_domain`, `defang`,
 ```
 class_uid=4001 | resolve_identity src_endpoint.ip | table timestamp, src_endpoint.ip, device.hostname
 class_uid=1007 | prevalence process.name
-* | prevalence domain_first_seen > now() - 24h window=30d
+class_uid=4003 | prevalence registered_domain_first_seen > now() - 65m enrich=true | eval regdom = lower(registered_domain(query.hostname)) | where isnotnull(regdom) AND regdom != "" | stats count() as queries, dc(device.hostname) as hosts, min(prevalence_first_seen_ms) as first_seen_ms, min(prevalence_host_count) as host_count, first(prevalence_rarity) as rarity by regdom | sort -queries
 ```
 
-`prevalence` also exposes first-seen filters (`hash_first_seen`,
-`domain_first_seen`, …) for "new in the last N" hunts. `join`, `lookup`,
-`spath`, `bin`, `fillnull`, `transaction`, `chart`, `eventstats`
-and `streamstats` are also available; keep joins narrow and time-bounded.
-(There is no `convert` command — cast with `eval ... = tonumber(x)` /
-`tostring(x)`.)
+#### `prevalence` (`nano/spool` native vs ClickHouse)
+
+- **Filter syntax**: `| prevalence <field> <op> <count | now() - <dur>> [AND <field2> ...] [enrich=true] [window=1h|24h|7d|30d]` (operators: `<`, `<=`, `>`, `>=`, `=`, `!=`; durations: `s`/`m`/`h`/`d`, bare seconds, or `INTERVAL N UNIT`; bare filter names without `<op> <threshold>` fail parsing).
+- **`nano/spool` 8 native entity kinds** (evaluated against the tenant's 30-day rolling snapshot + mmap `.prev` disk index; unseen valid artifacts evaluate as novel with effective `first_seen = now()`; filtered stages fail closed on missing artifacts or unavailable/RBAC-withheld snapshots):
+  - `registered_domain_prevalence` / `registered_domain_first_seen` (PSL-aware eTLD+1; `a.b.example.co.uk` → `example.co.uk`)
+  - `domain_prevalence` / `domain_first_seen` *(also on ClickHouse)*
+  - `hash_prevalence` / `hash_first_seen` *(also on ClickHouse)*
+  - `ip_prevalence` (`dst_ip_prevalence`) / `ip_first_seen` (`dst_ip_first_seen`)
+  - `src_ip_prevalence` / `src_ip_first_seen` (non-web public source IPs)
+  - `web_src_ip_prevalence` / `web_src_ip_first_seen` (public HTTP client IP / rightmost XFF hop)
+  - `process_prevalence` (`process_name_prevalence`) / `process_first_seen`
+  - `parent_child_prevalence` / `parent_child_first_seen` (`parent->child` basename pair)
+- **ClickHouse** `| prevalence` filters support only `hash_prevalence`, `hash_first_seen`, `domain_prevalence`, and `domain_first_seen` (`window=` scopes ClickHouse host counts; `nano/spool` always uses the 30-day rolling snapshot).
+- **Emitted columns**:
+  - **`nano/spool`**: `prevalence_host_count`, `prevalence_is_exact` (`true` for `<= 16` hosts), `prevalence_first_seen_ms` (`0` if unseen-in-snapshot `novel` or `unknown`), `prevalence_last_seen_ms`, `prevalence_rarity` (`novel`/`rare`/`uncommon`/`common`/`unknown`), `host_count`, `is_rare`, `total_occurrences`. Put `enrich=true` inline (`| prevalence <cond> enrich=true`) to keep columns scoped to the filtered kind.
+  - **ClickHouse**: `host_count`, `prevalence_first_seen`, `prevalence_last_seen`, `first_seen`, `last_seen`, `total_occurrences`, `is_rare`, `prevalence_score` (`0–100`), `prevalence_type`, `prevalence_artifact`.
+- **Ingest-time prevalence columns** (stamped directly on events):
+  - **`nano/spool`**: `prevalence_dst_ip`, `prevalence_file_hash`, `prevalence_domain`, `prevalence_registered_domain`, `prevalence_src_ip`, `prevalence_web_src_ip`, `prevalence_process_name`, `prevalence_parent_child`, `prevalence_min`.
+  - **ClickHouse**: `prevalence_file_hash`, `prevalence_process_hash`, `prevalence_dest_domain`, `prevalence_dest_ip`, `prevalence_min`.
+- **Lookup syntax**: `| lookup <table> <event_field> [AS <lookup_key_col>] [OUTPUT|OUTPUTNEW <col> [AS <alias>], ...] [CASE_INSENSITIVE]` (e.g., `| lookup tranco_top_domains regdom AS domain OUTPUT rank CASE_INSENSITIVE`). Note: `<event_field> AS <table_column>` is the **reverse** of Splunk's `<lookup_field> AS <event_field>` order.
+
+`join`, `lookup`, `spath`, `bin`, `fillnull`, `transaction`, `chart`,
+`eventstats` and `streamstats` are also available; keep joins narrow and
+time-bounded. (There is no `convert` command — cast with
+`eval ... = tonumber(x)` / `tostring(x)`.)
 
 ## Request fields (POST /api/search)
 

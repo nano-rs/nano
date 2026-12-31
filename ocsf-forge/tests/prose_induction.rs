@@ -53,14 +53,14 @@ async fn forge_and_execute(samples: &[String], holdout: &[String]) -> (Vec<Value
     let mut train_out = Vec::with_capacity(samples.len());
     for raw in samples {
         train_out.push(
-            execute_vrl_on_sample(&compiled.program, raw)
+            execute_vrl_on_sample(&compiled, raw)
                 .unwrap_or_else(|e| panic!("VRL runtime error on train sample {raw:?}: {e}")),
         );
     }
     let mut holdout_out = Vec::with_capacity(holdout.len());
     for raw in holdout {
         holdout_out.push(
-            execute_vrl_on_sample(&compiled.program, raw)
+            execute_vrl_on_sample(&compiled, raw)
                 .unwrap_or_else(|e| panic!("VRL runtime error on holdout sample {raw:?}: {e}")),
         );
     }
@@ -330,7 +330,7 @@ async fn real_corpus_prose_feeds_pass_all_5_gates_with_required_fields() {
         let mut outputs = Vec::new();
         let mut classes = BTreeSet::new();
         for s in &feed.samples {
-            let out = execute_vrl_on_sample(&compiled.program, s).expect("valid runtime");
+            let out = execute_vrl_on_sample(&compiled, s).expect("valid runtime");
             if let Some(c) = out.get("class_uid").and_then(Value::as_u64) {
                 classes.insert(c as u32);
             }

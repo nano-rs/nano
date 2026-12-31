@@ -214,6 +214,28 @@ describe('enterprise with hunts:view (Kill-Chain Rows)', () => {
     );
   });
 
+  it('labels a dropped mapping whose rule the user may not read', () => {
+    mocks.quarantined = [
+      {
+        id: 1,
+        rule_id: null,
+        rule_name: null,
+        original_tactics: ['TA0002'],
+        original_techniques: ['T1086'],
+        reason: 'technique deprecated',
+        quarantined_at: '2026-11-22T00:00:00Z',
+        repaired_at: null,
+        repaired_tactics: null,
+        repaired_techniques: null,
+      },
+    ];
+    renderAt('/rules/coverage');
+    fireEvent.click(screen.getByText('Show affected rules'));
+    const banner = screen.getByTestId('dropped-mappings-banner').textContent;
+    expect(banner).toContain('Rule name hidden');
+    expect(banner).toContain('T1086');
+  });
+
   it('provides Export menu with ATT&CK Navigator JSON, CSV, and Print/PDF triggers', async () => {
     const printSpy = vi.spyOn(window, 'print').mockImplementation(() => undefined);
     renderAt('/rules/coverage');

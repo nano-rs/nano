@@ -3750,10 +3750,11 @@ impl MultiVmIngestFlusher {
     }
 
     /// Persist a batch to local NVMe WAL (`fsync`) and stage it into event-time UTC-day buckets.
-    pub fn ingest_batch(&self, records: Vec<OcsfRecord>) -> Result<IngestBatchOutcome> {
+    pub fn ingest_batch(&self, mut records: Vec<OcsfRecord>) -> Result<IngestBatchOutcome> {
         if records.is_empty() {
             return Ok(IngestBatchOutcome::default());
         }
+        crate::storage::json_depth::limit_records_json_depth(&mut records);
         let accepted = records.len();
 
         // 1. Local NVMe WAL durability FIRST so a RustFS/S3 blip or crash drops ZERO events!
@@ -10222,6 +10223,7 @@ impl MultiVmIngestFlusher {
                 ));
             }
         }
+        report.log_unclear();
         let complete = report.errors.is_empty();
         let mut v = serde_json::to_value(&report)?;
         if let Some(obj) = v.as_object_mut() {
@@ -14865,7 +14867,7 @@ pub(crate) fn cold_parquet_row_to_ocsf_record(
     let id = uuid::Uuid::parse_str(&row.id)
         .map(|u| *u.as_bytes())
         .map_err(|e| anyhow!("parquet row id {}: {e}", row.id))?;
-    let payload: Value = serde_json::from_str(&row.ocsf_json)
+    let payload: Value = crate::storage::json_depth::from_stored_str(&row.ocsf_json)
         .map_err(|e| anyhow!("parquet row {} JSON: {e}", row.id))?;
     Ok(OcsfRecord {
         id,
@@ -14909,20 +14911,7 @@ fn reparse_single_record(
         return (orig, false, false, false);
     }
 
-    let raw_text = orig
-        .payload
-        .get("raw_data")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            orig.payload
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| serde_json::to_string(&orig.payload).unwrap_or_default());
+    let raw_text = crate::types::reparse_raw_text(&orig).unwrap_or_default();
 
     if raw_text.is_empty() {
         return (orig, false, false, true);
@@ -15517,6 +15506,7 @@ async fn gdpr_process_one_catalog_segment(
             // a rewrite buffer; fail closed if segment exceeds GDPR decode ceiling.
             let mut scanned_rows = 0u64;
             let mut any_match = false;
+            let unclear_before = compiled.unclear_count();
             let stats = crate::query::gear2_duckdb::stream_cold_parquet_records(
                 &src_tmp,
                 (None, None),
@@ -15526,7 +15516,7 @@ async fn gdpr_process_one_catalog_segment(
                 |row| {
                     let rec = cold_parquet_row_to_ocsf_record(row)?;
                     scanned_rows += 1;
-                    if compiled.record_matches(tenant, &rec) {
+                    if compiled.record_matches_counted(tenant, &rec) {
                         any_match = true;
                         return Ok(false);
                     }
@@ -15545,6 +15535,7 @@ async fn gdpr_process_one_catalog_segment(
             }
 
             // Pass 2: segment has a matching subject; stream-filter surviving rows for rewrite.
+            compiled.reset_unclear(unclear_before);
             let mut recs = Vec::new();
             let mut total_rows = 0u64;
             let mut seg_dropped = 0u64;
@@ -16248,11 +16239,19 @@ pub async fn purge_gdpr_catalog_segments_with_cold_store(
                 CatalogTier::Cold => cold_store.unwrap_or(hot_store),
                 CatalogTier::Hot => hot_store,
             };
-            if let Err(err) = gdpr_process_one_catalog_segment(
+            let unclear_before = compiled.unclear_count();
+            let rewritten_before = report.rewritten_segment_ids.len();
+            let res = gdpr_process_one_catalog_segment(
                 seg_store, catalog, target, seg, tenant, &compiled, report,
             )
-            .await
-            {
+            .await;
+            let holder = report
+                .rewritten_segment_ids
+                .get(rewritten_before)
+                .unwrap_or(&seg.segment_id)
+                .clone();
+            report.note_unclear(&holder, compiled.unclear_count() - unclear_before);
+            if let Err(err) = res {
                 report.errors.push(format!("{err:#}"));
             }
         }
@@ -20136,7 +20135,11 @@ mod tests {
             .into_iter()
             .map(|m| m.key)
             .collect();
-        assert_eq!(keys_before.len(), 1);
+        assert_eq!(
+            keys_before.iter().filter(|k| k.ends_with(".seg")).count(),
+            1,
+            "{keys_before:?}"
+        );
 
         let rep_cas = flusher2
             .reparse_catalog_segments(

@@ -333,6 +333,8 @@ impl RoleRepository {
             Self::assert_affected_playbook_acls_still_administrable(&mut tx, &affected).await?;
         }
 
+        // The name counts too: a `tenant:` role says which tenant its holders are in.
+        crate::auth::authz_generation::bump_role_holders(&mut tx, id).await?;
         tx.commit().await?;
         Ok(role)
     }
@@ -452,6 +454,7 @@ impl RoleRepository {
         }
 
         Self::assert_affected_playbook_acls_still_administrable(&mut tx, &affected).await?;
+        crate::auth::authz_generation::bump_role_holders(&mut tx, role_id).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -52,6 +52,41 @@ acknowledgements.enabled = true
 type = "remap"
 inputs = ["vector_native"]
 source = '''
+# NAN-6313: the Vector protocol carries the sender's event metadata (`%`) with
+# each event. nano's own transforms keep their decisions there (the credential,
+# the route, the client address, the durable-queue marks), so a sender could set
+# them. Drop every key nano reads before anything trusts it. The event itself is
+# untouched, so a normal forwarder sees no change; a sender that did set one of
+# these is still accepted, and a warning is logged. `%` cannot be replaced as a
+# whole (Vector keeps `%vector` read-only), so the keys are named here; the test
+# `vector_native_drops_every_metadata_key_nano_reads` fails when one is missing.
+sender_controls = []
+if is_object(%) {
+    sender_controls = filter(keys(%)) -> |_index, name| {
+        starts_with(name, "nano_") || name == "source_type" || name == "splunk_hec"
+    }
+}
+del(%nano_claimed_source_type)
+del(%nano_content_type)
+del(%nano_credential_id)
+del(%nano_credential_name)
+del(%nano_durable_ingest)
+del(%nano_hec)
+del(%nano_hec_event)
+del(%nano_hec_record)
+del(%nano_ingest_client_ip)
+del(%nano_ingest_peer)
+del(%nano_json_batch)
+del(%nano_json_batch_member)
+del(%nano_json_record)
+del(%nano_reserved_spill)
+del(%nano_source_timezone)
+del(%source_type)
+del(%splunk_hec)
+if length(sender_controls) > 0 {
+    log("vector_native: a sender set event metadata that only nano may set (nano_*, source_type or splunk_hec). It was ignored and the events were kept.", level: "warn", rate_limit_secs: 300)
+}
+
 # NAN-5515: the TLS handshake verified the sender's client certificate.
 .auth_status = "vector_forwarded"
 
@@ -65,7 +100,6 @@ if !exists(.source_type) || !is_string(.source_type) {
 
 # NAN-4907: a sender never selects a parser route unless trust is configured.
 del(.claimed_source_type)
-del(%nano_claimed_source_type)
 if (get_env_var("NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE") ?? "") != "true" {
     if .source_type != "unknown" && .source_type != "vector_native" {
         .claimed_source_type = .source_type

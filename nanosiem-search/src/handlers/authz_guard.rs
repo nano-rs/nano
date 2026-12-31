@@ -141,6 +141,11 @@ fn admin_job_surface_requires_settings_system_and_search_execute() {
         ]))
         .is_ok()
     );
+    // NAN-6308: but not for one tenant's administrator; the jobs may be anyone's.
+    let mut one_tenant =
+        auth_with(&[permissions::SETTINGS_SYSTEM, permissions::SEARCH_EXECUTE]);
+    one_tenant.claims.roles = vec!["Admin".into(), "tenant:acme".into()];
+    assert!(matches!(require_search_admin(&one_tenant), Err(SearchError::Forbidden(_))));
 }
 
 /// NAN-2100: `DELETE /api/search/{request_id}` issues ClickHouse `KILL QUERY`,
@@ -477,4 +482,261 @@ fn request_ids_are_validated_before_reservation_and_cancel() {
         .expect("read streaming.rs");
     let drop_impl = &streaming[streaming.find("impl Drop for StreamSearchTask").expect("drop impl")..];
     assert!(drop_impl.contains(".cancel_query(&request_id)"), "stream drop must KILL the request's queries");
+}
+
+/// NAN-6308: each way to ask nano a query first decides what the caller may do
+/// with findings, and runs with that scope.
+#[test]
+fn every_nano_query_passes_the_findings_gate() {
+    let source = include_str!("../nano_ocsf/backend.rs");
+    for (name, runs) in [
+        ("execute_search_with_cancel_tenant_lanes_progress_inner", "execute_search_with_rule_names("),
+        ("field_stats_for_query_for_tenant_with_cancel", "spawn_blocking("),
+        ("field_values_for_tenant_with_cancel", "spawn_blocking("),
+        ("field_inventory_for_tenant_with_cancel", "spawn_blocking("),
+        ("explain_query_for_tenant_with_cancel", "spawn_blocking("),
+    ] {
+        let start = source.find(&format!("async fn {name}(")).unwrap_or_else(|| panic!("{name}"));
+        let body = &source[start..start + source[start..].find("\n    }\n").unwrap()];
+        let gate = if name.starts_with("field_") {
+            "field_endpoint_gate(scope, req.dataset.as_deref(), &req.query)?"
+        } else {
+            "findings_gate(scope, req.dataset.as_deref(), &req.query)?"
+        };
+        let asks = body.find(gate).unwrap_or_else(|| panic!("{name}"));
+        assert!(asks < body.find(runs).unwrap_or_else(|| panic!("{name}")), "{name}");
+        assert!(body.contains("&gate.scope") || body.contains(&format!("let scope = &{gate}.scope;")), "{name}");
+    }
+}
+
+/// Functions that work on a scope the gate has already limited. They may only be
+/// called by a function that decided it, or by another one listed here.
+const BELOW_THE_FINDINGS_GATE: &[&str] = &[
+    // The caller's scope as a segment filter, and running a compiled plan with it.
+    "rbac_for_scope_and_tenant",
+    "scope_set_to_rbac_for_snapshot",
+    "scope_set_to_rbac_for_snapshot_and_tenant",
+    "prevalence_rbac_for_scope",
+    "execute_plan_hot_and_cold_for_scope",
+    "execute_plan_hot_and_cold_for_scope_with_cancel",
+    "execute_plan_live_hot_and_cold",
+    "execute_plan_live_hot_and_cold_with_cancel",
+    // The stages of one search.
+    "execute_search_sync_with_cancel_tenant_lane_and_progress",
+    "execute_search_sync_with_depth",
+    "execute_search_sync_with_depth_and_pinned",
+    "execute_subsearch_ast_sync",
+    "execute_subsearch_ast_sync_collecting_warnings",
+    "execute_subsearch_ast_sync_for_tenant",
+    "execute_subsearch_ast_sync_for_tenant_with_cancel",
+    "execute_multi_branch_duckdb_search_sync_with_cancel_and_lane",
+    "execute_federated_parsed_search_sync_with_cancel_and_lane",
+    "execute_signals_or_risk_dataset_sync",
+    "execute_signals_or_risk_dataset_sync_for_tenant",
+    "execute_signals_or_risk_dataset_sync_for_tenant_with_cancel",
+    "execute_signals_or_risk_dataset_sync_for_tenant_with_cancel_and_prevalence_ref",
+    // Its caller passes the names to hide.
+    "otel_service_security_signals_for_tenant_sync_with_cancel",
+    // `| asset`, `| baseline`, `| cloud`, `| lateral`, `| retro` and `| tree` in a search.
+    "execute_asset_view_search",
+    "execute_asset_view_search_for_tenant",
+    "execute_asset_view_search_for_tenant_with_enrichment_access",
+    "execute_baseline_view_search",
+    "execute_baseline_view_search_for_tenant",
+    "execute_cloud_view_search",
+    "execute_cloud_view_search_for_tenant",
+    "execute_lateral_view_search",
+    "execute_lateral_view_search_for_tenant",
+    "execute_retro_view_search",
+    "execute_retro_view_search_for_tenant",
+    "execute_tree_view_search",
+    "execute_tree_view_search_for_tenant",
+];
+
+/// Functions that read events without the gate, each group with the reason why
+/// that tells nothing about a rule the caller may not read.
+const NO_FINDINGS_GATE_NEEDED: &[(&str, &[&str])] = &[
+    (
+        "takes no query; answers with counts, sizes and times per log source",
+        &[
+            "cold_observed_class_uids_by_source",
+            "hourly_source_counts",
+            "per_source_wire_bytes_for_window",
+            "post_publish_parse_counts",
+            "recon_census_snapshot_sync",
+            "recon_fingerprint_snapshot",
+            "siem_health_nano_snapshot_sync",
+            "source_activity",
+            "source_event_bounds",
+            "source_type_counts",
+            "system_overview_counts",
+            "telemetry_overview_on_snapshot",
+        ],
+    ),
+    (
+        "takes no query; answers with names of fields and feeds and with counts",
+        &[
+            "coverage_fields_for_source_type_with_options",
+            "enrichment_hit_stats_sync",
+            "hunt_source_inventory_snapshot_sync",
+            "marketplace_coverage_counts_sync",
+        ],
+    ),
+    (
+        "looks up hashes, domains and addresses, never a rule",
+        &[
+            "prevalence_explorer",
+            "prevalence_explorer_detail",
+            "prevalence_export_rows",
+            "prevalence_list_with_config",
+            "prevalence_lookup",
+            "prevalence_scatter_for_artifacts",
+        ],
+    ),
+    (
+        "reads the user and host fields of events only",
+        &[
+            "resolve_identities_batch_for_pipe_sync",
+            "resolve_identity_ip_for_tenant_sync",
+            "resolve_identity_value_for_pipe_sync",
+            "scan_observed_users_rows",
+        ],
+    ),
+    (
+        "reads spans, metrics, synthetic checks or audit records, not findings",
+        &[
+            "audit_facets_with_scan_cap_sync_at",
+            "evaluate_slo_nano_sync_with_scan_cap",
+            "execute_otel_metrics_dataset_for_tenant_sync_with_cancel",
+            "execute_otel_metrics_dataset_for_tenant_sync_with_cancel_and_prevalence_ref",
+            "execute_otel_spans_dataset_for_tenant_sync_with_cancel",
+            "execute_otel_spans_dataset_for_tenant_sync_with_cancel_and_prevalence_ref",
+            "query_audit_logs_with_scan_cap_sync_at",
+            "query_synthetics_summary_and_history_sync",
+        ],
+    ),
+    (
+        "findings are what it is for, by entity and not by rule; the API handler renames the \
+         rules the caller may not read",
+        &[
+            "risk_entity_activity_with_meta_sync_at",
+            "risk_entity_signals_sync_at",
+            "risk_rollups_via_aggregate",
+            "risk_rollups_with_scan_cap_sync_at",
+            "risk_timeline_buckets_with_scan_cap_sync_at",
+            "risk_watchlist_suggest_with_meta_sync_at",
+        ],
+    ),
+    (
+        "only picks the queue a search waits in",
+        &["classify_interactive_fast_class_preprocessed"],
+    ),
+];
+
+/// NAN-6308: a new function of the backend that takes a caller's scope and reads
+/// events must decide about findings, or say here why it need not.
+#[test]
+fn every_scoped_reader_decides_about_findings() {
+    use std::collections::{BTreeMap, BTreeSet};
+    const DECIDES: [&str; 5] = [
+        "findings_gate(",
+        "field_endpoint_gate(",
+        "without_findings(",
+        "rule_test_scope(",
+        "hidden_rules_for_scope(",
+    ];
+    const READS: [&str; 4] = ["rbac_for_", "scope_set_to_rbac", ".segments", "cold_segments"];
+
+    // Name -> (public, body without comments) of each method that takes a scope.
+    let mut methods: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/nano_ocsf");
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        for block in source.split("\nimpl NanoOcsfBackend {\n").skip(1) {
+            let block = &block[..block.find("\n}\n").unwrap()];
+            let mut rest = block;
+            while let Some(at) = rest.find("fn ") {
+                let line = rest[..at].rfind('\n').map_or(0, |i| i + 1);
+                let head = &rest[line..at];
+                let method = head.strip_prefix("    ").is_some_and(|h| {
+                    h.split_whitespace().all(|w| w.starts_with("pub") || w == "async" || w == "super)" || w == "in")
+                        && !h.starts_with(' ')
+                });
+                if !method {
+                    rest = &rest[at + 3..];
+                    continue;
+                }
+                let text = &rest[at + 3..];
+                let text = &text[..text.find("\n    }\n").unwrap_or(text.len())];
+                let name: String =
+                    text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let open = text.find('{').unwrap_or(text.len());
+                if text[..open].contains("ScopeSet") {
+                    let body: Vec<&str> = text[open..]
+                        .lines()
+                        .filter(|line| !line.trim_start().starts_with("//"))
+                        .collect();
+                    methods.insert(name, (head.trim_start().starts_with("pub"), body.join("\n")));
+                }
+                rest = &rest[at + 3 + text.len()..];
+            }
+        }
+    }
+    assert!(methods.len() > 150, "found only {} methods", methods.len());
+
+    let excepted: BTreeSet<&str> =
+        NO_FINDINGS_GATE_NEEDED.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+    let calls = |body: &str| -> BTreeSet<&str> {
+        methods
+            .keys()
+            .map(String::as_str)
+            .filter(|name| {
+                body.match_indices(&format!("{name}(")).any(|(at, _)| {
+                    !body[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+            .collect()
+    };
+    // Undecided: reads by itself, or calls an undecided one.
+    let mut undecided: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let found: Vec<&str> = methods
+            .iter()
+            .filter(|(name, (_, body))| {
+                let called = calls(body);
+                !undecided.contains(name.as_str())
+                    && !excepted.contains(name.as_str())
+                    && !DECIDES.iter().any(|gate| body.contains(gate))
+                    && (READS.iter().any(|read| body.contains(read))
+                        || called.iter().all(|other| other == name)
+                        || called.iter().any(|other| undecided.contains(other)))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        undecided.extend(found);
+    }
+    let missing: Vec<&str> = undecided
+        .iter()
+        .copied()
+        .filter(|name| methods[*name].0 && !BELOW_THE_FINDINGS_GATE.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "these read events for a caller without deciding about findings: {missing:?}. Start them \
+         with `without_findings(scope)` or `findings_gate(..)`, or add them with a reason.",
+    );
+    let stale: Vec<&str> = BELOW_THE_FINDINGS_GATE
+        .iter()
+        .filter(|name| !undecided.contains(**name))
+        .chain(excepted.iter().filter(|name| !methods.contains_key(**name)))
+        .copied()
+        .collect();
+    assert!(stale.is_empty(), "listed without need: {stale:?}");
 }

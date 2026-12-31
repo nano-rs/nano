@@ -192,6 +192,21 @@ pub async fn publish_control_state(
         .unwrap_or(0))
 }
 
+/// The last published snapshot of `domain`; `None` if there is none yet.
+pub async fn read_control_state(
+    pool: &PgPool,
+    domain: &str,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    match sqlx::query_scalar("SELECT payload_json FROM nanostore_control_state WHERE domain = $1")
+        .bind(domain)
+        .fetch_optional(pool)
+        .await
+    {
+        Err(err) if is_undefined_table_error(&err) => Ok(None),
+        other => other,
+    }
+}
+
 /// Broadcast a best-effort `pg_notify('nanostore_control_plane', '<domain>')` wake-up for
 /// authoritative tables read directly by ingest pods (`system_settings`, `log_sources`,
 /// `forged_parsers`, `vector_native_client_certs`, `nanostore_gdpr_erase_jobs`, etc.).

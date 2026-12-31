@@ -65,10 +65,10 @@ export function LicenseBanner() {
     if (status.state === 'active' && (warning === undefined || warning === null)) return null;
     if (dismissed && status.state !== 'locked') return null;
     return (
-      <div className={`mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12px] ${status.state === 'locked'
+      <div className={`mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border px-3 py-2 text-[12px] ${status.state === 'locked'
         ? 'border-destructive/30 bg-destructive/10'
         : 'border-warning/30 bg-warning/10'}`}>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
           <AlertTriangle className={`h-4 w-4 shrink-0 ${status.state === 'locked' ? 'text-destructive' : 'text-warning'}`} />
           <span className="font-medium">
             {status.state === 'locked'
@@ -126,8 +126,8 @@ export function LicenseBanner() {
       : null;
 
     return (
-      <div className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px]">
-        <div className="flex items-center gap-3">
+      <div className="mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
           <div className="flex items-center gap-1.5 text-warning">
             <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
             <span className="font-medium">
@@ -180,8 +180,8 @@ export const ASK_ADMIN = 'Ask your administrator to install or renew the license
 export function LicenseHardStopBanner({ status, canManageLicense }: { status: LicenseStatusResponse; canManageLicense: boolean }) {
   const offline = status.mode === 'offline' || status.airgap;
   return (
-    <div className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px]">
-      <div className="flex items-start gap-3">
+    <div className="mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px]">
+      <div className="flex items-start gap-3 min-w-0">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
         <div>
           <div className="font-medium text-destructive">
@@ -219,7 +219,7 @@ export function LicenseHardStopBanner({ status, canManageLicense }: { status: Li
 
 function LicenseTokenRejectedBanner({ rejection }: { rejection: NonNullable<LicenseStatusResponse['token_rejected']> }) {
   return (
-    <div role="alert" className="mx-6 mt-3 flex items-start gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px]">
+    <div role="alert" className="mx-2 sm:mx-6 mt-3 flex flex-wrap items-start gap-x-3 gap-y-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px]">
       <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-destructive" strokeWidth={1.5} />
       <div className="min-w-0">
         <div className="font-medium text-destructive">

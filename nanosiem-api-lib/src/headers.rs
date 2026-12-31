@@ -3,12 +3,16 @@
 //!
 //! `extract_client_ip` carries non-trivial security semantics (trusted-proxy
 //! CIDR enforcement) — the configuration is loaded once at process start
-//! from the `TRUSTED_PROXY_CIDRS` environment variable. Keeping a single
+//! from the `TRUSTED_PROXY_CIDRS` environment variable, and the addresses of
+//! the proxies named in `TRUSTED_PROXY_HOSTS` are kept current. Keeping a single
 //! implementation here avoids drift between handler tiers.
 
 use axum::http::{header, HeaderMap};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// A CIDR range parsed from `TRUSTED_PROXY_CIDRS`.
 struct CidrRange {
@@ -97,20 +101,152 @@ static TRUSTED_PROXY_CIDRS: LazyLock<Vec<CidrRange>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Returns `true` if `addr` falls within at least one configured trusted
-/// proxy CIDR. Returns `false` when no CIDRs are configured (secure default
-/// — never trust proxy headers).
-fn is_trusted_proxy(addr: Option<&SocketAddr>) -> bool {
-    if TRUSTED_PROXY_CIDRS.is_empty() {
-        return false; // No trusted proxies configured — never trust proxy headers
+/// The proxies named in `TRUSTED_PROXY_HOSTS` (NAN-6322). Unset when none is named.
+static TRUSTED_PROXY_HOSTS: OnceLock<Arc<ProxyHosts>> = OnceLock::new();
+
+const PROXY_HOST_REFRESH: Duration = Duration::from_secs(5);
+/// Shortest time between two lookups when requests from unknown peers ask for one.
+const PROXY_HOST_MIN_REFRESH: Duration = Duration::from_secs(1);
+/// How long the last known address outlives a failing lookup, so a DNS blip does not lock users
+/// out, but an address the proxy has given up is not trusted for long.
+const PROXY_HOST_STALE_AFTER: Duration = Duration::from_secs(60);
+/// How long an address stays trusted once DNS no longer lists it: a proxy that is shutting down
+/// leaves DNS first and then finishes the requests it still has.
+const PROXY_HOST_DRAIN: Duration = Duration::from_secs(20);
+
+/// Trust the bundled proxy by NAME: `TRUSTED_PROXY_HOSTS` is a comma-separated list of DNS names
+/// (a Compose service, a headless Kubernetes Service). Exactly the addresses behind those names
+/// are trusted, so a chart need not guess a pod or bridge range, and nothing else on that
+/// network can claim a client address. Call once at startup; does nothing when unset.
+pub fn start_trusted_proxy_host_resolver() {
+    let hosts: Vec<String> = std::env::var("TRUSTED_PROXY_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty())
+        .collect();
+    if hosts.is_empty() {
+        return;
     }
-    match addr {
-        Some(sa) => {
-            let ip = sa.ip();
-            TRUSTED_PROXY_CIDRS.iter().any(|cidr| cidr.contains(ip))
+    tracing::info!(?hosts, "trusting forwarded client addresses from these proxies");
+    match ProxyHosts::start(hosts, |host| {
+        Ok((host, 0).to_socket_addrs()?.map(|addr| addr.ip()).collect())
+    }) {
+        Ok(proxies) => drop(TRUSTED_PROXY_HOSTS.set(proxies)),
+        Err(error) => {
+            tracing::error!(%error, "cannot resolve TRUSTED_PROXY_HOSTS; no proxy is trusted by name");
         }
-        None => false, // No socket info and trusted proxies are required — deny
     }
+}
+
+/// Current addresses of the named proxies, kept up to date by a background thread.
+struct ProxyHosts {
+    ips: RwLock<HashSet<IpAddr>>,
+    lookup_now: SyncSender<()>,
+}
+
+impl ProxyHosts {
+    fn start(
+        hosts: Vec<String>,
+        resolve: impl Fn(&str) -> std::io::Result<Vec<IpAddr>> + Send + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        let (lookup_now, asked) = sync_channel(1);
+        let proxies = Arc::new(Self { ips: RwLock::default(), lookup_now });
+        let current = Arc::downgrade(&proxies);
+        std::thread::Builder::new().name("trusted-proxy-dns".into()).spawn(move || {
+            let mut resolved = ResolvedProxyHosts::default();
+            loop {
+                let ips = resolved.refresh(&hosts, Instant::now(), &resolve);
+                let Some(proxies) = current.upgrade() else {
+                    return;
+                };
+                if let Ok(mut known) = proxies.ips.write() {
+                    if *known != ips {
+                        tracing::info!(?ips, "trusted proxy addresses changed");
+                        *known = ips;
+                    }
+                }
+                drop(proxies);
+                std::thread::sleep(PROXY_HOST_MIN_REFRESH);
+                let _ = asked.recv_timeout(PROXY_HOST_REFRESH - PROXY_HOST_MIN_REFRESH);
+            }
+        })?;
+        Ok(proxies)
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.ips.read().is_ok_and(|ips| ips.contains(&ip.to_canonical()))
+    }
+
+    /// An unknown peer that forwards a client address may be a proxy that has just started, so
+    /// look again soon. The peer stays untrusted until DNS lists it.
+    fn saw_unknown_forwarder(&self, peer: IpAddr) {
+        if is_internal(peer.to_canonical()) {
+            let _ = self.lookup_now.try_send(());
+        }
+    }
+}
+
+/// An address only reachable from inside a private network.
+fn is_internal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let carrier_grade_nat = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            ip.is_private() || ip.is_link_local() || carrier_grade_nat
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// When each address was last seen, per host.
+#[derive(Default)]
+struct ResolvedProxyHosts(HashMap<String, HostAnswers>);
+
+struct HostAnswers {
+    last_answer: Instant,
+    last_seen: HashMap<IpAddr, Instant>,
+}
+
+impl ResolvedProxyHosts {
+    fn refresh(
+        &mut self,
+        hosts: &[String],
+        now: Instant,
+        resolve: impl Fn(&str) -> std::io::Result<Vec<IpAddr>>,
+    ) -> HashSet<IpAddr> {
+        for host in hosts {
+            match resolve(host) {
+                Ok(ips) if !ips.is_empty() => {
+                    let known = self.0.entry(host.clone()).or_insert_with(|| HostAnswers {
+                        last_answer: now,
+                        last_seen: HashMap::new(),
+                    });
+                    known.last_answer = now;
+                    known.last_seen.extend(ips.into_iter().map(|ip| (ip.to_canonical(), now)));
+                }
+                _ => tracing::debug!(%host, "trusted proxy name does not resolve right now"),
+            }
+        }
+        for HostAnswers { last_answer, last_seen } in self.0.values_mut() {
+            last_seen.retain(|_, seen| {
+                let in_last_answer = seen == last_answer;
+                let keep = if in_last_answer { PROXY_HOST_STALE_AFTER } else { PROXY_HOST_DRAIN };
+                now.duration_since(*seen) < keep
+            });
+        }
+        self.0.values().flat_map(|known| known.last_seen.keys().copied()).collect()
+    }
+}
+
+/// Returns `true` if `addr` is inside a configured trusted proxy CIDR or is the current address
+/// of a trusted proxy host. Returns `false` when neither is configured (secure default — never
+/// trust proxy headers) and when there is no socket address.
+fn is_trusted_proxy(addr: Option<&SocketAddr>) -> bool {
+    let Some(ip) = addr.map(SocketAddr::ip) else {
+        return false;
+    };
+    TRUSTED_PROXY_CIDRS.iter().any(|cidr| cidr.contains(ip))
+        || TRUSTED_PROXY_HOSTS.get().is_some_and(|proxies| proxies.contains(ip))
 }
 
 /// The forwarded-client headers an operator may choose to trust, in the order
@@ -190,9 +326,9 @@ pub struct ClientIp {
 /// SECURITY: Extract the client IP (NAN-5015).
 ///
 /// **Trust model**: forwarded-client headers are consulted only when the TCP
-/// peer is inside `TRUSTED_PROXY_CIDRS`, and only the headers listed in
+/// peer is inside `TRUSTED_PROXY_CIDRS` or is a `TRUSTED_PROXY_HOSTS` proxy, and only the headers listed in
 /// `TRUSTED_CLIENT_IP_HEADERS` (default: `X-Forwarded-For`), in that order.
-/// With no trusted proxy CIDRs configured, no header is trusted and the
+/// With no trusted proxy configured, no header is trusted and the
 /// socket address is used — the secure default.
 ///
 /// For `X-Forwarded-For` the RIGHTMOST entry is used: the leftmost entries are
@@ -201,7 +337,13 @@ pub fn extract_client_ip_origin(
     headers: &HeaderMap,
     connect_info: Option<&SocketAddr>,
 ) -> Option<ClientIp> {
-    extract_client_ip_with(headers, connect_info, &TRUSTED_CLIENT_IP_HEADERS, is_trusted_proxy(connect_info))
+    let trusted = is_trusted_proxy(connect_info);
+    if let (false, Some(peer), Some(proxies)) = (trusted, connect_info, TRUSTED_PROXY_HOSTS.get()) {
+        if TRUSTED_CLIENT_IP_HEADERS.iter().any(|header| headers.contains_key(header.name())) {
+            proxies.saw_unknown_forwarder(peer.ip());
+        }
+    }
+    extract_client_ip_with(headers, connect_info, &TRUSTED_CLIENT_IP_HEADERS, trusted)
 }
 
 /// [`extract_client_ip_origin`] with explicit configuration (unit-testable).

@@ -5,6 +5,7 @@
  * Handles search operations, saved searches, query explanations, and asset artifacts
  */
 
+import { pathSegment } from './path-segment';
 import { authenticatedFetch } from '../authenticated-fetch.ts';
 import { SessionExpiredError } from '../session-credentials.ts';
 
@@ -454,24 +455,24 @@ export class SearchApi {
   }
 
   async getSavedSearch(id: string): Promise<SavedSearchWithContext> {
-    return this.request(`/api/search/saved/${id}`);
+    return this.request(`/api/search/saved/${pathSegment(id)}`);
   }
 
   async updateSavedSearch(id: string, request: UpdateSavedSearchRequest): Promise<SavedSearch> {
-    return this.request(`/api/search/saved/${id}`, {
+    return this.request(`/api/search/saved/${pathSegment(id)}`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   async deleteSavedSearch(id: string): Promise<void> {
-    return this.request(`/api/search/saved/${id}`, {
+    return this.request(`/api/search/saved/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async shareSavedSearch(id: string, request: ShareSavedSearchRequest): Promise<SavedSearchWithContext> {
-    return this.request(`/api/search/saved/${id}/share`, {
+    return this.request(`/api/search/saved/${pathSegment(id)}/share`, {
       method: 'POST',
       body: JSON.stringify(request),
     });
@@ -486,7 +487,7 @@ export class SearchApi {
   }
 
   async getSharedSearch(id: string): Promise<SharedSearchResponse> {
-    return this.request(`/api/search/shared/${id}`);
+    return this.request(`/api/search/shared/${pathSegment(id)}`);
   }
 
   // Query explanations (AI reasoning cache)
@@ -508,7 +509,7 @@ export class SearchApi {
 
   // Query cancellation (server-side)
   async cancelSearch(requestId: string): Promise<{ cancelled: boolean }> {
-    return this.request(`/api/search/${requestId}`, {
+    return this.request(`/api/search/${pathSegment(requestId)}`, {
       method: 'DELETE',
     });
   }
@@ -546,7 +547,7 @@ export class SearchApi {
    * Returns progress while running, results when completed.
    */
   async getSearchJob(jobId: string): Promise<SearchJobStatus> {
-    return this.request(`/api/search/jobs/${jobId}`);
+    return this.request(`/api/search/jobs/${pathSegment(jobId)}`);
   }
 
   /**
@@ -562,7 +563,7 @@ export class SearchApi {
    * Cancel a running async search job.
    */
   async cancelSearchJob(jobId: string): Promise<{ cancelled: boolean }> {
-    return this.request(`/api/search/jobs/${jobId}`, {
+    return this.request(`/api/search/jobs/${pathSegment(jobId)}`, {
       method: 'DELETE',
     });
   }
@@ -594,7 +595,7 @@ export class SearchApi {
    * Cancel any user's search job (admin only).
    */
   async adminCancelSearchJob(jobId: string): Promise<{ cancelled: boolean }> {
-    return this.request(`/api/search/admin/jobs/${jobId}`, {
+    return this.request(`/api/search/admin/jobs/${pathSegment(jobId)}`, {
       method: 'DELETE',
     });
   }

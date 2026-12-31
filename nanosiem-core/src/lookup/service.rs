@@ -7,7 +7,7 @@
 //!
 //! Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.7, 3.1, 3.2, 3.3, 3.4, 3.5, 5.3, 5.4
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::instrument;
@@ -151,6 +151,73 @@ fn ch_input_error_message(msg: &str) -> Option<&'static str> {
 #[derive(Clone)]
 pub struct LookupService {
     repository: Arc<dyn LookupStore>,
+}
+
+/// What the values of one column have in common so far.
+struct ColumnStats {
+    non_null: usize,
+    json: bool,
+    integer: bool,
+    float: bool,
+    boolean: bool,
+    timestamp: bool,
+}
+
+impl Default for ColumnStats {
+    fn default() -> Self {
+        Self { non_null: 0, json: false, integer: true, float: true, boolean: true, timestamp: true }
+    }
+}
+
+impl ColumnStats {
+    fn observe(&mut self, value: &serde_json::Value) {
+        use serde_json::Value;
+        if value.is_null() {
+            return;
+        }
+        self.non_null += 1;
+        match value {
+            Value::Number(n) => {
+                self.boolean = false;
+                self.timestamp = false;
+                if n.is_f64() && !n.is_i64() {
+                    self.integer = false;
+                }
+            }
+            Value::Bool(_) => {
+                self.integer = false;
+                self.float = false;
+                self.timestamp = false;
+            }
+            Value::String(s) => {
+                self.integer = false;
+                self.float = false;
+                self.boolean = false;
+                self.timestamp = self.timestamp && LookupService::looks_like_timestamp(s);
+            }
+            Value::Object(_) | Value::Array(_) => self.json = true,
+            Value::Null => {}
+        }
+    }
+
+    /// The most specific type that fits every value; no values means text.
+    fn detected_type(&self) -> ColumnType {
+        if self.non_null == 0 {
+            ColumnType::Text
+        } else if self.json {
+            ColumnType::Json
+        } else if self.boolean {
+            ColumnType::Boolean
+        } else if self.integer {
+            ColumnType::Integer
+        } else if self.float {
+            ColumnType::Float
+        } else if self.timestamp {
+            ColumnType::Timestamp
+        } else {
+            ColumnType::Text
+        }
+    }
 }
 
 impl LookupService {
@@ -919,15 +986,6 @@ impl LookupService {
             return vec![];
         }
 
-        // Collect all column names from all records
-        let mut column_names: Vec<String> = records
-            .iter()
-            .flat_map(|r| r.keys().cloned())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        column_names.sort();
-
         // Build override map
         let override_map: HashMap<&str, ColumnType> = type_overrides
             .map(|overrides| {
@@ -938,87 +996,28 @@ impl LookupService {
             })
             .unwrap_or_default();
 
-        // Detect type for each column
-        column_names
-            .into_iter()
-            .map(|name| {
-                // Check for override first
-                if let Some(&override_type) = override_map.get(name.as_str()) {
-                    return LookupColumn::new(name, override_type, true);
-                }
-
-                // Collect non-null values for this column
-                let values: Vec<&serde_json::Value> = records
-                    .iter()
-                    .filter_map(|r| r.get(&name))
-                    .filter(|v| !v.is_null())
-                    .collect();
-
-                let has_nulls = values.len() < records.len();
-                let detected_type = Self::detect_type_from_values(&values);
-
-                LookupColumn::new(name, detected_type, has_nulls)
-            })
-            .collect()
-    }
-
-    /// Detect the column type from a set of values
-    fn detect_type_from_values(values: &[&serde_json::Value]) -> ColumnType {
-        if values.is_empty() {
-            return ColumnType::Text;
-        }
-
-        // Check if all values are of the same type
-        let mut is_integer = true;
-        let mut is_float = true;
-        let mut is_boolean = true;
-        let mut is_timestamp = true;
-
-        for value in values {
-            match value {
-                serde_json::Value::Number(n) => {
-                    is_boolean = false;
-                    is_timestamp = false;
-                    if n.is_f64() && !n.is_i64() {
-                        is_integer = false;
-                    }
-                }
-                serde_json::Value::Bool(_) => {
-                    is_integer = false;
-                    is_float = false;
-                    is_timestamp = false;
-                }
-                serde_json::Value::String(s) => {
-                    is_integer = false;
-                    is_float = false;
-                    is_boolean = false;
-                    // Check if it looks like a timestamp
-                    if !Self::looks_like_timestamp(s) {
-                        is_timestamp = false;
-                    }
-                }
-                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                    // Complex types default to JSON
-                    return ColumnType::Json;
-                }
-                serde_json::Value::Null => {
-                    // Nulls don't affect type detection
-                }
+        // One pass over the values that are present. Going back over every
+        // record once per column costs records x columns even when each
+        // record has only a few fields.
+        let mut stats: BTreeMap<&str, ColumnStats> = BTreeMap::new();
+        for (name, value) in records.iter().flatten() {
+            match stats.get_mut(name.as_str()) {
+                Some(column) => column.observe(value),
+                None => stats.entry(name).or_default().observe(value),
             }
         }
 
-        // Return the most specific type that matches all values
-        if is_boolean {
-            ColumnType::Boolean
-        } else if is_integer {
-            ColumnType::Integer
-        } else if is_float {
-            ColumnType::Float
-        } else if is_timestamp {
-            ColumnType::Timestamp
-        } else {
-            ColumnType::Text
-        }
+        stats
+            .into_iter()
+            .map(|(name, column)| match override_map.get(name) {
+                Some(&override_type) => LookupColumn::new(name.to_string(), override_type, true),
+                None => LookupColumn::new(
+                    name.to_string(),
+                    column.detected_type(),
+                    column.non_null < records.len(),
+                ),
+            })
+            .collect()
     }
 
     /// Check if a string looks like a timestamp
@@ -1223,6 +1222,53 @@ mod tests {
         assert_eq!(columns.len(), 1);
         assert_eq!(columns[0].data_type, ColumnType::Text);
         assert!(columns[0].nullable);
+    }
+
+    /// Every record brings its own column. Work must follow the number of
+    /// values, not records x columns (that is 3.6 billion lookups here).
+    #[test]
+    fn detect_column_types_is_linear_for_sparse_records() {
+        const N: usize = 60_000;
+        let records: Vec<_> = (0..N)
+            .map(|i| HashMap::from([(format!("c{i:06}"), serde_json::json!(i))]))
+            .collect();
+        let started = std::time::Instant::now();
+        let columns = LookupService::detect_column_types(&records, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(columns.len(), N);
+        assert_eq!(columns[7].name, "c000007");
+        assert!(columns.iter().all(|c| c.data_type == ColumnType::Integer && c.nullable));
+    }
+
+    #[test]
+    fn detect_column_types_covers_json_float_all_null_and_present_everywhere() {
+        let records = vec![
+            HashMap::from([
+                ("a".to_string(), serde_json::json!(1)),
+                ("b".to_string(), serde_json::json!("x")),
+                ("c".to_string(), serde_json::Value::Null),
+                ("d".to_string(), serde_json::json!(true)),
+            ]),
+            HashMap::from([
+                ("a".to_string(), serde_json::json!(1.5)),
+                ("b".to_string(), serde_json::json!({"k": 1})),
+                ("c".to_string(), serde_json::Value::Null),
+                ("d".to_string(), serde_json::json!(3)),
+            ]),
+        ];
+        let got: Vec<_> = LookupService::detect_column_types(&records, None)
+            .into_iter()
+            .map(|c| (c.name, c.data_type, c.nullable))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a".to_string(), ColumnType::Float, false),
+                ("b".to_string(), ColumnType::Json, false),
+                ("c".to_string(), ColumnType::Text, true),
+                ("d".to_string(), ColumnType::Text, false),
+            ]
+        );
     }
 
     #[test]

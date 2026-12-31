@@ -262,6 +262,8 @@ impl SynthesizerBackend for FixedClassBackend {
 
 #[tokio::test]
 async fn cegis_multi_round_repair_and_drift_regression_gate() {
+    // The mock compiler stands in for the IR compiler; its output is not recognized as ours.
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let feeds = load_real_feeds();
     let conduit_samples = feeds
         .get("conduit_proxy")
@@ -410,7 +412,7 @@ async fn blind_real_feeds_end_to_end() {
         assert_eq!(artifact.verification.samples_tested, samples.len());
         let compiled = compile_vrl_safe(&artifact.parser_vrl)
             .unwrap_or_else(|e| panic!("{feed_name}: compiled VRL failed safe re-compile: {e}"));
-        let first_out = execute_vrl_on_sample(&compiled.program, &samples[0])
+        let first_out = execute_vrl_on_sample(&compiled, &samples[0])
             .unwrap_or_else(|e| panic!("{feed_name}: VRL runtime failed on sample[0]: {e}"));
         assert!(first_out.is_object(), "{feed_name}: output must be JSON object");
 
@@ -701,7 +703,7 @@ async fn v2_unseen_six_real_vendor_feeds_pass_all_five_gates_offline() {
             .unwrap_or_else(|e| panic!("{name}: recompile failed: {e}"));
         let outputs: Vec<serde_json::Value> = samples
             .iter()
-            .map(|s| execute_vrl_on_sample(&compiled.program, s).unwrap())
+            .map(|s| execute_vrl_on_sample(&compiled, s).unwrap())
             .collect();
 
         match *name {

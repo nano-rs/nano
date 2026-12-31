@@ -136,6 +136,7 @@ pub async fn test_detection(
 
     // Look up the saved rule so we can step at its actual schedule + lookback.
     // A deleted (archived) rule is a 404 (NAN-5672).
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
     let rule = state.detection_service.get_active_rule(*id).await?;
 
     // NAN-2047: run the tester's searches under the caller's effective scope so
@@ -383,6 +384,10 @@ pub async fn validate_detection(
     Json(request): Json<ValidateDetectionRequest>,
 ) -> Result<Json<ValidateDetectionResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    // The answer depends on the stored rule, so it must be one the caller can read.
+    if let Some(rule_id) = request.rule_id {
+        super::crud::ensure_rule_visible(&state.pool, &auth, rule_id).await?;
+    }
 
     use nanosiem_core::parse_query;
 
@@ -778,32 +783,19 @@ async fn live_test_nano_ocsf(
     let (windows, bucket_size_seconds) =
         enumerate_nano_test_windows(time_range, cron_expr, lookback)?;
 
-    // P1-10: preserve explicit or inline `dataset` selectors (`risk`, `spans`, `metrics`) instead
-    // of dropping `resolved_dataset` before calling `NanoOcsfBackend`.
+    // P1-10 + NAN-6428 (Fable P1-2): route BOTH logs and derived datasets (`risk`, `signals`,
+    // `spans`, `metrics`) through `NanoOcsfBackend::live_test_detection_query_with_dataset` so
+    // every stepped window receives `prevalence_reference_ms = Some(window.end)` and preprocessed
+    // AST prevalence caveat warnings uniformly.
     let non_logs_dataset = resolved_dataset
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("logs"));
-    if let Some(ds) = non_logs_dataset {
-        return live_test_nano_dataset(
-            nano,
-            rule_id,
-            rule_name,
-            &resolved_query,
-            ds,
-            time_range,
-            windows,
-            bucket_size_seconds,
-            MAX_TEST_SAMPLE_EVENTS,
-            scope,
-        )
-        .await;
-    }
-
-    nano.live_test_detection_query(
+    nano.live_test_detection_query_with_dataset(
         rule_id,
         rule_name,
         &resolved_query,
+        non_logs_dataset,
         time_range,
         windows,
         bucket_size_seconds,
@@ -824,140 +816,6 @@ fn map_nano_search_err(err: nanosiem_search::SearchError) -> ApiError {
         nanosiem_search::SearchError::Forbidden(msg) => ApiError::Forbidden(msg),
         other => ApiError::InternalError(other.to_string()),
     }
-}
-
-/// Stepped historical evaluator for non-logs datasets (`dataset=risk`, `spans`, `metrics`)
-/// directly against `NanoOcsfBackend` (zero ClickHouse), honoring fail-closed `ScopeSet` RBAC.
-#[allow(clippy::too_many_arguments)]
-async fn live_test_nano_dataset(
-    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
-    rule_id: uuid::Uuid,
-    rule_name: String,
-    query: &str,
-    dataset: &str,
-    time_range: &TimeRangeInput,
-    windows: Vec<TimeRangeInput>,
-    bucket_size_seconds: u32,
-    max_samples: usize,
-    scope: &nanosiem_core::auth::ScopeSet,
-) -> Result<HistoricalAnalysisResult, ApiError> {
-    use nanosiem_rules::detection::{DailyMatchCount, TimeBucket};
-    use std::collections::{BTreeMap, HashMap};
-    use std::hash::{Hash, Hasher};
-
-    let started = std::time::Instant::now();
-    let mut first_seen: HashMap<u64, chrono::DateTime<Utc>> = HashMap::new();
-    let mut samples: HashMap<u64, serde_json::Value> = HashMap::new();
-    let mut ticks: Vec<chrono::DateTime<Utc>> = Vec::with_capacity(windows.len());
-    let mut failed_windows: u32 = 0;
-    let mut error_sample: Option<String> = None;
-
-    for window in &windows {
-        ticks.push(window.end);
-        let req = nanosiem_core::SearchRequest {
-            query: query.to_string(),
-            time_range: window.clone(),
-            limit: Some(1_000),
-            offset: Some(0),
-            include_sql: Some(false),
-            skip_histogram: true,
-            skip_field_stats: true,
-            use_cache: false,
-            table_view: false,
-            request_id: None,
-            async_mode: false,
-            priority: None,
-            dataset: Some(dataset.to_string()),
-        };
-        match nano.execute_search(&req, scope).await {
-            Ok(resp) => {
-                for row in resp.results {
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    if let Some(id) = row
-                        .get("entity")
-                        .or_else(|| row.get("_id"))
-                        .or_else(|| row.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        id.hash(&mut hasher);
-                    } else {
-                        row.to_string().hash(&mut hasher);
-                    }
-                    let digest = hasher.finish();
-                    let entry = first_seen.entry(digest).or_insert(window.end);
-                    if window.end < *entry {
-                        *entry = window.end;
-                    }
-                    if samples.len() < max_samples {
-                        samples.entry(digest).or_insert(row);
-                    }
-                }
-            }
-            Err(err @ nanosiem_search::SearchError::ParseError(_))
-            | Err(err @ nanosiem_search::SearchError::BadRequest(_))
-            | Err(err @ nanosiem_search::SearchError::StructuredParseError { .. })
-            | Err(err @ nanosiem_search::SearchError::Forbidden(_)) => {
-                return Err(map_nano_search_err(err));
-            }
-            Err(err) => {
-                failed_windows += 1;
-                if error_sample.is_none() {
-                    error_sample = Some(err.to_string());
-                }
-            }
-        }
-    }
-
-    let mut per_tick: BTreeMap<chrono::DateTime<Utc>, u64> = BTreeMap::new();
-    for tick in &ticks {
-        per_tick.entry(*tick).or_insert(0);
-    }
-    for tick in first_seen.values() {
-        *per_tick.entry(*tick).or_insert(0) += 1;
-    }
-    let matches_by_bucket: Vec<TimeBucket> = per_tick
-        .into_iter()
-        .map(|(bucket_start, count)| TimeBucket {
-            bucket_start,
-            count,
-        })
-        .collect();
-
-    let mut by_day: BTreeMap<String, u64> = BTreeMap::new();
-    for b in &matches_by_bucket {
-        let day = b.bucket_start.format("%Y-%m-%d").to_string();
-        *by_day.entry(day).or_insert(0) += b.count;
-    }
-    let matches_by_day: Vec<DailyMatchCount> = by_day
-        .into_iter()
-        .map(|(date, count)| DailyMatchCount { date, count })
-        .collect();
-
-    let mut ordered_samples: Vec<(chrono::DateTime<Utc>, u64, serde_json::Value)> = samples
-        .into_iter()
-        .map(|(digest, row)| {
-            let tick = first_seen.get(&digest).copied().unwrap_or(time_range.end);
-            (tick, digest, row)
-        })
-        .collect();
-    ordered_samples.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut sample_events: Vec<serde_json::Value> =
-        ordered_samples.into_iter().map(|(_, _, row)| row).collect();
-    nanosiem_core::detection::normalize_match_events_for_query(&mut sample_events, query);
-
-    Ok(HistoricalAnalysisResult {
-        rule_id,
-        rule_name,
-        time_range: time_range.clone(),
-        total_matches: first_seen.len() as u64,
-        sample_events,
-        matches_by_day,
-        matches_by_bucket,
-        bucket_size_seconds,
-        execution_time_ms: started.elapsed().as_millis() as u64,
-        failed_windows,
-        error_sample,
-    })
 }
 
 #[cfg(test)]
@@ -1051,6 +909,10 @@ mod nano_ocsf_live_test_tests {
         assert_eq!(res.total_matches, 2);
         assert_eq!(res.sample_events.len(), 2);
         assert_eq!(res.bucket_size_seconds, 300);
+        assert!(
+            res.warning.is_none(),
+            "non-prevalence query must not emit a prevalence caveat warning"
+        );
 
         // 2. Unrestricted scope sees all 3 matches
         let res_admin = live_test_nano_ocsf(
@@ -1203,6 +1065,338 @@ mod nano_ocsf_live_test_tests {
         assert_eq!(res.failed_windows, 0);
         assert_eq!(res.total_matches, 1);
         assert_eq!(res.sample_events[0]["entity"], "alice@corp.local");
+        assert!(res.warning.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_test_nano_ocsf_prevalence_anchors_first_seen_to_window_end_and_sets_warning() {
+        use chrono::Timelike;
+        use nano_spool::storage::save_prevalence_snapshot;
+        use nano_spool::types::{PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot};
+        use std::collections::HashMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_ocsf_prev_backtest_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        // Anchor t0 cleanly to an hour boundary 3 days ago so hourly stepped ticks are deterministic.
+        let t0_dt = (now - Duration::days(3))
+            .with_minute(0)
+            .unwrap()
+            .with_second(0)
+            .unwrap()
+            .with_nanosecond(0)
+            .unwrap();
+        let t0_ms = t0_dt.timestamp_millis();
+        let dns_stid = deterministic_source_type_id("dns_logs");
+
+        let make_dns = |event_ms: i64, qhost: &str, rand: u64| {
+            let payload = json!({
+                "class_uid": 4003,
+                "device": { "hostname": "wkstn-dns-01" },
+                "query": { "hostname": qhost },
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(event_ms, 4003, 1, rand),
+                event_time_ms: event_ms,
+                ingest_time_ms: event_ms + 5,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: dns_stid,
+                source_type: "dns_logs".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        // 1. Event A at t0 + 10m for `c2.novel-3d-ago.example` (first seen at t0 -> within 65m of tick t0+1h).
+        // 2. Event B at t0 + 2h10m for the SAME domain (first seen at t0 -> 180m old at tick t0+3h -> MUST NOT match!).
+        // 3. Event C at t0 + 15m for `www.old-corp.example` (first seen 10d before t0 -> MUST NOT match!).
+        let recs = vec![
+            make_dns(t0_ms + 10 * 60_000, "c2.novel-3d-ago.example", 1),
+            make_dns(t0_ms + 130 * 60_000, "c2.novel-3d-ago.example", 2),
+            make_dns(t0_ms + 15 * 60_000, "www.old-corp.example", 3),
+        ];
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("dns_prev_seg.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "dns_prev_seg".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "dns_prev_seg.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                "default".to_string(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "novel-3d-ago.example".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 1,
+                is_exact: true,
+                first_seen_ms: t0_ms,
+                last_seen_ms: t0_ms + 130 * 60_000,
+                event_count: 2,
+            },
+        );
+        tenant_entries.insert(
+            (
+                "default".to_string(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "old-corp.example".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 100,
+                is_exact: true,
+                first_seen_ms: t0_ms - 10 * 86_400_000,
+                last_seen_ms: now.timestamp_millis(),
+                event_count: 10_000,
+            },
+        );
+        let snap = PrevalenceSnapshot {
+            snapshot_sha256: "nan-6428-live-test".to_string(),
+            revision: "v1".to_string(),
+            built_at_ms: now.timestamp_millis(),
+            window_days: 30,
+            tenant_entries,
+            ..Default::default()
+        };
+        save_prevalence_snapshot(&dir, &snap).unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(t0_dt, t0_dt + Duration::hours(3));
+
+        // Prevalence query: matches ONLY Event A (anchored to tick t0+1h where first_seen > tick-65m)
+        // and surfaces the explicit nano/spool caveat warning.
+        let prev_res = live_test_nano_ocsf(
+            &nano,
+            uuid::Uuid::nil(),
+            "Newly Seen Registered Domain".to_string(),
+            "class_uid=4003 | prevalence registered_domain_first_seen > now()-65m",
+            &tr,
+            Some("0 * * * *"),
+            Some(60),
+            None,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("prevalence live test must succeed");
+        assert_eq!(prev_res.failed_windows, 0);
+        assert_eq!(
+            prev_res.total_matches, 1,
+            "Event A must match historical tick t0+1h while Event B (at t0+3h) and old domain must not"
+        );
+        assert_eq!(prev_res.sample_events.len(), 1);
+        assert_eq!(
+            prev_res.sample_events[0]["query.hostname"],
+            json!("c2.novel-3d-ago.example")
+        );
+        let warning = prev_res
+            .warning
+            .as_deref()
+            .expect("prevalence query must populate HistoricalAnalysisResult.warning");
+        assert_eq!(
+            warning,
+            nanosiem_rules::detection::PREVALENCE_BACKTEST_WARNING_NANO_SPOOL
+        );
+        assert!(warning.contains("*_first_seen"));
+        assert!(warning.contains("rolling prevalence snapshot"));
+
+        // Bare `| prevalence` query also populates the warning cleanly.
+        let bare_res = live_test_nano_ocsf(
+            &nano,
+            uuid::Uuid::nil(),
+            "Bare Prevalence".to_string(),
+            "class_uid=4003 | prevalence",
+            &tr,
+            Some("0 * * * *"),
+            Some(60),
+            None,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("bare prevalence live test must succeed");
+        assert_eq!(
+            bare_res.warning.as_deref(),
+            Some(nanosiem_rules::detection::PREVALENCE_BACKTEST_WARNING_NANO_SPOOL)
+        );
+
+        // Non-prevalence query on the same store leaves `warning` as None.
+        let plain_res = live_test_nano_ocsf(
+            &nano,
+            uuid::Uuid::nil(),
+            "All DNS".to_string(),
+            "class_uid=4003",
+            &tr,
+            Some("0 * * * *"),
+            Some(60),
+            None,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("plain live test must succeed");
+        assert_eq!(plain_res.total_matches, 3);
+        assert!(plain_res.warning.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_test_nano_ocsf_derived_signals_dataset_propagates_prevalence_reference_ms() {
+        use chrono::Timelike;
+        use nano_spool::storage::save_prevalence_snapshot;
+        use nano_spool::types::{PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot};
+        use std::collections::HashMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_ocsf_signals_prev_backtest_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let t0_dt = (now - Duration::days(3))
+            .with_minute(0)
+            .unwrap()
+            .with_second(0)
+            .unwrap()
+            .with_nanosecond(0)
+            .unwrap();
+        let t0_ms = t0_dt.timestamp_millis();
+        let finding_stid = deterministic_source_type_id("detection_finding");
+
+        let make_finding = |event_ms: i64, uid: &str, qhost: &str, rand: u64| {
+            let mut payload =
+                nanosiem_search::nano_ocsf::risk_audit::build_ocsf_detection_finding_2004(
+                    &nanosiem_search::nano_ocsf::risk_audit::DetectionFinding2004Input {
+                        finding_uid: uid,
+                        rule_id: "rule-sig-prev",
+                        rule_name: "Suspicious DNS Signal",
+                        severity: "high",
+                        risk_score: 70,
+                        risk_entity: "wkstn-sig-01",
+                        risk_entity_type: "host",
+                        risk_entity_field: Some("device.hostname"),
+                        detection_path: "nanostore_scheduled",
+                        signal_type: "alert",
+                        rule_mode: "alerting",
+                        is_late_arrival_backcheck: false,
+                        dedup_hash: uid,
+                        match_count: 1,
+                        event_time_ms: event_ms,
+                        matched_rows: &[json!({"source_type": "dns_logs"})],
+                        origin_source_types: &["dns_logs".to_string()],
+                        mitre_tactics: &[],
+                        mitre_techniques: &[],
+                        tenant_id: Some("default"),
+                    },
+                );
+            payload["query"] = json!({ "hostname": qhost });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(event_ms, 2004, 1, rand),
+                event_time_ms: event_ms,
+                ingest_time_ms: event_ms + 5,
+                class_uid: 2004,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: finding_stid,
+                source_type: "detection_finding".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let recs = vec![
+            make_finding(t0_ms + 10 * 60_000, "sig-early", "c2.sig-novel.example", 1),
+            make_finding(t0_ms + 130 * 60_000, "sig-late", "c2.sig-novel.example", 2),
+        ];
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("sig_prev_seg.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "sig_prev_seg".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "sig_prev_seg.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                "default".to_string(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "sig-novel.example".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 1,
+                is_exact: true,
+                first_seen_ms: t0_ms,
+                last_seen_ms: t0_ms + 130 * 60_000,
+                event_count: 2,
+            },
+        );
+        let snap = PrevalenceSnapshot {
+            snapshot_sha256: "nan-6428-signals-prev".to_string(),
+            revision: "v1".to_string(),
+            built_at_ms: now.timestamp_millis(),
+            window_days: 30,
+            tenant_entries,
+            ..Default::default()
+        };
+        save_prevalence_snapshot(&dir, &snap).unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(t0_dt, t0_dt + Duration::hours(3));
+
+        let res = live_test_nano_ocsf(
+            &nano,
+            uuid::Uuid::nil(),
+            "Signals Prevalence Rule".to_string(),
+            "* | prevalence registered_domain_first_seen > now()-65m",
+            &tr,
+            Some("0 * * * *"),
+            Some(60),
+            Some("signals"),
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("dataset=signals prevalence live test must succeed");
+        assert_eq!(res.failed_windows, 0);
+        assert_eq!(
+            res.total_matches, 1,
+            "derived dataset=signals must anchor prevalence_reference_ms to each window end"
+        );
+        assert_eq!(
+            res.warning.as_deref(),
+            Some(nanosiem_rules::detection::PREVALENCE_BACKTEST_WARNING_NANO_SPOOL)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

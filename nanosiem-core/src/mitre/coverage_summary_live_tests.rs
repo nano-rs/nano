@@ -43,8 +43,8 @@ async fn the_summary_matches_the_full_coverage_for_every_filter() {
     let mut covered = std::collections::BTreeSet::new();
     for severity in [None, list(&[]), list(&["high"]), list(&["critical", "low"]), list(&["nope"])] {
         for mode in [None, list(&["staging"]), list(&["alerting", "live", "staging"])] {
-            let full = repo.get_coverage(severity.as_deref(), mode.as_deref(), &telemetry).await.unwrap();
-            let summary = repo.get_coverage_summary(severity.as_deref(), mode.as_deref()).await.unwrap();
+            let full = repo.get_coverage(severity.as_deref(), mode.as_deref(), None, &telemetry).await.unwrap();
+            let summary = repo.get_coverage_summary(severity.as_deref(), mode.as_deref(), None).await.unwrap();
             let json = |v: &MitreCoverageResponse| {
                 (serde_json::to_value(&v.tactics).unwrap(), serde_json::to_value(&v.summary).unwrap())
             };

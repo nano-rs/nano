@@ -578,6 +578,8 @@ mod tests {
         let mut fp_ns_total = 0u128;
         let mut fp_calls = 0usize;
         let mut mismatches = Vec::new();
+        let mut hostile_total = 0usize;
+        let mut hostile_to_other_vendor = Vec::new();
 
         let mut dirs: Vec<_> = std::fs::read_dir(base)
             .unwrap()
@@ -601,6 +603,18 @@ mod tests {
                 let Some(raw) = sample.get("raw").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                // `hostile: true`: a line made to fool the parser (sender text that copies another
+                // message or field, a cut-off record, an invented line with a verdict word). It
+                // tests a parser that was already chosen, so it says nothing about how well real
+                // lines are recognized. It still must not reach another vendor's parser.
+                if sample.get("hostile").and_then(|v| v.as_bool()) == Some(true) {
+                    hostile_total += 1;
+                    let got = classify_raw(raw).map(|c| c.parser_name);
+                    if got.is_some_and(|p| p != expected_parser && p != "syslog_ocsf") {
+                        hostile_to_other_vendor.push(format!("{dir_name}[{idx}]: got={got:?}"));
+                    }
+                    continue;
+                }
                 let expect = sample.get("expect");
                 let expected_class_uid = expect
                     .and_then(|e| e.get("class_uid"))
@@ -681,11 +695,23 @@ mod tests {
         println!(
             "All 63 non-generic parsers inline YAML samples: {matched_exact}/{total_positive} ({acc:.1}%) \
              auto-fingerprinted, {class_uid_matched}/{total_positive} ({cuid_acc:.1}%) class_uid exact, \
-             avg classify_raw = {avg_ns:.0} ns"
+             avg classify_raw = {avg_ns:.0} ns, {hostile_total} hostile samples not counted"
         );
         if !mismatches.is_empty() {
             eprintln!("Inline YAML mismatches ({}):\n{}", mismatches.len(), mismatches.join("\n"));
         }
+        assert!(hostile_total > 0, "no sample carries `hostile: true`");
+        // 641 today. Marking normal samples as hostile would hide lines that
+        // are no longer recognized.
+        assert!(
+            total_positive >= 600,
+            "only {total_positive} samples counted ({hostile_total} marked hostile), expected >= 600"
+        );
+        assert!(
+            hostile_to_other_vendor.is_empty(),
+            "hostile samples reached another vendor's parser:\n{}",
+            hostile_to_other_vendor.join("\n")
+        );
         assert!(
             acc >= 97.0,
             "expected >= 97% auto-fingerprint accuracy across all 63 non-generic parsers, got {acc:.1}%"

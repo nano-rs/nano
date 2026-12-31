@@ -22,7 +22,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::service::{
@@ -33,6 +32,7 @@ use super::types::{
     TimeRangeInput,
 };
 use crate::auth::ScopeSet;
+pub use crate::gdpr::subject_text::GdprRedactor;
 
 /// Result of zero-I/O segment-metadata source-type provenance resolution (`nano/spool`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +188,15 @@ pub fn resolve_default_gdpr_tenant_id() -> String {
     resolve_default_gdpr_tenant_id_from_lookup(|key| std::env::var(key).ok())
 }
 
+/// Whether `tenant` is this deployment's own. The PostgreSQL `user_registry`
+/// (names, emails, departments) carries no tenant, so only the deployment's own
+/// tenant may read or erase it, never one of the tenants it hosts (NAN-6308).
+pub fn owns_user_registry(tenant: &str) -> bool {
+    tenant.eq_ignore_ascii_case("default")
+        || tenant.eq_ignore_ascii_case(&resolve_default_gdpr_tenant_id())
+        || !crate::auth::RuleReadScope::for_caller(Some(tenant)).is_limited()
+}
+
 /// Deterministic lookup-driven variant of [`resolve_default_gdpr_tenant_id`] for unit tests.
 pub fn resolve_default_gdpr_tenant_id_from_lookup<F>(lookup: F) -> String
 where
@@ -275,6 +284,11 @@ impl GdprRedactionCache {
         }
     }
 
+    /// The pool from [`Self::install_pool`], for the other read-time redactions.
+    pub fn pool(&self) -> Option<sqlx::PgPool> {
+        self.pool.read().ok().and_then(|pool| pool.clone())
+    }
+
     /// Cache the deployment GDPR salt for hash-only fallback tombstone matching.
     pub fn set_salt(&self, salt: String) {
         if salt.is_empty() {
@@ -321,8 +335,34 @@ impl GdprRedactionCache {
     }
 
     /// Return all active GDPR tombstones strictly scoped to `tenant_id`.
+    ///
+    /// When PostgreSQL cannot be read and nothing was cached, this returns what is known locally,
+    /// possibly nothing. Use [`Self::try_tombstones_for_tenant`] where that must stop the read.
     pub async fn tombstones_for_tenant(&self, tenant_id: &str) -> Vec<GdprTombstone> {
+        self.load_tombstones(tenant_id).await.0
+    }
+
+    /// Like [`Self::tombstones_for_tenant`], but `None` when the tenant's erasures are not fully
+    /// known: PostgreSQL could not be read and no earlier copy exists, or a tombstone holds only
+    /// a hash and the salt to compare it with is missing.
+    pub async fn try_tombstones_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Option<(Vec<GdprTombstone>, Option<String>)> {
+        let (tombstones, complete) = self.load_tombstones(tenant_id).await;
+        let salt = self.salt();
+        let hash_without_salt = salt.is_none()
+            && tombstones
+                .iter()
+                .any(|t| t.subject_identifier.is_empty() && t.subject_hash.is_some());
+        (complete && !hash_without_salt).then_some((tombstones, salt))
+    }
+
+    /// The known tombstones of `tenant_id`, and whether PostgreSQL (or an earlier copy of its
+    /// answer) backs them.
+    async fn load_tombstones(&self, tenant_id: &str) -> (Vec<GdprTombstone>, bool) {
         let tenant = normalize_gdpr_tenant_id(tenant_id);
+        let mut complete = true;
 
         let existing_cached = self
             .cached_by_tenant
@@ -376,6 +416,7 @@ impl GdprRedactionCache {
                                 error = %err,
                                 "Transient PostgreSQL error refreshing GDPR erasure tombstones; retaining prior cached tombstones"
                             );
+                            complete = stale_entry.is_some();
                             stale_entry.map(|e| e.entries).unwrap_or_default()
                         }
                         Err(_) => {
@@ -383,6 +424,7 @@ impl GdprRedactionCache {
                                 tenant_id = %tenant,
                                 "Timed out (500ms) refreshing GDPR erasure tombstones from PostgreSQL; retaining prior cached tombstones"
                             );
+                            complete = stale_entry.is_some();
                             stale_entry.map(|e| e.entries).unwrap_or_default()
                         }
                     },
@@ -418,10 +460,10 @@ impl GdprRedactionCache {
             .unwrap_or_default();
 
         if local_entries.is_empty() {
-            return pg_entries;
+            return (pg_entries, complete);
         }
         if pg_entries.is_empty() {
-            return local_entries;
+            return (local_entries, complete);
         }
 
         let mut merged = pg_entries;
@@ -433,7 +475,7 @@ impl GdprRedactionCache {
                 merged.push(item);
             }
         }
-        merged
+        (merged, complete)
     }
 
     async fn load_from_postgres(
@@ -453,7 +495,7 @@ impl GdprRedactionCache {
         .fetch_all(pool)
         .await?;
 
-        let tombstones: Vec<GdprTombstone> = list
+        let mut tombstones: Vec<GdprTombstone> = list
             .into_iter()
             .map(|(tid, subject_identifier, subject_hash, subject_type, request_id)| {
                 GdprTombstone {
@@ -465,6 +507,35 @@ impl GdprRedactionCache {
                 }
             })
             .collect();
+
+        // A finished erasure has no plaintext any more, but its job knows the hash and length.
+        let hash_only: Vec<Uuid> = tombstones
+            .iter()
+            .filter(|t| t.subject_identifier.is_empty())
+            .map(|t| t.request_id)
+            .collect();
+        if !hash_only.is_empty() {
+            let jobs = sqlx::query_as::<_, (Uuid, String, i32)>(
+                "SELECT request_id, subject_sha256, subject_len FROM nanostore_gdpr_erase_jobs \
+                 WHERE request_id = ANY($1) AND subject_len > 0",
+            )
+            .bind(&hash_only)
+            .fetch_all(pool)
+            .await;
+            let jobs = match jobs {
+                Err(err) if crate::nanostore_control_plane::is_undefined_table_error(&err) => {
+                    Vec::new()
+                }
+                jobs => jobs?,
+            };
+            for tombstone in tombstones.iter_mut().filter(|t| t.subject_identifier.is_empty()) {
+                if let Some((_, sha256, len)) =
+                    jobs.iter().find(|job| job.0 == tombstone.request_id)
+                {
+                    tombstone.subject_hash = Some(job_subject_hash(sha256, *len));
+                }
+            }
+        }
 
         // Hydrate salt lazily ONLY when a hash-only tombstone actually needs it.
         if self.salt().is_none()
@@ -551,16 +622,24 @@ pub async fn redact_search_response_for_tenant(
     if tombstones.is_empty() {
         return;
     }
-    let salt = cache.salt();
+    let redactor = GdprRedactor::new(&tombstones, cache.salt().as_deref());
     for row in &mut resp.results {
-        if let Some(row_tenant) = extract_row_tenant_id(row) {
-            if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
-                continue;
-            }
-        }
-        redact_json_value(row, &tombstones, salt.as_deref());
+        redact_json(row, &redactor);
     }
-    redact_field_infos(&mut resp.fields, &tombstones, salt.as_deref());
+    redact_field_infos(&mut resp.fields, &redactor);
+}
+
+/// The rules whose names `scope`'s caller may not read in search results
+/// (NAN-6308); `None` when there is nothing to hide. An error must fail the
+/// search: without the list, names would leak.
+pub async fn hidden_rules_for_scope(
+    scope: &ScopeSet,
+) -> Result<Option<Arc<crate::auth::HiddenRules>>, SearchError> {
+    let pool = global_gdpr_redaction_cache().pool();
+    crate::auth::hidden_rules_for_tenant(scope.watch_tenant(), pool).await.map_err(|error| {
+        tracing::error!(%error, "could not load the rules this caller may not see");
+        SearchError::Unavailable("Could not check which rules you may see. Try again.".into())
+    })
 }
 
 /// Apply tenant-scoped GDPR Art. 17 read-time PII redaction directly to a single
@@ -572,11 +651,6 @@ pub async fn redact_log_row_for_tenant(row: &mut serde_json::Value, tenant_id: O
             .or_else(current_gdpr_tenant)
             .unwrap_or_else(resolve_default_gdpr_tenant_id),
     );
-    if let Some(row_tenant) = extract_row_tenant_id(row) {
-        if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
-            return;
-        }
-    }
     let cache = global_gdpr_redaction_cache();
     let tombstones = cache.tombstones_for_tenant(&caller_tenant).await;
     if !tombstones.is_empty() {
@@ -624,18 +698,14 @@ impl GdprRedactingExternalExecutor {
         let salt = self.cache.salt();
 
         if !caller_tombstones.is_empty() {
+            let redactor = GdprRedactor::new(&caller_tombstones, salt.as_deref());
             for row in &mut resp.results {
-                // Defense-in-depth: if a row carries an explicit tenant_id that
-                // differs from caller_tenant, NEVER apply caller_tenant's
-                // tombstones to another tenant's event!
-                if let Some(row_tenant) = extract_row_tenant_id(row) {
-                    if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
-                        continue;
-                    }
-                }
-                redact_json_value(row, &caller_tombstones, salt.as_deref());
+                // NAN-6312: a `tenant_id` or `metadata.tenant_uid` in the row is text from
+                // the log sender (Entra logs carry their own tenant GUID there), so it never
+                // switches redaction off. The inner executor reads this tenant's storage only.
+                redact_json(row, &redactor);
             }
-            redact_field_infos(&mut resp.fields, &caller_tombstones, salt.as_deref());
+            redact_field_infos(&mut resp.fields, &redactor);
         }
     }
 }
@@ -675,7 +745,8 @@ impl ExternalSearchExecutor for GdprRedactingExternalExecutor {
         let tombstones = self.cache.tombstones_for_tenant(&tenant).await;
         if !tombstones.is_empty() {
             let salt = self.cache.salt();
-            redact_field_infos(&mut outcome.fields, &tombstones, salt.as_deref());
+            let redactor = GdprRedactor::new(&tombstones, salt.as_deref());
+            redact_field_infos(&mut outcome.fields, &redactor);
         }
         Ok(outcome)
     }
@@ -697,8 +768,11 @@ impl ExternalSearchExecutor for GdprRedactingExternalExecutor {
         let tombstones = self.cache.tombstones_for_tenant(&tenant).await;
         if !tombstones.is_empty() {
             let salt = self.cache.salt();
+            let redactor = GdprRedactor::new(&tombstones, salt.as_deref());
             for item in &mut values {
-                item.value = redact_string(&item.value, &tombstones, salt.as_deref());
+                if let Some(masked) = redactor.mask(&item.value) {
+                    item.value = masked;
+                }
             }
         }
         Ok(values)
@@ -717,14 +791,10 @@ impl ExternalSearchExecutor for GdprRedactingExternalExecutor {
             .await?;
         if let Some(ref mut row) = row_opt {
             let caller_tenant = self.effective_tenant_id();
-            let row_matches_caller = extract_row_tenant_id(row)
-                .is_none_or(|rt| normalize_gdpr_tenant_id(&rt) == caller_tenant);
-            if row_matches_caller {
-                let tombstones = self.cache.tombstones_for_tenant(&caller_tenant).await;
-                if !tombstones.is_empty() {
-                    let salt = self.cache.salt();
-                    redact_json_value(row, &tombstones, salt.as_deref());
-                }
+            let tombstones = self.cache.tombstones_for_tenant(&caller_tenant).await;
+            if !tombstones.is_empty() {
+                let salt = self.cache.salt();
+                redact_json_value(row, &tombstones, salt.as_deref());
             }
         }
         Ok(row_opt)
@@ -790,6 +860,9 @@ impl ExternalSearchExecutor for GdprRedactingExternalExecutor {
 }
 
 /// Extract an explicit tenant identifier from a JSON search hit when present.
+///
+/// The value comes from the event, so the log sender controls it. Never use it to decide
+/// whether a row is redacted or who may read it (NAN-6312).
 pub fn extract_row_tenant_id(val: &serde_json::Value) -> Option<String> {
     let obj = val.as_object()?;
     for key in ["tenant_id", "metadata.tenant_uid"] {
@@ -810,247 +883,217 @@ pub fn extract_row_tenant_id(val: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Structural tenant routing keys: neither they nor their values are ever redacted.
+fn is_tenant_routing_key(key: &str) -> bool {
+    matches!(key, "tenant_id" | "metadata.tenant_uid" | "tenant_uid")
+}
+
+/// `key` with erased subjects scrubbed, or `None` when it stays as it is.
+///
+/// A key made of OCSF attribute names stays even if somebody named `user` or `device` was erased:
+/// the word is public vocabulary, and renaming it would destroy the event.
+pub fn redact_object_key(key: &str, redactor: &GdprRedactor) -> Option<String> {
+    if is_fixed_key(key) { None } else { redactor.mask(key) }
+}
+
+/// Whether `key` certainly names an erased subject, for callers that drop the whole record.
+pub fn object_key_names_subject(key: &str, redactor: &GdprRedactor) -> bool {
+    !is_fixed_key(key) && redactor.names_subject(key)
+}
+
+fn is_fixed_key(key: &str) -> bool {
+    is_tenant_routing_key(key) || crate::schema::ocsf_registry::is_attribute_vocabulary(key)
+}
+
 /// Recursively scrub any matching GDPR subject PII inside an arbitrary JSON
-/// event (promoted fields, nested OCSF objects, `raw_data`, `message`, `unmapped`).
+/// event (promoted fields, nested OCSF objects, `raw_data`, `message`, `unmapped`), in values and
+/// in object keys.
 pub fn redact_json_value(
     value: &mut serde_json::Value,
     tombstones: &[GdprTombstone],
     salt: Option<&str>,
 ) {
-    if tombstones.is_empty() {
-        return;
+    if !tombstones.is_empty() {
+        redact_json(value, &GdprRedactor::new(tombstones, salt));
     }
+}
+
+/// [`redact_json_value`] for a serialized struct: object keys stay, because they are the names of
+/// its fields.
+pub fn redact_json_value_keeping_keys(
+    value: &mut serde_json::Value,
+    tombstones: &[GdprTombstone],
+    salt: Option<&str>,
+) {
+    if !tombstones.is_empty() {
+        redact_json_in(value, &GdprRedactor::new(tombstones, salt), false);
+    }
+}
+
+/// [`redact_json_value`] for many values: make the redactor once.
+pub fn redact_json(value: &mut serde_json::Value, redactor: &GdprRedactor) {
+    redact_json_in(value, redactor, true);
+}
+
+fn redact_json_in(value: &mut serde_json::Value, redactor: &GdprRedactor, keys: bool) {
     match value {
         serde_json::Value::String(s) => {
-            let scrubbed = redact_string(s, tombstones, salt);
-            if scrubbed != *s {
-                *s = scrubbed;
+            if let Some(masked) = redactor.mask(s) {
+                *s = masked;
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                redact_json_value(item, tombstones, salt);
+                redact_json_in(item, redactor, keys);
             }
         }
         serde_json::Value::Object(map) => {
+            let mut renamed = Vec::new();
             for (k, v) in map.iter_mut() {
-                // Never corrupt structural tenant routing identifiers.
-                if k == "tenant_id" || k == "metadata.tenant_uid" || k == "tenant_uid" {
+                if is_tenant_routing_key(k) {
                     continue;
                 }
-                redact_json_value(v, tombstones, salt);
+                redact_json_in(v, redactor, keys);
+                if !keys {
+                    continue;
+                }
+                if let Some(new_key) = redact_object_key(k, redactor) {
+                    renamed.push((k.clone(), new_key));
+                }
+            }
+            // Several erased keys can end up the same: number them so no value is lost.
+            let mut used: HashMap<String, usize> = HashMap::new();
+            for (old_key, new_key) in renamed {
+                let Some(v) = map.remove(&old_key) else { continue };
+                let n = used.entry(new_key.clone()).or_insert(1);
+                let mut free = new_key.clone();
+                while map.contains_key(&free) {
+                    *n += 1;
+                    free = format!("{new_key} ({n})");
+                }
+                map.insert(free, v);
             }
         }
         _ => {}
     }
 }
 
-fn redact_field_infos(
-    fields: &mut [FieldInfo],
-    tombstones: &[GdprTombstone],
-    salt: Option<&str>,
-) {
+fn redact_field_infos(fields: &mut [FieldInfo], redactor: &GdprRedactor) {
     for field in fields {
         if field.name == "tenant_id" || field.name == "metadata.tenant_uid" {
             continue;
         }
         for (val, _) in &mut field.top_values {
-            let scrubbed = redact_string(val, tombstones, salt);
-            if scrubbed != *val {
-                *val = scrubbed;
+            if let Some(masked) = redactor.mask(val) {
+                *val = masked;
             }
         }
     }
 }
 
+/// The hash of an erasure job in [`GdprTombstone::subject_hash`], as `length:sha256`. A salted
+/// hash has no colon. This one finds the subject anywhere in a text, a salted one only as a word.
+fn job_subject_hash(sha256: &str, len: i32) -> String {
+    format!("{len}:{}", sha256.trim().to_ascii_lowercase())
+}
+
+#[cfg(test)]
 fn gdpr_salted_hash(value: &str, salt: &str) -> String {
+    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(value.to_lowercase().as_bytes());
     hex::encode(hasher.finalize())
 }
 
-/// Deterministically scrub all active GDPR tombstone matches inside `input`
-/// with [`GDPR_REDACTED_PLACEHOLDER`].
+/// `input` with every possible mention of an erased subject hidden (see [`GdprRedactor::mask`]).
+/// Do not compare the result with `input` to decide whether a record is dropped: that is the
+/// question of [`GdprRedactor::names_subject`].
 pub fn redact_string(input: &str, tombstones: &[GdprTombstone], salt: Option<&str>) -> String {
     if input.is_empty() || tombstones.is_empty() {
         return input.to_string();
     }
-
-    let mut current = input.to_string();
-    let trimmed_input = input.trim();
-
-    for tombstone in tombstones {
-        // 1. Direct literal subject identifier scrubbing (case-insensitive, boundary-aware).
-        let ident = tombstone.subject_identifier.trim();
-        if !ident.is_empty() {
-            if current.trim().eq_ignore_ascii_case(ident) {
-                return GDPR_REDACTED_PLACEHOLDER.to_string();
-            }
-            current = replace_subject_occurrences(&current, ident, &tombstone.subject_type);
-            continue;
-        }
-
-        // 2. Hash-only fallback (for legacy pending requests that lacked plaintext staging).
-        if let (Some(target_hash), Some(salt_str)) = (tombstone.subject_hash.as_deref(), salt) {
-            if !target_hash.is_empty() && !salt_str.is_empty() {
-                if gdpr_salted_hash(trimmed_input, salt_str) == target_hash {
-                    return GDPR_REDACTED_PLACEHOLDER.to_string();
-                }
-                current = redact_hashed_tokens(&current, salt_str, target_hash);
-            }
-        }
-    }
-
-    current
-}
-
-fn is_boundary_char_for_subject(ch: char, subject_type: &str, needle: &str) -> bool {
-    match subject_type {
-        "ip" => {
-            if needle.contains(':') {
-                !(ch.is_ascii_hexdigit() || ch == ':')
-            } else {
-                !(ch.is_ascii_digit() || ch == '.')
-            }
-        }
-        "email" => !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '@')),
-        _ => !(ch.is_ascii_alphanumeric() || ch == '_'),
-    }
-}
-
-/// Case-insensitive, ASCII/Unicode-safe bounded replacement of `needle` inside
-/// `haystack` with [`GDPR_REDACTED_PLACEHOLDER`].
-fn replace_subject_occurrences(haystack: &str, needle: &str, subject_type: &str) -> String {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_string();
-    }
-    // Fast-path ASCII case-insensitive scan (covers IPs, emails, usernames, OCSF JSON).
-    if haystack.is_ascii() && needle.is_ascii() {
-        let h_bytes = haystack.as_bytes();
-        let n_bytes = needle.as_bytes();
-        let n_len = n_bytes.len();
-        let mut out = String::with_capacity(haystack.len());
-        let mut cursor = 0usize;
-        let mut i = 0usize;
-        while i + n_len <= h_bytes.len() {
-            if h_bytes[i..i + n_len].eq_ignore_ascii_case(n_bytes) {
-                let left_ok = i == 0
-                    || is_boundary_char_for_subject(h_bytes[i - 1] as char, subject_type, needle);
-                let right_ok = i + n_len == h_bytes.len()
-                    || is_boundary_char_for_subject(
-                        h_bytes[i + n_len] as char,
-                        subject_type,
-                        needle,
-                    );
-                if left_ok && right_ok {
-                    out.push_str(&haystack[cursor..i]);
-                    out.push_str(GDPR_REDACTED_PLACEHOLDER);
-                    i += n_len;
-                    cursor = i;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        if cursor == 0 {
-            return haystack.to_string();
-        }
-        out.push_str(&haystack[cursor..]);
-        return out;
-    }
-
-    // Unicode-safe char-indexed sliding scan (supports multi-word usernames and
-    // non-ASCII haystacks without risking mid-codepoint slicing).
-    let needle_lc = needle.to_lowercase();
-    let n_len = needle_lc.chars().count();
-    let h_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    if n_len == 0 || h_chars.len() < n_len {
-        return haystack.to_string();
-    }
-    let mut out = String::with_capacity(haystack.len());
-    let mut cursor_byte = 0usize;
-    let mut i = 0usize;
-    while i + n_len <= h_chars.len() {
-        let end_byte = if i + n_len < h_chars.len() {
-            h_chars[i + n_len].0
-        } else {
-            haystack.len()
-        };
-        let slice = &haystack[h_chars[i].0..end_byte];
-        if slice.to_lowercase() == needle_lc {
-            let left_ok =
-                i == 0 || is_boundary_char_for_subject(h_chars[i - 1].1, subject_type, needle);
-            let right_ok = i + n_len == h_chars.len()
-                || is_boundary_char_for_subject(h_chars[i + n_len].1, subject_type, needle);
-            if left_ok && right_ok {
-                out.push_str(&haystack[cursor_byte..h_chars[i].0]);
-                out.push_str(GDPR_REDACTED_PLACEHOLDER);
-                i += n_len;
-                cursor_byte = end_byte;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if cursor_byte == 0 {
-        return haystack.to_string();
-    }
-    out.push_str(&haystack[cursor_byte..]);
-    out
-}
-
-fn redact_hashed_tokens(haystack: &str, salt: &str, target_hash: &str) -> String {
-    let is_sep = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '=' | '"' | '\'' | ',' | ';' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-    };
-    let mut out = String::with_capacity(haystack.len());
-    let mut tok_start: Option<usize> = None;
-    let mut changed = false;
-    for (idx, ch) in haystack.char_indices() {
-        if is_sep(ch) {
-            if let Some(start) = tok_start.take() {
-                let tok = &haystack[start..idx];
-                if gdpr_salted_hash(tok, salt) == target_hash {
-                    out.push_str(GDPR_REDACTED_PLACEHOLDER);
-                    changed = true;
-                } else {
-                    out.push_str(tok);
-                }
-            }
-            out.push(ch);
-        } else if tok_start.is_none() {
-            tok_start = Some(idx);
-        }
-    }
-    if let Some(start) = tok_start {
-        let tok = &haystack[start..];
-        if gdpr_salted_hash(tok, salt) == target_hash {
-            out.push_str(GDPR_REDACTED_PLACEHOLDER);
-            changed = true;
-        } else {
-            out.push_str(tok);
-        }
-    }
-    if changed {
-        out
-    } else {
-        haystack.to_string()
-    }
+    GdprRedactor::new(tombstones, salt).mask(input).unwrap_or_else(|| input.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NAN-6308: the user registry has no tenant, so it belongs to the deployment.
+    #[test]
+    fn a_hosted_tenant_does_not_own_the_user_registry() {
+        assert!(owns_user_registry("default"));
+        assert!(owns_user_registry(&resolve_default_gdpr_tenant_id()));
+        assert!(!owns_user_registry("acme"));
+    }
     use crate::search::service::sql_only_service_for_tests;
     use crate::search::{DisplayType, FieldInfo, HistogramBucket};
     use chrono::{Duration, Utc};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    fn erased(subject: &str) -> GdprTombstone {
+        GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: subject.to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: Uuid::now_v7(),
+        }
+    }
+
+    #[test]
+    fn redaction_covers_object_keys_and_loses_no_value() {
+        let event = serde_json::json!({
+            "tenant_id": "jdoe",
+            "user": { "name": "jdoe" },
+            "unmapped": { "jdoe": 1, "JDOE": 2, "logons": { "jdoe": [{ "jdoe": "x" }] } }
+        });
+        let mut full = event.clone();
+        redact_json_value(&mut full, &[erased("jdoe")], None);
+        assert_eq!(full["tenant_id"], "jdoe", "routing keys stay");
+        let shown = full.to_string();
+        assert_eq!(shown.to_lowercase().matches("jdoe").count(), 1, "{shown}");
+        let unmapped = full["unmapped"].as_object().unwrap();
+        assert_eq!(unmapped.len(), 3, "{shown}");
+        let mut numbers: Vec<i64> = unmapped.values().filter_map(|v| v.as_i64()).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [1, 2]);
+
+        // A struct on its way through JSON keeps its field names.
+        let mut kept = event;
+        redact_json_value_keeping_keys(&mut kept, &[erased("jdoe")], None);
+        assert!(kept["unmapped"].get("jdoe").is_some());
+        assert_eq!(kept["user"]["name"], GDPR_REDACTED_PLACEHOLDER);
+    }
+
+    #[test]
+    fn ocsf_attribute_names_are_never_redacted_as_keys() {
+        for key in ["user", "device", "actor.user.name", "process.cmd_line", "metadata"] {
+            let subject = key.split('.').next().unwrap();
+            assert_eq!(redact_object_key(key, &GdprRedactor::new(&[erased(subject)], None)), None, "{key}");
+        }
+        assert!(redact_object_key("jdoe", &GdprRedactor::new(&[erased("jdoe")], None)).is_some());
+        assert!(redact_object_key("unmapped.jdoe", &GdprRedactor::new(&[erased("jdoe")], None)).is_some());
+    }
+
+    #[tokio::test]
+    async fn unreadable_tombstones_are_not_an_empty_list() {
+        let cache = GdprRedactionCache::new(std::time::Duration::from_secs(30));
+        // No PostgreSQL configured: nothing can have been erased.
+        assert!(cache.try_tombstones_for_tenant("acme").await.is_some());
+        let down = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        cache.install_pool(down);
+        assert!(cache.try_tombstones_for_tenant("globex").await.is_none());
+        // Callers that cannot leave rows out keep what is known.
+        cache.record_active_tombstone(erased("jdoe"));
+        assert_eq!(cache.tombstones_for_tenant("default").await.len(), 1);
+        assert!(cache.try_tombstones_for_tenant("default").await.is_none());
+    }
 
     #[derive(Default)]
     struct StubExternalExecutor {
@@ -1612,6 +1655,139 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(GDPR_REDACTED_PLACEHOLDER));
+    }
+
+    /// One stored event whose sender put a tenant name of its own into it.
+    struct ForeignTenantClaimExecutor(serde_json::Value);
+
+    #[async_trait]
+    impl ExternalSearchExecutor for ForeignTenantClaimExecutor {
+        async fn execute_search(
+            &self,
+            request: SearchRequest,
+            scope: &ScopeSet,
+        ) -> Result<SearchResponse, SearchError> {
+            let mut resp = StubExternalExecutor::default()
+                .execute_search(request, scope)
+                .await?;
+            resp.results = vec![self.0.clone()];
+            Ok(resp)
+        }
+        async fn get_field_stats(
+            &self,
+            _query: &str,
+            _time_range: &TimeRangeInput,
+            _requested_columns: Option<&[String]>,
+            _dataset: Option<&str>,
+            _scope: &ScopeSet,
+        ) -> Result<FieldStatsOutcome, SearchError> {
+            unreachable!("not used by this test")
+        }
+        async fn get_field_values(
+            &self,
+            _field: &str,
+            _query: &str,
+            _time_range: &TimeRangeInput,
+            _limit: usize,
+            _dataset: Option<&str>,
+            _scope: &ScopeSet,
+        ) -> Result<Vec<FieldValueInfo>, SearchError> {
+            unreachable!("not used by this test")
+        }
+        async fn fetch_log_by_id(
+            &self,
+            _id: &str,
+            _time_range: Option<&TimeRangeInput>,
+            _source_type: Option<&str>,
+            _scope: &ScopeSet,
+        ) -> Result<Option<serde_json::Value>, SearchError> {
+            Ok(Some(self.0.clone()))
+        }
+        async fn get_dynamic_field_inventory(
+            &self,
+            _bucket: DynamicFieldBucket,
+            _query: Option<&str>,
+            _time_range: Option<&TimeRangeInput>,
+            _scope: &ScopeSet,
+        ) -> Result<DynamicFieldInventory, SearchError> {
+            unreachable!("not used by this test")
+        }
+        async fn explain(
+            &self,
+            _query: &str,
+            _time_range: &TimeRangeInput,
+            _table_view: bool,
+            _dataset: Option<&str>,
+            _scope: &ScopeSet,
+        ) -> Result<String, SearchError> {
+            unreachable!("not used by this test")
+        }
+        async fn execute_raw_sql(
+            &self,
+            _request: RawSqlRequest,
+            scope: &ScopeSet,
+            _audit: RawSqlAuditAccess,
+        ) -> Result<SearchResponse, SearchError> {
+            self.execute_search(sample_request("*"), scope).await
+        }
+    }
+
+    /// NAN-6312: the tenant is the one whose storage was read. A tenant name inside the event
+    /// (an Entra tenant GUID, or anything a sender writes) does not switch redaction off.
+    #[tokio::test]
+    async fn a_tenant_name_inside_the_event_does_not_switch_redaction_off() {
+        let cache = Arc::new(GdprRedactionCache::new(std::time::Duration::from_secs(30)));
+        cache.record_active_tombstone(GdprTombstone {
+            tenant_id: "tenant-a".to_string(),
+            subject_identifier: "alice@corp.local".to_string(),
+            subject_hash: None,
+            subject_type: "email".to_string(),
+            request_id: Uuid::now_v7(),
+        });
+        for claim in [
+            serde_json::json!({ "tenant_id": "tenant-b" }),
+            serde_json::json!({ "metadata.tenant_uid": "72f988bf-86f1-41af-91ab-2d7cd011db47" }),
+            serde_json::json!({ "metadata": { "tenant_uid": "tenant-b" } }),
+            serde_json::json!({}),
+        ] {
+            let mut row = claim.clone();
+            row["user.name"] = serde_json::json!("alice@corp.local");
+            row["message"] = serde_json::json!("login by <alice@corp.local>.");
+            let exec = GdprRedactingExternalExecutor::new(
+                Arc::new(ForeignTenantClaimExecutor(row)),
+                Arc::clone(&cache),
+            );
+            let scope = ScopeSet::unrestricted();
+            let sql = RawSqlRequest {
+                sql: "SELECT 1".to_string(),
+                time_range: sample_range(),
+                limit: None,
+                offset: None,
+            };
+            for (tenant, redacted) in [("tenant-a", true), ("tenant-b", false)] {
+                let rows = with_gdpr_tenant(tenant, async {
+                    let mut rows = exec
+                        .execute_search(sample_request("*"), &scope)
+                        .await
+                        .unwrap()
+                        .results;
+                    rows.extend(
+                        exec.execute_raw_sql(sql.clone(), &scope, RawSqlAuditAccess::Hidden)
+                            .await
+                            .unwrap()
+                            .results,
+                    );
+                    rows.extend(exec.fetch_log_by_id("x", None, None, &scope).await.unwrap());
+                    rows
+                })
+                .await;
+                assert_eq!(rows.len(), 3);
+                for row in rows {
+                    let text = row.to_string();
+                    assert_eq!(!text.contains("alice@corp.local"), redacted, "{tenant}: {text}");
+                }
+            }
+        }
     }
 
     #[test]

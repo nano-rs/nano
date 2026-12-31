@@ -38,6 +38,8 @@ import { getRetroCompleteness } from './completeness';
 import { nplExactEquals } from '@/lib/npl-quote';
 import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
 import { OCSF_EXTRA_HOST_IDENTITY_FIELDS, OCSF_EXTRA_USER_IDENTITY_FIELDS } from '@/lib/asset-pivot';
+import { getBaseSearch } from '@/lib/npl-pipeline';
+import { nplLiteral } from '@/lib/npl-quote';
 import { retroCsv } from './retro-csv';
 import { rewriteRetroQuery, type RetroViewId as ViewId } from './rewrite-query';
 
@@ -193,7 +195,7 @@ export function RetroView({
   // Summary (one indicator) and Campaign (a list/feed of indicators) are
   // mutually exclusive on the source — you can't toggle a single IOC into a
   // campaign — so show whichever applies. By asset / By user work for both.
-  const isMultiSource = /\bioc\s+in\b/i.test((query ?? '').split(/\|\s*retro/i)[0] ?? '');
+  const isMultiSource = /\bioc\s+in\b/i.test(getBaseSearch(query ?? ''));
   const views = VIEWS.filter((v) =>
     v.id === 'summary' ? !isMultiSource : v.id === 'list' ? isMultiSource : true
   );
@@ -203,16 +205,11 @@ export function RetroView({
     if (rewritten && onSetQuery) onSetQuery(rewritten);
   };
 
-  // Quote an IOC value for the nPL `ioc=…` term. Raw values break the unquoted
-  // value grammar (no `@`, `&`, `=`, …), so emails/URLs must be quoted. Prefer
-  // double quotes; fall back to single quotes (stripping any embedded ') when
-  // the value already contains a double quote.
   const fieldMap = useSchemaFieldMap();
-  const quoteIoc = (v: string) => (v.includes('"') ? `'${v.replace(/'/g, '')}'` : `"${v}"`);
 
   // Drill-down: set `ioc=<value> | retro` and reuse the standard search path.
   const openIndicator = (value: string) => {
-    if (onSetQuery) onSetQuery(`ioc=${quoteIoc(value)} | retro`);
+    if (onSetQuery) onSetQuery(`ioc=${nplLiteral(value).literal} | retro`);
     else onAddToQuery?.('ioc', value, false);
   };
   // Run `q` over the exposure window (first→last seen, padded ±1h so a
@@ -256,7 +253,7 @@ export function RetroView({
   // `| retro`) so the analyst sees the actual hits across all hosts — scoped to
   // its exposure window.
   const openIndicatorEvents = (value: string) =>
-    drillToEvents(`ioc=${quoteIoc(value)}`, data?.indicator?.first_seen, data?.indicator?.last_seen);
+    drillToEvents(`ioc=${nplLiteral(value).literal}`, data?.indicator?.first_seen, data?.indicator?.last_seen);
 
   const campaignLabel =
     marker.feed && marker.feedArg

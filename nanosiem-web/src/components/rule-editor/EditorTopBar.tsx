@@ -69,6 +69,7 @@ interface Metadata {
 // nanosiem-core/src/models/detection_rule.rs:564 — alphanumeric + dash +
 // underscore, ≤ 50 chars, must start with an alphanumeric.
 const META_CUSTOM_FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$/;
+const COMPARE_LOCK_TOOLTIP = 'Exit comparison to edit, test, or save';
 
 interface EditorTopBarProps {
   metadata: Metadata;
@@ -79,6 +80,8 @@ interface EditorTopBarProps {
   /** Current mode coming from the API rule (so the pill reflects saved state, not draft). */
   apiMode?: string;
   archived?: boolean;
+  /** True while main editor pane is locked in read-only version comparison mode (NAN-6288). */
+  comparingVersion?: boolean;
   dirty: boolean;
   saving: boolean;
   valid: boolean;
@@ -484,6 +487,7 @@ export function EditorTopBar({
   isNewMode,
   apiMode,
   archived,
+  comparingVersion = false,
   dirty,
   saving,
   valid,
@@ -596,10 +600,22 @@ export function EditorTopBar({
             </Button>
           )}
           {onOpenTest && (
-            <Button variant="outline" size="sm" className="h-7 text-[11.5px] px-2.5 gap-1.5" onClick={onOpenTest}>
-              <Play className="w-3 h-3" strokeWidth={1.75} />
-              Test rule
-            </Button>
+            <span
+              className={cn('inline-flex', comparingVersion && 'cursor-not-allowed')}
+              title={comparingVersion ? COMPARE_LOCK_TOOLTIP : undefined}
+            >
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px] px-2.5 gap-1.5"
+                onClick={comparingVersion ? undefined : onOpenTest}
+                disabled={comparingVersion}
+                aria-description={comparingVersion ? COMPARE_LOCK_TOOLTIP : undefined}
+              >
+                <Play className="w-3 h-3" strokeWidth={1.75} />
+                Test rule
+              </Button>
+            </span>
           )}
 
           <DropdownMenu>
@@ -617,16 +633,46 @@ export function EditorTopBar({
                 </DropdownMenuItem>
               )}
               {onFormat && (
-                <DropdownMenuItem density="compact" onClick={onFormat}>
-                  <AlignLeft strokeWidth={1.5} />
-                  Format query
-                </DropdownMenuItem>
+                comparingVersion ? (
+                  <span className="block cursor-not-allowed" title={COMPARE_LOCK_TOOLTIP}>
+                    <DropdownMenuItem
+                      density="compact"
+                      disabled
+                      aria-description={COMPARE_LOCK_TOOLTIP}
+                    >
+                      <AlignLeft strokeWidth={1.5} />
+                      Format query
+                    </DropdownMenuItem>
+                  </span>
+                ) : (
+                  <DropdownMenuItem density="compact" onClick={onFormat}>
+                    <AlignLeft strokeWidth={1.5} />
+                    Format query
+                  </DropdownMenuItem>
+                )
               )}
               {onDiscard && (
-                <DropdownMenuItem density="compact" onClick={onDiscard} disabled={!dirty}>
-                  <Undo2 strokeWidth={1.5} />
-                  Discard changes
-                </DropdownMenuItem>
+                comparingVersion ? (
+                  <span className="block cursor-not-allowed" title={COMPARE_LOCK_TOOLTIP}>
+                    <DropdownMenuItem
+                      density="compact"
+                      disabled
+                      aria-description={COMPARE_LOCK_TOOLTIP}
+                    >
+                      <Undo2 strokeWidth={1.5} />
+                      Discard changes
+                    </DropdownMenuItem>
+                  </span>
+                ) : (
+                  <DropdownMenuItem
+                    density="compact"
+                    onClick={onDiscard}
+                    disabled={!dirty}
+                  >
+                    <Undo2 strokeWidth={1.5} />
+                    Discard changes
+                  </DropdownMenuItem>
+                )
               )}
               {onOpenTune && (
                 <DropdownMenuItem density="compact" onClick={onOpenTune}>
@@ -698,15 +744,21 @@ export function EditorTopBar({
           {onSave && <Separator orientation="vertical" className="h-6" data-testid="rule-editor-actions-divider" />}
 
           {onSave && (
-            <Button
-              onClick={onSave}
-              disabled={!dirty || !valid || saving}
-              className={cn('h-7 text-[11.5px] px-3 gap-1.5', !dirty && 'opacity-60')}
+            <span
+              className={cn('inline-flex', comparingVersion && 'cursor-not-allowed')}
+              title={comparingVersion ? COMPARE_LOCK_TOOLTIP : undefined}
             >
-              <Save className="w-3 h-3" strokeWidth={1.75} />
-              {/* NAN-5317: an unsaved new-rule draft is never "Saved". */}
-              {saving ? 'Saving…' : isNewMode ? 'Create rule' : dirty ? 'Save rule' : 'Saved'}
-            </Button>
+              <Button
+                onClick={comparingVersion ? undefined : onSave}
+                disabled={comparingVersion || !dirty || !valid || saving}
+                aria-description={comparingVersion ? COMPARE_LOCK_TOOLTIP : undefined}
+                className={cn('h-7 text-[11.5px] px-3 gap-1.5', (!dirty || comparingVersion) && 'opacity-60')}
+              >
+                <Save className="w-3 h-3" strokeWidth={1.75} />
+                {/* NAN-5317: an unsaved new-rule draft is never "Saved". */}
+                {saving ? 'Saving…' : isNewMode ? 'Create rule' : dirty ? 'Save rule' : 'Saved'}
+              </Button>
+            </span>
           )}
         </div>
       </div>
@@ -714,7 +766,7 @@ export function EditorTopBar({
       <MetaChipStrip
         metadata={metadata}
         availableFolders={availableFolders}
-        onFolderChange={onFolderChange}
+        onFolderChange={comparingVersion ? undefined : onFolderChange}
         folderSettings={folderSettings}
         savedMode={!isNewMode && !archived ? effectiveMode : undefined}
       />

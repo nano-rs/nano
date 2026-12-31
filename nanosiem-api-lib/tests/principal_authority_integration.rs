@@ -303,3 +303,112 @@ async fn narrow_group_and_role_editors_cannot_strip_authority_they_lack() {
         .await
         .expect("covered group");
 }
+
+/// Join `user` to a fresh group whose single role is the claim `tenant:<id>`.
+async fn join_tenant(pool: &PgPool, user: Uuid, tenant: &str) -> Uuid {
+    let (group, name) = (Uuid::now_v7(), format!("tenant:{tenant}"));
+    let role: Uuid = sqlx::query_scalar(
+        "INSERT INTO roles (id, name, description, is_system) VALUES ($1, $2, 't', FALSE) \
+         ON CONFLICT (name) DO UPDATE SET description = 't' RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO groups (id, name, description, is_system) VALUES ($1, $2, 't', FALSE)")
+        .bind(group)
+        .bind(format!("nan6308-group-{group}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO group_roles (group_id, role_id) VALUES ($1, $2)")
+        .bind(group)
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_groups (user_id, group_id) VALUES ($1, $2)")
+        .bind(user)
+        .bind(group)
+        .execute(pool)
+        .await
+        .unwrap();
+    group
+}
+
+/// NAN-6308 (f068): permissions alone no longer let a tenant's user
+/// administrator take over an account outside that tenant.
+#[tokio::test]
+#[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+async fn a_tenant_scoped_user_editor_manages_only_its_own_tenant() {
+    let pool = pool().await;
+    let (a, b) = (format!("a{}", Uuid::now_v7().simple()), format!("b{}", Uuid::now_v7().simple()));
+    let caller = user(&pool, "active").await;
+    grant(&pool, caller, &[permissions::USERS_EDIT]).await;
+    join_tenant(&pool, caller, &a).await;
+    let auth = session(caller);
+
+    let same = user(&pool, "active").await;
+    join_tenant(&pool, same, &a).await;
+    let foreign = user(&pool, "active").await;
+    join_tenant(&pool, foreign, &b).await;
+    let both = user(&pool, "active").await;
+    join_tenant(&pool, both, &a).await;
+    join_tenant(&pool, both, &b).await;
+    let unscoped = user(&pool, "active").await;
+
+    assert_eq!(manage(&auth, &pool, same).await, Ok(()));
+    assert_eq!(manage(&auth, &pool, caller).await, Ok(()), "own account");
+    for (target, what) in [(foreign, "foreign"), (both, "two tenants"), (unscoped, "unscoped")] {
+        assert_eq!(
+            manage(&auth, &pool, target).await,
+            Err("target_outside_tenant".to_string()),
+            "{what}"
+        );
+    }
+    let owned_key = key(&pool, caller, &[permissions::USERS_EDIT]).await;
+    assert!(manage(&owned_key, &pool, foreign).await.is_err(), "the same holds for its API key");
+
+    let platform = user(&pool, "active").await;
+    make_admin(&pool, platform).await;
+    for target in [same, foreign, unscoped] {
+        assert_eq!(manage(&session(platform), &pool, target).await, Ok(()), "platform admin");
+    }
+}
+
+/// NAN-6308 (f098): neither create nor invite may produce an account without
+/// the caller's tenant claim.
+#[tokio::test]
+#[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+async fn a_tenant_scoped_caller_cannot_create_an_unscoped_account() {
+    let pool = pool().await;
+    let (a, b) = (format!("a{}", Uuid::now_v7().simple()), format!("b{}", Uuid::now_v7().simple()));
+    let caller = user(&pool, "active").await;
+    make_admin(&pool, caller).await;
+    let own = join_tenant(&pool, caller, &a).await;
+    let elsewhere = user(&pool, "active").await;
+    let foreign = join_tenant(&pool, elsewhere, &b).await;
+    let plain = grant(&pool, elsewhere, &[permissions::USERS_VIEW]).await;
+
+    let create = |auth: AuthContext, groups: Vec<Uuid>| {
+        let pool = pool.clone();
+        async move {
+            grant_authz::ensure_can_create_account(&auth, &pool, permissions::USERS_CREATE, &groups)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.code.to_string())
+        }
+    };
+    for groups in [vec![], vec![plain]] {
+        assert_eq!(create(session(caller), groups).await, Err("tenant_group_required".into()));
+    }
+    assert!(create(session(caller), vec![foreign]).await.is_err());
+    assert_eq!(create(session(caller), vec![own, plain]).await, Ok(()));
+
+    let platform = user(&pool, "active").await;
+    make_admin(&pool, platform).await;
+    for groups in [vec![], vec![plain]] {
+        assert_eq!(create(session(platform), groups).await, Ok(()), "platform admin");
+    }
+}

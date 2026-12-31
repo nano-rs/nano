@@ -1790,6 +1790,10 @@ pub(crate) mod npl_injection_canary_tests;
 mod npl_scoped_golden_tests;
 
 #[cfg(test)]
+#[path = "true_false_live_tests.rs"]
+mod true_false_live_tests;
+
+#[cfg(test)]
 #[path = "source_scope_inline_guard_tests.rs"]
 mod source_scope_inline_guard_tests;
 

@@ -11,8 +11,11 @@ use axum::{
     Extension, Json,
 };
 use nanosiem_core::auth::permissions;
+use nanosiem_rules::detection::match_scope::MatchScope;
+use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::stats::effective_match_scope;
 use super::types::*;
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
@@ -48,7 +51,9 @@ const RECENT_METRICS_WINDOW_HOURS: i32 = 24;
 /// Detection health summary for the Home page "Detection health" pulse card.
 ///
 /// Three aggregate counts over existing tables:
-/// - `needs_tuning`: unread `tuning_notifications` rows (`read_at IS NULL`)
+/// - `needs_tuning`: unread `tuning_notifications` rows (`read_at IS NULL`); for a
+///   tenant-scoped caller, its own rules' tuning proposals with an unread notice.
+///   Absent when the caller is denied a source
 /// - `noisy_count`: Live/Alerting, non-archived rules whose 7-day `match_count` sum
 ///   exceeds [`NOISY_WEEKLY_THRESHOLD`] (NAN-5772: a deleted rule drops out at once)
 /// - `silent_count`: rules in Live/Alerting mode with no matches in the last 7 days
@@ -68,36 +73,36 @@ pub async fn get_detection_health_summary(
 ) -> Result<Json<DetectionHealthSummary>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
 
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
+    let source_limit = source_limit(&auth);
+
+    // These notifications carry no sources, so a caller denied one gets no count.
     #[cfg(feature = "enterprise")]
-    let needs_tuning: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*)::bigint FROM tuning_notifications WHERE read_at IS NULL"#,
-    )
-    .fetch_one(&state.pool)
-    .await?;
+    let needs_tuning: Option<i64> = if source_limit.is_some() {
+        None
+    } else if visible.is_none() {
+        sqlx::query_scalar(
+            r#"SELECT COUNT(*)::bigint FROM tuning_notifications WHERE read_at IS NULL"#,
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map(Some)?
+    } else {
+        own_rules_needing_tuning(&state.pool, visible.as_deref()).await.map(Some)?
+    };
     #[cfg(not(feature = "enterprise"))]
-    let needs_tuning: i64 = 0;
+    let needs_tuning: Option<i64> = Some(0);
 
-    // NAN-5772: only rules that still exist (not archived) and are running.
-    let noisy_count: i64 =
-        nanosiem_core::detection::health::count_noisy_rules(&state.pool, NOISY_WEEKLY_THRESHOLD).await?;
-
-    // Silent = a rule that is *supposed* to be running (Live or Alerting mode) but
-    // hasn't produced any matches in the last 7 days. `last_match_at IS NULL`
-    // counts rules that never matched.
-    let silent_count: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)::bigint FROM detection_rules
-        WHERE mode IN ('live', 'alerting') AND archived = FALSE
-          AND (last_match_at IS NULL OR last_match_at < NOW() - INTERVAL '7 days')
-        "#,
-    )
-    .fetch_one(&state.pool)
-    .await?;
+    let (noisy_count, silent_count) =
+        noisy_and_silent_counts(&state.pool, visible.as_deref(), source_limit.as_ref()).await?;
 
     // NAN-5424: failing rules — the same predicate the fleet-health errors
     // bucket, `/health/detailed` and SIEM Health use.
-    let failing_count: i64 =
-        nanosiem_core::detection::health::count_failing_rules(&state.pool).await?;
+    let failing_count: i64 = nanosiem_core::detection::health::count_failing_rules(
+        &state.pool,
+        visible.as_deref(),
+    )
+    .await?;
 
     Ok(Json(DetectionHealthSummary {
         needs_tuning,
@@ -105,6 +110,24 @@ pub async fn get_detection_health_summary(
         silent_count,
         failing_count,
     }))
+}
+
+/// NAN-6308: how many tuning proposals for `rules` still have an unread notice.
+/// Each notice goes to several people, so count proposals.
+#[cfg(feature = "enterprise")]
+async fn own_rules_needing_tuning(
+    pool: &PgPool,
+    rules: Option<&[Uuid]>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tuning_proposals p WHERE p.rule_id = ANY($1) AND EXISTS ( \
+             SELECT 1 FROM notifications n \
+              WHERE n.link = '/rules/tuning/' || p.id::text AND n.read_at IS NULL \
+                AND n.notification_type LIKE 'tuning\\_%')",
+    )
+    .bind(rules)
+    .fetch_one(pool)
+    .await
 }
 
 /// Top-N noisiest detection rules, ranked by 7-day match count.
@@ -136,48 +159,9 @@ pub async fn get_noisy_rules(
         .unwrap_or(DEFAULT_NOISY_LIMIT)
         .clamp(1, MAX_NOISY_LIMIT);
 
-    let rows: Vec<(Uuid, String, i64, i64, Option<i64>, Option<i64>)> = sqlx::query_as(
-        r#"
-        WITH last_7d AS (
-            SELECT rule_id,
-                   SUM(match_count)::bigint AS total_matches,
-                   SUM(alert_count)::bigint AS total_alerts
-            FROM detection_daily_stats
-            WHERE date >= CURRENT_DATE - 7
-            GROUP BY rule_id
-        ),
-        current_24h AS (
-            SELECT rule_id, SUM(match_count)::bigint AS cur_count
-            FROM detection_daily_stats
-            WHERE date >= CURRENT_DATE - 1
-            GROUP BY rule_id
-        ),
-        prior_24h AS (
-            SELECT rule_id, SUM(match_count)::bigint AS prior_count
-            FROM detection_daily_stats
-            WHERE date >= CURRENT_DATE - 2 AND date < CURRENT_DATE - 1
-            GROUP BY rule_id
-        )
-        SELECT
-            dr.id,
-            dr.name,
-            l.total_matches,
-            l.total_alerts,
-            c.cur_count,
-            p.prior_count
-        FROM detection_rules dr
-        INNER JOIN last_7d l ON dr.id = l.rule_id
-        LEFT JOIN current_24h c ON dr.id = c.rule_id
-        LEFT JOIN prior_24h p ON dr.id = p.rule_id
-        WHERE dr.mode IN ('live', 'alerting') AND dr.archived = FALSE
-          AND l.total_matches > 0
-        ORDER BY l.total_matches DESC
-        LIMIT $1
-        "#,
-    )
-    .bind(limit as i64)
-    .fetch_all(&state.pool)
-    .await?;
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
+    let rows =
+        noisy_rows(&state.pool, limit, visible.as_deref(), source_limit(&auth).as_ref()).await?;
 
     let rules = rows
         .into_iter()
@@ -245,6 +229,8 @@ pub async fn get_fleet_health(
 ) -> Result<Json<FleetHealthSummary>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
 
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
+
     // Single round-trip. The CTE pulls the latest in-window metrics row per
     // rule (DISTINCT ON), then a CASE expression buckets each rule. Rules
     // without `last_run_at` (haven't run their first cycle yet) are counted in
@@ -259,6 +245,7 @@ pub async fn get_fleet_health(
               AND mode IN ('live', 'alerting')
               AND detection_mode = 'scheduled'
               AND schedule_cron IS NOT NULL
+              AND ($4::uuid[] IS NULL OR id = ANY($4))
         ),
         latest_metrics AS (
             SELECT DISTINCT ON (rule_id)
@@ -297,6 +284,7 @@ pub async fn get_fleet_health(
     .bind(STUCK_THRESHOLD_SECS)
     .bind(SLOW_DURATION_MS)
     .bind(RECENT_METRICS_WINDOW_HOURS)
+    .bind(&visible)
     .fetch_one(&state.pool)
     .await?;
 
@@ -326,9 +314,192 @@ pub async fn get_scheduling_lag(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<nanosiem_rules::detection::schedule_lag::ScheduleLagSummary>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    let visible = auth.rule_read_scope().visible_rule_ids(&state.pool).await?;
     Ok(Json(
-        nanosiem_rules::detection::schedule_lag::read_dedicated_schedule_lag(&state.pool).await?,
+        nanosiem_rules::detection::schedule_lag::read_dedicated_schedule_lag(
+            &state.pool,
+            visible.as_deref(),
+        )
+        .await?,
     ))
+}
+
+/// Rule id, name, 7-day matches, 7-day alerts, and matches in the current and
+/// prior day.
+type NoisyRow = (Uuid, String, i64, i64, Option<i64>, Option<i64>);
+
+/// The caller's per-source limit, when it really is denied a source (f013).
+///
+/// `effective_match_scope` also denies `audit` to everyone without
+/// `audit:view`. That default alone must not count here: it would move every
+/// ordinary analyst off the rollup and onto different numbers.
+fn source_limit(auth: &AuthContext) -> Option<MatchScope> {
+    auth.denied_sources.is_restricted().then(|| effective_match_scope(auth))
+}
+
+/// (noisy, silent) rule counts. Silent = a rule that is *supposed* to be running
+/// (Live or Alerting mode) but hasn't produced any matches in the last 7 days;
+/// a rule that never matched counts too.
+async fn noisy_and_silent_counts(
+    pool: &PgPool,
+    visible: Option<&[Uuid]>,
+    source_limit: Option<&MatchScope>,
+) -> Result<(i64, i64), ApiError> {
+    if let Some(scope) = source_limit {
+        let rules = source_scoped_firings(pool, visible, scope).await?;
+        let noisy = rules.iter().filter(|r| r.matches_7d > NOISY_WEEKLY_THRESHOLD).count();
+        let silent = rules.iter().filter(|r| !r.matched_in_7_days).count();
+        return Ok((noisy as i64, silent as i64));
+    }
+    // NAN-5772: only rules that still exist (not archived) and are running.
+    let noisy = nanosiem_core::detection::health::count_noisy_rules(
+        pool,
+        NOISY_WEEKLY_THRESHOLD,
+        visible,
+    )
+    .await?;
+    let silent = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::bigint FROM detection_rules
+        WHERE mode IN ('live', 'alerting') AND archived = FALSE
+          AND ($1::uuid[] IS NULL OR id = ANY($1))
+          AND (last_match_at IS NULL OR last_match_at < NOW() - INTERVAL '7 days')
+        "#,
+    )
+    .bind(visible)
+    .fetch_one(pool)
+    .await?;
+    Ok((noisy, silent))
+}
+
+async fn noisy_rows(
+    pool: &PgPool,
+    limit: i32,
+    visible: Option<&[Uuid]>,
+    source_limit: Option<&MatchScope>,
+) -> Result<Vec<NoisyRow>, ApiError> {
+    if let Some(scope) = source_limit {
+        let mut rules = source_scoped_firings(pool, visible, scope).await?;
+        rules.retain(|r| r.matches_7d > 0);
+        rules.sort_by(|a, b| b.matches_7d.cmp(&a.matches_7d).then_with(|| a.id.cmp(&b.id)));
+        rules.truncate(limit as usize);
+        return Ok(rules
+            .into_iter()
+            .map(|r| {
+                (r.id, r.name, r.matches_7d, r.alerts_7d, Some(r.matches_24h), Some(r.matches_prior_24h))
+            })
+            .collect());
+    }
+    Ok(sqlx::query_as(
+        r#"
+        WITH last_7d AS (
+            SELECT rule_id,
+                   SUM(match_count)::bigint AS total_matches,
+                   SUM(alert_count)::bigint AS total_alerts
+            FROM detection_daily_stats
+            WHERE date >= CURRENT_DATE - 7
+            GROUP BY rule_id
+        ),
+        current_24h AS (
+            SELECT rule_id, SUM(match_count)::bigint AS cur_count
+            FROM detection_daily_stats
+            WHERE date >= CURRENT_DATE - 1
+            GROUP BY rule_id
+        ),
+        prior_24h AS (
+            SELECT rule_id, SUM(match_count)::bigint AS prior_count
+            FROM detection_daily_stats
+            WHERE date >= CURRENT_DATE - 2 AND date < CURRENT_DATE - 1
+            GROUP BY rule_id
+        )
+        SELECT
+            dr.id,
+            dr.name,
+            l.total_matches,
+            l.total_alerts,
+            c.cur_count,
+            p.prior_count
+        FROM detection_rules dr
+        INNER JOIN last_7d l ON dr.id = l.rule_id
+        LEFT JOIN current_24h c ON dr.id = c.rule_id
+        LEFT JOIN prior_24h p ON dr.id = p.rule_id
+        WHERE dr.mode IN ('live', 'alerting') AND dr.archived = FALSE
+          AND l.total_matches > 0
+          AND ($2::uuid[] IS NULL OR dr.id = ANY($2))
+        ORDER BY l.total_matches DESC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit as i64)
+    .bind(visible)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// One running rule's firings over the sources the caller may read.
+#[derive(Debug, sqlx::FromRow)]
+struct ScopedFirings {
+    id: Uuid,
+    name: String,
+    matches_7d: i64,
+    alerts_7d: i64,
+    matches_24h: i64,
+    matches_prior_24h: i64,
+    matched_in_7_days: bool,
+}
+
+/// f013: `detection_daily_stats` and `detection_rules.last_match_at` have no
+/// source dimension, so for a caller denied a source the same figures come from
+/// the source-stamped rows: matched EVENTS (not rows), over the same days.
+async fn source_scoped_firings(
+    pool: &PgPool,
+    visible: Option<&[Uuid]>,
+    scope: &MatchScope,
+) -> Result<Vec<ScopedFirings>, ApiError> {
+    let pred = MatchScope::sql_predicate("source_types", 2);
+    // Assembled only from literals; every value is bound.
+    let sql = format!(
+        r#"
+        WITH matches AS (
+            SELECT rule_id,
+                   SUM(events) FILTER (WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - 7) AS week,
+                   SUM(events) FILTER (WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - 1) AS cur,
+                   SUM(events) FILTER (WHERE day = (NOW() AT TIME ZONE 'UTC')::date - 2) AS prior,
+                   MAX(detected_at) >= NOW() - INTERVAL '7 days' AS recent
+            FROM (
+                SELECT rule_id, detected_at, event_count::bigint AS events,
+                       (detected_at AT TIME ZONE 'UTC')::date AS day
+                FROM detection_matches
+                WHERE detected_at >= NOW() - INTERVAL '9 days' {pred}
+            ) m
+            GROUP BY rule_id
+        ),
+        alerted AS (
+            SELECT rule_id, COUNT(*) AS week
+            FROM alerts
+            WHERE rule_id IS NOT NULL
+              AND created_at >= NOW() - INTERVAL '9 days'
+              AND (created_at AT TIME ZONE 'UTC')::date >= (NOW() AT TIME ZONE 'UTC')::date - 7 {pred}
+            GROUP BY rule_id
+        )
+        SELECT r.id, r.name,
+               COALESCE(m.week, 0)::bigint AS matches_7d,
+               COALESCE(a.week, 0)::bigint AS alerts_7d,
+               COALESCE(m.cur, 0)::bigint AS matches_24h,
+               COALESCE(m.prior, 0)::bigint AS matches_prior_24h,
+               COALESCE(m.recent, FALSE) AS matched_in_7_days
+        FROM detection_rules r
+        LEFT JOIN matches m ON m.rule_id = r.id
+        LEFT JOIN alerted a ON a.rule_id = r.id
+        WHERE r.mode IN ('live', 'alerting') AND r.archived = FALSE
+          AND ($1::uuid[] IS NULL OR r.id = ANY($1))
+        "#
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(visible)
+        .bind(scope.deny_bind_values())
+        .fetch_all(pool)
+        .await?)
 }
 
 fn classify_trend(current: i64, prior: i64) -> String {
@@ -349,6 +520,127 @@ fn classify_trend(current: i64, prior: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::test_callers::caller;
+
+    /// f013: without a really denied source, a caller with and without
+    /// `audit:view` reads the rollup. A denied source gives the same units and
+    /// days from the source-stamped rows.
+    #[tokio::test]
+    #[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+    async fn only_a_denied_source_changes_the_rule_figures() {
+        let pool = nanosiem_test_db::require_pg_pool(4).await;
+        nanosiem_core::db::run_postgres_migrations(&pool).await.unwrap();
+
+        let rule = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO detection_rules (id, name, query, severity, mode, last_match_at) \
+             VALUES ($1, $2, 'error', 'high', 'alerting', NOW())",
+        )
+        .bind(rule)
+        .bind(format!("figures-{rule}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        // One firing of 600 events over `okta`, and one of 40 over `dns`.
+        for (source, events) in [("okta", 600), ("dns", 40)] {
+            sqlx::query(
+                "INSERT INTO detection_matches \
+                 (rule_id, rule_name, severity, matched_events, event_count, event_hash, source_types) \
+                 VALUES ($1, 'r', 'high', '[]', $2, $3, ARRAY[$3])",
+            )
+            .bind(rule)
+            .bind(events)
+            .bind(source)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO detection_daily_stats (rule_id, date, match_count, alert_count) \
+             VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, 640, 0)",
+        )
+        .bind(rule)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let view = [permissions::DETECTIONS_VIEW];
+        let audit = [permissions::DETECTIONS_VIEW, permissions::AUDIT_VIEW];
+        let only = [rule];
+        let figures = async |auth: &AuthContext| {
+            let limit = source_limit(auth);
+            let counts =
+                noisy_and_silent_counts(&pool, Some(&only), limit.as_ref()).await.unwrap();
+            let rows = noisy_rows(&pool, 5, Some(&only), limit.as_ref()).await.unwrap();
+            (counts, rows.first().map(|r| (r.2, r.4)))
+        };
+
+        let admin = figures(&caller(&[], &audit, &[])).await;
+        assert_eq!(admin, ((1, 0), Some((640, Some(640)))));
+        assert_eq!(figures(&caller(&[], &view, &[])).await, admin, "an ordinary analyst");
+        assert_eq!(figures(&caller(&[], &view, &["unused"])).await, admin, "same units when scoped");
+        assert_eq!(figures(&caller(&[], &view, &["okta"])).await, ((0, 0), Some((40, Some(40)))));
+        assert_eq!(figures(&caller(&[], &view, &["okta", "dns"])).await, ((0, 1), None));
+
+        sqlx::query("DELETE FROM detection_rules WHERE id = $1").bind(rule).execute(&pool).await.unwrap();
+    }
+
+    /// Review round 2, P2 10: a tenant caller's count covers its own rules, and a
+    /// proposal announced to several people counts once.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    #[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
+    async fn needs_tuning_counts_the_callers_own_proposals() {
+        let pool = nanosiem_test_db::require_pg_pool(4).await;
+        nanosiem_core::db::run_postgres_migrations(&pool).await.unwrap();
+        let mut rules = Vec::new();
+        for unread in [true, true, false] {
+            let (rule, proposal) = (Uuid::now_v7(), Uuid::now_v7());
+            sqlx::query(
+                "INSERT INTO detection_rules (id, name, query, severity, mode) \
+                 VALUES ($1, $2, 'error', 'low', 'staging')",
+            )
+            .bind(rule)
+            .bind(format!("needs-tuning-{rule}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO tuning_proposals \
+                 (id, rule_id, original_query, proposed_query, rationale, confidence_score) \
+                 VALUES ($1, $2, 'error', 'error', 't', 0.9)",
+            )
+            .bind(proposal)
+            .bind(rule)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                let reader = Uuid::now_v7();
+                sqlx::query("INSERT INTO users (id, email, name, status) VALUES ($1, $2, 't', 'active')")
+                    .bind(reader)
+                    .bind(format!("{reader}@example.invalid"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO notifications (user_id, notification_type, title, link, read_at) \
+                     VALUES ($1, 'tuning_triggered', 't', $2, CASE WHEN $3 THEN NULL ELSE NOW() END)",
+                )
+                .bind(reader)
+                .bind(format!("/rules/tuning/{proposal}"))
+                .bind(unread)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            rules.push(rule);
+        }
+        let count = async |own: &[Uuid]| own_rules_needing_tuning(&pool, Some(own)).await.unwrap();
+        assert_eq!(count(&rules[..1]).await, 1);
+        assert_eq!(count(&rules).await, 2, "a read notice does not count");
+        assert_eq!(count(&[]).await, 0);
+    }
 
     #[test]
     fn trend_flat_when_prior_zero_and_no_current() {

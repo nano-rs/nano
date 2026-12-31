@@ -19,8 +19,7 @@ use nanosiem_core::{
 use crate::error::ErrorResponse;
 use crate::{SearchState, error::SearchError};
 
-/// NAN-2033: feature-capability gate for the saved-search surface. These handlers
-/// extract `TokenClaims` (not `AuthContext`), so they gate on the claims directly.
+/// NAN-2033: feature-capability gate for the saved-search surface.
 /// This is ADDITIVE to the repository's per-record ownership/visibility checks:
 /// the capability decides *whether* the caller may use the saved-search feature;
 /// the repository decides *which* records they may touch. A valid token is not a
@@ -35,24 +34,52 @@ fn require_capability(claims: &TokenClaims, permission: &str) -> Result<(), Sear
     }
 }
 
-/// NAN-2145: the `users(id)` to write as the OWNER when CREATING a saved search.
+/// Who may create a saved search. Creating it already shared does what the share endpoint does,
+/// so it needs the same permission (NAN-6312). An omitted visibility means private.
+fn require_create_capability(
+    claims: &TokenClaims,
+    visibility: Option<&str>,
+) -> Result<(), SearchError> {
+    require_capability(claims, permissions::SEARCH_SAVE)?;
+    if visibility.is_some_and(|v| v != "private") && !claims.has_permission(permissions::SEARCH_SHARE)
+    {
+        return Err(SearchError::Forbidden(format!(
+            "Missing permission: {}. Save the search as private, or ask an administrator for permission to share",
+            permissions::SEARCH_SHARE
+        )));
+    }
+    Ok(())
+}
+
+/// NAN-2145 + NAN-6425: the `users(id)` to write as the OWNER when CREATING a saved search.
 ///
 /// For an API key, `claims.sub` is the KEY id (NAN-2043) — it can never satisfy
 /// the `saved_searches.user_id` FK to `users(id)` (create 500'd on it), so the
-/// create path stamps the key's OWNER instead. For a JWT session the owner IS
-/// `claims.sub`, so behavior is unchanged. Fails closed (403) for an API key
-/// with no recorded owner rather than writing a bad FK.
-///
-/// This is used ONLY for the create ownership FK. Every other path
-/// (list/get/update/delete/share visibility, authorization, source-scope,
-/// audit) keeps `claims.sub` so an API key does NOT inherit its owner's
-/// group-shared searches (codex P1 on the first cut of this fix).
+/// create path stamps the key's OWNER in `user_id` and stamps the key's own ID
+/// in `created_by_api_key_id`. For a JWT session the owner IS `claims.sub` and
+/// `created_by_api_key_id` is NULL. Fails closed (403) for an API key with no
+/// recorded owner rather than writing a bad FK.
 fn ownership_user_id(auth: &crate::AuthContext) -> Result<uuid::Uuid, SearchError> {
     auth.ownership_user_id().ok_or_else(|| {
         SearchError::Forbidden(
             "This API key has no owner account; saved searches are unavailable".to_string(),
         )
     })
+}
+
+/// NAN-6425: map the caller's `AuthContext` to a `SavedSearchPrincipal`:
+/// - API keys own only saved searches stamped with their own `api_key_id` and never
+///   inherit their human owner's UI-created or group-shared saved searches (NAN-2145).
+/// - Human JWT sessions own all rows under their `user_id` (including ones created
+///   by their API keys) and retain group-share visibility.
+fn saved_search_principal(
+    auth: &crate::AuthContext,
+) -> nanosiem_core::db::repository::SavedSearchPrincipal {
+    nanosiem_core::db::repository::SavedSearchPrincipal::from_parts(
+        auth.claims.sub,
+        auth.is_api_key,
+        auth.api_key_id,
+    )
 }
 
 /// NAN-5162: map a saved-search repository failure to a client error.
@@ -78,6 +105,80 @@ fn repo_error(
     }
 }
 
+/// NAN-6308: a search shared with everyone is still another tenant's when its
+/// owner is. `None` is a caller without a tenant limit.
+async fn readable_accounts(
+    state: &SearchState,
+    auth: &crate::AuthContext,
+) -> Result<Option<Vec<uuid::Uuid>>, SearchError> {
+    nanosiem_core::auth::readable_accounts(
+        state.dual_pool.postgres(),
+        auth.ownership_user_id().unwrap_or(auth.claims.sub),
+        auth.explicit_tenant_id().as_deref(),
+    )
+    .await
+    .map_err(|e| repo_error(e.into(), None, "Access denied"))
+}
+
+/// NAN-6308: single-record tenant reach guard so cross-tenant saved-search IDs
+/// always return 404 (never 403), regardless of visibility or HTTP method.
+async fn ensure_saved_search_in_reach(
+    state: &SearchState,
+    auth: &crate::AuthContext,
+    id: uuid::Uuid,
+) -> Result<(), SearchError> {
+    let Some(accounts) = readable_accounts(state, auth).await? else {
+        return Ok(());
+    };
+    let repo = nanosiem_core::db::repository::SavedSearchRepository::new(
+        state.dual_pool.postgres().clone(),
+    );
+    let principal = saved_search_principal(auth);
+    let row = match repo.find_by_id(id).await {
+        Ok(row) => row,
+        Err(nanosiem_core::db::repository::SavedSearchRepositoryError::NotFound(_)) => {
+            return Err(SearchError::NotFound(format!("Saved search not found: {id}")));
+        }
+        Err(e) => return Err(repo_error(e, Some(id), "Access denied")),
+    };
+    let in_reach = principal.owns_row(row.user_id, row.created_by_api_key_id)
+        || row.user_id.is_some_and(|owner| accounts.contains(&owner));
+    if !in_reach {
+        return Err(SearchError::NotFound(format!("Saved search not found: {id}")));
+    }
+    Ok(())
+}
+
+/// NAN-6308: a tenant-limited caller cannot share with another tenant's group.
+async fn ensure_groups_in_reach(
+    state: &SearchState,
+    claims: &TokenClaims,
+    groups: Option<&[uuid::Uuid]>,
+) -> Result<(), SearchError> {
+    let tenant = nanosiem_core::auth::explicit_tenant_from_roles(&claims.roles);
+    let known = nanosiem_core::auth::groups_in_reach(
+        state.dual_pool.postgres(),
+        groups.unwrap_or_default(),
+        tenant.as_deref(),
+    )
+    .await
+    .map_err(|e| repo_error(e.into(), None, "Access denied"))?;
+    if known {
+        Ok(())
+    } else {
+        Err(SearchError::BadRequest("One or more groups do not exist".to_string()))
+    }
+}
+
+fn owner_in_reach(accounts: &Option<Vec<uuid::Uuid>>, search: &SavedSearchWithContext) -> bool {
+    match accounts {
+        None => true,
+        Some(accounts) => {
+            search.is_owner || search.user_id.is_some_and(|owner| accounts.contains(&owner))
+        }
+    }
+}
+
 /// List all saved searches visible to user
 #[utoipa::path(
     get,
@@ -93,28 +194,30 @@ fn repo_error(
 )]
 pub async fn list_saved_searches(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
 ) -> Result<Json<Vec<SavedSearchWithContext>>, SearchError> {
     // NAN-2033: reading saved searches requires search:view, on top of the
     // per-record ownership/visibility filtering the repository already applies.
-    require_capability(&claims, permissions::SEARCH_VIEW)?;
+    require_capability(&auth.claims, permissions::SEARCH_VIEW)?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: visibility keys off `claims.sub` (the KEY principal for API
-    // keys), NOT the key owner — an API key must not inherit the owner's
-    // group-shared searches. Owner id is used ONLY for the create ownership FK.
+    // NAN-2145 + NAN-6425: API keys see saved searches they created + public searches;
+    // human sessions see their own + public + group-shared searches.
     let searches = repo
-        .list_for_user(claims.sub)
+        .list_for_principal(saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, None, "Access denied"))?;
+    let accounts = readable_accounts(&state, &auth).await?;
+    let searches: Vec<_> =
+        searches.into_iter().filter(|s| owner_in_reach(&accounts, s)).collect();
 
     // Demo isolation: hide saved searches created by other demo users
-    let searches = if claims.roles.contains(&"demo_analyst".to_string()) {
+    let searches = if auth.claims.roles.contains(&"demo_analyst".to_string()) {
         let exclude = nanosiem_core::demo::get_other_demo_resource_ids_standalone(
             state.dual_pool.postgres(),
-            claims.sub,
+            auth.claims.sub,
             "saved_search",
         )
         .await;
@@ -150,26 +253,29 @@ pub async fn list_saved_searches(
 )]
 pub async fn list_shared_searches(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
 ) -> Result<Json<Vec<SavedSearchWithContext>>, SearchError> {
     // NAN-2033: reading saved searches requires search:view.
-    require_capability(&claims, permissions::SEARCH_VIEW)?;
+    require_capability(&auth.claims, permissions::SEARCH_VIEW)?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: group-share visibility keys off `claims.sub` (the key principal),
-    // so an API key does not inherit its owner's group-shared searches.
+    // NAN-2145 + NAN-6425: API keys see only public searches created by other principals;
+    // human sessions see public + group-shared searches owned by others.
     let searches = repo
-        .list_shared_with_user(claims.sub)
+        .list_shared_with_principal(saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, None, "Access denied"))?;
+    let accounts = readable_accounts(&state, &auth).await?;
+    let searches: Vec<_> =
+        searches.into_iter().filter(|s| owner_in_reach(&accounts, s)).collect();
 
     // Demo isolation: hide saved searches created by other demo users
-    let searches = if claims.roles.contains(&"demo_analyst".to_string()) {
+    let searches = if auth.claims.roles.contains(&"demo_analyst".to_string()) {
         let exclude = nanosiem_core::demo::get_other_demo_resource_ids_standalone(
             state.dual_pool.postgres(),
-            claims.sub,
+            auth.claims.sub,
             "saved_search",
         )
         .await;
@@ -205,17 +311,17 @@ pub async fn list_shared_searches(
 )]
 pub async fn list_my_saved_searches(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
 ) -> Result<Json<Vec<SavedSearchWithContext>>, SearchError> {
     // NAN-2033: reading saved searches requires search:view.
-    require_capability(&claims, permissions::SEARCH_VIEW)?;
+    require_capability(&auth.claims, permissions::SEARCH_VIEW)?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: ownership keys off `claims.sub` (the key principal for API keys).
+    // NAN-2145 + NAN-6425: API keys see searches created by this key; users see all theirs.
     let searches = repo
-        .list_owned_by_user(claims.sub)
+        .list_owned_by_principal(saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, None, "Access denied"))?;
     Ok(Json(searches))
@@ -239,20 +345,21 @@ pub async fn list_my_saved_searches(
 )]
 pub async fn get_saved_search(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<SavedSearchWithContext>, SearchError> {
     // NAN-2033: reading a saved search requires search:view, on top of the
     // repository's per-record ownership/visibility check below.
-    require_capability(&claims, permissions::SEARCH_VIEW)?;
+    require_capability(&auth.claims, permissions::SEARCH_VIEW)?;
+    ensure_saved_search_in_reach(&state, &auth, *id).await?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: visibility keys off `claims.sub` (the key principal), so a key
-    // does not inherit its owner's group-shared searches.
+    // NAN-2145 + NAN-6425: API keys own only saved searches they created and never
+    // inherit their owner's private or group-shared UI searches.
     let search = repo
-        .find_by_id_for_user(*id, claims.sub)
+        .find_by_id_for_principal(*id, saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, Some(*id), "You don't have access to this saved search"))?;
     Ok(Json(search))
@@ -269,7 +376,7 @@ pub async fn get_saved_search(
         (status = 200, description = "Created saved search", body = SavedSearch),
         (status = 400, description = "Invalid visibility, unknown group_ids, or a description longer than 2000 characters", body = ErrorResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Missing permission: search:save", body = ErrorResponse),
+        (status = 403, description = "Missing permission: search:save, or search:share when visibility is not private", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -279,22 +386,18 @@ pub async fn create_saved_search(
     client: Option<Extension<ClientContext>>,
     Json(request): Json<NewSavedSearch>,
 ) -> Result<Json<SavedSearch>, SearchError> {
-    if !auth.claims.has_permission(permissions::SEARCH_SAVE) {
-        return Err(SearchError::Forbidden(format!(
-            "Missing permission: {}",
-            permissions::SEARCH_SAVE
-        )));
-    }
+    require_create_capability(&auth.claims, request.visibility.as_deref())?;
     // NAN-2145: own the record under the OWNER user id. For an API key,
     // `claims.sub` is the KEY id, which violates the `saved_searches.user_id`
     // FK to `users(id)` (this path returned 500). A JWT session is unchanged.
     let user_id = ownership_user_id(&auth)?;
+    ensure_groups_in_reach(&state, &auth.claims, request.group_ids.as_deref()).await?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
     let search = repo
-        .create(&request, user_id)
+        .create_with_api_key(&request, user_id, auth.api_key_id)
         .await
         .map_err(|e| repo_error(e, None, "Access denied"))?;
 
@@ -345,20 +448,22 @@ pub async fn create_saved_search(
 )]
 pub async fn update_saved_search(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
     Path(id): Path<TypeIdParam>,
     Json(request): Json<UpdateSavedSearch>,
 ) -> Result<Json<SavedSearch>, SearchError> {
     // NAN-2033: mutating a saved search requires search:save, on top of the
     // repository's owner-only enforcement below.
-    require_capability(&claims, permissions::SEARCH_SAVE)?;
+    require_capability(&auth.claims, permissions::SEARCH_SAVE)?;
+    ensure_saved_search_in_reach(&state, &auth, *id).await?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: owner-only enforcement keys off `claims.sub` (the key principal).
+    // NAN-2145 + NAN-6425: API keys may update saved searches they created,
+    // never their owner's UI-created searches or another key's searches.
     let search = repo
-        .update(*id, &request, claims.sub)
+        .update_for_principal(*id, &request, saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, Some(*id), "Only the owner can update this saved search"))?;
     Ok(Json(search))
@@ -382,18 +487,20 @@ pub async fn update_saved_search(
 )]
 pub async fn delete_saved_search(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<serde_json::Value>, SearchError> {
     // NAN-2033: deleting a saved search requires search:save, on top of the
     // repository's owner-only enforcement below.
-    require_capability(&claims, permissions::SEARCH_SAVE)?;
+    require_capability(&auth.claims, permissions::SEARCH_SAVE)?;
+    ensure_saved_search_in_reach(&state, &auth, *id).await?;
 
     use nanosiem_core::db::repository::SavedSearchRepository;
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: owner-only enforcement keys off `claims.sub` (the key principal).
-    repo.delete(*id, claims.sub)
+    // NAN-2145 + NAN-6425: API keys may delete saved searches they created,
+    // never their owner's UI-created searches or another key's searches.
+    repo.delete_for_principal(*id, saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, Some(*id), "Only the owner can delete this saved search"))?;
     Ok(Json(serde_json::json!({"deleted": true})))
@@ -419,32 +526,41 @@ pub async fn delete_saved_search(
 )]
 pub async fn share_saved_search(
     State(state): State<SearchState>,
-    Extension(claims): Extension<TokenClaims>,
+    Extension(auth): Extension<crate::AuthContext>,
+    client: Option<Extension<ClientContext>>,
     Path(id): Path<TypeIdParam>,
     Json(request): Json<ShareSavedSearchRequest>,
 ) -> Result<Json<SavedSearchWithContext>, SearchError> {
     // NAN-2033: sharing a saved search requires search:share, on top of the
     // repository's owner-only enforcement below.
-    require_capability(&claims, permissions::SEARCH_SHARE)?;
+    require_capability(&auth.claims, permissions::SEARCH_SHARE)?;
+    ensure_groups_in_reach(&state, &auth.claims, request.group_ids.as_deref()).await?;
+    ensure_saved_search_in_reach(&state, &auth, *id).await?;
 
     use nanosiem_core::db::repository::{NotificationRepository, SavedSearchRepository};
 
     let repo = SavedSearchRepository::new(state.dual_pool.postgres().clone());
-    // NAN-2145: owner-only enforcement keys off `claims.sub` (the key principal).
+    // NAN-2145 + NAN-6425: API keys may share saved searches they created,
+    // never their owner's UI-created searches or another key's searches.
     let share_result = repo
-        .share(*id, &request, claims.sub)
+        .share_for_principal(*id, &request, saved_search_principal(&auth))
         .await
         .map_err(|e| repo_error(e, Some(*id), "Only the owner can share this saved search"))?;
+
+    let actor_user_id = auth.ownership_user_id();
+    let client = client.map(|Extension(c)| c).unwrap_or_default();
 
     // Emit audit event (actor name omitted - JWT no longer contains PII)
     state.emit_audit(
         AuditEvent::builder(AuditSource::Search, SAVED_SEARCH_SHARED)
-            .actor(Some(claims.sub), None)
+            .actor(actor_user_id, None)
+            .api_key(auth.api_key_id, None)
             .resource(
                 "saved_search",
                 Some(*id),
                 Some(share_result.search.name.clone()),
             )
+            .client_context(&client)
             .details(serde_json::json!({
                 "visibility": request.visibility,
                 "group_ids": request.group_ids,
@@ -458,13 +574,17 @@ pub async fn share_saved_search(
         let notification_repo = NotificationRepository::new(state.dual_pool.postgres().clone());
         let search_name = share_result.search.name.clone();
         // Fetch user name from database (JWT no longer contains PII)
-        let user_repo =
-            nanosiem_core::auth::UserRepository::new(state.dual_pool.postgres().clone());
-        let owner_name = user_repo
-            .get_user_by_id(claims.sub)
-            .await
-            .map(|u| u.name)
-            .unwrap_or_else(|_| "Unknown User".to_string());
+        let owner_name = if let Some(uid) = actor_user_id {
+            let user_repo =
+                nanosiem_core::auth::UserRepository::new(state.dual_pool.postgres().clone());
+            user_repo
+                .get_user_by_id(uid)
+                .await
+                .map(|u| u.name)
+                .unwrap_or_else(|_| "Unknown User".to_string())
+        } else {
+            "API Key".to_string()
+        };
 
         for affected_user in &share_result.users_who_lost_access {
             let notification = NewNotification {
@@ -479,7 +599,7 @@ pub async fn share_saved_search(
                 metadata: serde_json::json!({
                     "search_id": *id,
                     "search_name": search_name,
-                    "changed_by": claims.sub,
+                    "changed_by": actor_user_id,
                     "changed_by_name": owner_name,
                 }),
             };
@@ -568,5 +688,43 @@ mod tests {
             require_capability(&claims_with(&[permissions::SEARCH_VIEW]), permissions::SEARCH_VIEW)
                 .is_ok()
         );
+    }
+
+    /// NAN-6312: who may create a saved search, by role and visibility.
+    #[test]
+    fn creating_a_shared_search_needs_the_share_permission() {
+        use nanosiem_core::auth::mssp_session::mssp_soc_analyst_permissions;
+        let editor = vec![permissions::SEARCH_SAVE, permissions::SEARCH_SHARE];
+        let save_only = vec![permissions::SEARCH_VIEW, permissions::SEARCH_SAVE];
+        let share_only = vec![permissions::SEARCH_SHARE];
+        let viewer = vec![permissions::SEARCH_VIEW, permissions::SEARCH_EXECUTE];
+        let mssp = mssp_soc_analyst_permissions();
+        let mssp: Vec<&str> = mssp.iter().map(String::as_str).collect();
+        let demo = permissions::DEMO_PERMISSIONS.to_vec();
+        // (caller, may save privately, may save shared)
+        for (perms, private, shared) in [
+            (&editor, true, true),
+            (&save_only, true, false),
+            (&mssp, true, false),
+            (&demo, true, false),
+            (&share_only, false, false),
+            (&viewer, false, false),
+        ] {
+            let claims = claims_with(perms);
+            for (visibility, allowed) in [
+                (None, private),
+                (Some("private"), private),
+                (Some("public"), shared),
+                (Some("group"), shared),
+                (Some("PUBLIC"), shared),
+                (Some(""), shared),
+            ] {
+                let got = require_create_capability(&claims, visibility);
+                assert_eq!(got.is_ok(), allowed, "{perms:?} {visibility:?}: {got:?}");
+                if !allowed {
+                    assert!(matches!(got, Err(SearchError::Forbidden(_))));
+                }
+            }
+        }
     }
 }

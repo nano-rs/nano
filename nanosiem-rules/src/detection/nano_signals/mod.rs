@@ -15,11 +15,13 @@
 //!   and findings retry/chunking/truncation helpers.
 //! - [`pg_store`]: PostgreSQL persistence helpers for alerts, review rows, outboxes, and GDPR
 //!   batch snapshots.
+//! - [`alerted`]: the per-event alert key and the lookup of matches that already have an alert.
 //! - [`engine`]: [`NanoSignalEngine`] orchestrating Tier-0/Tier-1 rule decisions, PG alert &
 //!   outbox commits, crash recovery, GDPR fencing, gap reconciliation, case grouping / shadow
 //!   investigation / webhook hooks, [`crate::detection::finding_breaker::FindingRateBreaker`],
 //!   and findings `2004` delivery over [`NanoSignalEndpointTransport`].
 
+pub mod alerted;
 pub mod engine;
 pub mod evaluator;
 pub mod finding_2004;
@@ -31,8 +33,12 @@ pub mod transport;
 #[cfg(test)]
 mod drain_integration_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
+pub use alerted::{
+    compute_alert_dedup_hash, compute_per_event_alert_dedup_hash, find_alerted, AlertKey,
+    AlreadyAlerted, PgAlreadyAlerted, EVENT_ID_COLUMN,
+};
 pub use engine::{
     NanoSignalDrainReport, NanoSignalEngine, NanoTier1BatchReport, PendingTier0Gap,
 };

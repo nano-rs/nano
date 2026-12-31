@@ -133,12 +133,19 @@ pub fn summarize_schedule_lag(rows: &[ScheduleLagRow], now: DateTime<Utc>) -> Sc
 
 /// Read the dedicated (single-tenant) schedulable fleet and summarize it.
 /// Same fleet as `GET /api/rules/fleet-health`.
-pub async fn read_dedicated_schedule_lag(pool: &sqlx::PgPool) -> Result<ScheduleLagSummary, sqlx::Error> {
+///
+/// `visible` limits it to those rules (`RuleReadScope::visible_rule_ids`).
+pub async fn read_dedicated_schedule_lag(
+    pool: &sqlx::PgPool,
+    visible: Option<&[Uuid]>,
+) -> Result<ScheduleLagSummary, sqlx::Error> {
     let rows: Vec<(Uuid, String, Option<String>, Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
         "SELECT id, name, schedule_cron, next_run_at, NOW() FROM detection_rules \
           WHERE archived = false AND mode IN ('live', 'alerting') \
-            AND detection_mode = 'scheduled' AND schedule_cron IS NOT NULL",
+            AND detection_mode = 'scheduled' AND schedule_cron IS NOT NULL \
+            AND ($1::uuid[] IS NULL OR id = ANY($1))",
     )
+    .bind(visible)
     .fetch_all(pool)
     .await?;
     let now = rows.first().map(|r| r.4).unwrap_or_else(Utc::now);

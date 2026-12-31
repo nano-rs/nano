@@ -12,9 +12,12 @@ use sqlx::PgPool;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use super::subject_fit::{
+    build_gdpr_token_boundary_regex, build_possible_match_regex, json_text_sql, SubjectFit, SubjectMatcher,
+};
 use super::{
     AnonymizationError, AnonymizationPreview, AnonymizationRequest, AnonymizationStatus,
-    IdentifierType,
+    ErasureScope, IdentifierType,
 };
 use std::sync::{Arc, RwLock};
 
@@ -25,7 +28,7 @@ use crate::db::dual_pool::{on_cluster_clause, TableNames};
 use crate::db::DualPool;
 use crate::schema::{SchemaId, SchemaProfile};
 use crate::search::external_executor::{
-    extract_row_tenant_id, global_gdpr_redaction_cache, install_gdpr_redaction_pool,
+    global_gdpr_redaction_cache, install_gdpr_redaction_pool,
     normalize_gdpr_tenant_id, resolve_default_gdpr_tenant_id, with_gdpr_tenant,
     GdprRedactionCache, GdprTombstone,
 };
@@ -55,6 +58,8 @@ pub struct AnonymizationService {
     /// tombstone erasure (`NAN-6063` / `W10-P1-3b`). When unset, falls back to
     /// `NANO_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`.
     tenant_id: Option<String>,
+    /// Whether `tenant_id` comes from a tenant claim of the caller.
+    tenant_claimed: bool,
     /// Read-time redaction cache updated immediately after a tombstone commits
     /// durably in PostgreSQL.
     redaction_cache: Arc<GdprRedactionCache>,
@@ -77,6 +82,7 @@ impl AnonymizationService {
             profile,
             search_service,
             tenant_id: None,
+            tenant_claimed: false,
             redaction_cache: Arc::clone(global_gdpr_redaction_cache()),
         }
     }
@@ -100,6 +106,27 @@ impl AnonymizationService {
     pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
         self.tenant_id = Some(normalize_gdpr_tenant_id(&tenant_id.into()));
         self
+    }
+
+    /// Say whether the tenant of this service comes from a tenant claim of the
+    /// caller. Without one, the caller acts for the deployment itself.
+    pub fn with_tenant_claimed(mut self, claimed: bool) -> Self {
+        self.tenant_claimed = claimed;
+        self
+    }
+
+    /// What this service instance may erase.
+    pub async fn erasure_scope(&self) -> Result<ErasureScope, AnonymizationError> {
+        self.erasure_scope_for(&self.effective_tenant_id()).await
+    }
+
+    async fn erasure_scope_for(&self, tenant_id: &str) -> Result<ErasureScope, AnonymizationError> {
+        let deployment = super::deployment_tenant_names();
+        if !deployment.contains(&normalize_gdpr_tenant_id(tenant_id)) {
+            return Ok(ErasureScope::new(tenant_id, self.tenant_claimed, &deployment, true));
+        }
+        let other_tenants = other_tenants_exist(&self.pool, &deployment).await;
+        Ok(ErasureScope::new(tenant_id, self.tenant_claimed, &deployment, other_tenants))
     }
 
     /// Attach a custom [`GdprRedactionCache`] (primarily for isolated tests).
@@ -286,14 +313,16 @@ impl AnonymizationService {
         identifier_value: &str,
         justification: Option<&str>,
     ) -> Result<AnonymizationPreview, AnonymizationError> {
-        let tenant = normalize_gdpr_tenant_id(tenant_id);
+        let scope = self.erasure_scope_for(tenant_id).await?;
+        let tenant = scope.tenant().to_string();
         let trimmed = identifier_value.trim();
         if trimmed.is_empty() {
             return Err(AnonymizationError::InvalidIdentifier(
                 "Identifier cannot be empty".into(),
             ));
         }
-        Self::validate_identifier(identifier_type, trimmed)?;
+        let standard = Self::standard_identifier(identifier_type, trimmed)?;
+        let trimmed = standard.as_str();
 
         let salt = self.load_salt().await?;
         self.redaction_cache.set_salt(salt.clone());
@@ -308,27 +337,41 @@ impl AnonymizationService {
             identity_obs_affected,
             cloud_activity_affected,
             user_registry_affected,
-            limitations,
+            mut limitations,
         ) = if nanostore_mode {
-            let total_logs = self
-                .estimate_logs_nanostore_for_tenant(&tenant, identifier_type, trimmed)
-                .await?;
-            let cloud = self
-                .estimate_cloud_activity_nanostore_for_tenant(&tenant, identifier_type, trimmed)
-                .await?;
+            let mut total_logs = 0i64;
+            let mut cloud = 0i64;
+            let mut at_most = false;
+            let mut unclear = 0i64;
+            let mut whole_reads_left = MAX_WHOLE_EVENT_READS;
+            for name in scope.names() {
+                let count = self
+                    .count_subject_events(name, identifier_type, trimmed, &mut whole_reads_left)
+                    .await?;
+                total_logs = total_logs.saturating_add(count.total);
+                cloud = cloud.saturating_add(count.cloud);
+                at_most |= count.at_most;
+                unclear = unclear.saturating_add(count.unclear);
+            }
             let (logs, cloud) = Self::split_nanostore_log_and_cloud_counts(total_logs, cloud);
             let user_reg = self
-                .estimate_pg_user_registry(identifier_type, trimmed)
+                .estimate_pg_user_registry(&scope, identifier_type, trimmed)
                 .await?;
+            let count_note = at_most.then(|| {
+                "The event count is an upper limit: it includes events that only mention a longer name or address with this one in it. Those are not erased".to_string()
+            });
+            let unclear_note = (unclear > 0).then(|| {
+                format!("Will not be erased: {unclear} event(s) with a longer name or an encoded text that has this one in it. It could be another person. The event IDs are in the server log")
+            });
             (
                 logs,
                 0,
                 cloud,
                 user_reg,
-                vec![
+                count_note.into_iter().chain(unclear_note).chain([
                     "Process GUIDs are derived from host+pid, not user data — unaffected".into(),
-                    "nanostore segments are immutable; execution activates a durable tenant-scoped GDPR erasure tombstone for immediate read-time PII redaction ([REDACTED:GDPR]) and queues background physical segment rewrite, after which the tombstone identifier is scrubbed; PostgreSQL user_registry entries are anonymized directly".into(),
-                ],
+                    "nanostore segments are immutable; execution activates a durable tenant-scoped GDPR erasure tombstone for immediate read-time PII redaction ([REDACTED:GDPR]) and queues background physical segment rewrite, after which the tombstone identifier is scrubbed".into(),
+                ]).collect(),
             )
         } else {
             let ch = self.clickhouse();
@@ -352,6 +395,18 @@ impl AnonymizationService {
                 ],
             )
         };
+
+        if nanostore_mode && scope.owns_deployment_data() {
+            limitations.push("PostgreSQL user_registry entries are anonymized directly".into());
+        }
+        let left = BaselineErasure {
+            packets_without_owner: case_packets_without_owner(&self.pool, &scope, trimmed, &salt, &identifier_hash)
+                .await?
+                .len(),
+            findings_without_owner: findings_without_owner(&self.pool, &scope, trimmed).await?.len(),
+            ..BaselineErasure::default()
+        };
+        limitations.extend(ErasureGaps::new(&scope, identifier_type, nanostore_mode, left).notes());
 
         // Insert pending job
         let request_id: (Uuid,) = sqlx::query_as(
@@ -443,7 +498,7 @@ impl AnonymizationService {
         tenant_id: &str,
         request_id: Uuid,
     ) -> Result<AnonymizationRequest, AnonymizationError> {
-        let tenant = normalize_gdpr_tenant_id(tenant_id);
+        let scope = self.erasure_scope_for(tenant_id).await?;
         let salt = self.load_salt().await?;
         self.redaction_cache.set_salt(salt.clone());
 
@@ -454,7 +509,7 @@ impl AnonymizationService {
             self.ensure_tombstones_table().await?;
             let store = PgNanostoreErasureStore { pool: &self.pool };
             if let Some(staged) = store.find_staged_tombstone_any_tenant(request_id).await? {
-                if normalize_gdpr_tenant_id(&staged.tenant_id) != tenant {
+                if !scope.covers(&staged.tenant_id) {
                     return Err(AnonymizationError::InvalidIdentifier(
                         "Cross-tenant GDPR erasure execution denied".to_string(),
                     ));
@@ -483,13 +538,14 @@ impl AnonymizationService {
 
         let anon_value = &request.identifier_hash;
         let mut mutation_ids: Vec<String> = Vec::new();
+        let mut note: Option<String> = None;
 
         if self.is_nanostore_mode() {
             let store = PgNanostoreErasureStore { pool: &self.pool };
             return self
                 .execute_nanostore_erasure_with_store(
                     &store,
-                    &tenant,
+                    &scope,
                     &request,
                     &salt,
                     None,
@@ -527,11 +583,20 @@ impl AnonymizationService {
             {
                 warn!(error = %e, "Failed to anonymize user_registry (non-fatal)");
             }
-            match erase_pg_baselines_on_pool(&self.pool, &tenant, "", &salt, anon_value).await {
-                Ok(erased) if erased > 0 => {
-                    mutation_ids.push(format!("pg_baseline_episodes:{erased}"));
+            match erase_pg_baselines_on_pool(&self.pool, &scope, "", &salt, anon_value).await {
+                Ok(outcome) => {
+                    if outcome.erased > 0 {
+                        mutation_ids.push(format!("pg_baseline_episodes:{}", outcome.erased));
+                    }
+                    let gaps = ErasureGaps::new(
+                        &scope,
+                        request.identifier_type,
+                        false,
+                        outcome,
+                    );
+                    mutation_ids.extend(gaps.markers());
+                    note = gaps.note();
                 }
-                Ok(_) => {}
                 Err(e) => {
                     warn!(error = %e, "Failed to erase Postgres baseline tables for GDPR subject (non-fatal in ClickHouse mode)");
                 }
@@ -543,12 +608,14 @@ impl AnonymizationService {
                 sqlx::query(
                     r#"
                     UPDATE gdpr_anonymization_requests
-                    SET status = 'completed', completed_at = NOW(), mutation_ids = $2
+                    SET status = 'completed', completed_at = NOW(), mutation_ids = $2,
+                        error_message = $3
                     WHERE id = $1
                     "#,
                 )
                 .bind(request_id)
                 .bind(serde_json::json!(mutation_ids))
+                .bind(note.as_deref())
                 .execute(&self.pool)
                 .await?;
 
@@ -633,10 +700,37 @@ impl AnonymizationService {
     // Input validation
     // =========================================================================
 
+    /// `value`, checked, in the one spelling that every store searches for. nano-spool gets only a
+    /// hash of the decoded subject, so a spelling that decoding changes would be another subject
+    /// there than in the preview and in PostgreSQL.
+    fn standard_identifier(id_type: IdentifierType, value: &str) -> Result<String, AnonymizationError> {
+        let value = value.trim();
+        Self::validate_identifier(id_type, value)?;
+        if id_type == IdentifierType::Ip {
+            return Ok(value.parse::<std::net::Ipv6Addr>().map_or_else(|_| value.to_string(), |ip| ip.to_string()));
+        }
+        let encoded = value
+            .as_bytes()
+            .windows(3)
+            .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
+        if encoded || value.contains("  ") {
+            return Err(AnonymizationError::InvalidIdentifier(
+                "Write the name without URL encoding (such as %20) and without two spaces in a row".into(),
+            ));
+        }
+        Ok(value.to_string())
+    }
+
     /// Validate identifier value to prevent SQL injection in ClickHouse queries.
     /// Since estimation queries use string interpolation (ClickHouse client
     /// limitations), we enforce strict character whitelists per identifier type.
     fn validate_identifier(id_type: IdentifierType, value: &str) -> Result<(), AnonymizationError> {
+        if value.len() > super::subject_text::MAX_SUBJECT_LEN {
+            return Err(AnonymizationError::InvalidIdentifier(format!(
+                "Identifier is longer than {} characters",
+                super::subject_text::MAX_SUBJECT_LEN
+            )));
+        }
         let valid = match id_type {
             IdentifierType::Ip => {
                 // IPv4 or IPv6 characters only
@@ -710,63 +804,148 @@ impl AnonymizationService {
         (total.saturating_sub(cloud).max(0), cloud)
     }
 
-    /// Build a tenant-scoped OCSF nPL predicate matching a data subject in nanostore mode.
-    fn build_nanostore_subject_predicate_for_tenant(
-        tenant_id: &str,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> String {
-        let escaped_tenant = Self::escape_npl_string(&normalize_gdpr_tenant_id(tenant_id));
-        let escaped = Self::escape_npl_string(&value.to_lowercase());
-        match id_type {
-            IdentifierType::Username => format!(
-                "tenant_id=\"{escaped_tenant}\" (user.name=\"{escaped}\" OR actor.user.name=\"{escaped}\" OR user.uid=\"{escaped}\" OR actor.user.uid=\"{escaped}\")"
-            ),
-            IdentifierType::Email => format!(
-                "tenant_id=\"{escaped_tenant}\" (user.email_addr=\"{escaped}\" OR actor.user.email_addr=\"{escaped}\" OR user.name=\"{escaped}\" OR actor.user.name=\"{escaped}\")"
-            ),
-            IdentifierType::Ip => format!(
-                "tenant_id=\"{escaped_tenant}\" (src_endpoint.ip=\"{escaped}\" OR dst_endpoint.ip=\"{escaped}\" OR device.ip=\"{escaped}\")"
-            ),
-        }
+    /// nPL search for every event that has the subject anywhere in it, as the erasure does.
+    ///
+    /// It names no tenant. The search reads only segments of the tenant bound with
+    /// `with_gdpr_tenant`, and that is also how the erasure picks its events. Many events have no
+    /// `tenant_id` field, so a filter on it hides them (NAN-6332).
+    fn nanostore_subject_query(matcher: &SubjectMatcher) -> String {
+        let quoted = |piece: &String| format!("\"{}\"", Self::escape_npl_string(piece));
+        let alternatives: Vec<String> = matcher
+            .search_pieces()
+            .iter()
+            .map(|pieces| format!("({})", pieces.iter().map(quoted).collect::<Vec<_>>().join(" AND ")))
+            .collect();
+        format!("({})", alternatives.join(" OR "))
     }
 
-    /// Build a tenant-scoped OCSF nPL count query for GDPR log estimation in nanostore mode.
-    fn build_nanostore_logs_count_query_for_tenant(
-        tenant_id: &str,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> String {
-        format!(
-            "{} | stats count",
-            Self::build_nanostore_subject_predicate_for_tenant(tenant_id, id_type, value)
-        )
-    }
-
-    /// Build a tenant-scoped OCSF nPL count query for cloud/API activity estimation in nanostore mode.
-    fn build_nanostore_cloud_count_query_for_tenant(
-        tenant_id: &str,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> Option<String> {
-        match id_type {
-            IdentifierType::Username | IdentifierType::Email => Some(format!(
-                "class_uid=6003 {} | stats count",
-                Self::build_nanostore_subject_predicate_for_tenant(tenant_id, id_type, value)
-            )),
-            IdentifierType::Ip => None,
-        }
-    }
-
-    async fn nanostore_count_for_tenant(
+    /// The events of `tenant` that an erasure of `value` selects, at most `limit`. The search
+    /// finds candidates, and [`SubjectMatcher`] keeps those that certainly name the subject.
+    ///
+    /// A search row leaves out large and nested vendor fields, so a row that does not show the
+    /// subject is checked again on the whole stored event. An export returns whole events only.
+    async fn nanostore_subject_events(
         &self,
-        tenant_id: &str,
+        tenant: &str,
+        value: &str,
+        scope: &ScopeSet,
+        limit: usize,
+        mut purpose: SubjectSearch<'_>,
+    ) -> Result<SubjectEvents, AnonymizationError> {
+        use futures::StreamExt;
+
+        let matcher = SubjectMatcher::new(value)
+            .map_err(|e| AnonymizationError::InvalidIdentifier(format!("cannot search for it: {e}")))?;
+        let query = Self::nanostore_subject_query(&matcher);
+        let mut found = SubjectEvents { events: Vec::new(), unclear_ids: Vec::new(), complete: true };
+        let matcher = &matcher;
+        // The erasure also reads the deviations, which a search of `logs` leaves out.
+        for dataset in ["logs", "deviations"] {
+            let mut offset = 0usize;
+            loop {
+                let is_preview = matches!(purpose, SubjectSearch::Preview { .. });
+                let rows = if is_preview && offset == 0 { FIRST_PREVIEW_PAGE_ROWS } else { SUBJECT_PAGE_ROWS };
+                let resp = self
+                    .nanostore_search(tenant, &query, dataset, rows, offset, scope)
+                    .await?;
+                if is_preview && resp.total_count >= MAX_SUBJECT_CANDIDATES as u64 {
+                    found.complete = false;
+                    return Ok(found);
+                }
+                let page = resp.results.len();
+                offset += page;
+                let rows: Vec<(bool, serde_json::Value)> =
+                    resp.results
+                        .into_iter()
+                        .map(|row| (matcher.json_fit(&row) == SubjectFit::Sure, row))
+                        .collect();
+                if let SubjectSearch::Preview { whole_reads_left } = &mut purpose {
+                    let needed = rows.iter().filter(|(shown, _)| !shown).count();
+                    let Some(left) = whole_reads_left.checked_sub(needed) else {
+                        found.complete = false;
+                        return Ok(found);
+                    };
+                    **whole_reads_left = left;
+                }
+                // `buffered` keeps the order of the search.
+                let mut checked = futures::stream::iter(rows.into_iter().map(|(shown, row)| async move {
+                    if shown && is_preview {
+                        return Ok((SubjectFit::Sure, row));
+                    }
+                    let whole = self.nanostore_whole_event(tenant, &row, scope).await?;
+                    let fit = match &whole {
+                        _ if shown => SubjectFit::Sure,
+                        Some(event) => matcher.json_fit(event),
+                        // The search found something in it that nobody can look at now.
+                        None => SubjectFit::Unclear,
+                    };
+                    Ok::<_, AnonymizationError>((fit, whole.unwrap_or(row)))
+                }))
+                .buffered(WHOLE_EVENT_READS_AT_ONCE);
+                while let Some(event) = checked.next().await {
+                    match event? {
+                        (SubjectFit::Sure, _) if found.events.len() == limit => {
+                            found.complete = false;
+                            return Ok(found);
+                        }
+                        (SubjectFit::Sure, event) => found.events.push(event),
+                        (SubjectFit::Unclear, event) => found
+                            .unclear_ids
+                            .push(event["id"].as_str().unwrap_or_default().to_string()),
+                        (SubjectFit::Other, _) => {}
+                    }
+                }
+                if page == 0 || (offset as u64 >= resp.total_count && !resp.truncated) {
+                    break;
+                }
+                if is_preview && offset >= MAX_SUBJECT_CANDIDATES {
+                    found.complete = false;
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The event of the search row `row` with every stored field.
+    async fn nanostore_whole_event(
+        &self,
+        tenant: &str,
+        row: &serde_json::Value,
+        scope: &ScopeSet,
+    ) -> Result<Option<serde_json::Value>, AnonymizationError> {
+        let Some(svc) = self.effective_search_service() else {
+            return Ok(None);
+        };
+        let Some(id) = row.get("id").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        let event = with_gdpr_tenant(
+            normalize_gdpr_tenant_id(tenant),
+            svc.fetch_log_by_id(id, None, None, scope),
+        )
+        .await
+        .map_err(|e| AnonymizationError::ClickHouse(format!("nanostore event: {e}")))?;
+        Ok(event.map(|mut event| {
+            if let Some(fields) = event.as_object_mut() {
+                fields.entry("id").or_insert_with(|| id.into());
+            }
+            event
+        }))
+    }
+
+    async fn nanostore_search(
+        &self,
+        tenant: &str,
         query: &str,
-    ) -> Result<i64, AnonymizationError> {
-        let tenant = normalize_gdpr_tenant_id(tenant_id);
+        dataset: &str,
+        limit: usize,
+        offset: usize,
+        scope: &ScopeSet,
+    ) -> Result<crate::search::SearchResponse, AnonymizationError> {
         let Some(svc) = self.effective_search_service() else {
             return Err(AnonymizationError::ClickHouse(
-                "nanostore SearchService is not wired for GDPR estimation".to_string(),
+                "nanostore SearchService is not wired for GDPR requests".to_string(),
             ));
         };
         if !svc.has_external_executor() {
@@ -777,12 +956,13 @@ impl AnonymizationService {
         let now = Utc::now();
         let req = SearchRequest {
             query: query.to_string(),
+            // The erasure has no time limit: it also takes events with a wrong clock.
             time_range: TimeRangeInput::new(
-                now - Duration::days(3650),
-                now + Duration::minutes(5),
+                chrono::DateTime::UNIX_EPOCH,
+                now + Duration::days(3650),
             ),
-            limit: Some(1),
-            offset: Some(0),
+            limit: Some(limit),
+            offset: Some(offset),
             include_sql: Some(false),
             skip_histogram: true,
             skip_field_stats: true,
@@ -791,11 +971,22 @@ impl AnonymizationService {
             request_id: None,
             async_mode: false,
             priority: None,
-            dataset: Some("logs".to_string()),
+            dataset: Some(dataset.to_string()),
         };
-        let resp = with_gdpr_tenant(tenant, svc.search(req, &ScopeSet::unrestricted()))
+        with_gdpr_tenant(normalize_gdpr_tenant_id(tenant), svc.search(req, scope))
             .await
-            .map_err(|e| AnonymizationError::ClickHouse(format!("nanostore search: {e}")))?;
+            .map_err(|e| AnonymizationError::ClickHouse(format!("nanostore search: {e}")))
+    }
+
+    async fn nanostore_count_for_tenant(
+        &self,
+        tenant: &str,
+        query: &str,
+        dataset: &str,
+    ) -> Result<i64, AnonymizationError> {
+        let resp = self
+            .nanostore_search(tenant, query, dataset, 1, 0, &ScopeSet::unrestricted())
+            .await?;
         if let Some(first) = resp.results.first().and_then(serde_json::Value::as_object) {
             for key in ["count", "count()", "cnt", "total"] {
                 if let Some(val) = first.get(key) {
@@ -824,57 +1015,77 @@ impl AnonymizationService {
         Ok(i64::try_from(resp.total_count).unwrap_or(0))
     }
 
-    async fn estimate_logs_nanostore_for_tenant(
-        &self,
-        tenant_id: &str,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> Result<i64, AnonymizationError> {
-        let query = Self::build_nanostore_logs_count_query_for_tenant(tenant_id, id_type, value);
-        self.nanostore_count_for_tenant(tenant_id, &query).await
-    }
-
-    async fn estimate_cloud_activity_nanostore_for_tenant(
-        &self,
-        tenant_id: &str,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> Result<i64, AnonymizationError> {
-        let Some(query) =
-            Self::build_nanostore_cloud_count_query_for_tenant(tenant_id, id_type, value)
-        else {
-            return Ok(0);
-        };
-        self.nanostore_count_for_tenant(tenant_id, &query).await
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    async fn estimate_logs_nanostore(
-        &self,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> Result<i64, AnonymizationError> {
-        let tenant_id = self.effective_tenant_id();
-        self.estimate_logs_nanostore_for_tenant(&tenant_id, id_type, value)
-            .await
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    async fn estimate_cloud_activity_nanostore(
-        &self,
-        id_type: IdentifierType,
-        value: &str,
-    ) -> Result<i64, AnonymizationError> {
-        let tenant_id = self.effective_tenant_id();
-        self.estimate_cloud_activity_nanostore_for_tenant(&tenant_id, id_type, value)
-            .await
-    }
-
-    /// Execute a strictly tenant-scoped GDPR DSAR export over `SearchService`.
+    /// How many events of `tenant_id` an erasure of `value` selects.
     ///
-    /// Both the nPL query (`tenant_id="..."`) and the active GDPR redaction
-    /// context are bound to `tenant_id`, and any returned row carrying a
-    /// mismatched tenant identifier is dropped fail-closed (never cross-tenant).
+    /// For a subject in very many events it does not read them all, and the numbers are the
+    /// candidates of the search: an upper limit, marked with `at_most`.
+    pub async fn count_subject_events_for_tenant(
+        &self,
+        tenant_id: &str,
+        id_type: IdentifierType,
+        value: &str,
+    ) -> Result<SubjectEventCount, AnonymizationError> {
+        self.count_subject_events(tenant_id, id_type, value, &mut { MAX_WHOLE_EVENT_READS }).await
+    }
+
+    /// [`Self::count_subject_events_for_tenant`] that takes its reads of whole events from
+    /// `whole_reads_left`, so that the names of one tenant share one limit.
+    async fn count_subject_events(
+        &self,
+        tenant_id: &str,
+        id_type: IdentifierType,
+        value: &str,
+        whole_reads_left: &mut usize,
+    ) -> Result<SubjectEventCount, AnonymizationError> {
+        let has_cloud_count = !matches!(id_type, IdentifierType::Ip);
+        let everything = ScopeSet::unrestricted();
+        let found = self
+            .nanostore_subject_events(tenant_id, value, &everything, usize::MAX, SubjectSearch::Preview { whole_reads_left })
+            .await?;
+        if found.complete {
+            if !found.unclear_ids.is_empty() {
+                warn!(event_ids = ?found.unclear_ids, "GDPR: these events may name the person, but it could be someone else; an erasure leaves them");
+            }
+            let is_cloud = |event: &&serde_json::Value| {
+                event.get("class_uid").is_some_and(|c| c == 6003 || c == "6003")
+            };
+            return Ok(SubjectEventCount {
+                total: i64::try_from(found.events.len()).unwrap_or(i64::MAX),
+                cloud: if has_cloud_count {
+                    i64::try_from(found.events.iter().filter(is_cloud).count()).unwrap_or(i64::MAX)
+                } else {
+                    0
+                },
+                unclear: i64::try_from(found.unclear_ids.len()).unwrap_or(i64::MAX),
+                at_most: false,
+            });
+        }
+        let matcher = SubjectMatcher::new(value)
+            .map_err(|e| AnonymizationError::InvalidIdentifier(format!("cannot search for it: {e}")))?;
+        let query = Self::nanostore_subject_query(&matcher);
+        let mut total = 0i64;
+        for dataset in ["logs", "deviations"] {
+            total = total.saturating_add(
+                self.nanostore_count_for_tenant(tenant_id, &format!("{query} | stats count"), dataset)
+                    .await?,
+            );
+        }
+        let cloud = if has_cloud_count {
+            let query = format!("class_uid=6003 {query} | stats count");
+            self.nanostore_count_for_tenant(tenant_id, &query, "logs").await?
+        } else {
+            0
+        };
+        Ok(SubjectEventCount { total, cloud, unclear: 0, at_most: true })
+    }
+
+    /// Export the events of `tenant_id` that an erasure of the subject selects (access request,
+    /// GDPR Art. 15), at most `limit`.
+    ///
+    /// The search reads only segments of `tenant_id`, under every name that the preview and the
+    /// erasure cover, so nothing of another tenant can come back.
+    /// An event is not left out because it has no `tenant_id` field, or because a log source wrote
+    /// its own value there: the erasure goes by the segment as well.
     pub async fn export_subject_data_for_tenant(
         &self,
         tenant_id: &str,
@@ -883,61 +1094,40 @@ impl AnonymizationService {
         scope: &ScopeSet,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>, AnonymizationError> {
-        let tenant = normalize_gdpr_tenant_id(tenant_id);
         let trimmed = identifier_value.trim();
         if trimmed.is_empty() {
             return Err(AnonymizationError::InvalidIdentifier(
                 "Identifier cannot be empty".into(),
             ));
         }
-        Self::validate_identifier(identifier_type, trimmed)?;
+        let subject = Self::standard_identifier(identifier_type, trimmed)?;
+        let names = self.erasure_scope_for(tenant_id).await?;
+        self.export_events(names.names(), &subject, scope, limit.clamp(1, 10_000)).await
+    }
 
-        let Some(svc) = self.effective_search_service() else {
-            return Err(AnonymizationError::ClickHouse(
-                "nanostore SearchService is not wired for GDPR DSAR export".to_string(),
-            ));
-        };
-        if !svc.has_external_executor() {
-            return Err(AnonymizationError::ClickHouse(
-                "nanostore external search executor is not attached to SearchService".to_string(),
-            ));
+    /// At most `limit` events that an erasure of `subject` under the tenant names `names` selects.
+    async fn export_events(
+        &self,
+        names: &[String],
+        subject: &str,
+        scope: &ScopeSet,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, AnonymizationError> {
+        let mut events = Vec::new();
+        for name in names {
+            let left = limit - events.len();
+            if left == 0 {
+                break;
+            }
+            let found = self
+                .nanostore_subject_events(name, subject, scope, left, SubjectSearch::Export)
+                .await?;
+            if !found.unclear_ids.is_empty() {
+                warn!(event_ids = ?found.unclear_ids, "GDPR: these events may name the person, but it could be someone else; not in the export");
+            }
+            events.extend(found.events);
         }
-
-        let query =
-            Self::build_nanostore_subject_predicate_for_tenant(&tenant, identifier_type, trimmed);
-        let now = Utc::now();
-        let req = SearchRequest {
-            query,
-            time_range: TimeRangeInput::new(
-                now - Duration::days(3650),
-                now + Duration::minutes(5),
-            ),
-            limit: Some(limit.clamp(1, 10_000)),
-            offset: Some(0),
-            include_sql: Some(false),
-            skip_histogram: true,
-            skip_field_stats: true,
-            use_cache: false,
-            table_view: false,
-            request_id: None,
-            async_mode: false,
-            priority: None,
-            dataset: Some("logs".to_string()),
-        };
-
-        let resp = with_gdpr_tenant(tenant.clone(), svc.search(req, scope))
-            .await
-            .map_err(|e| AnonymizationError::ClickHouse(format!("nanostore DSAR export: {e}")))?;
-
-        Ok(resp
-            .results
-            .into_iter()
-            .filter(|row| {
-                extract_row_tenant_id(row)
-                    .map(|row_tenant| normalize_gdpr_tenant_id(&row_tenant) == tenant)
-                    .unwrap_or(true)
-            })
-            .collect())
+        Ok(events)
     }
 
     /// Execute durable Art. 17 erasure for `nanostore` through `store`.
@@ -954,14 +1144,14 @@ impl AnonymizationService {
     async fn execute_nanostore_erasure_with_store(
         &self,
         store: &dyn NanostoreErasureStore,
-        tenant_id: &str,
+        scope: &ErasureScope,
         request: &AnonymizationRequest,
         salt: &str,
         explicit_subject_identifier: Option<&str>,
     ) -> Result<AnonymizationRequest, AnonymizationError> {
         const NANOSTORE_GDPR_REDACTION_MODE: &str = "read_time_tombstone";
 
-        let tenant = normalize_gdpr_tenant_id(tenant_id);
+        let tenant = scope.tenant().to_string();
         let persist_result: Result<
             (AnonymizationRequest, Uuid, GdprTombstone, i64),
             AnonymizationError,
@@ -969,7 +1159,7 @@ impl AnonymizationService {
             store.ensure_tombstones_table().await?;
             let staged = store.find_staged_tombstone_any_tenant(request.id).await?;
             if let Some(ref existing) = staged {
-                if normalize_gdpr_tenant_id(&existing.tenant_id) != tenant {
+                if !scope.covers(&existing.tenant_id) {
                     return Err(AnonymizationError::InvalidIdentifier(
                         "Cross-tenant GDPR erasure execution denied".to_string(),
                     ));
@@ -1004,11 +1194,17 @@ impl AnonymizationService {
             };
 
             let pg_user_registry_updated = store
-                .anonymize_pg_user_registry(salt, request)
+                .anonymize_pg_user_registry(scope, salt, request)
                 .await?;
-            let pg_baselines_erased = store
-                .erase_pg_baselines(&tenant, &subject_identifier, salt, &subject_hash)
+            let baselines = store
+                .erase_pg_baselines(scope, &subject_identifier, salt, &subject_hash)
                 .await?;
+            let gaps = ErasureGaps::new(
+                scope,
+                request.identifier_type,
+                true,
+                baselines,
+            );
 
             let tombstone = GdprTombstone {
                 tenant_id: tenant.clone(),
@@ -1033,20 +1229,23 @@ impl AnonymizationService {
                     "pg_user_registry:{pg_user_registry_updated}"
                 )));
             }
-            if pg_baselines_erased > 0 {
+            if baselines.erased > 0 {
                 mutation_entries.push(serde_json::Value::String(format!(
-                    "pg_baseline_episodes:{pg_baselines_erased}"
+                    "pg_baseline_episodes:{}",
+                    baselines.erased
                 )));
             }
+            mutation_entries.extend(gaps.markers().into_iter().map(serde_json::Value::String));
             let mutation_ids = serde_json::Value::Array(mutation_entries);
 
             let completed = store
                 .persist_and_complete_erasure(
                     request,
-                    &tenant,
+                    scope,
                     tombstone_id,
                     &tombstone,
                     &mutation_ids,
+                    gaps.note().as_deref(),
                 )
                 .await?;
             Ok((completed, tombstone_id, tombstone, matched_count))
@@ -1061,7 +1260,12 @@ impl AnonymizationService {
                     tombstone.subject_hash.as_deref().unwrap_or(&request.identifier_hash),
                 );
                 self.redaction_cache.set_salt(salt.to_string());
-                self.redaction_cache.record_active_tombstone(tombstone);
+                for name in scope.names() {
+                    self.redaction_cache.record_active_tombstone(GdprTombstone {
+                        tenant_id: name.clone(),
+                        ..tombstone.clone()
+                    });
+                }
                 info!(
                     request_id = %request.id,
                     tenant_id = %tenant,
@@ -1174,12 +1378,15 @@ impl AnonymizationService {
 
     /// Estimate matching `public.user_registry` rows in PostgreSQL (used in
     /// `nanostore` mode where `user_registry` lives directly in PostgreSQL).
+    /// The table has no tenant column: it is the directory of the
+    /// deployment's own tenant, so any other tenant matches nothing in it.
     async fn estimate_pg_user_registry(
         &self,
+        scope: &ErasureScope,
         id_type: IdentifierType,
         value: &str,
     ) -> Result<i64, AnonymizationError> {
-        if matches!(id_type, IdentifierType::Ip) {
+        if matches!(id_type, IdentifierType::Ip) || !scope.owns_deployment_data() {
             return Ok(0);
         }
         let table_exists: (Option<String>,) =
@@ -1784,6 +1991,7 @@ trait NanostoreErasureStore: Send + Sync {
     ) -> Result<Option<StagedGdprTombstone>, AnonymizationError>;
     async fn anonymize_pg_user_registry(
         &self,
+        _scope: &ErasureScope,
         _salt: &str,
         _request: &AnonymizationRequest,
     ) -> Result<u64, AnonymizationError> {
@@ -1791,20 +1999,21 @@ trait NanostoreErasureStore: Send + Sync {
     }
     async fn erase_pg_baselines(
         &self,
-        _tenant_id: &str,
+        _scope: &ErasureScope,
         _subject_identifier: &str,
         _salt: &str,
         _subject_hash: &str,
-    ) -> Result<u64, AnonymizationError> {
-        Ok(0)
+    ) -> Result<BaselineErasure, AnonymizationError> {
+        Ok(BaselineErasure::default())
     }
     async fn persist_and_complete_erasure(
         &self,
         request: &AnonymizationRequest,
-        tenant_id: &str,
+        scope: &ErasureScope,
         tombstone_id: Uuid,
         tombstone: &GdprTombstone,
         mutation_ids: &serde_json::Value,
+        note: Option<&str>,
     ) -> Result<AnonymizationRequest, AnonymizationError>;
     async fn mark_request_failed(
         &self,
@@ -1828,9 +2037,15 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
 
     async fn anonymize_pg_user_registry(
         &self,
+        scope: &ErasureScope,
         salt: &str,
         request: &AnonymizationRequest,
     ) -> Result<u64, AnonymizationError> {
+        // Same rule as the estimate: the directory belongs to the
+        // deployment's own tenant.
+        if !scope.owns_deployment_data() {
+            return Ok(0);
+        }
         let Some(sql) = AnonymizationService::build_pg_user_registry_anonymize_sql(
             request.identifier_type,
         ) else {
@@ -1853,12 +2068,12 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
 
     async fn erase_pg_baselines(
         &self,
-        tenant_id: &str,
+        scope: &ErasureScope,
         subject_identifier: &str,
         salt: &str,
         subject_hash: &str,
-    ) -> Result<u64, AnonymizationError> {
-        erase_pg_baselines_on_pool(self.pool, tenant_id, subject_identifier, salt, subject_hash)
+    ) -> Result<BaselineErasure, AnonymizationError> {
+        erase_pg_baselines_on_pool(self.pool, scope, subject_identifier, salt, subject_hash)
             .await
     }
 
@@ -1893,70 +2108,94 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
     async fn persist_and_complete_erasure(
         &self,
         request: &AnonymizationRequest,
-        tenant_id: &str,
+        scope: &ErasureScope,
         tombstone_id: Uuid,
         tombstone: &GdprTombstone,
         mutation_ids: &serde_json::Value,
+        note: Option<&str>,
     ) -> Result<AnonymizationRequest, AnonymizationError> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO gdpr_erasure_tombstones
-                (id, tenant_id, subject_identifier, subject_type, request_id, subject_hash, active)
-            VALUES ($1, $2, $3, $4, $5, $6, TRUE)
-            ON CONFLICT (request_id, tenant_id) DO UPDATE SET
-                subject_identifier = CASE
-                    WHEN EXCLUDED.subject_identifier <> '' THEN EXCLUDED.subject_identifier
-                    ELSE gdpr_erasure_tombstones.subject_identifier
-                END,
-                subject_type = EXCLUDED.subject_type,
-                subject_hash = EXCLUDED.subject_hash,
-                active = TRUE
-            "#,
-        )
-        .bind(tombstone_id)
-        .bind(tenant_id)
-        .bind(&tombstone.subject_identifier)
-        .bind(&tombstone.subject_type)
-        .bind(request.id)
-        .bind(tombstone.subject_hash.as_deref().unwrap_or(""))
-        .execute(&mut *tx)
-        .await?;
-
-        // Verify the active tombstone is durably persisted for this exact
-        // `(request_id, tenant_id)` before allowing status -> 'completed'.
-        let active_count: (i64,) = sqlx::query_as(
-            r#"
-            SELECT COUNT(*)
-            FROM gdpr_erasure_tombstones
-            WHERE request_id = $1 AND tenant_id = $2 AND active = TRUE
-            "#,
-        )
-        .bind(request.id)
-        .bind(tenant_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active_count.0 < 1 {
-            return Err(AnonymizationError::ClickHouse(
-                "GDPR erasure tombstone verification failed: tombstone is not active".to_string(),
-            ));
-        }
-
-        // Round 3 #7: queue the physical erasure in the same transaction, so a completed
-        // request always has one. The job holds only the subject's digest and length.
-        let subject = tombstone.subject_identifier.trim();
-        if subject.is_empty() {
-            warn!(request_id = %request.id, "GDPR nanostore erasure has no subject; physical erasure not queued");
-        } else {
-            super::nanostore_jobs::enqueue_in_tx(&mut tx, request.id, tenant_id, subject, "redact_fields")
+        // The name the request was staged under keeps the request's own id, also
+        // when the request is run by a caller who uses the tenant's other name:
+        // the staged row holds the subject and must become the active one.
+        let staged: Option<String> =
+            sqlx::query_scalar("SELECT tenant_id FROM gdpr_erasure_tombstones WHERE request_id = $1 LIMIT 1")
+                .bind(request.id)
+                .fetch_optional(&mut *tx)
                 .await?;
+        let main_name = staged
+            .map(|name| normalize_gdpr_tenant_id(&name))
+            .filter(|name| scope.covers(name))
+            .unwrap_or_else(|| scope.tenant().to_string());
+
+        for tenant_id in scope.names().iter().map(String::as_str) {
+            let record_id = erasure_record_id(request.id, &main_name, tenant_id);
+            sqlx::query(
+                r#"
+                INSERT INTO gdpr_erasure_tombstones
+                    (id, tenant_id, subject_identifier, subject_type, request_id, subject_hash, active)
+                VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                ON CONFLICT (request_id, tenant_id) DO UPDATE SET
+                    subject_identifier = CASE
+                        WHEN EXCLUDED.subject_identifier <> '' THEN EXCLUDED.subject_identifier
+                        ELSE gdpr_erasure_tombstones.subject_identifier
+                    END,
+                    subject_type = EXCLUDED.subject_type,
+                    subject_hash = EXCLUDED.subject_hash,
+                    active = TRUE
+                "#,
+            )
+            .bind(if tenant_id == main_name { tombstone_id } else { Uuid::now_v7() })
+            .bind(tenant_id)
+            .bind(&tombstone.subject_identifier)
+            .bind(&tombstone.subject_type)
+            .bind(record_id)
+            .bind(tombstone.subject_hash.as_deref().unwrap_or(""))
+            .execute(&mut *tx)
+            .await?;
+
+            // Verify the active tombstone is durably persisted for this exact
+            // `(request_id, tenant_id)` before allowing status -> 'completed'.
+            let active_count: (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*)
+                FROM gdpr_erasure_tombstones
+                WHERE request_id = $1 AND tenant_id = $2 AND active = TRUE
+                "#,
+            )
+            .bind(record_id)
+            .bind(tenant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active_count.0 < 1 {
+                return Err(AnonymizationError::ClickHouse(
+                    "GDPR erasure tombstone verification failed: tombstone is not active".to_string(),
+                ));
+            }
+
+            // Round 3 #7: queue the physical erasure in the same transaction, so a completed
+            // request always has one. The job holds only the subject's digest and length.
+            let subject = tombstone.subject_identifier.trim();
+            if subject.is_empty() {
+                warn!(request_id = %request.id, "GDPR nanostore erasure has no subject; physical erasure not queued");
+            } else {
+                super::nanostore_jobs::enqueue_in_tx(&mut tx, record_id, tenant_id, subject, "redact_fields")
+                    .await?;
+            }
         }
 
+        // `mark_done` takes the second sentence away when the last job is done.
+        let is_running = !tombstone.subject_identifier.trim().is_empty();
+        let notes: Vec<&str> = note
+            .into_iter()
+            .chain(is_running.then_some(super::nanostore_jobs::ERASURE_RUNNING_NOTE))
+            .collect();
         let completed_row = sqlx::query_as::<_, AnonymizationRow>(
             r#"
             UPDATE gdpr_anonymization_requests
-            SET status = 'completed', completed_at = NOW(), mutation_ids = $2
+            SET status = 'completed', completed_at = NOW(), mutation_ids = $2,
+                error_message = $3
             WHERE id = $1 AND status = 'running'
             RETURNING id, identifier_type, identifier_hash, status,
                       logs_affected, identity_observations_affected,
@@ -1967,6 +2206,7 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
         )
         .bind(request.id)
         .bind(mutation_ids)
+        .bind((!notes.is_empty()).then(|| notes.join(". ")))
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| {
@@ -2000,39 +2240,6 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
         .await?;
         Ok(())
     }
-}
-
-/// Build a PostgreSQL POSIX ERE token-boundary regex matching `subject_lower` as an
-/// exact identifier token rather than an unconstrained substring (so erasing `"al"`
-/// does NOT scrub `"alert"` / `"global"`, and erasing `"10.0.0.1"` does NOT scrub
-/// `"10.0.0.100"`).
-///
-/// Returns `""` when `subject_lower` is blank.
-pub(crate) fn build_gdpr_token_boundary_regex(subject_lower: &str) -> String {
-    let trimmed = subject_lower.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let mut escaped = String::with_capacity(trimmed.len() + 8);
-    for ch in trimmed.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
-        ) {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    // IPv6 literals contain `:`, so keep `:` inside the non-delimiter boundary class for IPv6
-    // (`2001:db8::1` will not match `2001:db8::10` or `2001:db8::1:2`). For all other
-    // identifiers (usernames, emails, IPv4), `:` acts as a token delimiter (`slug::v1::alice`,
-    // `10.0.0.1:443`).
-    let boundary_class = if trimmed.contains(':') {
-        "[^a-z0-9_.:-]"
-    } else {
-        "[^a-z0-9_.-]"
-    };
-    format!("(^|{boundary_class}){escaped}($|{boundary_class})")
 }
 
 /// SQL statements for GDPR Art. 17 erasure of PostgreSQL continuous-baseline
@@ -2071,21 +2278,21 @@ const PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL: &str = "\
                ELSE triage_summary \
            END, \
            triage_packet_json = CASE \
-               WHEN triage_packet_json IS NOT NULL AND lower(triage_packet_json::text) ~ $2 THEN NULL \
+               WHEN triage_packet_json IS NOT NULL AND regexp_replace(replace(lower(triage_packet_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 THEN NULL \
                ELSE triage_packet_json \
            END, \
            front_door_attribution_json = CASE \
-               WHEN front_door_attribution_json IS NOT NULL AND lower(front_door_attribution_json::text) ~ $2 THEN NULL \
+               WHEN front_door_attribution_json IS NOT NULL AND regexp_replace(replace(lower(front_door_attribution_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 THEN NULL \
                ELSE front_door_attribution_json \
            END, \
            benign_checks_json = CASE \
-               WHEN lower(benign_checks_json::text) ~ $2 THEN '[]'::jsonb \
+               WHEN regexp_replace(replace(lower(benign_checks_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 THEN '[]'::jsonb \
                ELSE benign_checks_json \
            END, \
            measurements_json = CASE \
-               WHEN jsonb_typeof(measurements_json) = 'array' AND lower(measurements_json::text) ~ $2 THEN COALESCE( \
+               WHEN jsonb_typeof(measurements_json) = 'array' AND regexp_replace(replace(lower(measurements_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 THEN COALESCE( \
                    (SELECT jsonb_agg(elem) FROM jsonb_array_elements(measurements_json) AS elem \
-                     WHERE NOT (lower(elem::text) ~ $2)), \
+                     WHERE NOT (regexp_replace(replace(lower(elem::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2)), \
                    '[]'::jsonb \
                ) \
                ELSE measurements_json \
@@ -2096,10 +2303,10 @@ const PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL: &str = "\
        AND ( \
            lower(COALESCE(title, '')) ~ $2 \
            OR lower(COALESCE(triage_summary, '')) ~ $2 \
-           OR (triage_packet_json IS NOT NULL AND lower(triage_packet_json::text) ~ $2) \
-           OR (front_door_attribution_json IS NOT NULL AND lower(front_door_attribution_json::text) ~ $2) \
-           OR lower(benign_checks_json::text) ~ $2 \
-           OR lower(measurements_json::text) ~ $2 \
+           OR (triage_packet_json IS NOT NULL AND regexp_replace(replace(lower(triage_packet_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2) \
+           OR (front_door_attribution_json IS NOT NULL AND regexp_replace(replace(lower(front_door_attribution_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2) \
+           OR regexp_replace(replace(lower(benign_checks_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 \
+           OR regexp_replace(replace(lower(measurements_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 \
        )";
 
 const PG_GDPR_DELETE_BASELINE_RULINGS_SQL: &str = "\
@@ -2116,7 +2323,7 @@ const PG_GDPR_DELETE_BASELINE_RULINGS_SNAPSHOT_SQL: &str = "\
      WHERE lower(btrim(tenant_id)) = $1 \
        AND $2 <> '' \
        AND ruled_behaviors_json IS NOT NULL \
-       AND lower(ruled_behaviors_json::text) ~ $2";
+       AND regexp_replace(replace(lower(ruled_behaviors_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2";
 
 const PG_GDPR_DELETE_BASELINE_TRIPS_SQL: &str = "\
     DELETE FROM public.baseline_triage_trips \
@@ -2128,27 +2335,417 @@ const PG_GDPR_DELETE_BASELINE_TRIPS_SQL: &str = "\
            ) \
        )";
 
+/// `cases` has no tenant column. The owner of an attached packet is the tenant
+/// written into it when the episode was promoted, and for an older packet the
+/// tenant of the episode it names. NULL when that episode is gone too.
 #[cfg(feature = "enterprise")]
-const PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL: &str = "\
-    UPDATE public.cases \
-       SET baseline_packet_json = NULL, \
-           updated_at = NOW() \
-     WHERE baseline_packet_json IS NOT NULL \
-       AND NOT EXISTS ( \
-           SELECT 1 FROM public.baseline_episodes other_ep \
-            WHERE other_ep.id::text = COALESCE(baseline_packet_json->>'episode_id', '') \
-              AND lower(btrim(other_ep.tenant_id)) <> $1 \
-       ) \
-       AND ( \
-           ($2 <> '' AND lower(btrim(COALESCE(baseline_packet_json->'packet'->>'subject', ''))) = $2) \
-           OR ($4 <> '' AND COALESCE(baseline_packet_json->'packet'->>'subject', '') <> '' \
-               AND encode(sha256(convert_to($3 || lower(btrim(baseline_packet_json->'packet'->>'subject')), 'UTF8')), 'hex') = $4) \
-           OR ($2 <> '' AND jsonb_typeof(baseline_packet_json->'packet'->'measurements') = 'array' AND EXISTS ( \
-               SELECT 1 FROM jsonb_array_elements(baseline_packet_json->'packet'->'measurements') AS m \
-                WHERE lower(btrim(COALESCE(m->>'object', ''))) = $2 \
-           )) \
-           OR ($5 <> '' AND lower(baseline_packet_json::text) ~ $5) \
-       )";
+macro_rules! packet_owner_sql {
+    () => {
+        "COALESCE( \
+             NULLIF(lower(btrim(baseline_packet_json->>'tenant_id')), ''), \
+             (SELECT NULLIF(lower(btrim(other_ep.tenant_id)), '') FROM public.baseline_episodes other_ep \
+               WHERE other_ep.id::text = baseline_packet_json->>'episode_id'))"
+    };
+}
+
+/// Whether a packet names the subject (`$1`, salt `$2`, hash `$3`, regex `$4`).
+#[cfg(feature = "enterprise")]
+macro_rules! packet_names_subject_sql {
+    () => {
+        "(($1 <> '' AND lower(btrim(COALESCE(baseline_packet_json->'packet'->>'subject', ''))) = $1) \
+          OR ($3 <> '' AND COALESCE(baseline_packet_json->'packet'->>'subject', '') <> '' \
+              AND encode(sha256(convert_to($2 || lower(btrim(baseline_packet_json->'packet'->>'subject')), 'UTF8')), 'hex') = $3) \
+          OR ($1 <> '' AND jsonb_typeof(baseline_packet_json->'packet'->'measurements') = 'array' AND EXISTS ( \
+              SELECT 1 FROM jsonb_array_elements(baseline_packet_json->'packet'->'measurements') AS m \
+               WHERE lower(btrim(COALESCE(m->>'object', ''))) = $1)) \
+          OR ($4 <> '' AND regexp_replace(replace(lower(baseline_packet_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $4))"
+    };
+}
+
+/// Erase the packets of the tenant names in `$5`, and with `$6` also those
+/// whose owner is unknown.
+#[cfg(feature = "enterprise")]
+const PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL: &str = concat!(
+    "UPDATE public.cases SET baseline_packet_json = NULL, updated_at = NOW() \
+      WHERE baseline_packet_json IS NOT NULL AND COALESCE(",
+    packet_owner_sql!(),
+    " = ANY($5), $6) AND ",
+    packet_names_subject_sql!()
+);
+
+#[cfg(feature = "enterprise")]
+const PG_GDPR_CASE_PACKETS_WITHOUT_OWNER_SQL: &str = concat!(
+    "SELECT id::text FROM public.cases WHERE baseline_packet_json IS NOT NULL AND ",
+    packet_owner_sql!(),
+    " IS NULL AND ",
+    packet_names_subject_sql!(),
+    " ORDER BY 1"
+);
+
+/// Write the owner into packets that do not name it, while their episode is
+/// still there to tell.
+#[cfg(feature = "enterprise")]
+const PG_GDPR_STAMP_CASE_PACKET_OWNERS_SQL: &str = "\
+    UPDATE public.cases c \
+       SET baseline_packet_json = jsonb_set(c.baseline_packet_json, '{tenant_id}', to_jsonb(lower(btrim(ep.tenant_id)))) \
+      FROM public.baseline_episodes ep \
+     WHERE jsonb_typeof(c.baseline_packet_json) = 'object' \
+       AND COALESCE(btrim(c.baseline_packet_json->>'tenant_id'), '') = '' \
+       AND ep.id::text = c.baseline_packet_json->>'episode_id' \
+       AND btrim(ep.tenant_id) <> ''";
+
+/// Write the owning tenant into every case packet that does not name one yet
+/// and whose episode still exists. Call it before episodes are deleted: later,
+/// nothing tells whose packet it is.
+pub async fn stamp_case_packet_owners(pool: &PgPool) -> Result<u64, AnonymizationError> {
+    #[cfg(feature = "enterprise")]
+    if cases_baseline_packet_col_exists(pool).await? {
+        let stamped = sqlx::query(PG_GDPR_STAMP_CASE_PACKET_OWNERS_SQL).execute(pool).await?;
+        return Ok(stamped.rows_affected());
+    }
+    let _ = pool;
+    Ok(0)
+}
+
+/// Events read per search page for a preview or an export.
+const SUBJECT_PAGE_ROWS: usize = 5_000;
+
+/// The first page of a preview is small: its total already tells whether there are too many.
+const FIRST_PREVIEW_PAGE_ROWS: usize = 200;
+
+/// With this many candidate events a preview settles for an upper limit.
+const MAX_SUBJECT_CANDIDATES: usize = 20_000;
+
+/// One preview reads at most this many whole events to be certain, over all datasets and names.
+const MAX_WHOLE_EVENT_READS: usize = 200;
+const WHOLE_EVENT_READS_AT_ONCE: usize = 8;
+
+/// What [`AnonymizationService::nanostore_subject_events`] is for.
+enum SubjectSearch<'a> {
+    /// Only counts, and may stop early.
+    Preview { whole_reads_left: &'a mut usize },
+    /// Returns whole events and reads every candidate until its limit.
+    Export,
+}
+
+/// Result of [`AnonymizationService::nanostore_subject_events`].
+struct SubjectEvents {
+    events: Vec<serde_json::Value>,
+    /// Events that an erasure leaves because they could name someone else.
+    unclear_ids: Vec<String>,
+    /// Whether every candidate was read.
+    complete: bool,
+}
+
+/// How many events an erasure selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubjectEventCount {
+    pub total: i64,
+    /// Those of class API Activity (6003), part of `total`.
+    pub cloud: i64,
+    /// Events that an erasure leaves because they could name someone else. 0 with `at_most`,
+    /// where they are part of `total`.
+    pub unclear: i64,
+    /// The numbers are an upper limit.
+    pub at_most: bool,
+}
+
+/// What [`erase_pg_baselines_on_pool`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BaselineErasure {
+    erased: u64,
+    /// Matching case packets that were left alone: nobody knows their owner.
+    packets_without_owner: usize,
+    /// The same for findings that wait for delivery.
+    findings_without_owner: usize,
+    /// Records left because the text could be about someone else.
+    unclear: usize,
+}
+
+/// What a request leaves alone, to be told in the preview, the result and the
+/// stored record.
+struct ErasureGaps {
+    directory_skipped: bool,
+    left: BaselineErasure,
+}
+
+impl ErasureGaps {
+    fn new(
+        scope: &ErasureScope,
+        id_type: IdentifierType,
+        nanostore_mode: bool,
+        left: BaselineErasure,
+    ) -> Self {
+        Self {
+            directory_skipped: nanostore_mode
+                && !scope.owns_deployment_data()
+                && !matches!(id_type, IdentifierType::Ip),
+            left,
+        }
+    }
+
+    /// For people.
+    fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.directory_skipped {
+            notes.push(
+                "Not changed: the user directory (PostgreSQL user_registry). It belongs to the deployment's own tenant, not to this one".into(),
+            );
+        }
+        if self.left.packets_without_owner > 0 {
+            notes.push(format!(
+                "Not erased: {} matching baseline packet(s) attached to cases. nano cannot tell which tenant they belong to. The case IDs are in the server log",
+                self.left.packets_without_owner
+            ));
+        }
+        if self.left.findings_without_owner > 0 {
+            notes.push(format!(
+                "Not erased: {} finding(s) that wait for delivery and may name this person. They have no tenant, so nano cannot tell whose they are. Their IDs are in the server log",
+                self.left.findings_without_owner
+            ));
+        }
+        if self.left.unclear > 0 {
+            notes.push(format!(
+                "Not erased: {} baseline record(s) with a longer name or an encoded text that has this one in it. It could be another person. The record IDs are in the server log",
+                self.left.unclear
+            ));
+        }
+        notes
+    }
+
+    fn note(&self) -> Option<String> {
+        Some(self.notes().join(". ")).filter(|note| !note.is_empty())
+    }
+
+    /// For the stored `mutation_ids`.
+    fn markers(&self) -> Vec<String> {
+        let mut markers = Vec::new();
+        if self.directory_skipped {
+            markers.push("pg_user_registry_skipped:not_this_tenant".into());
+        }
+        for (marker, count) in [
+            ("case_packets_skipped_unknown_owner", self.left.packets_without_owner),
+            ("findings_skipped_unknown_owner", self.left.findings_without_owner),
+            ("pg_baseline_records_unclear", self.left.unclear),
+        ] {
+            if count > 0 {
+                markers.push(format!("{marker}:{count}"));
+            }
+        }
+        markers
+    }
+}
+
+/// Whether the installation has data or roles of a tenant that is not one of `deployment`. Rows
+/// named `default` do not count: an installation that got its name later still has them.
+///
+/// The answer decides whether data without a tenant may be erased. So a check that fails, or a
+/// table that a migration should have made and that is missing, counts as another tenant.
+pub(crate) async fn other_tenants_exist(pool: &PgPool, deployment: &[String]) -> bool {
+    const CHECKS: &[(&str, &str)] = &[
+        (
+            "public.roles",
+            "SELECT EXISTS (SELECT 1 FROM public.roles WHERE lower(btrim(name)) LIKE 'tenant:%' \
+                AND btrim(substr(lower(btrim(name)), 8)) <> ALL($1))",
+        ),
+        (
+            "public.baseline_definitions",
+            "SELECT EXISTS (SELECT 1 FROM public.baseline_definitions \
+              WHERE lower(btrim(tenant_id)) <> ALL($1 || ARRAY['default', '']))",
+        ),
+        (
+            "public.baseline_episodes",
+            "SELECT EXISTS (SELECT 1 FROM public.baseline_episodes \
+              WHERE lower(btrim(tenant_id)) <> ALL($1 || ARRAY['default', '']))",
+        ),
+        (
+            "public.nanostore_findings_outbox",
+            "SELECT EXISTS (SELECT 1 FROM public.nanostore_findings_outbox \
+              WHERE lower(btrim(COALESCE(tenant_hdr, ''))) <> ALL($1 || ARRAY['default', '']))",
+        ),
+        (
+            "public.nanostore_gdpr_erase_jobs",
+            "SELECT EXISTS (SELECT 1 FROM public.nanostore_gdpr_erase_jobs \
+              WHERE lower(btrim(tenant_id)) <> ALL($1 || ARRAY['default', '']))",
+        ),
+        #[cfg(feature = "enterprise")]
+        (
+            "public.cases",
+            "SELECT EXISTS (SELECT 1 FROM public.cases WHERE baseline_packet_json IS NOT NULL \
+                AND lower(btrim(COALESCE(baseline_packet_json->>'tenant_id', ''))) \
+                    <> ALL($1 || ARRAY['default', '']))",
+        ),
+    ];
+    // nano-spool makes this table itself, and only when it keeps its catalog in PostgreSQL. A
+    // single node has no such table, so a missing one says nothing.
+    const SEGMENTS: &str = "SELECT EXISTS (SELECT 1 FROM public.nanostore_segments s, unnest(s.tenant_ids) AS t(name) \
+              WHERE lower(btrim(t.name)) <> ALL($1 || ARRAY['default', '']))";
+    let segments: Result<bool, sqlx::Error> =
+        sqlx::query_scalar("SELECT to_regclass('public.nanostore_segments') IS NOT NULL")
+            .fetch_one(pool)
+            .await;
+    let segments = (!matches!(segments, Ok(false))).then_some(("public.nanostore_segments", SEGMENTS));
+    for (table, sql) in CHECKS.iter().copied().chain(segments) {
+        match sqlx::query_scalar::<_, bool>(sql).bind(deployment).fetch_one(pool).await {
+            Ok(false) => {}
+            Ok(true) => return true,
+            Err(e) => {
+                warn!(table, error = %e, "GDPR: cannot tell whether other tenants exist; assuming that they do");
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The cases whose packet names the subject but not its owner, when the scope
+/// may not erase those. Their IDs go to the log for the operator.
+async fn case_packets_without_owner(
+    pool: &PgPool,
+    scope: &ErasureScope,
+    subject_identifier: &str,
+    salt: &str,
+    subject_hash: &str,
+) -> Result<Vec<String>, AnonymizationError> {
+    #[cfg(feature = "enterprise")]
+    {
+        let episodes: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.baseline_episodes') IS NOT NULL")
+                .fetch_one(pool)
+                .await?;
+        if !scope.owns_unknown_data() && episodes && cases_baseline_packet_col_exists(pool).await? {
+            let subject = subject_identifier.trim().to_ascii_lowercase();
+            let cases: Vec<String> = sqlx::query_scalar(PG_GDPR_CASE_PACKETS_WITHOUT_OWNER_SQL)
+                .bind(&subject)
+                .bind(salt)
+                .bind(subject_hash.trim().to_ascii_lowercase())
+                .bind(build_gdpr_token_boundary_regex(&subject))
+                .fetch_all(pool)
+                .await?;
+            if !cases.is_empty() {
+                warn!(case_ids = ?cases, "GDPR: baseline packets of these cases match, but their tenant is unknown; not erased");
+            }
+            return Ok(cases);
+        }
+    }
+    let _ = (pool, scope, subject_identifier, salt, subject_hash);
+    Ok(Vec::new())
+}
+
+/// Findings that wait for delivery, name the subject and have no tenant, when nano cannot tell
+/// whose they are. The detection engine writes no tenant for signals of the tenant `default`.
+/// With one tenant they are its own and the scope covers `default`, so the erasure job of that
+/// name takes them.
+const PG_GDPR_FINDINGS_WITHOUT_OWNER_SQL: &str = concat!(
+    "SELECT id::text FROM public.nanostore_findings_outbox \
+      WHERE delivered_at IS NULL AND COALESCE(btrim(tenant_hdr), '') = '' AND ",
+    json_text_sql!("finding"),
+    " ~ $1 ORDER BY id"
+);
+
+async fn findings_without_owner(
+    pool: &PgPool,
+    scope: &ErasureScope,
+    subject_identifier: &str,
+) -> Result<Vec<String>, AnonymizationError> {
+    let possible = build_possible_match_regex(&subject_identifier.to_ascii_lowercase());
+    let present: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.nanostore_findings_outbox') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if possible.is_empty() || !present || scope.owns_unknown_data() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> =
+        sqlx::query_scalar(PG_GDPR_FINDINGS_WITHOUT_OWNER_SQL).bind(&possible).fetch_all(pool).await?;
+    if !ids.is_empty() {
+        warn!(finding_ids = ?ids, "GDPR: these findings wait for delivery and may match, but they have no tenant; not erased");
+    }
+    Ok(ids)
+}
+
+/// `(table, SQL)` for the records of the tenant names in `$1` where the regex `$2` still finds
+/// the subject after the erasure.
+macro_rules! unclear_sql {
+    ($table:literal, $owner:literal) => {
+        (
+            concat!("public.", $table),
+            concat!(
+                "SELECT to_jsonb(t)->>'id' FROM public.", $table, " t WHERE ", $owner, " AND ",
+                json_text_sql!("to_jsonb(t) - 'id' - 'tenant_id'"),
+                " ~ $2 ORDER BY 1"
+            ),
+        )
+    };
+}
+
+const PG_GDPR_UNCLEAR_BASELINE_SQL: &[(&str, &str)] = &[
+    unclear_sql!("baseline_episodes", "lower(btrim(tenant_id)) = ANY($1)"),
+    unclear_sql!("baseline_episode_rulings", "lower(btrim(tenant_id)) = ANY($1)"),
+    unclear_sql!("baseline_triage_trips", "lower(btrim(tenant_id)) = ANY($1)"),
+    // The text of a built-in definition is nano's own.
+    unclear_sql!("baseline_definitions", "lower(btrim(tenant_id)) = ANY($1) AND origin = 'custom'"),
+    unclear_sql!("baseline_entity_tags", "lower(btrim(tenant_id)) = ANY($1)"),
+    unclear_sql!("baseline_change_windows", "lower(btrim(tenant_id)) = ANY($1)"),
+    unclear_sql!("risk_signal_outbox", "lower(btrim(tenant_id)) = ANY($1)"),
+    #[cfg(feature = "enterprise")]
+    unclear_sql!(
+        "hunt_suppressions",
+        "EXISTS (SELECT 1 FROM unnest($1) AS n(name) \
+           WHERE starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || n.name || ':') \
+              OR (n.name = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')))"
+    ),
+];
+
+#[cfg(feature = "enterprise")]
+const PG_GDPR_UNCLEAR_CASE_PACKETS_SQL: &str = concat!(
+    "SELECT id::text FROM public.cases WHERE baseline_packet_json IS NOT NULL AND ",
+    packet_owner_sql!(),
+    " = ANY($1) AND ",
+    json_text_sql!("baseline_packet_json - 'tenant_id' - 'episode_id'"),
+    " ~ $2 ORDER BY 1"
+);
+
+/// Counts the baseline records that an erasure left because the text could be about someone
+/// else. Only their IDs go to the log.
+async fn unclear_baseline_records(
+    pool: &PgPool,
+    scope: &ErasureScope,
+    subject_identifier: &str,
+) -> Result<usize, AnonymizationError> {
+    let possible = build_possible_match_regex(&subject_identifier.to_ascii_lowercase());
+    if possible.is_empty() {
+        return Ok(0);
+    }
+    let mut checks = PG_GDPR_UNCLEAR_BASELINE_SQL.to_vec();
+    #[cfg(feature = "enterprise")]
+    if cases_baseline_packet_col_exists(pool).await? {
+        let episodes: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.baseline_episodes') IS NOT NULL")
+                .fetch_one(pool)
+                .await?;
+        if episodes {
+            checks.push(("public.cases", PG_GDPR_UNCLEAR_CASE_PACKETS_SQL));
+        }
+    }
+    let mut count = 0;
+    for (table, sql) in checks {
+        let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await?;
+        if !present {
+            continue;
+        }
+        let ids: Vec<Option<String>> =
+            sqlx::query_scalar(sql).bind(scope.names()).bind(&possible).fetch_all(pool).await?;
+        if !ids.is_empty() {
+            warn!(table, ids = ?ids, "GDPR: these records may match, but they could be about another person; not erased");
+            count += ids.len();
+        }
+    }
+    Ok(count)
+}
 
 #[cfg(feature = "enterprise")]
 async fn cases_baseline_packet_col_exists(pool: &PgPool) -> Result<bool, AnonymizationError> {
@@ -2173,18 +2770,22 @@ async fn cases_baseline_packet_col_exists(_pool: &PgPool) -> Result<bool, Anonym
 #[cfg(feature = "enterprise")]
 async fn scrub_cases_baseline_packet_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: &str,
+    scope: &ErasureScope,
     subject_lower: &str,
     salt: &str,
     hash_lower: &str,
     token_regex: &str,
 ) -> Result<u64, AnonymizationError> {
+    // The packets this request does not touch must keep their owner when their
+    // episode is deleted below.
+    sqlx::query(PG_GDPR_STAMP_CASE_PACKET_OWNERS_SQL).execute(&mut **tx).await?;
     let scrubbed = sqlx::query(PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL)
-        .bind(tenant)
         .bind(subject_lower)
         .bind(salt)
         .bind(hash_lower)
         .bind(token_regex)
+        .bind(scope.names())
+        .bind(scope.owns_unknown_data())
         .execute(&mut **tx)
         .await?
         .rows_affected();
@@ -2194,7 +2795,7 @@ async fn scrub_cases_baseline_packet_in_tx(
 #[cfg(not(feature = "enterprise"))]
 async fn scrub_cases_baseline_packet_in_tx(
     _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    _tenant: &str,
+    _scope: &ErasureScope,
     _subject_lower: &str,
     _salt: &str,
     _hash_lower: &str,
@@ -2218,11 +2819,11 @@ const PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL: &str = "\
                ELSE updated_by \
            END, \
            enabled = CASE \
-               WHEN origin = 'custom' AND spec_json IS NOT NULL AND lower(spec_json::text) ~ $2 THEN FALSE \
+               WHEN origin = 'custom' AND spec_json IS NOT NULL AND regexp_replace(replace(lower(spec_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 THEN FALSE \
                ELSE enabled \
            END, \
            spec_json = CASE \
-               WHEN origin = 'custom' AND spec_json IS NOT NULL AND lower(spec_json::text) ~ $2 THEN NULL \
+               WHEN origin = 'custom' AND spec_json IS NOT NULL AND regexp_replace(replace(lower(spec_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2 THEN NULL \
                ELSE spec_json \
            END, \
            updated_at = NOW() \
@@ -2232,7 +2833,7 @@ const PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL: &str = "\
            (origin = 'custom' AND ( \
                lower(COALESCE(name, '')) ~ $2 \
                OR lower(COALESCE(description, '')) ~ $2 \
-               OR (spec_json IS NOT NULL AND lower(spec_json::text) ~ $2) \
+               OR (spec_json IS NOT NULL AND regexp_replace(replace(lower(spec_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2) \
            )) \
            OR (updated_by IS NOT NULL AND lower(updated_by) ~ $2) \
        )";
@@ -2294,14 +2895,16 @@ const PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL: &str = "\
     DELETE FROM public.hunt_suppressions \
      WHERE ( \
            starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || $1 || ':') \
-           OR ($1 = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
+           OR ($6 AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
        ) \
        AND ( \
            ($2 <> '' AND lower(btrim(COALESCE(entity_value, ''))) = $2) \
            OR ($4 <> '' AND COALESCE(entity_value, '') <> '' \
                AND encode(sha256(convert_to($3 || lower(btrim(entity_value)), 'UTF8')), 'hex') = $4) \
            OR ($5 <> '' AND starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:') \
-               AND lower(fingerprint) ~ $5) \
+               AND substr(lower(fingerprint), 1 + length(CASE \
+                       WHEN starts_with(lower(fingerprint), 'baseline_noise:t:' || $1 || ':') \
+                       THEN 'baseline_noise:t:' || $1 || ':' ELSE 'baseline_noise:' END)) ~ $5) \
        )";
 
 #[cfg(feature = "enterprise")]
@@ -2309,11 +2912,11 @@ const PG_GDPR_DELETE_HUNT_SUPPRESSIONS_BEHAVIORS_SQL: &str = "\
     DELETE FROM public.hunt_suppressions \
      WHERE ( \
            starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || $1 || ':') \
-           OR ($1 = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
+           OR ($3 AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
        ) \
        AND $2 <> '' \
        AND suppressed_behaviors_json IS NOT NULL \
-       AND lower(suppressed_behaviors_json::text) ~ $2";
+       AND regexp_replace(replace(lower(suppressed_behaviors_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $2";
 
 #[cfg(feature = "enterprise")]
 const PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL: &str = "\
@@ -2321,7 +2924,7 @@ const PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL: &str = "\
        SET reason = '[REDACTED:GDPR]' \
      WHERE ( \
            starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || $1 || ':') \
-           OR ($1 = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
+           OR ($3 AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
        ) \
        AND $2 <> '' \
        AND reason IS NOT NULL \
@@ -2359,6 +2962,7 @@ async fn scrub_hunt_suppressions_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     behaviors_col_exists: bool,
     tenant: &str,
+    owns_unknown_data: bool,
     subject_lower: &str,
     salt: &str,
     hash_lower: &str,
@@ -2370,6 +2974,7 @@ async fn scrub_hunt_suppressions_in_tx(
         .bind(salt)
         .bind(hash_lower)
         .bind(token_regex)
+        .bind(owns_unknown_data)
         .execute(&mut **tx)
         .await?
         .rows_affected();
@@ -2379,6 +2984,7 @@ async fn scrub_hunt_suppressions_in_tx(
             sqlx::query(PG_GDPR_DELETE_HUNT_SUPPRESSIONS_BEHAVIORS_SQL)
                 .bind(tenant)
                 .bind(token_regex)
+                .bind(owns_unknown_data)
                 .execute(&mut **tx)
                 .await?
                 .rows_affected();
@@ -2389,6 +2995,7 @@ async fn scrub_hunt_suppressions_in_tx(
         let scrubbed_supp_reasons = sqlx::query(PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL)
             .bind(tenant)
             .bind(token_regex)
+            .bind(owns_unknown_data)
             .execute(&mut **tx)
             .await?
             .rows_affected();
@@ -2403,6 +3010,7 @@ async fn scrub_hunt_suppressions_in_tx(
     _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     _behaviors_col_exists: bool,
     _tenant: &str,
+    _owns_unknown_data: bool,
     _subject_lower: &str,
     _salt: &str,
     _hash_lower: &str,
@@ -2417,8 +3025,26 @@ const PG_GDPR_DELETE_RISK_SIGNAL_OUTBOX_SQL: &str = "\
        AND ( \
            ($2 <> '' AND lower(btrim(entity)) = $2) \
            OR ($4 <> '' AND encode(sha256(convert_to($3 || lower(btrim(entity)), 'UTF8')), 'hex') = $4) \
-           OR ($5 <> '' AND lower(payload_json::text) ~ $5) \
+           OR ($5 <> '' AND regexp_replace(replace(lower(payload_json::text), '\\\\', chr(1)), '\\\\(u00[01][0-9a-f]|[nrtbf\"])', ' ', 'g') ~ $5) \
        )";
+
+/// The request id that the tombstone and the physical job of one tenant name
+/// carry. The tenant's main name has the request's own id. The job table takes
+/// one row per id, so any other name gets an id worked out from the request and
+/// the name: always the same one, so a retry adds nothing.
+fn erasure_record_id(request_id: Uuid, main_name: &str, name: &str) -> Uuid {
+    if name == main_name {
+        return request_id;
+    }
+    let digest = Sha256::new()
+        .chain_update(b"gdpr-erasure-name:")
+        .chain_update(request_id.as_bytes())
+        .chain_update(name.as_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
 
 /// Erase / scrub all PostgreSQL continuous-baseline records (`baseline_episodes`,
 /// `baseline_episode_rulings`, `baseline_triage_trips`, `baseline_definitions`,
@@ -2429,11 +3055,11 @@ const PG_GDPR_DELETE_RISK_SIGNAL_OUTBOX_SQL: &str = "\
 /// databases without migrations 436/439/440/441/9000200/9000203 remain clean no-ops.
 async fn erase_pg_baselines_on_pool(
     pool: &PgPool,
-    tenant_id: &str,
+    scope: &ErasureScope,
     subject_identifier: &str,
     salt: &str,
     subject_hash: &str,
-) -> Result<u64, AnonymizationError> {
+) -> Result<BaselineErasure, AnonymizationError> {
     let episodes_exists: (Option<String>,) =
         sqlx::query_as("SELECT to_regclass('public.baseline_episodes')::text")
             .fetch_one(pool)
@@ -2490,10 +3116,12 @@ async fn erase_pg_baselines_on_pool(
         && risk_outbox_exists.0.is_none()
         && !cases_packet_col_exists
     {
-        return Ok(0);
+        return Ok(BaselineErasure {
+            findings_without_owner: findings_without_owner(pool, scope, subject_identifier).await?.len(),
+            ..BaselineErasure::default()
+        });
     }
 
-    let tenant = normalize_gdpr_tenant_id(tenant_id);
     let subject_lower = subject_identifier.trim().to_ascii_lowercase();
     let hash_lower = subject_hash.trim().to_ascii_lowercase();
     let token_regex = build_gdpr_token_boundary_regex(&subject_lower);
@@ -2501,67 +3129,11 @@ async fn erase_pg_baselines_on_pool(
 
     let mut tx = pool.begin().await?;
 
-    if episodes_exists.0.is_some() {
-        // ON DELETE CASCADE on `baseline_episode_rulings` and `baseline_triage_trips`
-        // deletes child rows for every deleted episode in the same transaction.
-        let deleted = sqlx::query(PG_GDPR_DELETE_BASELINE_EPISODES_SQL)
-            .bind(&tenant)
-            .bind(&subject_lower)
-            .bind(salt)
-            .bind(&hash_lower)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(deleted);
-
-        if !token_regex.is_empty() {
-            let scrubbed = sqlx::query(PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL)
-                .bind(&tenant)
-                .bind(&token_regex)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            total_affected = total_affected.saturating_add(scrubbed);
-        }
-    }
-
-    if rulings_exists.0.is_some() {
-        let deleted_rulings = sqlx::query(PG_GDPR_DELETE_BASELINE_RULINGS_SQL)
-            .bind(&tenant)
-            .bind(&subject_lower)
-            .bind(salt)
-            .bind(&hash_lower)
-            .bind(&token_regex)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(deleted_rulings);
-
-        if rulings_snapshot_col_exists.0 && !token_regex.is_empty() {
-            let deleted_snapshot_rulings = sqlx::query(PG_GDPR_DELETE_BASELINE_RULINGS_SNAPSHOT_SQL)
-                .bind(&tenant)
-                .bind(&token_regex)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            total_affected = total_affected.saturating_add(deleted_snapshot_rulings);
-        }
-    }
-
-    if trips_exists.0.is_some() {
-        let deleted_trips = sqlx::query(PG_GDPR_DELETE_BASELINE_TRIPS_SQL)
-            .bind(&tenant)
-            .bind(&token_regex)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(deleted_trips);
-    }
-
+    // First: an older packet names its owner only through its episode.
     if cases_packet_col_exists && episodes_exists.0.is_some() {
         let scrubbed_cases = scrub_cases_baseline_packet_in_tx(
             &mut tx,
-            &tenant,
+            scope,
             &subject_lower,
             salt,
             &hash_lower,
@@ -2571,89 +3143,156 @@ async fn erase_pg_baselines_on_pool(
         total_affected = total_affected.saturating_add(scrubbed_cases);
     }
 
-    if definitions_exists.0.is_some() && !token_regex.is_empty() {
-        let scrubbed_defs = sqlx::query(PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL)
-            .bind(&tenant)
-            .bind(&token_regex)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(scrubbed_defs);
-    }
+    for tenant in scope.names().iter().cloned() {
+        if episodes_exists.0.is_some() {
+            // ON DELETE CASCADE on `baseline_episode_rulings` and `baseline_triage_trips`
+            // deletes child rows for every deleted episode in the same transaction.
+            let deleted = sqlx::query(PG_GDPR_DELETE_BASELINE_EPISODES_SQL)
+                .bind(&tenant)
+                .bind(&subject_lower)
+                .bind(salt)
+                .bind(&hash_lower)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(deleted);
 
-    if entity_tags_exists.0.is_some() {
-        let deleted_tags = sqlx::query(PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL)
-            .bind(&tenant)
-            .bind(&subject_lower)
-            .bind(salt)
-            .bind(&hash_lower)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(deleted_tags);
+            if !token_regex.is_empty() {
+                let scrubbed = sqlx::query(PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL)
+                    .bind(&tenant)
+                    .bind(&token_regex)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                total_affected = total_affected.saturating_add(scrubbed);
+            }
+        }
 
-        if !token_regex.is_empty() {
-            let scrubbed_tag_notes = sqlx::query(PG_GDPR_SCRUB_BASELINE_ENTITY_TAGS_NOTES_SQL)
+        if rulings_exists.0.is_some() {
+            let deleted_rulings = sqlx::query(PG_GDPR_DELETE_BASELINE_RULINGS_SQL)
+                .bind(&tenant)
+                .bind(&subject_lower)
+                .bind(salt)
+                .bind(&hash_lower)
+                .bind(&token_regex)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(deleted_rulings);
+
+            if rulings_snapshot_col_exists.0 && !token_regex.is_empty() {
+                let deleted_snapshot_rulings = sqlx::query(PG_GDPR_DELETE_BASELINE_RULINGS_SNAPSHOT_SQL)
+                    .bind(&tenant)
+                    .bind(&token_regex)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                total_affected = total_affected.saturating_add(deleted_snapshot_rulings);
+            }
+        }
+
+        if trips_exists.0.is_some() {
+            let deleted_trips = sqlx::query(PG_GDPR_DELETE_BASELINE_TRIPS_SQL)
                 .bind(&tenant)
                 .bind(&token_regex)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            total_affected = total_affected.saturating_add(scrubbed_tag_notes);
+            total_affected = total_affected.saturating_add(deleted_trips);
         }
-    }
 
-    if change_windows_exists.0.is_some() {
-        let deleted_windows = sqlx::query(PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL)
-            .bind(&tenant)
-            .bind(&subject_lower)
-            .bind(salt)
-            .bind(&hash_lower)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(deleted_windows);
-
-        if !token_regex.is_empty() {
-            let scrubbed_windows = sqlx::query(PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL)
+        if definitions_exists.0.is_some() && !token_regex.is_empty() {
+            let scrubbed_defs = sqlx::query(PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL)
                 .bind(&tenant)
                 .bind(&token_regex)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            total_affected = total_affected.saturating_add(scrubbed_windows);
+            total_affected = total_affected.saturating_add(scrubbed_defs);
         }
-    }
 
-    if hunt_suppressions_exists {
-        let hunt_supp_affected = scrub_hunt_suppressions_in_tx(
-            &mut tx,
-            hunt_supp_behaviors_col_exists,
-            &tenant,
-            &subject_lower,
-            salt,
-            &hash_lower,
-            &token_regex,
-        )
-        .await?;
-        total_affected = total_affected.saturating_add(hunt_supp_affected);
-    }
+        if entity_tags_exists.0.is_some() {
+            let deleted_tags = sqlx::query(PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL)
+                .bind(&tenant)
+                .bind(&subject_lower)
+                .bind(salt)
+                .bind(&hash_lower)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(deleted_tags);
 
-    if risk_outbox_exists.0.is_some() {
-        let deleted_outbox = sqlx::query(PG_GDPR_DELETE_RISK_SIGNAL_OUTBOX_SQL)
-            .bind(&tenant)
-            .bind(&subject_lower)
-            .bind(salt)
-            .bind(&hash_lower)
-            .bind(&token_regex)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        total_affected = total_affected.saturating_add(deleted_outbox);
+            if !token_regex.is_empty() {
+                let scrubbed_tag_notes = sqlx::query(PG_GDPR_SCRUB_BASELINE_ENTITY_TAGS_NOTES_SQL)
+                    .bind(&tenant)
+                    .bind(&token_regex)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                total_affected = total_affected.saturating_add(scrubbed_tag_notes);
+            }
+        }
+
+        if change_windows_exists.0.is_some() {
+            let deleted_windows = sqlx::query(PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL)
+                .bind(&tenant)
+                .bind(&subject_lower)
+                .bind(salt)
+                .bind(&hash_lower)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(deleted_windows);
+
+            if !token_regex.is_empty() {
+                let scrubbed_windows = sqlx::query(PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL)
+                    .bind(&tenant)
+                    .bind(&token_regex)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                total_affected = total_affected.saturating_add(scrubbed_windows);
+            }
+        }
+
+        if hunt_suppressions_exists {
+            let hunt_supp_affected = scrub_hunt_suppressions_in_tx(
+                &mut tx,
+                hunt_supp_behaviors_col_exists,
+                &tenant,
+                scope.owns_unknown_data(),
+                &subject_lower,
+                salt,
+                &hash_lower,
+                &token_regex,
+            )
+            .await?;
+            total_affected = total_affected.saturating_add(hunt_supp_affected);
+        }
+
+        if risk_outbox_exists.0.is_some() {
+            let deleted_outbox = sqlx::query(PG_GDPR_DELETE_RISK_SIGNAL_OUTBOX_SQL)
+                .bind(&tenant)
+                .bind(&subject_lower)
+                .bind(salt)
+                .bind(&hash_lower)
+                .bind(&token_regex)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(deleted_outbox);
+        }
     }
 
     tx.commit().await?;
-    Ok(total_affected)
+    let without_owner =
+        case_packets_without_owner(pool, scope, subject_identifier, salt, subject_hash).await?;
+    Ok(BaselineErasure {
+        erased: total_affected,
+        packets_without_owner: without_owner.len(),
+        findings_without_owner: findings_without_owner(pool, scope, subject_identifier).await?.len(),
+        unclear: unclear_baseline_records(pool, scope, subject_identifier).await?,
+    })
 }
 
 // =========================================================================
@@ -2726,6 +3365,13 @@ impl From<AnonymizationRow> for AnonymizationRequest {
 mod ocsf_anonymization_tests {
     use super::AnonymizationService as A;
 
+    use crate::gdpr::ErasureScope;
+
+    /// A tenant that is not the deployment's own.
+    fn tenant_only(tenant: &str) -> ErasureScope {
+        ErasureScope::new(tenant, true, &["deployment".to_string()], true)
+    }
+
     #[test]
     fn quote_anon_col_dotted_vs_reserved_vs_bare() {
         // dotted OCSF columns are double-quoted (else CH reads `a.b` as table.col)
@@ -2782,6 +3428,7 @@ mod ocsf_anonymization_tests {
 
     #[tokio::test]
     async fn nanostore_gdpr_estimation_routes_through_search_service_without_clickhouse() {
+        use crate::gdpr::SubjectEventCount;
         use crate::auth::ScopeSet;
         use crate::db::DualPool;
         use crate::gdpr::IdentifierType;
@@ -2798,7 +3445,8 @@ mod ocsf_anonymization_tests {
 
         #[derive(Default)]
         struct RecordingExecutor {
-            queries: Mutex<Vec<String>>,
+            queries: Mutex<Vec<(String, String)>>,
+            whole_reads: std::sync::atomic::AtomicUsize,
         }
 
         #[async_trait]
@@ -2808,15 +3456,27 @@ mod ocsf_anonymization_tests {
                 request: SearchRequest,
                 _scope: &ScopeSet,
             ) -> Result<SearchResponse, SearchError> {
-                self.queries.lock().unwrap().push(request.query.clone());
-                let count = if request.query.contains("class_uid=6003") {
-                    4
+                let tenant = crate::search::external_executor::current_gdpr_tenant();
+                self.queries.lock().unwrap().push((tenant.unwrap_or_default(), request.query.clone()));
+                let tenant = self.queries.lock().unwrap().last().unwrap().0.clone();
+                // `busy` has far too many candidates. The rows of `hidden` do not show the subject.
+                let total = if tenant == "busy" { 500_000 } else { 0 };
+                // One cloud event, one other event, and one of another person.
+                let results = if tenant == "busy" || tenant == "hidden" {
+                    let rows = if request.dataset.as_deref() == Some("logs") { 150 } else { 0 };
+                    (0..rows).map(|n| serde_json::json!({"id": format!("e{n}"), "class_uid": 3002})).collect()
+                } else if request.dataset.as_deref() == Some("logs") {
+                    vec![
+                        serde_json::json!({"id": "p1", "class_uid": 6003, "actor": {"user": {"name": "Alice", "email_addr": "alice@example.com"}}}),
+                        serde_json::json!({"id": "p2", "class_uid": 3002, "message": "alice, alice@example.com, 203.0.113.5"}),
+                        serde_json::json!({"id": "p3", "class_uid": 3002, "message": "mary.alice@example.com.au 203.0.113.50"}),
+                    ]
                 } else {
-                    17
+                    Vec::new()
                 };
                 Ok(SearchResponse {
-                    results: vec![serde_json::json!({ "count": count })],
-                    total_count: 1,
+                    total_count: total.max(results.len() as u64),
+                    results,
                     execution_time_ms: 1,
                     server_wall_ms: Some(1),
                     queue_wait_ms: None,
@@ -2856,12 +3516,19 @@ mod ocsf_anonymization_tests {
 
             async fn fetch_log_by_id(
                 &self,
-                _id: &str,
+                id: &str,
                 _time_range: Option<&TimeRangeInput>,
                 _source_type: Option<&str>,
                 _scope: &ScopeSet,
             ) -> Result<Option<serde_json::Value>, SearchError> {
-                unimplemented!()
+                self.whole_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // The events of `hidden` cannot be read any more.
+                Ok(match id {
+                    "p1" => Some(serde_json::json!({"class_uid": 6003, "actor": {"user": {"name": "Alice", "email_addr": "alice@example.com"}}})),
+                    "p2" => Some(serde_json::json!({"class_uid": 3002, "message": "alice, alice@example.com, 203.0.113.5"})),
+                    "p3" => Some(serde_json::json!({"class_uid": 3002, "message": "mary.alice@example.com.au 203.0.113.50"})),
+                    _ => None,
+                })
             }
 
             async fn get_dynamic_field_inventory(
@@ -2903,44 +3570,49 @@ mod ocsf_anonymization_tests {
         let svc = A::new(pg, dual).with_search_service(search_svc);
         assert!(svc.is_nanostore_mode());
 
-        let logs_user = svc
-            .estimate_logs_nanostore(IdentifierType::Username, "Alice")
-            .await
-            .expect("nanostore username log count must succeed without ClickHouse");
-        assert_eq!(logs_user, 17);
-
-        let logs_email = svc
-            .estimate_logs_nanostore(IdentifierType::Email, "Alice@Example.com")
-            .await
-            .expect("nanostore email log count must succeed");
-        assert_eq!(logs_email, 17);
-
-        let logs_ip = svc
-            .estimate_logs_nanostore(IdentifierType::Ip, "203.0.113.5")
-            .await
-            .expect("nanostore IP log count must succeed");
-        assert_eq!(logs_ip, 17);
-
-        let cloud_user = svc
-            .estimate_cloud_activity_nanostore(IdentifierType::Username, "Alice")
-            .await
-            .expect("nanostore cloud count must succeed");
-        assert_eq!(cloud_user, 4);
-
-        let cloud_ip = svc
-            .estimate_cloud_activity_nanostore(IdentifierType::Ip, "203.0.113.5")
-            .await
-            .expect("IP cloud count must return 0 without querying");
-        assert_eq!(cloud_ip, 0);
+        for (id_type, value, total, cloud, unclear) in [
+            (IdentifierType::Username, "Alice", 2, 1, 1),
+            (IdentifierType::Email, "Alice@Example.com", 2, 1, 1),
+            (IdentifierType::Ip, "203.0.113.5", 1, 0, 0),
+        ] {
+            let count = svc
+                .count_subject_events_for_tenant(" Acme ", id_type, value)
+                .await
+                .expect("nanostore count must succeed without ClickHouse");
+            assert_eq!(count, SubjectEventCount { total, cloud, unclear, at_most: false }, "{value}");
+        }
 
         let recorded = stub.queries.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 4);
-        assert!(recorded[0].contains("tenant_id=\"default\""));
-        assert!(recorded[0].contains("user.name=\"alice\""));
-        assert!(recorded[1].contains("user.email_addr=\"alice@example.com\""));
-        assert!(recorded[2].contains("src_endpoint.ip=\"203.0.113.5\""));
-        assert!(recorded[3].contains("class_uid=6003"));
-        assert!(recorded[3].contains("tenant_id=\"default\""));
+        assert!(!recorded.is_empty());
+        for (tenant, query) in &recorded {
+            assert_eq!(tenant, "acme", "the search is bound to the tenant");
+            assert!(!query.contains("tenant_id"), "events without the field count too: {query}");
+        }
+        assert!(recorded[0].1.contains("\"alice\""));
+        assert!(recorded[2].1.contains("\"alice@example.com\""));
+        assert!(recorded[2].1.contains("\"alice%40example.com\""));
+
+        // Far too many candidates: the first page tells, and no event is read.
+        let reads = || stub.whole_reads.load(std::sync::atomic::Ordering::SeqCst);
+        let before = reads();
+        let busy = svc.count_subject_events_for_tenant("busy", IdentifierType::Username, "alice").await.unwrap();
+        assert!(busy.at_most);
+        assert_eq!(reads(), before);
+
+        // An event that cannot be read is unclear. Both names of a tenant share one limit.
+        let mut left = super::MAX_WHOLE_EVENT_READS;
+        let mut count = async || {
+            svc.count_subject_events("hidden", IdentifierType::Username, "alice", &mut left).await.unwrap()
+        };
+        assert_eq!(count().await, SubjectEventCount { total: 0, cloud: 0, unclear: 150, at_most: false });
+        assert!(count().await.at_most);
+        assert_eq!(reads(), before + 150);
+
+        // The export covers every name of the tenant, as the preview and the erasure do.
+        let everything = ScopeSet::unrestricted();
+        let names = ["acme".to_string(), "default".to_string()];
+        assert_eq!(svc.export_events(&names, "alice", &everything, 50).await.unwrap().len(), 4);
+        assert_eq!(svc.export_events(&names, "alice", &everything, 3).await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -2999,10 +3671,11 @@ mod ocsf_anonymization_tests {
             async fn persist_and_complete_erasure(
                 &self,
                 request: &AnonymizationRequest,
-                _tenant_id: &str,
+                _scope: &ErasureScope,
                 _tombstone_id: Uuid,
                 tombstone: &GdprTombstone,
                 mutation_ids: &serde_json::Value,
+                _note: Option<&str>,
             ) -> Result<AnonymizationRequest, AnonymizationError> {
                 self.active.lock().unwrap().push(tombstone.clone());
                 self.statuses
@@ -3053,13 +3726,12 @@ mod ocsf_anonymization_tests {
                         "message": "Login by alice@example.com from 198.51.100.7"
                     }),
                 ];
-                let filtered: Vec<serde_json::Value> = if request.query.contains("tenant_id=\"tenant-a\"") {
-                    rows.into_iter().filter(|r| r["tenant_id"] == "tenant-a").collect()
-                } else if request.query.contains("tenant_id=\"tenant-b\"") {
-                    rows.into_iter().filter(|r| r["tenant_id"] == "tenant-b").collect()
-                } else {
-                    rows
-                };
+                // The real executor reads only the bound tenant's segments.
+                let tenant = crate::search::external_executor::current_gdpr_tenant().unwrap_or_default();
+                let filtered: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter(|r| r["tenant_id"] == tenant && request.dataset.as_deref() == Some("logs"))
+                    .collect();
                 Ok(SearchResponse {
                     total_count: filtered.len() as u64,
                     results: filtered,
@@ -3131,7 +3803,7 @@ mod ocsf_anonymization_tests {
         );
 
         let completed = svc
-            .execute_nanostore_erasure_with_store(&store, "tenant-a", &req, salt, None)
+            .execute_nanostore_erasure_with_store(&store, &tenant_only("tenant-a"), &req, salt, None)
             .await
             .expect("erasure must persist tombstone and complete");
         assert_eq!(completed.status, AnonymizationStatus::Completed);
@@ -3205,15 +3877,6 @@ mod ocsf_anonymization_tests {
                 .unwrap()
                 .contains("alice@example.com")
         );
-        assert!(
-            raw_exec
-                .recorded_queries
-                .lock()
-                .unwrap()
-                .last()
-                .unwrap()
-                .contains("tenant_id=\"tenant-b\"")
-        );
     }
 
     #[tokio::test]
@@ -3246,10 +3909,11 @@ mod ocsf_anonymization_tests {
             async fn persist_and_complete_erasure(
                 &self,
                 _request: &AnonymizationRequest,
-                _tenant_id: &str,
+                _scope: &ErasureScope,
                 _tombstone_id: Uuid,
                 _tombstone: &GdprTombstone,
                 _mutation_ids: &serde_json::Value,
+                _note: Option<&str>,
             ) -> Result<AnonymizationRequest, AnonymizationError> {
                 Err(AnonymizationError::ClickHouse(
                     "simulated PG tombstone write failure".to_string(),
@@ -3307,7 +3971,7 @@ mod ocsf_anonymization_tests {
             failed_calls: Mutex::new(Vec::new()),
         };
         let err = svc
-            .execute_nanostore_erasure_with_store(&store, "tenant-a", &req, salt, None)
+            .execute_nanostore_erasure_with_store(&store, &tenant_only("tenant-a"), &req, salt, None)
             .await
             .expect_err("DB write failure must NOT falsely mark request completed");
         assert!(err.to_string().contains("simulated PG tombstone write failure"));
@@ -3320,7 +3984,7 @@ mod ocsf_anonymization_tests {
         // 2. Cross-tenant execution attempt -> MUST be denied fail-closed WITHOUT
         //    mutating the victim tenant's request status to `'failed'`.
         let cross_err = svc
-            .execute_nanostore_erasure_with_store(&store, "tenant-b", &req, salt, None)
+            .execute_nanostore_erasure_with_store(&store, &tenant_only("tenant-b"), &req, salt, None)
             .await
             .expect_err("cross-tenant erasure execution must be rejected");
         assert!(cross_err.to_string().contains("Cross-tenant"));
@@ -3340,7 +4004,7 @@ mod ocsf_anonymization_tests {
         assert!(
             svc.execute_nanostore_erasure_with_store(
                 &pg_store,
-                "tenant-a",
+                &tenant_only("tenant-a"),
                 &req,
                 salt,
                 Some("bob@example.com"),
@@ -3387,25 +4051,8 @@ mod ocsf_anonymization_tests {
     fn rc16_gdpr_ocsf_predicates_include_uid_device_ip_and_email_addr() {
         use crate::gdpr::IdentifierType;
 
-        // Nanostore nPL predicates include OCSF 1.x user.uid / actor.user.uid and device.ip
-        let user_pred = A::build_nanostore_subject_predicate_for_tenant(
-            "acme",
-            IdentifierType::Username,
-            "jdoe",
-        );
-        assert!(user_pred.contains("user.uid=\"jdoe\""), "got: {user_pred}");
-        assert!(
-            user_pred.contains("actor.user.uid=\"jdoe\""),
-            "got: {user_pred}"
-        );
-
-        let ip_pred = A::build_nanostore_subject_predicate_for_tenant(
-            "acme",
-            IdentifierType::Ip,
-            "10.0.0.42",
-        );
-        assert!(ip_pred.contains("device.ip=\"10.0.0.42\""), "got: {ip_pred}");
-
+        // Nanostore searches the whole event, so `user.uid` and `device.ip` need no list
+        // (`the_preview_the_export_and_the_erasure_select_the_same_events` in nanosiem-api).
         // ClickHouse OCSF Email estimation and DELETE match user.email_addr + actor.user.email_addr
         let ch_email_where = A::ocsf_ch_estimate_logs_where(IdentifierType::Email, "alice@example.com");
         assert!(ch_email_where.contains("lower(\"user.email_addr\") = 'alice@example.com'"));
@@ -3469,7 +4116,7 @@ mod ocsf_anonymization_tests {
 
         struct UserRegistryRecordingStore {
             staged: StagedGdprTombstone,
-            pg_anonymized_calls: Mutex<Vec<(String, IdentifierType)>>,
+            pg_anonymized_calls: Mutex<Vec<(String, String, IdentifierType)>>,
         }
 
         #[async_trait]
@@ -3485,22 +4132,24 @@ mod ocsf_anonymization_tests {
             }
             async fn anonymize_pg_user_registry(
                 &self,
+                scope: &ErasureScope,
                 salt: &str,
                 request: &AnonymizationRequest,
             ) -> Result<u64, AnonymizationError> {
                 self.pg_anonymized_calls
                     .lock()
                     .unwrap()
-                    .push((salt.to_string(), request.identifier_type));
+                    .push((scope.tenant().to_string(), salt.to_string(), request.identifier_type));
                 Ok(2)
             }
             async fn persist_and_complete_erasure(
                 &self,
                 request: &AnonymizationRequest,
-                _tenant_id: &str,
+                _scope: &ErasureScope,
                 _tombstone_id: Uuid,
                 _tombstone: &GdprTombstone,
                 mutation_ids: &serde_json::Value,
+                _note: Option<&str>,
             ) -> Result<AnonymizationRequest, AnonymizationError> {
                 let mut done = request.clone();
                 done.status = AnonymizationStatus::Completed;
@@ -3555,16 +4204,45 @@ mod ocsf_anonymization_tests {
         };
 
         let completed = svc
-            .execute_nanostore_erasure_with_store(&store, "tenant-a", &req, salt, None)
+            .execute_nanostore_erasure_with_store(&store, &tenant_only("tenant-a"), &req, salt, None)
             .await
             .expect("nanostore erasure must anonymize PG user_registry and complete");
 
         let calls = store.pg_anonymized_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], ("rc16-salt".to_string(), IdentifierType::Email));
+        assert_eq!(
+            calls[0],
+            ("tenant-a".to_string(), "rc16-salt".to_string(), IdentifierType::Email)
+        );
         let meta = completed.mutation_ids.as_array().unwrap();
         assert!(meta.iter().any(|v| v == "pg_user_registry:2"), "got: {meta:?}");
         assert!(meta.iter().any(|v| v == "matched_count:15"), "got: {meta:?}");
+    }
+
+    /// Every store has to look for the same subject, and nano-spool only gets a hash of the
+    /// decoded one (NAN-6332).
+    #[test]
+    fn a_subject_has_one_spelling_in_every_store() {
+        use crate::gdpr::{nanostore_jobs::gdpr_fold, IdentifierType};
+        for (id_type, typed, stored) in [
+            (IdentifierType::Ip, "2001:0DB8:0:0:0:0:0:1", "2001:db8::1"),
+            (IdentifierType::Ip, "0:0:0:0:0:ffff:10.0.0.1", "::ffff:10.0.0.1"),
+            (IdentifierType::Ip, "10.0.0.1", "10.0.0.1"),
+            (IdentifierType::Email, "50%off@corp.local", "50%off@corp.local"),
+            (IdentifierType::Username, " John Doe ", "John Doe"),
+        ] {
+            let got = A::standard_identifier(id_type, typed).unwrap();
+            assert_eq!(got, stored);
+            assert_eq!(gdpr_fold(&got), got.to_ascii_lowercase(), "decoding does not change it");
+        }
+        for (id_type, bad) in [
+            (IdentifierType::Email, "a%20b@corp.local"),
+            (IdentifierType::Email, "user%2f1@corp.local"),
+            (IdentifierType::Username, "john  doe"),
+        ] {
+            let err = A::standard_identifier(id_type, bad).unwrap_err().to_string();
+            assert!(err.contains("%20") && err.contains("two spaces"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -3734,7 +4412,8 @@ mod ocsf_anonymization_tests {
         assert!(!al_re.is_match("alert on global escalated episode for alice"));
         assert!(al_re.is_match(r#"{"subject":"al","reason":"approved"}"#));
         assert!(al_re.is_match("custom_slug::v1::al"));
-        assert!(al_re.is_match("user al@corp.example signed in"));
+        // NAN-6332: this is another person's address, or at least not certainly the user `al`.
+        assert!(!al_re.is_match("user al@corp.example signed in"));
 
         let ip_re = regex::Regex::new(&super::build_gdpr_token_boundary_regex("10.0.0.1")).unwrap();
         assert!(!ip_re.is_match(r#"{"ip":"10.0.0.100"}"#));
@@ -3748,3 +4427,7 @@ mod ocsf_anonymization_tests {
         assert!(v6_re.is_match(r#"{"ip":"2001:db8::1"}"#));
     }
 }
+
+#[cfg(test)]
+#[path = "tenant_scope_db_tests.rs"]
+mod tenant_scope_db_tests;

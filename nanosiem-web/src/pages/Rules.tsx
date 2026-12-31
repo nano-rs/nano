@@ -14,6 +14,8 @@ import {
   useDetectionStats,
   useTodayCounts,
   useAlertCounts,
+  useAlertVelocity,
+  useFleetHealth,
   useSchedulingLag,
 } from '@/hooks/use-api';
 import { useAuth } from '@/contexts/AuthContext';
@@ -50,7 +52,7 @@ import {
   type BandId,
   type SeverityKey,
 } from '@/components/rules/helpers';
-import { RulesStatsStrip } from '@/components/rules/RulesStatsStrip';
+import { RulesOverview } from '@/components/rules/RulesOverview';
 import {
   RulesFilterBar,
   type RulesModeFilter,
@@ -364,9 +366,11 @@ export function Rules() {
   const { data: apiRules, loading, error: rulesError, refetch } = useDetections();
   const { data: stats } = useDetectionStats(28);
   const { data: todayCounts, refetch: refetchTodayCounts } = useTodayCounts();
-  // NAN-1541: scope alert counts to security detections so observability monitor
-  // alerts never leak into this page.
+  // NAN-1541: scope alert counts/velocity to security detections so observability
+  // monitor alerts never leak into this page.
   const { data: alertCounts } = useAlertCounts(['detection']);
+  const { data: alertVelocity } = useAlertVelocity(24, ['detection']);
+  const { data: fleetHealth } = useFleetHealth();
   const { data: schedulingLag } = useSchedulingLag();
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -463,6 +467,12 @@ export function Rules() {
       ),
     [grouped],
   );
+
+  const bandsByRuleId = useMemo(() => {
+    const map = new Map<string, BandId>();
+    for (const item of items) map.set(item.view.id, item.band);
+    return map;
+  }, [items]);
 
   // Fleet stats computed over the full rule set (reconciled with todayCounts + stats).
   const statsSummary = useMemo(() => {
@@ -720,7 +730,7 @@ export function Rules() {
   const deletePlural = deleteCount === 1 ? '' : 's';
 
   return (
-    <div className="w-full px-6 pt-5 pb-6">
+    <div className="w-full px-1 sm:px-6 pt-5 pb-6">
       {/* Header row */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-2.5">
         <h1 className="flex-1 basis-[240px] m-0 text-[20px] font-semibold leading-tight tracking-tight text-foreground">
@@ -761,15 +771,18 @@ export function Rules() {
         )}
       </div>
 
-      {/* 4 open typographic stats */}
-      <RulesStatsStrip
-        liveCount={statsSummary.liveCount}
-        stagingCount={statsSummary.stagingCount}
-        pausedCount={statsSummary.pausedCount}
-        totalCount={rules.length}
-        alerts24h={alertCounts?.total ?? 0}
+      {/* 4-card overview stack: fleet dot matrix, firing velocity, silent review, fleet health */}
+      <RulesOverview
+        rules={rules}
+        bandsByRuleId={bandsByRuleId}
         silentCount={statsSummary.silentCount}
+        alerts24h={alertCounts?.total ?? 0}
+        velocity={alertVelocity}
+        fleetHealth={fleetHealth}
         schedulingLag={schedulingLag}
+        activeSeverity={severity}
+        onSelectSeverity={(s) => setSeverity(severity === s ? 'all' : s)}
+        onReviewSilent={() => navigate('/rules/tuning?tab=silent')}
       />
 
       {/* Single-row filter bar */}
@@ -856,7 +869,7 @@ export function Rules() {
             ) : null
           }
         >
-          <div className="overflow-x-auto">
+          <div className="-mx-3 w-[calc(100%+1.5rem)] overflow-x-auto px-3">
             <div className="min-w-[640px]">
               {visibleGroups.map((entry, idx) => (
                 <RuleListGroup

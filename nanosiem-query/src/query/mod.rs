@@ -11,6 +11,7 @@
 //!   `TimeRange`/`SqlGenError` types)
 
 mod ast;
+mod exact_term;
 pub mod clickhouse_sql_gen;
 pub mod complexity;
 pub mod generated_sql_tripwire;
@@ -31,6 +32,7 @@ pub mod sql_to_npl;
 pub mod validation;
 
 pub use ast::*;
+pub use exact_term::{npl_exact_any, npl_exact_keyword, npl_exact_term};
 #[doc(hidden)]
 pub use clickhouse_sql_gen::escape_identifier;
 pub use clickhouse_sql_gen::field_analysis::OCSF_TABLE_VIEW_FIELDS;
@@ -135,6 +137,7 @@ pub use validation::{
     collect_derived_fields,
     contains_aggregation,
     contains_join,
+    contains_prevalence_command,
     contains_risk_command,
     is_aggregation_command,
     is_stateless_single_event_query,

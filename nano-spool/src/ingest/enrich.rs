@@ -1687,6 +1687,18 @@ impl IocEntry {
     }
 }
 
+/// The one key form both the indicator index and every lookup use: surrounding whitespace and the
+/// DNS root dot(s) removed, so `evil.example.` and `evil.example` are the same name whichever
+/// side carries the dot. Values with a `/` (URLs) keep their dots. Never allocates.
+#[inline]
+fn ioc_lookup_key(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.ends_with('.') || trimmed.contains('/') {
+        return trimmed;
+    }
+    trimmed.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
 /// Immutable IOC matcher fronted by a **`BinaryFuse8` negative pre-filter** (`~3 ns` miss!).
 pub struct IocMatcher {
     fuse: Option<BinaryFuse8>,
@@ -1720,7 +1732,7 @@ impl IocMatcher {
     pub fn from_entries(items: Vec<IocEntry>) -> Self {
         let mut entries: HashMap<String, Vec<IocEntry>> = HashMap::with_capacity(items.len());
         for mut item in items {
-            item.indicator = item.indicator.trim().to_ascii_lowercase();
+            item.indicator = ioc_lookup_key(&item.indicator).to_ascii_lowercase();
             if item.indicator.is_empty() {
                 continue;
             }
@@ -1785,7 +1797,7 @@ impl IocMatcher {
         if self.entries.is_empty() {
             return (None, true);
         }
-        let trimmed = raw_indicator.trim();
+        let trimmed = ioc_lookup_key(raw_indicator);
         if trimmed.is_empty() {
             return (None, true);
         }
@@ -4084,7 +4096,7 @@ fn collect_record_ioc_hits_with_parsed(
         .and_then(|q| q.get("hostname"))
         .and_then(JsonValue::as_str)
     {
-        check_val(&mut hits, fuse_rejects, qhost.trim_end_matches('.'));
+        check_val(&mut hits, fuse_rejects, qhost);
     }
 
     // 3. HTTP request URL hostname
@@ -6074,6 +6086,19 @@ impl PrevalenceBuilder {
         self.window_days
     }
 
+    /// Update the builder's sliding-window length (clamped `>= 1`).
+    pub fn set_window_days(&mut self, window_days: u16) {
+        self.window_days = window_days.max(1);
+    }
+
+    /// Clamp any future-skewed `max_seen_event_ms` watermark down to `max_ms` so a corrupt future
+    /// timestamp in persisted state cannot evict valid historical buckets.
+    pub fn clamp_max_seen_event_ms(&mut self, max_ms: i64) {
+        if self.max_seen_event_ms != i64::MIN && self.max_seen_event_ms > max_ms {
+            self.max_seen_event_ms = max_ms;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -6295,7 +6320,7 @@ impl PrevalenceBuilder {
             let tenant = if raw_tenant.trim().is_empty() {
                 DEFAULT_TENANT_ID.to_string()
             } else {
-                raw_tenant.trim().to_string()
+                raw_tenant.trim().to_ascii_lowercase()
             };
             let day = rec.last_seen_ms.div_euclid(MS_PER_DAY) as i32;
             if rec.last_seen_ms > self.max_seen_event_ms {
@@ -6325,6 +6350,75 @@ impl PrevalenceBuilder {
         seeded
     }
 
+    /// Fold a single observation `(tenant_id, kind, value, host_hash, event_time_ms, count)`
+    /// directly into the tenant-scoped daily-bucketed rolling state, preserving exact minimum
+    /// `first_seen_ms` and maximum `last_seen_ms` while enforcing bounded `max_entities` capacity
+    /// (including lossless `.psr` disk spill when attached).
+    ///
+    /// Returns `true` when the observation was accepted (`false` if `value` is empty after trim).
+    pub fn observe_entry(
+        &mut self,
+        tenant_id: &str,
+        kind: PrevalenceEntityKind,
+        value: &str,
+        host_hash: u64,
+        event_time_ms: i64,
+        count: u64,
+    ) -> bool {
+        let tenant = if tenant_id.trim().is_empty() {
+            DEFAULT_TENANT_ID.to_string()
+        } else {
+            tenant_id.trim().to_ascii_lowercase()
+        };
+        self.observe_entry_normalized_tenant(
+            &tenant,
+            kind,
+            value,
+            host_hash,
+            event_time_ms,
+            count,
+            event_time_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_entry_normalized_tenant(
+        &mut self,
+        tenant: &str,
+        kind: PrevalenceEntityKind,
+        value: &str,
+        host_hash: u64,
+        event_time_ms: i64,
+        count: u64,
+        eviction_ref_ms: i64,
+    ) -> bool {
+        let norm = value.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        let day = event_time_ms.div_euclid(MS_PER_DAY) as i32;
+        if event_time_ms > self.max_seen_event_ms {
+            self.max_seen_event_ms = event_time_ms;
+        }
+        let key = (tenant.to_string(), kind, norm);
+        let add_count = count.max(1);
+
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entities {
+            let ref_now = self.max_seen_event_ms.max(eviction_ref_ms);
+            self.evict_expired(ref_now);
+            if self.entries.len() >= self.max_entities {
+                let evict_batch = (self.max_entities / 10).max(1);
+                self.evict_coldest(evict_batch);
+            }
+        }
+
+        let entry = self.entries.entry(key).or_default();
+        entry
+            .day_buckets
+            .insert_obs(day, host_hash, event_time_ms, add_count);
+        true
+    }
+
     /// Fold one segment's [`SegmentPrevalenceSidecar`] observations into the tenant-scoped
     /// daily-bucketed rolling state, enforcing bounded `max_entities` capacity.
     pub fn fold_sidecar(&mut self, sidecar: &SegmentPrevalenceSidecar) {
@@ -6335,30 +6429,15 @@ impl PrevalenceBuilder {
         };
 
         for obs in &sidecar.observations {
-            let norm = obs.value.trim().to_ascii_lowercase();
-            if norm.is_empty() {
-                continue;
-            }
-            let day = obs.event_time_ms.div_euclid(MS_PER_DAY) as i32;
-            if obs.event_time_ms > self.max_seen_event_ms {
-                self.max_seen_event_ms = obs.event_time_ms;
-            }
-            let key = (tenant.clone(), obs.kind, norm);
-            let add_count = obs.count.max(1) as u64;
-
-            if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entities {
-                let ref_now = self.max_seen_event_ms.max(sidecar.max_event_time_ms);
-                self.evict_expired(ref_now);
-                if self.entries.len() >= self.max_entities {
-                    let evict_batch = (self.max_entities / 10).max(1);
-                    self.evict_coldest(evict_batch);
-                }
-            }
-
-            let entry = self.entries.entry(key).or_default();
-            entry
-                .day_buckets
-                .insert_obs(day, obs.host_hash, obs.event_time_ms, add_count);
+            self.observe_entry_normalized_tenant(
+                &tenant,
+                obs.kind,
+                &obs.value,
+                obs.host_hash,
+                obs.event_time_ms,
+                obs.count.max(1) as u64,
+                sidecar.max_event_time_ms,
+            );
         }
     }
 
@@ -6658,6 +6737,11 @@ impl DecodedPrevalenceState {
     /// `built_at_ms` of the snapshot written with this state (`0` = unknown).
     pub fn snapshot_built_at_ms(&self) -> i64 {
         self.0.snapshot_built_at_ms
+    }
+
+    /// Window length (days) persisted in this builder state.
+    pub fn window_days(&self) -> u16 {
+        self.0.window_days
     }
 
     /// Number of persisted entities.
@@ -7180,7 +7264,8 @@ fn stamp_prevalence_scalars_with_context(
     }
 
     // 2. File hashes (`file.hashes[].value`, `process.file.hashes[].value`,
-    //    `actor.process.file.hashes[].value`, len >= 32 hex; covers Sysmon EventID 23)
+    //    `actor.process.file.hashes[].value`, plus flattened `*.hashes.{sha256,sha1,md5,value}`,
+    //    len >= 32 hex; covers Sysmon EventID 23)
     let mut file_hash_prev: Option<u32> = None;
     for file_val in [
         obj.get("file"),
@@ -7190,21 +7275,45 @@ fn stamp_prevalence_scalars_with_context(
     .into_iter()
     .flatten()
     {
-        if let Some(hashes) = file_val.get("hashes").and_then(JsonValue::as_array) {
-            for h in hashes {
-                if let Some(val) = h.get("value").and_then(JsonValue::as_str) {
-                    if let Some(norm) = normalize_prevalence_hex_hash_cow(val) {
-                        let c = lookup_prevalence_count(
-                            snap,
-                            tenant_id,
-                            PrevalenceEntityKind::FileHash,
-                            &norm,
-                            scratch.as_deref_mut(),
-                        );
-                        file_hash_prev = Some(file_hash_prev.map_or(c, |cur| cur.min(c)));
+        match file_val.get("hashes") {
+            Some(JsonValue::Array(hashes)) => {
+                for h in hashes {
+                    let val_opt = match h {
+                        JsonValue::Object(m) => m.get("value").and_then(JsonValue::as_str),
+                        JsonValue::String(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if let Some(val) = val_opt {
+                        if let Some(norm) = normalize_prevalence_hex_hash_cow(val) {
+                            let c = lookup_prevalence_count(
+                                snap,
+                                tenant_id,
+                                PrevalenceEntityKind::FileHash,
+                                &norm,
+                                scratch.as_deref_mut(),
+                            );
+                            file_hash_prev = Some(file_hash_prev.map_or(c, |cur| cur.min(c)));
+                        }
                     }
                 }
             }
+            Some(JsonValue::Object(map)) => {
+                for key in ["sha256", "sha1", "md5", "value"] {
+                    if let Some(val) = map.get(key).and_then(JsonValue::as_str) {
+                        if let Some(norm) = normalize_prevalence_hex_hash_cow(val) {
+                            let c = lookup_prevalence_count(
+                                snap,
+                                tenant_id,
+                                PrevalenceEntityKind::FileHash,
+                                &norm,
+                                scratch.as_deref_mut(),
+                            );
+                            file_hash_prev = Some(file_hash_prev.map_or(c, |cur| cur.min(c)));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -11975,5 +12084,43 @@ mod determinism_tests {
             "expected concurrent hits, misses, and Clock evictions: {st:?}"
         );
         assert_eq!(st.hits + st.misses, 8 * 500);
+    }
+
+    #[test]
+    fn f238_trailing_dot_matches_on_either_side() {
+        let ioc = |indicator: &str| IocEntry {
+            indicator: indicator.to_string(),
+            ioc_type: "domain".to_string(),
+            provider: "p".to_string(),
+            threat_type: "c2".to_string(),
+            confidence: 90,
+            malware: None,
+            expires_at: None,
+        };
+        let m = IocMatcher::from_entries(vec![ioc("evil.example"), ioc("Bad.Example."), ioc("..."), ioc("http://x.example/a.")]);
+        for name in ["evil.example", "evil.example.", "EVIL.example..", " evil.example. ", "bad.example", "bad.example."] {
+            assert!(m.lookup(name).is_some(), "{name}");
+        }
+        let long = format!("{}.evil.example.", "a".repeat(200));
+        assert!(m.lookup(&long).is_none());
+        for name in ["", ".", "...", "example.", "http://x.example/a"] {
+            assert!(m.lookup(name).is_none(), "{name}");
+        }
+        assert!(m.lookup("http://x.example/a.").is_some());
+    }
+
+    /// Endpoint and URL host names, not only DNS queries.
+    #[test]
+    fn f238_ingest_enrichment_matches_hostnames_with_a_trailing_dot() {
+        let matcher = IocMatcher::builtin_demo();
+        let endpoints = vec!["src_endpoint".to_string(), "dst_endpoint".to_string()];
+        for payload in [
+            serde_json::json!({"dst_endpoint": {"hostname": "evil-c2.example.com."}}),
+            serde_json::json!({"http_request": {"url": {"hostname": "EVIL-C2.example.com."}}}),
+            serde_json::json!({"query": {"hostname": "evil-c2.example.com."}}),
+        ] {
+            let hits = collect_record_ioc_hits(&payload, &endpoints, &matcher, Utc::now(), &mut 0);
+            assert_eq!(hits.len(), 1, "{payload}");
+        }
     }
 }

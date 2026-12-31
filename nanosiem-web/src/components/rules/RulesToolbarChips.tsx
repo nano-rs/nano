@@ -59,13 +59,17 @@ interface FilterSelectProps<T extends string> {
   value: T;
   options: Array<{ id: T; label: string }>;
   onChange: (v: T) => void;
+  testId?: string;
 }
 
-export function FilterSelect<T extends string>({ label, value, options, onChange }: FilterSelectProps<T>) {
+export function FilterSelect<T extends string>({ label, value, options, onChange, testId }: FilterSelectProps<T>) {
   const current = options.find((o) => o.id === value)?.label || 'All';
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-2 bg-transparent">
+      <DropdownMenuTrigger
+        data-testid={testId}
+        className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-2 bg-transparent"
+      >
         <span className="text-muted-foreground">{label}</span>
         <span className="text-foreground">{current}</span>
         <ChevronDown className="w-3 h-3 text-muted-foreground" />

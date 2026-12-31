@@ -73,6 +73,10 @@ pub const DEFAULT_BREAKER_MAX_CONSECUTIVE_STORMS: u32 = 3;
 /// Default self-clearing soft-pause cooldown (15 minutes).
 pub const DEFAULT_BREAKER_COOLDOWN_SECS: u64 = 900;
 
+/// Storm runs in a row that pause a rule even when most of them are extra runs of a catch-up,
+/// which do not count on their own (NAN-6320 f087).
+pub const MAX_STORM_RUNS_IN_A_ROW: u32 = 10;
+
 /// Env var for maximum brand-new cases per rule per rolling 15-minute window.
 pub const ENV_CASE_STORM_MAX_PER_RULE_15M: &str = "NANO_CASE_STORM_MAX_PER_RULE_15M";
 /// Optional env var for the rolling case storm window length in seconds.
@@ -257,6 +261,10 @@ struct RuleBreakerEntry {
     skipped_runs: u64,
     last_tripped_at: Option<DateTime<Utc>>,
     last_updated_at: DateTime<Utc>,
+    /// Storm runs in a row, also those that did not count.
+    storm_runs: u32,
+    /// The next storm counts from here on: the first scheduled run after the last counted one.
+    next_storm_counts_at: Option<DateTime<Utc>>,
 }
 
 /// Read-only snapshot row for admin & health visibility.
@@ -439,8 +447,12 @@ impl<K: Eq + Hash + Clone + Ord> KeyedRuleCircuitBreaker<K> {
             skipped_runs: 0,
             last_tripped_at: None,
             last_updated_at: now,
+            storm_runs: 0,
+            next_storm_counts_at: None,
         });
         entry.last_updated_at = now;
+        entry.storm_runs = 0;
+        entry.next_storm_counts_at = None;
 
         match entry.state.clone() {
             RuleBreakerState::Closed {
@@ -521,6 +533,8 @@ impl<K: Eq + Hash + Clone + Ord> KeyedRuleCircuitBreaker<K> {
             skipped_runs: 0,
             last_tripped_at: None,
             last_updated_at: now,
+            storm_runs: 0,
+            next_storm_counts_at: None,
         });
         entry.last_updated_at = now;
 
@@ -579,6 +593,49 @@ impl<K: Eq + Hash + Clone + Ord> KeyedRuleCircuitBreaker<K> {
                 }
             }
         }
+    }
+
+    /// Record a storm of a rule that may run more often than its schedule while it catches up
+    /// (NAN-6320 f087). `next_tick` is its next scheduled run after `now`; `None` counts always.
+    ///
+    /// One storm counts per interval of the schedule, so a catch-up through a busy time does not
+    /// pause the rule. [`MAX_STORM_RUNS_IN_A_ROW`] storm runs in a row do.
+    pub fn record_paced_storm_at(
+        &self,
+        rule_id: K,
+        next_tick: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> BreakerTransition {
+        {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            prune_breaker_entries_if_oversized(&mut map, now);
+            let entry = map.entry(rule_id.clone()).or_insert_with(|| RuleBreakerEntry {
+                state: RuleBreakerState::Closed { consecutive_failures: 0, consecutive_storms: 0 },
+                total_trips: 0,
+                skipped_runs: 0,
+                last_tripped_at: None,
+                last_updated_at: now,
+                storm_runs: 0,
+                next_storm_counts_at: None,
+            });
+            entry.last_updated_at = now;
+            entry.storm_runs = entry.storm_runs.saturating_add(1);
+            let limit = MAX_STORM_RUNS_IN_A_ROW.max(self.config.max_consecutive_storms);
+            if let RuleBreakerState::Closed { consecutive_failures, consecutive_storms } =
+                &mut entry.state
+            {
+                if entry.storm_runs >= limit {
+                    // The call below adds this run and pauses the rule.
+                    *consecutive_storms = entry.storm_runs - 1;
+                } else if entry.next_storm_counts_at.is_some_and(|at| now < at) {
+                    // The rule ran, so its failures in a row are over.
+                    *consecutive_failures = 0;
+                    return BreakerTransition::Unchanged;
+                }
+            }
+            entry.next_storm_counts_at = next_tick;
+        }
+        self.record_storm_at(rule_id, now)
     }
 
     /// Manually resume a soft-paused (or tracked) rule immediately, clearing its streaks.
@@ -751,6 +808,15 @@ impl RuleCircuitBreaker {
 
     pub fn record_storm_at(&self, rule_id: Uuid, now: DateTime<Utc>) -> BreakerTransition {
         self.inner.record_storm_at(rule_id, now)
+    }
+
+    pub fn record_paced_storm_at(
+        &self,
+        rule_id: Uuid,
+        next_tick: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> BreakerTransition {
+        self.inner.record_paced_storm_at(rule_id, next_tick, now)
     }
 
     pub fn resume_rule(&self, rule_id: Uuid) -> Option<RuleBreakerState> {

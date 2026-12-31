@@ -578,3 +578,285 @@ fn parenthesized_sentinels_timestamps_and_expressions_keep_exact_equivalence() {
     assert_eq!(canon::compare(&s_neg_expr, &s_neg_expr_outer), Vec::new());
     assert_eq!(canon::compare(&s_neg_expr_inner, &s_neg_expr_nest), Vec::new());
 }
+
+// --- NAN-6289: nano/spool OCSF events views (`ocsf_events`, `nanostore_ocsf`, 12 per-class views) ---
+
+#[test]
+fn ocsf_events_and_nanostore_ocsf_convert_on_ocsf_profile() {
+    for table in ["ocsf_events", "OCSF_EVENTS", "nanostore_ocsf", "NanoStore_Ocsf"] {
+        let sql = format!(
+            "SELECT \"device.hostname\" AS host, COUNT(*) AS n FROM {table} WHERE {W} \
+             AND LOWER(\"actor.process.name\") = 'powershell.exe' GROUP BY host ORDER BY n DESC LIMIT 20"
+        );
+        let npl = exact(&sql, &ocsf());
+        assert_eq!(
+            npl,
+            "actor.process.name=\"powershell.exe\" | stats count() as n by device.hostname | sort -n | head 20",
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn dan_real_kestrel_ocsf_events_query_converts_cleanly() {
+    let sql = "SELECT \"src_endpoint.ip\" AS ip, \"http_response.code\" AS code, COUNT(*) AS n, \
+               MIN(id) AS example_id FROM ocsf_events \
+               WHERE timestamp >= {earliest:DateTime64(6, 'UTC')} AND timestamp <= {latest:DateTime64(6, 'UTC')} \
+               AND source_type='nano-platform-api' AND \"http_request.url.url_string\" LIKE '%/api/auth/%' \
+               GROUP BY ip, code ORDER BY n DESC LIMIT 40";
+    let r = conv(sql, &ocsf());
+    assert!(r.unsupported.is_none(), "unsupported: {:?}", r.unsupported);
+    assert_eq!(r.dataset, Dataset::Logs);
+    assert_eq!(r.earliest, Some(TimeBound::WindowStart));
+    assert_eq!(r.latest, Some(TimeBound::WindowEnd));
+    assert_eq!(
+        r.npl.as_deref(),
+        Some(
+            "source_type=\"nano-platform-api\" http_request.url.url_string CONTAINS \"/api/auth/\" \
+             | stats count() as n, min(id) as example_id by src_endpoint.ip, http_response.code \
+             | sort -n | head 40"
+        )
+    );
+    // SQL `=` and `LIKE` without LOWER/ILIKE are case-sensitive while nPL is case-insensitive:
+    // every difference must be Broader only, never Different.
+    assert!(
+        r.differences.iter().all(|d| d.kind == DifferenceKind::Broader),
+        "unexpected non-broader differences: {:#?}",
+        r.differences
+    );
+
+    // Case-insensitive SQL equivalent proves exact: true.
+    let sql_ci = "SELECT \"src_endpoint.ip\" AS ip, \"http_response.code\" AS code, COUNT(*) AS n, \
+                  MIN(id) AS example_id FROM ocsf_events \
+                  WHERE timestamp >= {earliest:DateTime64(6, 'UTC')} AND timestamp <= {latest:DateTime64(6, 'UTC')} \
+                  AND LOWER(source_type)='nano-platform-api' AND \"http_request.url.url_string\" ILIKE '%/api/auth/%' \
+                  GROUP BY ip, code ORDER BY n DESC LIMIT 40";
+    let npl_ci = exact(sql_ci, &ocsf());
+    assert_eq!(npl_ci, r.npl.unwrap());
+}
+
+#[test]
+fn all_twelve_ocsf_class_views_inject_class_uid_and_prove_exact() {
+    assert_eq!(OCSF_CLASS_VIEWS.len(), 12);
+    for &(view, uid) in OCSF_CLASS_VIEWS {
+        // 1. Plain view query without explicit class_uid → injects class_uid=<uid> and proves exact.
+        let sql = format!(
+            "SELECT \"device.hostname\" AS host, COUNT(*) AS n FROM {view} WHERE {W} \
+             AND status_id = 2 GROUP BY host ORDER BY n DESC LIMIT 20"
+        );
+        let npl = exact(&sql, &ocsf());
+        assert_eq!(
+            npl,
+            format!("class_uid={uid} status_id=2 | stats count() as n by device.hostname | sort -n | head 20"),
+            "{view}"
+        );
+
+        // 2. View query with NO extra filters → `class_uid=<uid>` (never `*`).
+        let bare_sql = format!("SELECT * FROM {view} WHERE {W}");
+        assert_eq!(exact(&bare_sql, &ocsf()), format!("class_uid={uid}"), "{view}");
+
+        // 3. Case-insensitive view name.
+        let upper_sql = format!("SELECT * FROM {} WHERE {W}", view.to_ascii_uppercase());
+        assert_eq!(exact(&upper_sql, &ocsf()), format!("class_uid={uid}"), "{view} upper");
+
+        // 4. SQL already filtering the same class_uid → no duplicate class_uid term, still exact.
+        let dup_sql = format!(
+            "SELECT * FROM {view} WHERE {W} AND class_uid = {uid} AND status_id = 2"
+        );
+        let dup_npl = exact(&dup_sql, &ocsf());
+        assert_eq!(dup_npl, format!("class_uid={uid} status_id=2"), "{view} dedup");
+
+        // 5. Reversed operand order (`{uid} = class_uid`) also avoids duplicate.
+        let rev_sql = format!("SELECT * FROM {view} WHERE {W} AND {uid} = class_uid");
+        assert_eq!(exact(&rev_sql, &ocsf()), format!("class_uid={uid}"), "{view} reversed");
+
+        // 6. Foreign nPL missing `class_uid=<uid>` fails canonical comparison against the view.
+        let missing_diffs = compare_npl_with_sql(&bare_sql, "*", &ocsf()).unwrap();
+        assert!(
+            missing_diffs.iter().any(|d| d.kind == DifferenceKind::Different && d.detail.contains("class_uid")),
+            "{view}: missing class_uid must be flagged: {missing_diffs:?}"
+        );
+    }
+}
+
+#[test]
+fn ocsf_class_view_edge_cases_preserve_exactness() {
+    // Contradictory explicit class_uid keeps both (matches view semantics of 0 rows).
+    let contra = format!("SELECT * FROM ocsf_authentication WHERE {W} AND class_uid = 1007");
+    assert_eq!(exact(&contra, &ocsf()), "class_uid=3002 class_uid=1007");
+
+    // Top-level OR must still be intersected with implicit class_uid=3002 and parenthesized when multi-term.
+    let with_or = format!(
+        "SELECT * FROM ocsf_authentication WHERE {W} AND (status_id = 2 OR activity_id = 1)"
+    );
+    let npl = exact(&with_or, &ocsf());
+    assert_eq!(npl, "class_uid=3002 (status_id=2 OR activity_id=1)");
+
+    // Where-only filter (`match()`) keeps `class_uid=3002` in the search head (never `*`).
+    let with_match = format!(
+        "SELECT * FROM ocsf_authentication WHERE {W} AND match(\"user.name\", '^admin')"
+    );
+    assert_eq!(exact(&with_match, &ocsf()), "class_uid=3002 | where match(user.name, \"^admin\")");
+
+    // Shadowed SELECT alias named `class_uid` must NOT suppress the view's implicit `class_uid=3002`.
+    let shadowed = format!(
+        "SELECT activity_id AS class_uid FROM ocsf_authentication WHERE {W} AND class_uid = 3002"
+    );
+    assert_eq!(exact(&shadowed, &ocsf()), "class_uid=3002 | where activity_id=3002 | table activity_id");
+
+    // Mixed-case view name with lowercase table-qualified columns strips the qualifier cleanly.
+    let mixed_case = format!(
+        "SELECT ocsf_authentication.\"user.name\" FROM OCSF_AUTHENTICATION WHERE {W} \
+         AND ocsf_authentication.class_uid = 3002 AND ocsf_authentication.status_id = 2"
+    );
+    assert_eq!(exact(&mixed_case, &ocsf()), "class_uid=3002 status_id=2 | table user.name");
+
+    let mixed_case_implicit = format!(
+        "SELECT ocsf_authentication.\"user.name\" FROM OCSF_AUTHENTICATION WHERE {W} \
+         AND ocsf_authentication.status_id = 2"
+    );
+    assert_eq!(exact(&mixed_case_implicit, &ocsf()), "class_uid=3002 status_id=2 | table user.name");
+
+    let mixed_case_eval = format!(
+        "SELECT length(ocsf_authentication.\"user.name\") AS n FROM OCSF_AUTHENTICATION WHERE {W} \
+         AND ocsf_authentication.status_id = 2"
+    );
+    assert_eq!(exact(&mixed_case_eval, &ocsf()), "class_uid=3002 status_id=2 | eval n=len(user.name) | table n");
+
+    // Runner row-cap wrapper around a per-class view.
+    let wrapped = format!(
+        "SELECT * FROM (SELECT \"user.name\", COUNT(*) AS n FROM ocsf_authentication WHERE {W} AND status_id = 2 GROUP BY \"user.name\" ORDER BY n DESC) LIMIT 51"
+    );
+    assert_eq!(
+        exact(&wrapped, &ocsf()),
+        "class_uid=3002 status_id=2 | stats count() as n by user.name | sort -n | head 51"
+    );
+
+    // Table-qualified column reference & single-element IN deduplication.
+    let qualified = format!(
+        "SELECT a.\"user.name\" FROM ocsf_authentication AS a WHERE {W} AND a.class_uid = 3002 AND a.status_id = 2 LIMIT 10"
+    );
+    assert_eq!(exact(&qualified, &ocsf()), "class_uid=3002 status_id=2 | head 10 | table user.name");
+
+    let in_one = format!("SELECT * FROM ocsf_authentication WHERE {W} AND class_uid IN (3002)");
+    assert_eq!(exact(&in_one, &ocsf()), "class_uid IN (3002)");
+
+    // IN (3002, 3003) does NOT imply class_uid = 3002 alone, so class_uid=3002 is injected.
+    let in_two = format!("SELECT * FROM ocsf_authentication WHERE {W} AND class_uid IN (3002, 3003)");
+    assert_eq!(exact(&in_two, &ocsf()), "class_uid=3002 class_uid IN (3002, 3003)");
+
+    // Per-class view inside an IN (SELECT …) subsearch injects class_uid into the subsearch too.
+    let sub_sql = format!(
+        "SELECT * FROM ocsf_process_activity WHERE {W} AND \"device.hostname\" IN \
+         (SELECT \"device.hostname\" FROM ocsf_authentication WHERE {W} AND status_id = 2)"
+    );
+    let sub_r = conv(&sub_sql, &ocsf());
+    assert!(sub_r.unsupported.is_none(), "{:?}", sub_r.unsupported);
+    assert_eq!(
+        sub_r.npl.as_deref(),
+        Some("class_uid=1007 device.hostname IN [class_uid=3002 status_id=2 | return device.hostname]")
+    );
+    // Only the nPL subsearch row-cap difference should appear (no missing class_uid!).
+    assert!(
+        sub_r.differences.iter().all(|d| d.detail.contains("subsearch returns at most")),
+        "unexpected subsearch differences: {:#?}",
+        sub_r.differences
+    );
+
+    // Per-class view inside an IN (SELECT …) subsearch with top-level OR parenthesizes the OR.
+    let sub_or_sql = format!(
+        "SELECT * FROM ocsf_events WHERE {W} AND \"src_endpoint.ip\" IN \
+         (SELECT \"src_endpoint.ip\" FROM ocsf_http_activity WHERE {W} \
+          AND (\"http_response.code\" = 403 OR \"http_response.code\" = 404))"
+    );
+    let sub_or_r = conv(&sub_or_sql, &ocsf());
+    assert!(sub_or_r.unsupported.is_none(), "{:?}", sub_or_r.unsupported);
+    assert_eq!(
+        sub_or_r.npl.as_deref(),
+        Some(
+            "src_endpoint.ip IN [class_uid=4002 (http_response.code=403 OR http_response.code=404) | return src_endpoint.ip]"
+        )
+    );
+    assert!(
+        sub_or_r.differences.iter().all(|d| d.detail.contains("subsearch returns at most")),
+        "unexpected subsearch OR differences: {:#?}",
+        sub_or_r.differences
+    );
+
+    // Shadowed SELECT alias `class_uid` inside an IN (SELECT …) subsearch must NOT suppress
+    // the view's implicit class_uid or silently mis-filter the aliased column.
+    let sub_shadowed_sql = format!(
+        "SELECT * FROM ocsf_process_activity WHERE {W} AND activity_id IN \
+         (SELECT activity_id AS class_uid FROM ocsf_authentication WHERE {W} AND class_uid = 3002)"
+    );
+    let sub_shadowed_r = conv(&sub_shadowed_sql, &ocsf());
+    assert!(
+        sub_shadowed_r.npl.is_none()
+            && sub_shadowed_r
+                .unsupported
+                .as_ref()
+                .is_some_and(|u| u.reason.contains("SELECT alias")),
+        "shadowed class_uid in subsearch must be refused, got: {sub_shadowed_r:?}"
+    );
+
+    // CTE reading a per-class view propagates its implicit class_uid in canonical comparison.
+    let cte_sql = format!("WITH cte AS (SELECT * FROM ocsf_authentication WHERE {W}) SELECT * FROM cte");
+    assert_eq!(
+        compare_npl_with_sql(&cte_sql, "class_uid=3002", &ocsf()).unwrap(),
+        Vec::new(),
+        "CTE over ocsf_authentication must match class_uid=3002"
+    );
+    let cte_missing = compare_npl_with_sql(&cte_sql, "*", &ocsf()).unwrap();
+    assert!(
+        cte_missing.iter().any(|d| d.kind == DifferenceKind::Different && d.detail.contains("class_uid")),
+        "CTE over ocsf_authentication must flag missing class_uid: {cte_missing:?}"
+    );
+}
+
+#[test]
+fn non_ocsf_profiles_reject_ocsf_events_and_per_class_views() {
+    for table in OCSF_EVENTS_ALIASES
+        .iter()
+        .copied()
+        .chain(OCSF_CLASS_VIEWS.iter().map(|(name, _)| *name))
+    {
+        let sql = format!("SELECT * FROM {table} WHERE {W}");
+        let r = conv(&sql, &udm());
+        let u = r.unsupported.unwrap_or_else(|| panic!("UDM should reject {table}, got {:?}", r.npl));
+        assert!(u.no_search_dataset, "UDM rejection of {table} should set no_search_dataset");
+        assert!(u.reason.contains("logs"), "{table}: {}", u.reason);
+        assert!(r.npl.is_none() && !r.exact);
+
+        // Other non-OCSF profiles also refuse OCSF views.
+        let dev_ctx = ConvertContext::new(profile_for_id(SchemaId::Deviations));
+        let r_dev = conv(&sql, &dev_ctx);
+        assert!(r_dev.unsupported.as_ref().is_some_and(|u| u.no_search_dataset), "Deviations should reject {table}");
+    }
+
+    // Qualified views, enrichment-only views, and non-existent `_distributed` / `_local` variants
+    // stay refused with `no_search_dataset: true` even on OCSF.
+    for bad in [
+        "main.ocsf_events",
+        "default.ocsf_events",
+        "default.ocsf_authentication",
+        "default.other_db.ocsf_events",
+        "nanostore.ocsf_events",
+        "other_db.ocsf_authentication",
+        "entity_directory_leases",
+        "entity_directory_sensors",
+        "ocsf_events_local",
+        "ocsf_events_distributed",
+        "ocsf_authentication_distributed",
+    ] {
+        let r = conv(&format!("SELECT * FROM {bad} WHERE {W}"), &ocsf());
+        let u = r.unsupported.unwrap_or_else(|| panic!("OCSF should reject {bad}, got {:?}", r.npl));
+        assert!(u.no_search_dataset, "{bad} should set no_search_dataset");
+    }
+
+    // 3-part default-prefixed physical table is also refused on UDM, while 2-part ClickHouse
+    // `default.ocsf_logs` / `default.ocsf_logs_distributed` remain accepted on OCSF.
+    let bad_3part_udm = conv(&format!("SELECT * FROM default.other_db.logs WHERE {W}"), &udm());
+    assert!(bad_3part_udm.unsupported.as_ref().is_some_and(|u| u.no_search_dataset));
+    exact(&format!("SELECT * FROM default.ocsf_logs WHERE {W} AND class_uid = 3002"), &ocsf());
+    exact(&format!("SELECT * FROM default.ocsf_logs_distributed WHERE {W} AND class_uid = 3002"), &ocsf());
+}

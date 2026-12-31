@@ -2408,6 +2408,7 @@ impl<'a> ParseBatchContext<'a> {
             allow_direct_ocsf,
             &self.snap,
             Some(&mut self.state),
+            &mut false,
         ) {
             PipelineParseOutcome::Record(rec) => Some(rec),
             PipelineParseOutcome::Dropped => None,
@@ -2432,12 +2433,34 @@ impl Drop for ParseBatchContext<'_> {
 /// [`VRL_BREAKER_SLOW_EVENTS`] slow events inside one [`VRL_BREAKER_WINDOW_MS`] window stops
 /// running VRL for [`VRL_BREAKER_COOLDOWN_MS`]: its events are kept raw in the unknown-source
 /// quarantine (zero drop, the parser's source type kept) instead of tying up ingest workers.
+///
+/// f298: a built-in parser is shared by every tenant, so each tenant has its own breaker on it.
+/// Within a tenant the parser is shared by every sender of the source, and VRL time grows with
+/// event size: an open breaker skips only events at least a quarter as large as the slow ones
+/// were, so one sender's huge events do not stop the parser for normal events. A parser that is
+/// slow on small events too brings the limit down to them within the next 20 slow runs.
 #[derive(Default)]
 struct VrlTimeGuard {
-    window_start_ms: std::sync::atomic::AtomicI64,
-    slow_in_window: std::sync::atomic::AtomicU32,
-    open_until_ms: std::sync::atomic::AtomicI64,
+    /// Latest end of any tenant's open breaker: all that is read while no breaker is open.
+    any_open_until_ms: AtomicI64,
+    /// Tenants with recent slow events, at most [`MAX_VRL_BREAKER_TENANTS`].
+    tenants: RwLock<HashMap<String, VrlBreaker>>,
 }
+
+/// One tenant's breaker on one parser. Changed only under the write lock, so a window's events and
+/// bytes are always reset together.
+#[derive(Default)]
+struct VrlBreaker {
+    window_start_ms: i64,
+    slow_in_window: u32,
+    /// Raw bytes of the slow events counted in this window.
+    slow_bytes_in_window: u64,
+    open_until_ms: i64,
+    /// While open, only events of at least this many raw bytes are skipped.
+    open_min_bytes: u64,
+}
+
+const MAX_VRL_BREAKER_TENANTS: usize = 1_024;
 
 /// Slow VRL events in one window that open a parser's breaker.
 pub const VRL_BREAKER_SLOW_EVENTS: u32 = 20;
@@ -2445,6 +2468,8 @@ pub const VRL_BREAKER_SLOW_EVENTS: u32 = 20;
 pub const VRL_BREAKER_WINDOW_MS: i64 = 60_000;
 /// How long an open breaker skips the parser's VRL.
 pub const VRL_BREAKER_COOLDOWN_MS: i64 = 60_000;
+/// An open breaker skips events of at least 1/4 of the average size of the slow ones.
+const VRL_BREAKER_SIZE_DIVISOR: u64 = 4;
 /// Env var: per-event VRL time (ms) that counts as slow; 0 disables the guard.
 pub const VRL_SLOW_EVENT_MS_ENV: &str = "NANO_OCSF_VRL_SLOW_EVENT_MS";
 const DEFAULT_VRL_SLOW_EVENT_MS: u64 = 250;
@@ -2469,34 +2494,64 @@ fn monotonic_ms() -> i64 {
 }
 
 impl VrlTimeGuard {
-    fn is_open(&self, now_ms: i64) -> bool {
-        self.open_until_ms.load(Ordering::Acquire) > now_ms
+    /// Whether an event of `raw_bytes` from `tenant_id` must skip the parser now.
+    #[inline]
+    fn skips(&self, tenant_id: &str, now_ms: i64, raw_bytes: usize) -> bool {
+        self.any_open_until_ms.load(Ordering::Acquire) > now_ms
+            && self
+                .tenants
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tenant_id)
+                .is_some_and(|b| b.open_until_ms > now_ms && raw_bytes as u64 >= b.open_min_bytes)
     }
 
-    /// Record one VRL run; returns true when this run opened the breaker.
-    fn record(&self, elapsed: std::time::Duration, threshold: std::time::Duration, now_ms: i64) -> bool {
+    /// Record one VRL run over `raw_bytes`; returns true when this run opened the breaker.
+    fn record(
+        &self,
+        tenant_id: &str,
+        elapsed: std::time::Duration,
+        threshold: std::time::Duration,
+        now_ms: i64,
+        raw_bytes: usize,
+    ) -> bool {
         if elapsed < threshold {
             return false;
         }
-        let start = self.window_start_ms.load(Ordering::Acquire);
-        if start == 0 || now_ms.saturating_sub(start) > VRL_BREAKER_WINDOW_MS {
-            // Atomic CAS rollover so concurrent workers cannot lose slow-event counts.
-            if self
-                .window_start_ms
-                .compare_exchange(start, now_ms, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                self.slow_in_window.store(0, Ordering::Release);
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        if tenants.len() >= MAX_VRL_BREAKER_TENANTS && !tenants.contains_key(tenant_id) {
+            tenants.retain(|_, b| {
+                b.open_until_ms > now_ms || now_ms.saturating_sub(b.window_start_ms) <= VRL_BREAKER_WINDOW_MS
+            });
+            if tenants.len() >= MAX_VRL_BREAKER_TENANTS {
+                // Closed breakers go first, then the one that closes soonest.
+                let first = tenants.iter().min_by_key(|(_, b)| (b.open_until_ms, b.window_start_ms));
+                if let Some(tenant) = first.map(|(t, _)| t.clone()) {
+                    tenants.remove(&tenant);
+                }
             }
         }
-        let n = self.slow_in_window.fetch_add(1, Ordering::AcqRel) + 1;
-        if n >= VRL_BREAKER_SLOW_EVENTS && !self.is_open(now_ms) {
-            self.open_until_ms
-                .store(now_ms.saturating_add(VRL_BREAKER_COOLDOWN_MS), Ordering::Release);
-            self.slow_in_window.store(0, Ordering::Release);
-            return true;
+        let b = tenants.entry(tenant_id.to_string()).or_default();
+        if b.slow_in_window == 0 || now_ms.saturating_sub(b.window_start_ms) > VRL_BREAKER_WINDOW_MS {
+            (b.window_start_ms, b.slow_in_window, b.slow_bytes_in_window) = (now_ms, 0, 0);
         }
-        false
+        b.slow_in_window += 1;
+        b.slow_bytes_in_window += raw_bytes as u64;
+        if b.slow_in_window < VRL_BREAKER_SLOW_EVENTS {
+            return false;
+        }
+        // The average, not the smallest: a normal event that was slow only because the host was
+        // busy must not pull the limit down.
+        let min_bytes = b.slow_bytes_in_window / u64::from(b.slow_in_window) / VRL_BREAKER_SIZE_DIVISOR;
+        b.slow_in_window = 0;
+        if b.open_until_ms > now_ms {
+            b.open_min_bytes = b.open_min_bytes.min(min_bytes);
+            return false;
+        }
+        b.open_min_bytes = min_bytes;
+        b.open_until_ms = now_ms.saturating_add(VRL_BREAKER_COOLDOWN_MS);
+        self.any_open_until_ms.fetch_max(b.open_until_ms, Ordering::AcqRel);
+        true
     }
 }
 
@@ -2763,11 +2818,6 @@ impl RegistrySnapshot {
             }
         }
         None
-    }
-
-    #[inline]
-    fn has_tenant_pipeline_for(&self, tenant_id: &str, hint: &str) -> bool {
-        self.resolve_tenant_pipeline(tenant_id, hint, "").is_some()
     }
 
     /// Remove a tenant-scoped parser from active routing (`by_tenant_name`, `by_tenant_match`,
@@ -3995,15 +4045,6 @@ impl ParserRegistry {
         removed_gen
     }
 
-    /// Returns `true` if `tenant_id` currently has an active pipeline override matching `hint`.
-    pub fn has_tenant_pipeline_for(&self, tenant_id: &str, hint: &str) -> bool {
-        let tid = tenant_id.trim();
-        if tid.is_empty() {
-            return false;
-        }
-        self.snapshot.load().has_tenant_pipeline_for(tid, hint)
-    }
-
     /// List active tenant-scoped pipeline overrides (optionally filtered to `tenant_filter`),
     /// sorted by `(tenant_scope, name)`.
     pub fn list_pipeline_parsers(&self, tenant_filter: Option<&str>) -> Vec<ParserInfo> {
@@ -4746,6 +4787,7 @@ impl ParserRegistry {
             true,
             &snap,
             None,
+            &mut false,
         ) {
             PipelineParseOutcome::Record(rec) => rec,
             PipelineParseOutcome::Dropped => panic!(
@@ -4875,6 +4917,7 @@ impl ParserRegistry {
             true,
             &snap,
             None,
+            &mut false,
         ) {
             PipelineParseOutcome::Record(rec) => Some(rec),
             PipelineParseOutcome::Dropped => None,
@@ -4921,6 +4964,30 @@ impl ParserRegistry {
         ingest_time_ms: i64,
         shard_id: u16,
     ) -> Result<Option<OcsfRecord>, OversizeEventError> {
+        self.try_parse_raw_for_tenant_untrusted_with_origin(
+            tenant_id,
+            source_hint,
+            raw,
+            envelope_time_ms,
+            ingest_time_ms,
+            shard_id,
+        )
+        .map(|outcome| outcome.map(|(rec, _)| rec))
+    }
+
+    /// Like [`Self::try_parse_raw_for_tenant_untrusted_outcome`], and also says whether a tenant
+    /// pipeline made the record. The record's source name does not tell: a pipeline may set any
+    /// name (f149).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_parse_raw_for_tenant_untrusted_with_origin(
+        &self,
+        tenant_id: &str,
+        source_hint: Option<&str>,
+        raw: &str,
+        envelope_time_ms: Option<i64>,
+        ingest_time_ms: i64,
+        shard_id: u16,
+    ) -> Result<Option<(OcsfRecord, bool)>, OversizeEventError> {
         let policy = self.dirty_data_policy();
         if policy.max_event_bytes > 0 && raw.len() > policy.max_event_bytes {
             self.oversize_rejected_events.fetch_add(1, Ordering::Relaxed);
@@ -4930,6 +4997,7 @@ impl ParserRegistry {
             });
         }
         let snap = self.snapshot.load();
+        let mut from_pipeline = false;
         Ok(match self.parse_raw_for_tenant_inner(
             tenant_id,
             source_hint,
@@ -4941,8 +5009,9 @@ impl ParserRegistry {
             false,
             &snap,
             None,
+            &mut from_pipeline,
         ) {
-            PipelineParseOutcome::Record(rec) => Some(rec),
+            PipelineParseOutcome::Record(rec) => Some((rec, from_pipeline)),
             PipelineParseOutcome::Dropped => None,
         })
     }
@@ -5026,7 +5095,7 @@ impl ParserRegistry {
         }
 
         let slow_threshold = vrl_slow_event_threshold();
-        if slow_threshold.is_some() && compiled.vrl_guard.is_open(monotonic_ms()) {
+        if slow_threshold.is_some() && compiled.vrl_guard.skips(tenant_id, monotonic_ms(), raw_json.len()) {
             self.vrl_breaker_skipped_events.fetch_add(1, Ordering::Relaxed);
             return PipelineParseOutcome::Record(self.emit_pipeline_failure_quarantine(
                 Some(src_slug.as_str()),
@@ -5074,10 +5143,11 @@ impl ParserRegistry {
             let elapsed = vrl_started.elapsed();
             if elapsed >= threshold {
                 self.vrl_slow_events.fetch_add(1, Ordering::Relaxed);
-                if compiled.vrl_guard.record(elapsed, threshold, monotonic_ms()) {
+                if compiled.vrl_guard.record(tenant_id, elapsed, threshold, monotonic_ms(), raw_json.len()) {
                     self.vrl_breaker_trips.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         parser = %compiled.info.name,
+                        tenant_id,
                         elapsed_ms = elapsed.as_millis() as u64,
                         cooldown_secs = VRL_BREAKER_COOLDOWN_MS / 1000,
                         "OTLP pipeline VRL is repeatedly slow; tripping breaker and quarantining events"
@@ -5209,6 +5279,7 @@ impl ParserRegistry {
         allow_direct_ocsf: bool,
         snap: &RegistrySnapshot,
         mut batch: Option<&mut ParseBatchState<'_>>,
+        from_pipeline: &mut bool,
     ) -> PipelineParseOutcome {
         if let Some(b) = batch.as_deref_mut() {
             b.total_events += 1;
@@ -5505,6 +5576,8 @@ impl ParserRegistry {
             return PipelineParseOutcome::Record(rec);
         };
 
+        *from_pipeline = compiled.info.is_pipeline;
+
         // 4. Execute compiled VRL program.
         // P2-6 & P1-1: If a persisted tenant pipeline failed to compile on startup, fail closed
         // directly into redacted pipeline-failure quarantine without running VRL or falling open.
@@ -5538,7 +5611,7 @@ impl ParserRegistry {
         // are kept raw in quarantine (no drift telemetry, so it cannot trigger an auto repair).
         let slow_threshold = vrl_slow_event_threshold();
         let breaker_now_ms = monotonic_ms();
-        if slow_threshold.is_some() && compiled.vrl_guard.is_open(breaker_now_ms) {
+        if slow_threshold.is_some() && compiled.vrl_guard.skips(tenant_id, breaker_now_ms, effective_raw.len()) {
             self.vrl_breaker_skipped_events.fetch_add(1, Ordering::Relaxed);
             let (canonical, stid) =
                 resolve_canonical_source_identity(&snap, compiled, clean_hint, None);
@@ -5609,10 +5682,11 @@ impl ParserRegistry {
             let elapsed = vrl_started.elapsed();
             if elapsed >= threshold {
                 self.vrl_slow_events.fetch_add(1, Ordering::Relaxed);
-                if compiled.vrl_guard.record(elapsed, threshold, monotonic_ms()) {
+                if compiled.vrl_guard.record(tenant_id, elapsed, threshold, monotonic_ms(), effective_raw.len()) {
                     self.vrl_breaker_trips.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         parser = %compiled.info.name,
+                        tenant_id,
                         elapsed_ms = elapsed.as_millis() as u64,
                         cooldown_secs = VRL_BREAKER_COOLDOWN_MS / 1000,
                         "parser VRL is repeatedly slow; skipping it for the cool-down and keeping its events raw in quarantine"
@@ -5805,10 +5879,21 @@ impl ParserRegistry {
                 set_metadata_log_source(&mut payload, &record_source_type);
 
                 if !compiled.info.is_pipeline {
+                    // NAN-6433: Include `fallback_reason.is_some()` (e.g.
+                    // `hint_unresolved_fallback`) in BOTH `unmatched` and `drifted` so
+                    // SourceShapeCatalog captures raw exemplars and reports
+                    // `unmatched_shapes_seen >= 1` even when the fallback parser emitted a
+                    // non-zero OCSF `class_uid` (so nano/etch Phase 2b/1b forge a dedicated
+                    // parser for the explicit `source_type` hint instead of rubber-stamping it
+                    // as native OCSF).
+                    let is_hint_fallback = fallback_reason.is_some();
                     let unmatched = class_uid == 0
                         || has_truthy_parse_fallback(&payload)
-                        || drift_outcome.fallback;
-                    let drifted = drift_outcome.fallback || drift_outcome.unmapped_spike;
+                        || drift_outcome.fallback
+                        || is_hint_fallback;
+                    let drifted = drift_outcome.fallback
+                        || drift_outcome.unmapped_spike
+                        || is_hint_fallback;
                     if let Some(b) = batch.as_deref_mut() {
                         b.shape_batch.record_event(
                             tenant_id,
@@ -5845,7 +5930,7 @@ impl ParserRegistry {
                             Some(JsonValue::String(s)) => s.trim().is_empty(),
                             _ => true,
                         };
-                        if raw_missing_or_empty {
+                        if raw_missing_or_empty && !compiled.info.is_pipeline {
                             obj.insert(
                                 "raw_data".to_string(),
                                 JsonValue::String(effective_raw.as_ref().to_owned()),
@@ -7107,6 +7192,21 @@ fn pipeline_failure_raw_hmac(raw: &[u8]) -> String {
 /// Returns `true` when a VRL program intentionally discarded the event via Nano Pipe's
 /// `filter` / `sample` discard convention (`. = []` or `. = null`).
 #[inline]
+/// True for the withheld record [`ParserRegistry`] emits when a tenant pipeline failed (it carries
+/// no event content). A vendor Base Event that merely has `unmapped._fingerprint` does not match.
+pub(crate) fn is_pipeline_failure_record(rec: &OcsfRecord) -> bool {
+    let unmapped_str = |key: &str| {
+        rec.payload
+            .get("unmapped")
+            .and_then(|u| u.get(key))
+            .and_then(JsonValue::as_str)
+    };
+    rec.class_uid == 0
+        && unmapped_str("_fingerprint").is_some_and(|fp| fp.starts_with("pipefail:"))
+        && unmapped_str("_vrl_error").is_some()
+        && unmapped_str("_pipeline").is_some()
+}
+
 fn is_pipeline_drop_output(payload: &JsonValue) -> bool {
     payload.is_null() || matches!(payload, JsonValue::Array(arr) if arr.is_empty())
 }
@@ -7203,32 +7303,27 @@ fn compile_vrl_program_on_current_thread(source: &str) -> Result<CompiledVrlProg
     compile_vrl_raw_on_current_thread(source).map(CompiledVrlProgram::from_raw_program)
 }
 
-/// Upgrade an already `compile_vrl_safe`-verified [`Program`] with native `# NAN-2421` residual
-/// spill lowering when applicable. Parsers without `# NAN-2421 residual spill.` (e.g. Etch-forged
-/// parsers) return immediately with zero recompilation.
+/// Turn a `compile_vrl_safe`-verified program into the one live ingest runs, with native
+/// `# NAN-2421` residual spill lowering when applicable. Parsers without `# NAN-2421 residual
+/// spill.` (e.g. Etch-forged parsers) are not compiled again, except a submitted program, which
+/// only a worker process has compiled so far (NAN-6314). Fails if that one takes too much memory.
 pub(crate) fn compile_vrl_program_with_safe_fallback(
     source: &str,
-    safe_program: Program,
-) -> CompiledVrlProgram {
-    let Some(lowered) = crate::ingest::residual_spill::lower_residual_spill(source) else {
-        return CompiledVrlProgram::from_raw_program(safe_program);
-    };
-    if let Ok(pre_compiled) = ocsf_forge::verifier::compile_vrl_safe(&lowered.pre_vrl) {
-        let post_prog = match lowered.post_vrl.as_deref() {
-            None => Some(None),
-            Some(post_src) => ocsf_forge::verifier::compile_vrl_safe(post_src)
-                .ok()
-                .map(|c| Some(c.program)),
-        };
-        if let Some(post_program) = post_prog {
-            return CompiledVrlProgram {
-                program: pre_compiled.program,
-                residual_spill: Some(lowered.spill),
-                post_program,
-            };
+    verified: ocsf_forge::verifier::CompiledVrl,
+) -> Result<CompiledVrlProgram, String> {
+    let compile = |part: &str| ocsf_forge::verifier::compile_vrl_safe(part)?.into_program();
+    if let Some(lowered) = crate::ingest::residual_spill::lower_residual_spill(source) {
+        if let Ok(program) = compile(&lowered.pre_vrl) {
+            if let Ok(post_program) = lowered.post_vrl.as_deref().map(compile).transpose() {
+                return Ok(CompiledVrlProgram {
+                    program,
+                    residual_spill: Some(lowered.spill),
+                    post_program,
+                });
+            }
         }
     }
-    CompiledVrlProgram::from_raw_program(safe_program)
+    verified.into_program().map(CompiledVrlProgram::from_raw_program)
 }
 
 fn utc_timezone() -> &'static TimeZone {
@@ -8300,23 +8395,134 @@ mod tests {
         let thr = std::time::Duration::from_millis(250);
         let t0 = 1_800_000_000_000i64;
         for i in 0..1000 {
-            assert!(!g.record(std::time::Duration::from_millis(5), thr, t0 + i));
+            assert!(!g.record("a", std::time::Duration::from_millis(5), thr, t0 + i, 1_000));
         }
-        assert!(!g.is_open(t0));
+        assert!(!g.skips("a", t0, 1_000));
         let mut opened_at = None;
         for i in 0..VRL_BREAKER_SLOW_EVENTS as i64 {
-            if g.record(std::time::Duration::from_millis(400), thr, t0 + i) {
+            if g.record("a", std::time::Duration::from_millis(400), thr, t0 + i, 1_000) {
                 opened_at = Some(i);
             }
         }
         assert_eq!(opened_at, Some(VRL_BREAKER_SLOW_EVENTS as i64 - 1));
-        assert!(g.is_open(t0 + 100));
-        assert!(!g.is_open(t0 + 100 + VRL_BREAKER_COOLDOWN_MS));
+        assert!(g.skips("a", t0 + 100, 1_000));
+        assert!(!g.skips("a", t0 + 100 + VRL_BREAKER_COOLDOWN_MS, 1_000));
         // Slow runs spread over more than a window never open it.
         let g2 = VrlTimeGuard::default();
         for k in 0..(VRL_BREAKER_SLOW_EVENTS as i64 * 3) {
-            assert!(!g2.record(std::time::Duration::from_millis(400), thr, t0 + k * (VRL_BREAKER_WINDOW_MS / 4)));
+            assert!(!g2.record("a", std::time::Duration::from_millis(400), thr, t0 + k * (VRL_BREAKER_WINDOW_MS / 4), 1_000));
         }
+    }
+
+    /// f298: one sender's huge slow events must not stop the shared parser for normal events.
+    #[test]
+    fn f298_breaker_opened_by_huge_events_still_parses_normal_ones() {
+        let slow = std::time::Duration::from_millis(400);
+        let thr = std::time::Duration::from_millis(250);
+        let t0 = 1_000i64;
+        let g = VrlTimeGuard::default();
+        for i in 0..VRL_BREAKER_SLOW_EVENTS as i64 {
+            // One normal event that was slow only because the host was busy.
+            g.record("a", slow, thr, t0 + i, if i == 3 { 900 } else { 800_000 });
+        }
+        assert!(g.skips("a", t0 + 100, 800_000));
+        assert!(g.skips("a", t0 + 100, 400_000), "splitting the events does not evade the breaker");
+        assert!(!g.skips("a", t0 + 100, 1_000));
+        assert!(!g.skips("a", t0 + 100 + VRL_BREAKER_COOLDOWN_MS, 800_000));
+
+        // The parser turns out to be slow on small events too: they are skipped as well.
+        for i in 0..VRL_BREAKER_SLOW_EVENTS as i64 {
+            g.record("a", slow, thr, t0 + 200 + i, 1_000);
+        }
+        assert!(g.skips("a", t0 + 300, 1_000));
+        // And a huge event cannot raise the limit again.
+        for i in 0..VRL_BREAKER_SLOW_EVENTS as i64 {
+            g.record("a", slow, thr, t0 + 400 + i, 800_000);
+        }
+        assert!(g.skips("a", t0 + 500, 1_000));
+    }
+
+    /// f298: slow events of one tenant used to stop a shared parser for every tenant.
+    #[test]
+    fn f298_breaker_stops_only_the_tenant_that_sent_slow_events_and_loses_nothing() {
+        let vrl = r#". = {"class_uid": 3002, "time": 1780000000000, "metadata": {"version": "1.10.0", "log_source": "shared"}}"#;
+        let reg = ParserRegistry::new();
+        reg.try_hot_swap_compiled_parser_with_metadata(
+            "shared_ocsf",
+            compile_vrl(vrl).expect("compile"),
+            vrl.len(),
+            "1.10.0",
+            &["shared".to_string()],
+            None,
+            HotSwapParserMetadata::default(),
+        )
+        .expect("install shared parser");
+        let raw = r#"{"user":"alice","ip":"203.0.113.9"}"#;
+        let parse = |tenant: &str| {
+            reg.try_parse_raw_for_tenant_untrusted(tenant, Some("shared"), raw, None, 1_780_000_000_000, 0)
+                .expect("the event is kept")
+        };
+        let parsed = parse("noisy");
+        assert_ne!(parsed.class_uid, 0);
+        let snap = reg.snapshot.load();
+        let parser = snap.resolve_hint_for_tenant("noisy", "shared", raw).expect("shared parser");
+        let ms = std::time::Duration::from_millis;
+        for _ in 0..VRL_BREAKER_SLOW_EVENTS {
+            parser.vrl_guard.record("noisy", ms(400), ms(250), monotonic_ms(), raw.len());
+        }
+        assert_eq!(parse("quiet").class_uid, parsed.class_uid);
+        let kept = parse("noisy");
+        assert_eq!(kept.class_uid, 0, "the noisy tenant's breaker is open");
+        assert_eq!(kept.source_type, parsed.source_type);
+        assert!(kept.payload.to_string().contains("203.0.113.9"), "the raw event is kept: {}", kept.payload);
+    }
+
+    /// f298: a reset between the byte and the event counter let one event set a tiny limit.
+    #[test]
+    fn f298_concurrent_slow_events_never_lower_the_size_limit() {
+        let g = VrlTimeGuard::default();
+        let ms = std::time::Duration::from_millis;
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20_000 {
+                        g.record("a", ms(400), ms(250), 1_000, 4_000);
+                    }
+                });
+            }
+        });
+        assert!(g.skips("a", 1_001, 1_000));
+        assert!(!g.skips("a", 1_001, 999), "the limit is a quarter of the only size sent");
+    }
+
+    /// While one tenant's breaker is open, the other tenants' events only read the table.
+    #[test]
+    fn f298_events_do_not_wait_for_each_other_while_a_breaker_is_open() {
+        let g = Arc::new(VrlTimeGuard::default());
+        let ms = std::time::Duration::from_millis;
+        for _ in 0..VRL_BREAKER_SLOW_EVENTS {
+            g.record("slow", ms(400), ms(250), 1_000, 4_000);
+        }
+        let reader = g.tenants.read().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let g2 = g.clone();
+        std::thread::spawn(move || tx.send((g2.skips("ok", 1_001, 4_000), g2.skips("slow", 1_001, 4_000))));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok((false, true)));
+        drop(reader);
+    }
+
+    #[test]
+    fn f298_breaker_tenants_are_bounded_and_open_ones_stay() {
+        let g = VrlTimeGuard::default();
+        let ms = std::time::Duration::from_millis;
+        for _ in 0..VRL_BREAKER_SLOW_EVENTS {
+            g.record("open", ms(400), ms(250), 1_000, 4_000);
+        }
+        for i in 0..3 * MAX_VRL_BREAKER_TENANTS {
+            g.record(&format!("t{i}"), ms(400), ms(250), 1_001, 4_000);
+        }
+        assert_eq!(g.tenants.read().unwrap().len(), MAX_VRL_BREAKER_TENANTS);
+        assert!(g.skips("open", 1_002, 4_000));
     }
 
     #[test]
@@ -10150,5 +10356,185 @@ parser_vrl: |
         };
         assert_eq!(s, "short");
         assert!(s.capacity() < 512, "huge slack should still shrink, cap={}", s.capacity());
+    }
+
+    #[test]
+    fn nan_6433_hint_unresolved_fallback_records_unmatched_and_drifted_in_shape_catalog() {
+        use crate::ingest::SampleMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysmon_dir = tmp.path().join("windows_sysmon");
+        let syslog_dir = tmp.path().join("syslog");
+        std::fs::create_dir_all(&sysmon_dir).unwrap();
+        std::fs::create_dir_all(&syslog_dir).unwrap();
+
+        std::fs::write(
+            sysmon_dir.join("parser.yaml"),
+            r#"
+name: windows_sysmon_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - windows_sysmon
+parser_vrl: |
+  p = parse_json!(.message)
+  . = {
+    "class_uid": 1007,
+    "category_uid": 1,
+    "activity_id": 1,
+    "type_uid": 100701,
+    "time": 1797900000000,
+    "message": to_string(p.event_id) ?? "sysmon",
+    "metadata": { "version": "1.10.0", "log_source": "windows_sysmon" }
+  }
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            syslog_dir.join("parser.yaml"),
+            r#"
+name: syslog_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - syslog
+parser_vrl: |
+  . = {
+    "class_uid": 6003,
+    "category_uid": 6,
+    "activity_id": 1,
+    "type_uid": 600301,
+    "time": 1797900000000,
+    "message": to_string(.message) ?? "",
+    "metadata": { "version": "1.10.0", "log_source": "syslog" }
+  }
+"#,
+        )
+        .unwrap();
+
+        let (reg, rep) = ParserRegistry::load_from_dir(tmp.path()).unwrap();
+        assert_eq!(rep.compiled_ok, 2);
+        let now_ms = 1_797_900_000_000i64;
+
+        let sysmon_raw = r#"{"channel":"Microsoft-Windows-Sysmon/Operational","provider_name":"Microsoft-Windows-Sysmon","event_id":1,"event_data":{"Image":"C:\\Windows\\System32\\cmd.exe","ProcessGuid":"{1234}"}}"#;
+        let syslog_raw = "<134>Dec 22 10:15:00 pve-01 pvedaemon[1234]: <root@pam> successful auth for user 'root@pam'";
+
+        // 1. Single-event path: unresolved explicit hint falls back to `windows_sysmon_ocsf` and
+        //    emits NON-ZERO `class_uid = 1007`. SourceShapeCatalog MUST still record the shape as
+        //    BOTH `unmatched` and `drifted` under the caller's explicit `custom_edr_feed` slug.
+        let rec_fb = reg.parse_raw_for_tenant("tenant-a", Some("custom_edr_feed"), sysmon_raw, now_ms, 0);
+        assert_eq!(rec_fb.class_uid, 1007);
+        assert_eq!(rec_fb.source_type, "custom_edr_feed");
+        assert_eq!(
+            rec_fb.payload["unmapped"]["nano_parser_fallback_reason"].as_str(),
+            Some("hint_unresolved_fallback")
+        );
+
+        let all_fb = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "custom_edr_feed",
+            SampleMode::All,
+            10,
+        );
+        assert_eq!(all_fb.total_shapes_seen, 1);
+        assert_eq!(
+            all_fb.unmatched_shapes_seen, 1,
+            "hint_unresolved_fallback must mark shape unmatched even with non-zero class_uid"
+        );
+        assert_eq!(all_fb.shapes.len(), 1);
+        assert_eq!(all_fb.shapes[0].unmatched_count, 1);
+        assert_eq!(all_fb.shapes[0].drifted_count, 1);
+        assert_eq!(all_fb.samples, vec![sysmon_raw.to_string()]);
+
+        let unmatched_fb = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "custom_edr_feed",
+            SampleMode::Unmatched,
+            10,
+        );
+        assert_eq!(unmatched_fb.unmatched_shapes_seen, 1);
+        assert_eq!(unmatched_fb.samples, vec![sysmon_raw.to_string()]);
+
+        let drifted_fb = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "custom_edr_feed",
+            SampleMode::Drifted,
+            10,
+        );
+        assert_eq!(drifted_fb.shapes.len(), 1);
+        assert_eq!(drifted_fb.shapes[0].drifted_count, 1);
+        assert_eq!(drifted_fb.samples, vec![sysmon_raw.to_string()]);
+
+        // Tenant isolation: another tenant sees 0 unmatched shapes for `custom_edr_feed`.
+        let other_tenant = reg.shape_catalog().sample_stratified(
+            "tenant-b",
+            "custom_edr_feed",
+            SampleMode::All,
+            10,
+        );
+        assert_eq!(other_tenant.total_shapes_seen, 0);
+        assert_eq!(other_tenant.unmatched_shapes_seen, 0);
+
+        // 2. Batch path (`ParseBatchContext`): unresolved explicit hint `proxmox_journald` falls
+        //    back to `syslog_ocsf` (non-zero `class_uid = 6003`) and MUST likewise record
+        //    `unmatched_count >= 1` and `drifted_count >= 1` in `shape_catalog`.
+        {
+            let mut batch = reg.start_parse_batch("tenant-a");
+            let rec_batch = batch
+                .try_parse_raw_untrusted_outcome(
+                    Some("proxmox_journald"),
+                    syslog_raw,
+                    None,
+                    now_ms,
+                    0,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(rec_batch.class_uid, 6003);
+            assert_eq!(rec_batch.source_type, "proxmox_journald");
+            assert_eq!(
+                rec_batch.payload["unmapped"]["nano_parser_fallback_reason"].as_str(),
+                Some("hint_unresolved_fallback")
+            );
+            batch.flush();
+        }
+        let batch_unmatched = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "proxmox_journald",
+            SampleMode::Unmatched,
+            10,
+        );
+        assert_eq!(batch_unmatched.total_shapes_seen, 1);
+        assert_eq!(batch_unmatched.unmatched_shapes_seen, 1);
+        assert_eq!(batch_unmatched.shapes[0].unmatched_count, 1);
+        assert_eq!(batch_unmatched.shapes[0].drifted_count, 1);
+        assert_eq!(batch_unmatched.samples, vec![syslog_raw.to_string()]);
+
+        // 3. Happy path (direct hint match) and generic hint auto-classification MUST NOT be
+        //    marked unmatched or drifted when emitting non-zero `class_uid`.
+        let rec_happy = reg.parse_raw_for_tenant("tenant-a", Some("windows_sysmon"), sysmon_raw, now_ms, 0);
+        assert_eq!(rec_happy.class_uid, 1007);
+        let happy_cat = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            "windows_sysmon",
+            SampleMode::All,
+            10,
+        );
+        assert_eq!(happy_cat.total_shapes_seen, 1);
+        assert_eq!(happy_cat.unmatched_shapes_seen, 0);
+        assert_eq!(happy_cat.shapes[0].unmatched_count, 0);
+        assert_eq!(happy_cat.shapes[0].drifted_count, 0);
+
+        let rec_generic = reg.parse_raw_for_tenant("tenant-a", Some("generic"), syslog_raw, now_ms, 0);
+        assert_eq!(rec_generic.class_uid, 6003);
+        let generic_cat = reg.shape_catalog().sample_stratified(
+            "tenant-a",
+            &rec_generic.source_type,
+            SampleMode::All,
+            10,
+        );
+        assert_eq!(generic_cat.total_shapes_seen, 1);
+        assert_eq!(generic_cat.unmatched_shapes_seen, 0);
+        assert_eq!(generic_cat.shapes[0].unmatched_count, 0);
+        assert_eq!(generic_cat.shapes[0].drifted_count, 0);
     }
 }

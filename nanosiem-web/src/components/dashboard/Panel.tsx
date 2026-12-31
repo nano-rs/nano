@@ -305,8 +305,8 @@ export function Panel({
           </span>
           <div className="flex-1" />
           <div
-            className={`flex items-center gap-0.5 transition-opacity focus-within:opacity-100 group-hover:opacity-100 ${
-              isHovered || isEditing ? 'opacity-100' : 'opacity-0'
+            className={`flex items-center gap-0.5 transition-opacity focus-within:opacity-100 md:group-hover:opacity-100 ${
+              isHovered || isEditing ? 'opacity-100' : 'opacity-100 md:opacity-0'
             }`}
           >
             <button

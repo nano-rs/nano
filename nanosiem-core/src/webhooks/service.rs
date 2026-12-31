@@ -347,6 +347,23 @@ impl WebhookService {
             .map(|h| normalize_base_url(&h))
     }
 
+    /// [`Self::resolve_base_url`] executed strictly on an existing connection
+    /// or open transaction (`&mut PgConnection`), propagating DB errors so
+    /// callers never continue on an aborted (`25P02`) transaction (`NAN-6448`).
+    pub async fn resolve_base_url_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Option<String>, super::repository::WebhookRepositoryError> {
+        if let Some(configured) = self.repo.notification_base_url_on(&mut *conn).await? {
+            return Ok(Some(normalize_base_url(&configured)));
+        }
+        Ok(std::env::var("NANOSIEM_HOSTNAME")
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .map(|h| normalize_base_url(&h)))
+    }
+
     /// Build a deep link back to a resource in the nano UI from a resolved
     /// `base` (see [`resolve_base_url`]), or `None` when no base is configured.
     /// `path` is the SPA route without a leading slash, e.g. `alerts/alert_…`.
@@ -535,7 +552,8 @@ impl WebhookService {
             health_diagnostic_context: None,
             health_remediation: None,
             idempotency_key: None,
-            summary: None,
+            // Two times and fixed text, so it stays on a redacted payload as well.
+            summary: crate::detection::late_event::late_event_note(matched_events),
             details: None,
         };
 

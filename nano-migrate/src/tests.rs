@@ -1177,3 +1177,272 @@ tags:
         (Vec::<String>::new(), Vec::<String>::new())
     );
 }
+
+// ---------------------------------------------------------------------------
+// NAN-6307: small rules must not expand to huge text
+// ---------------------------------------------------------------------------
+
+fn assert_yaml_refused(yaml: &str) {
+    let start = std::time::Instant::now();
+    let err = parse_pasted_rules(RuleFormat::SigmaYaml, yaml, None).expect_err("aliases must be refused");
+    assert!(matches!(err, PullError::ParseError(ref m) if m.contains("anchors")), "{err:?}\n{yaml}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+/// f081: a quoted scalar over several lines, or an apostrophe in plain text,
+/// hid the anchors after it from the scan.
+#[test]
+fn sigma_yaml_aliases_cannot_hide_behind_quotes() {
+    let tail = "title: x\ndetection:\n  a: ";
+    for decoy in [
+        // The closing quote was read as an opening one.
+        "d: \"two\n  lines\", z: ",
+        "d: 'two\n  lines'\n",
+        "d: it's\n",
+        "d: x\n  \"\n",
+        "d: x - \"\n",
+        "d: x, \"\n",
+        "d: x\n  - \"\n",
+        "d: x\n  - '\n",
+        "d: b:\"\n",
+        "d: !!str \"\n  x\"\n",
+        "d: \"a\\\n  \\\" b\"\n",
+    ] {
+        // Enough repetition that each expands well past its own text.
+        let big = "lol".repeat(400);
+        let bomb = format!("{decoy}{tail}&a [{big}]\n  b: &b [*a,*a,*a,*a,*a,*a,*a,*a]\n  c: [*b,*b,*b,*b,*b,*b]\n");
+        if serde_yaml::from_str::<serde_yaml::Value>(&bomb).is_ok() {
+            assert_yaml_refused(&bomb);
+        }
+    }
+    // Everything after the closing quote of a multi-line scalar, or after an
+    // apostrophe, was read as quoted text: anchors and aliases included.
+    let bomb = format!(
+        "&a [{}], &b [*a,*a,*a,*a,*a,*a,*a,*a,*a], &c [*b,*b,*b,*b,*b,*b,*b,*b,*b], [*c,*c,*c,*c,*c,*c,*c,*c,*c]",
+        "lol,".repeat(100)
+    );
+    for hidden in [
+        format!("title: x\nd: [\"p\n  q\", {bomb}]\n"),
+        format!("title: x\nd: ['p\n  q', {bomb}]\n"),
+        format!("title: x\nd: [it's, {bomb}]\n"),
+        format!("title: x\nd: {{k: \"p\n  q\", z: [{bomb}]}}\n"),
+    ] {
+        serde_yaml::from_str::<serde_yaml::Value>(&hidden).expect("the bomb is valid YAML");
+        assert_yaml_refused(&hidden);
+    }
+    // The aliases on the closing line of a multi-line quoted scalar.
+    let big = "lol".repeat(4000);
+    assert_yaml_refused(&format!(
+        "title: x\nk: &a {big}\nl: [\"p\n q\", *a, *a, *a, *a, \"r\n s\", *a, *a]\n"
+    ));
+    assert_yaml_refused("title: x\nd: \"one\n  two\"\na: &a [1]\nb: *a\n");
+}
+
+#[test]
+fn ordinary_multi_line_sigma_text_still_parses() {
+    let yaml = r#"
+title: Don't trust it's name
+id: 11111111-2222-3333-4444-555555555555
+description: "Detects a wildcard
+  *star and an &ampersand in quoted text
+  over several lines"
+falsepositives:
+  - 'Admin''s scripts
+    *often do this'
+logsource: {category: "process_creation", product: 'windows'}
+detection:
+  selection:
+    Image|endswith: ['*\a.exe', "*\\b.exe"]
+    CommandLine: '*'
+  condition: selection
+level: high
+"#;
+    let parsed = parse_pasted_rules(RuleFormat::SigmaYaml, yaml, None).expect("must parse");
+    assert_eq!(parsed.rules.len(), 1);
+}
+
+fn vendor_rule(vendor: VendorKind, format: RuleFormat, raw_rule: String) -> VendorRule {
+    let mut rule = parse_pasted_rules(
+        RuleFormat::SigmaYaml,
+        "title: t\nlogsource: {category: process_creation}\ndetection: {selection: {Image: a}, condition: selection}\n",
+        None,
+    )
+    .unwrap()
+    .rules
+    .remove(0);
+    rule.vendor = vendor;
+    rule.format = format;
+    rule.raw_rule = raw_rule;
+    rule.metadata = json!({});
+    rule
+}
+
+async fn assert_not_converted(rule: &VendorRule) {
+    let start = std::time::Instant::now();
+    let out = super::proof_engine::convert_and_prove_rule(rule, None).await;
+    assert_eq!(out.classification, ConversionClassification::NeedsReview);
+    let report = serde_json::to_string(&out).unwrap();
+    assert!(report.contains("expand to too much text"), "{}", &report[..report.len().min(2000)]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+/// f005: each block's text was searched for the next block's name.
+#[tokio::test]
+async fn sigma_blocks_do_not_expand_into_each_other() {
+    let mut blocks = String::new();
+    for i in 0..40 {
+        blocks.push_str(&format!("  s{i:02}:\n    CommandLine: 's{0:02} s{0:02}'\n", i + 1));
+    }
+    let raw = format!(
+        "title: t\nlogsource:\n  category: process_creation\ndetection:\n{blocks}  condition: s00 or s01\n"
+    );
+    let rule = vendor_rule(VendorKind::Sigma, RuleFormat::SigmaYaml, raw);
+    let out = super::proof_engine::convert_and_prove_rule(&rule, None).await;
+    let report = serde_json::to_string(&out).unwrap();
+    assert!(report.contains("s01 s01") && report.contains("s02 s02"), "{}", &report[..report.len().min(2000)]);
+    assert!(report.len() < 200_000, "{}", report.len());
+}
+
+/// One block used very many times is refused, not written out.
+#[tokio::test]
+async fn sigma_condition_that_repeats_a_block_is_refused() {
+    let raw = format!(
+        "title: t\nlogsource:\n  category: process_creation\ndetection:\n  s:\n    CommandLine: '{}'\n  condition: {}\n",
+        "x".repeat(50_000),
+        vec!["s"; 5_000].join(" or ")
+    );
+    assert_not_converted(&vendor_rule(VendorKind::Sigma, RuleFormat::SigmaYaml, raw)).await;
+}
+
+/// f026: `let a1 = a0 a0; let a2 = a1 a1; …`
+#[tokio::test]
+async fn kql_let_chains_are_refused_not_expanded() {
+    // Names were replaced in alphabetical order, so the descending chain is
+    // the one that used to grow. Neither may.
+    for name in [|i: usize| 99 - i, |i: usize| i] {
+        let mut raw = format!("let a{:02} = \"x\";\n", name(0));
+        for i in 1..60 {
+            raw.push_str(&format!("let a{:02} = a{1:02} + a{1:02};\n", name(i), name(i - 1)));
+        }
+        raw.push_str(&format!("SecurityEvent\n| where Account == a{:02}\n", name(59)));
+        assert_not_converted(&vendor_rule(VendorKind::Sentinel, RuleFormat::Kql, raw)).await;
+    }
+}
+
+#[tokio::test]
+async fn ordinary_kql_lets_still_convert() {
+    let raw = "let base = 5;\nlet zlimit = base;\nlet names = dynamic([\"alice\", \"zoé\"]);\n\
+               SecurityEvent\n| where EventID == 4625\n| where Account in (names)\n\
+               | summarize count_ = count() by Account\n| where count_ > zlimit\n";
+    let rule = vendor_rule(VendorKind::Sentinel, RuleFormat::Kql, raw.into());
+    let out = super::proof_engine::convert_and_prove_rule(&rule, None).await;
+    let report = serde_json::to_string(&out).unwrap();
+    assert!(report.contains("| where count > 5"), "{report}");
+    assert!(report.contains("alice") && report.contains("zoé"), "{report}");
+    assert!(!report.contains("too much text"), "{report}");
+}
+
+/// f025: the sample event was as long as the rule's own threshold.
+#[tokio::test]
+async fn a_huge_length_threshold_does_not_size_the_sample() {
+    for limit in ["9000000000", "18446744073709551615", "1e300"] {
+        let raw = format!("index=main sourcetype=sysmon | eval n=len(CommandLine) | where n > {limit}");
+        let rule = vendor_rule(VendorKind::Splunk, RuleFormat::Spl, raw);
+        let start = std::time::Instant::now();
+        let out = super::proof_engine::convert_and_prove_rule(&rule, None).await;
+        assert!(serde_json::to_string(&out).unwrap().len() < 1_000_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+/// None of these holds an alias; each was refused as if it did.
+#[test]
+fn sigma_text_with_stars_in_quotes_is_not_an_alias() {
+    for (field, detection) in [
+        ("d: x", "Image|endswith: ['\\a.exe', 'foo\n      *\\b.exe']"),
+        ("description: Detects \"powershell *enc\n  commands\"", "Image: 'a'"),
+        ("description: it's 5 *stars and R&D &more", "Image: 'a'"),
+        ("description: >\n  see *this\n  &that", "Image: [\"*a\", '*b']"),
+        ("x: &unused 1", "Image: '&unused *unused'"),
+    ] {
+        let yaml = format!(
+            "title: t\n{field} # a *comment\nlogsource: {{category: process_creation, product: windows}}\n\
+             detection:\n  selection:\n    {detection}\n  condition: selection\n"
+        );
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{e}\n{yaml}"));
+        assert!(value.is_mapping());
+        parse_pasted_rules(RuleFormat::SigmaYaml, &yaml, None).unwrap_or_else(|e| panic!("{e:?}\n{yaml}"));
+    }
+    // One small alias is still refused with a clear message.
+    assert_yaml_refused("title: t\na: &n 1\nb: [*n]\n");
+    assert_yaml_refused("title: t\na: &x0 1\nb: *x0\n");
+}
+
+/// A harmless `*foo` in the text, and a bomb whose names have characters
+/// beyond letters and digits. The answer must come from a bounded read.
+#[test]
+fn an_alias_bomb_with_unusual_names_is_refused_quickly() {
+    for name in [".", "@", "é", ":", "a.", "!", "日", "*", "x", "-", "_"] {
+        let mut bomb = format!("title: \"*foo\"\nk0: &{name}0 [{}]\n", vec!["lol"; 9].join(","));
+        for level in 1..10 {
+            // The space keeps `*:0` apart from the comma.
+            let items = vec![format!("*{name}{} ", level - 1); 9].join(",");
+            bomb.push_str(&format!("k{level}: &{name}{level} [{items}]\n"));
+        }
+        let start = std::time::Instant::now();
+        let valid = serde_yaml::Deserializer::from_str(&bomb)
+            .all(|d| <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d).is_ok());
+        if valid {
+            assert_yaml_refused(&bomb);
+        } else {
+            // The parser takes no such name, so nothing can expand.
+            parse_pasted_rules(RuleFormat::SigmaYaml, &bomb, None).expect_err("not valid YAML");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{name}: {:?}", start.elapsed());
+    }
+}
+
+/// The document reader repeats a syntax error forever.
+#[test]
+fn malformed_yaml_is_an_error_not_a_hang() {
+    for yaml in ["a: [[*nope, 1]]\nb: 2\n", "title: [x\n", "a: *b c\n  d: ]\n", "\"open\n", "title: x\n---\n]\n---\ntitle: y\n", "a:\n\t- *x\n", "%\n"] {
+        let start = std::time::Instant::now();
+        let _ = parse_pasted_rules(RuleFormat::SigmaYaml, yaml, None);
+        crate::pullers::contains_yaml_anchor_or_alias(yaml);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{yaml}");
+    }
+}
+
+/// No YAML file in this repository uses an alias unless the parser says so.
+#[test]
+fn repository_yaml_files_are_read_as_the_parser_reads_them() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let (mut dirs, mut checked) = (vec![root.join("deploy"), root.join("clickhouse"), root.join(".github")], 0);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                // Files with no `&name` cannot hold a valid alias.
+                let could_alias = text.split('&').skip(1).any(|t| t.starts_with(|c: char| c.is_alphanumeric()));
+                if serde_yaml::from_str::<serde_yaml::Value>(&text).is_ok() && !could_alias {
+                    assert!(!crate::pullers::contains_yaml_anchor_or_alias(&text), "{}", path.display());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    // The open-core mirror has fewer of these directories.
+    println!("checked {checked} files");
+}
+
+#[tokio::test]
+async fn kql_scalar_lets_reach_into_dynamic_lists() {
+    let raw = "let admin = \"administrator\";\nlet targets = dynamic([admin, \"root\"]);\n\
+               SecurityEvent\n| where Account in (targets)\n";
+    let rule = vendor_rule(VendorKind::Sentinel, RuleFormat::Kql, raw.into());
+    let report = serde_json::to_string(&convert_and_prove_rule(&rule, None).await).unwrap();
+    assert!(report.contains(r#"user.name IN (\"administrator\", \"root\")"#), "{report}");
+}

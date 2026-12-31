@@ -1,6 +1,6 @@
 name: mimecast_ocsf
 display_name: Mimecast (OCSF)
-version: "1.0.0"
+version: "1.0.1"
 ocsf_version: "1.10.0"
 description: >
   Parses Mimecast Email Security logs into complete OCSF 1.10.0 Email Activity
@@ -109,11 +109,13 @@ parser_vrl: |
           # Attachment names arrive as a single delimited string.
           att_names = string(p.AttNames) ?? ""
           if att_names != "" {
-              files = []
-              for_each(split(att_names, ",")) -> |_i, fn| {
+              rows = map_values(split(att_names, ",")) -> |fn| {
+                  row = null
                   nm = strip_whitespace(to_string(fn))
-                  if nm != "" { files = push(files, { "name": nm, "type_id": 1 }) }
+                  if nm != "" { row = { "name": nm, "type_id": 1 } }
+                  row
               }
+              files = filter(rows) -> |_ri, row| { row != null }
               if length(files) > 0 { email_obj = set!(email_obj, ["files"], files) }
           }
 
@@ -253,6 +255,11 @@ parser_vrl: |
               status_str = "Failure"
           }
       } else {
+          # An unread record that talks about a failure or a block does not say Success.
+          if match(raw_log, r'(?i)\b(?:fail(?:s|ed|ure|ures)?|den(?:y|ies|ied)|blocked|reject(?:s|ed|ion)?|refused|invalid|unable|malware|virus|unauthori[sz]ed|quarantined?|error)\b') {
+              status_id = 0
+              status_str = "Unknown"
+          }
           ocsf.activity_id = 99
           ocsf.activity_name = "Other"
           sender = string(p.Sender) ?? string(p.senderAddress) ?? ""
@@ -381,3 +388,11 @@ samples:
       "class_uid": 4009
       "activity_id": 3
       "metadata.version": "1.10.0"
+  - raw: "{\"type\":\"custom\",\"note\":\"the request was blocked\"}"
+    hostile: true
+    expect:
+      status_id: 0
+  - raw: "{\"type\":\"custom\",\"note\":\"the request is ready\"}"
+    hostile: true
+    expect:
+      status_id: 1

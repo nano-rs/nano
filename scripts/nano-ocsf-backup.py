@@ -1000,6 +1000,7 @@ PG_CATALOG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         raw_wire_bytes    BIGINT NOT NULL DEFAULT 0,
         source_type_ids   INTEGER[] NOT NULL DEFAULT '{}',
         source_type_names JSONB NOT NULL DEFAULT '{}'::jsonb,
+        source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
         tenant_ids        TEXT[] NOT NULL DEFAULT '{}',
         tier              TEXT NOT NULL CHECK (tier IN ('hot', 'cold')),
         compaction_level  SMALLINT NOT NULL DEFAULT 1,
@@ -1011,6 +1012,8 @@ PG_CATALOG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         ADD COLUMN IF NOT EXISTS updated_seq BIGSERIAL NOT NULL""",
     """ALTER TABLE nanostore_segments
         ADD COLUMN IF NOT EXISTS raw_wire_bytes BIGINT NOT NULL DEFAULT 0""",
+    """ALTER TABLE nanostore_segments
+        ADD COLUMN IF NOT EXISTS source_type_counts JSONB NOT NULL DEFAULT '{}'::jsonb""",
     """CREATE INDEX IF NOT EXISTS idx_nanostore_segments_active_class_time
         ON nanostore_segments (class_uid, max_event_time_ms DESC, min_event_time_ms ASC)
         WHERE tombstoned_at_ms IS NULL""",
@@ -1041,6 +1044,52 @@ PG_CATALOG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         acquired_at_ms BIGINT NOT NULL
     )""",
 )
+
+
+def _normalize_source_type_counts(raw_counts: Any) -> dict[str, int]:
+    """Sanitize `source_type_counts` into canonical `{str(u16): u64}` for PostgreSQL JSONB restore."""
+    if isinstance(raw_counts, str):
+        try:
+            raw_counts = json.loads(raw_counts)
+        except ValueError:
+            return {}
+    if not isinstance(raw_counts, dict):
+        return {}
+
+    st_counts: dict[str, int] = {}
+    max_u64 = (1 << 64) - 1
+    for k, v in raw_counts.items():
+        if not isinstance(k, str) or not k or not k.isascii() or not k.isdigit():
+            continue
+        k_norm = k.lstrip("0") or "0"
+        if len(k_norm) > 5:
+            continue
+        kid = int(k_norm)
+        if kid > 0xFFFF:
+            continue
+        k_canon = str(kid)
+
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            cnt = v
+        elif isinstance(v, str):
+            v_stripped = v.strip()
+            if not v_stripped or not v_stripped.isascii() or not v_stripped.isdigit():
+                continue
+            v_norm = v_stripped.lstrip("0") or "0"
+            if len(v_norm) > 20:
+                continue
+            cnt = int(v_norm)
+        else:
+            continue
+
+        if not (0 <= cnt <= max_u64):
+            continue
+
+        if k == k_canon or k_canon not in st_counts:
+            st_counts[k_canon] = cnt
+    return st_counts
 
 
 def build_multivm_catalog_restore_sql(rows: list[dict[str, Any]], *, commit: bool = True) -> str:
@@ -1084,6 +1133,8 @@ def build_multivm_catalog_restore_sql(rows: list[dict[str, Any]], *, commit: boo
         if not isinstance(st_names, dict):
             st_names = {}
 
+        st_counts = _normalize_source_type_counts(raw.get("source_type_counts"))
+
         tenant_ids = raw.get("tenant_ids")
         if not isinstance(tenant_ids, list):
             tenant_ids = []
@@ -1109,6 +1160,7 @@ def build_multivm_catalog_restore_sql(rows: list[dict[str, Any]], *, commit: boo
                 "raw_wire_bytes": int(raw.get("raw_wire_bytes") or 0),
                 "source_type_ids": st_ids_clean,
                 "source_type_names": st_names,
+                "source_type_counts": st_counts,
                 "tenant_ids": tenant_ids_clean,
                 "tier": tier,
                 "compaction_level": int(raw.get("compaction_level") or 0),
@@ -1135,7 +1187,7 @@ def build_multivm_catalog_restore_sql(rows: list[dict[str, Any]], *, commit: boo
         "  INSERT INTO nanostore_segments (\n"
         "    segment_id, node_id, object_key, object_uri, format, sha256,\n"
         "    class_uid, ocsf_version, min_event_time_ms, max_event_time_ms,\n"
-        "    row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, tenant_ids,\n"
+        "    row_count, bytes, raw_wire_bytes, source_type_ids, source_type_names, source_type_counts, tenant_ids,\n"
         "    tier, compaction_level, created_at_ms, tombstoned_at_ms\n"
         "  )\n"
         "  SELECT\n"
@@ -1154,6 +1206,7 @@ def build_multivm_catalog_restore_sql(rows: list[dict[str, Any]], *, commit: boo
         "    COALESCE((r->>'raw_wire_bytes')::bigint, 0),\n"
         "    COALESCE(ARRAY(SELECT (x)::integer FROM jsonb_array_elements_text(COALESCE(r->'source_type_ids', '[]'::jsonb)) AS x), ARRAY[]::integer[]),\n"
         "    COALESCE(r->'source_type_names', '{}'::jsonb),\n"
+        "    COALESCE(r->'source_type_counts', '{}'::jsonb),\n"
         "    COALESCE(ARRAY(SELECT x FROM jsonb_array_elements_text(COALESCE(r->'tenant_ids', '[]'::jsonb)) AS x), ARRAY[]::text[]),\n"
         "    COALESCE(NULLIF(r->>'tier', ''), 'hot'),\n"
         "    COALESCE((r->>'compaction_level')::smallint, 0),\n"

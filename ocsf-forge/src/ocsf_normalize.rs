@@ -734,18 +734,23 @@ fn disambiguate_case_colliding_unmapped_object(map: &mut Map<String, Value>, dep
         used_lower.insert(folded.clone());
     }
 
+    // The next suffix to try per folded key. A name is never released from `used_lower`, so every
+    // suffix below it is taken for good: a later sibling continues there and gets the same name a
+    // search from `_2` would find. Starting over each time made an event with thousands of
+    // case variants of one key quadratic (NAN-6314).
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     for (idx, ((k, v), folded)) in entries.into_iter().zip(folded_keys).enumerate() {
         if winner_by_lower.get(&folded).copied() == Some(idx) {
             map.insert(k, v);
             continue;
         }
-        let mut suffix = 2usize;
+        let suffix = next_suffix.entry(folded).or_insert(2);
         let disambig = loop {
             let candidate = format!("{k}_{suffix}");
+            *suffix += 1;
             if used_lower.insert(candidate.to_ascii_lowercase()) {
                 break candidate;
             }
-            suffix += 1;
         };
         map.insert(disambig, v);
     }
@@ -1668,6 +1673,53 @@ mod tests {
         assert_eq!(ev["category_uid"], 0);
         assert_eq!(ev["type_uid"], 0);
         assert_eq!(ev["custom_note"], "keep");
+    }
+
+    /// Every upper/lower spelling of a 14-letter key.
+    fn case_variants(count: u32) -> Vec<String> {
+        (0..count)
+            .map(|bits| {
+                (0..14u32)
+                    .map(|i| {
+                        let c = (b'a' + i as u8) as char;
+                        if bits >> i & 1 == 1 { c.to_ascii_uppercase() } else { c }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// NAN-6314 (f053): suffixes still count up from `_2`, skip names already taken, and lose nothing.
+    #[test]
+    fn colliding_keys_get_the_first_free_suffix_in_order() {
+        let mut map = Map::new();
+        for key in ["aB", "AB", "Ab", "ab", "ab_3", "x"] {
+            map.insert(key.to_string(), json!(key));
+        }
+        disambiguate_case_colliding_unmapped_object(&mut map, 0);
+        let names: Vec<(&str, &str)> =
+            map.iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap())).collect();
+        let mut expected = vec![
+            ("ab", "ab"), ("ab_3", "ab_3"), ("x", "x"), ("AB_2", "AB"), ("Ab_4", "Ab"), ("aB_5", "aB"),
+        ];
+        let mut sorted = names.clone();
+        sorted.sort();
+        expected.sort();
+        assert_eq!(sorted, expected);
+    }
+
+    /// NAN-6314 (f053): 16,384 spellings of one key took a quadratic search (134 million names).
+    #[test]
+    fn many_case_variants_of_one_key_stay_linear() {
+        let mut map: Map<String, Value> =
+            case_variants(1 << 14).into_iter().map(|k| (k, json!(1))).collect();
+        let started = std::time::Instant::now();
+        disambiguate_case_colliding_unmapped_object(&mut map, 0);
+        let took = started.elapsed();
+        assert_eq!(map.len(), 1 << 14);
+        let folded: HashSet<String> = map.keys().map(|k| k.to_ascii_lowercase()).collect();
+        assert_eq!(folded.len(), 1 << 14, "no two names collide any more");
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     }
 
     #[test]

@@ -800,6 +800,7 @@ fn normalize_branch(
 /// `compile_ir_to_vrl_with_contract`.
 pub fn normalize_ir(ir: &mut OcsfParserIr, contract: &OcsfContract, source_hint: Option<&str>) {
     normalize_forged_identity(ir, source_hint);
+    crate::identity_guard::remove_constant_identities(ir);
     if matches!(ir.framing.format, crate::types::DetectedFormat::NativeOcsf) {
         return;
     }
@@ -1417,7 +1418,7 @@ mod tests {
         let outputs = samples
             .iter()
             .map(|raw| {
-                let out = crate::verifier::execute_vrl_on_sample(&compiled.program, raw).expect("run parser");
+                let out = crate::verifier::execute_vrl_on_sample(&compiled, raw).expect("run parser");
                 (raw.clone(), out)
             })
             .collect();
@@ -1519,7 +1520,7 @@ mod tests {
             crate::vrl_compiler::compile_ir_to_vrl_with_contract(&ir, contract)
                 .expect("compile unnormalized IR");
         let unnorm_prog = crate::verifier::compile_vrl_safe(&unnormalized_vrl).expect("safe VRL");
-        let unnorm_out = crate::verifier::execute_vrl_on_sample(&unnorm_prog.program, doppler_sample)
+        let unnorm_out = crate::verifier::execute_vrl_on_sample(&unnorm_prog, doppler_sample)
             .expect("execute unnormalized VRL");
         assert_eq!(
             unnorm_out.get("raw_data").and_then(Value::as_str),
@@ -1559,7 +1560,7 @@ mod tests {
         let vrl = crate::vrl_compiler::compile_ir_to_vrl_with_contract(&ir, contract)
             .expect("compile normalized IR");
         let prog = crate::verifier::compile_vrl_safe(&vrl).expect("safe normalized VRL");
-        let out = crate::verifier::execute_vrl_on_sample(&prog.program, doppler_sample)
+        let out = crate::verifier::execute_vrl_on_sample(&prog, doppler_sample)
             .expect("execute normalized VRL");
         assert_eq!(
             out.get("raw_data").and_then(Value::as_str),

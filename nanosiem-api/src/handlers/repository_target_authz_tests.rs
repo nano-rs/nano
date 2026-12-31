@@ -591,3 +591,83 @@ mod held_grants {
         assert!(!malformed.can_manage_rule_tenant_tags());
     }
 }
+
+// =============================================================================
+// NAN-6318 (f140): only a caller who may read every source writes hunts
+// =============================================================================
+
+mod hunt_writes_need_every_source {
+    use super::*;
+    use crate::handlers::repository_target_authz::{ensure_bulk_import_effects, ensure_may_write_hunts};
+    use nanosiem_core::auth::ScopeSet;
+
+    fn restricted(values: &[&str]) -> [AuthContext; 2] {
+        both_principals(values).map(|mut auth| {
+            auth.denied_sources = ScopeSet::from_denied(["hr_payroll".to_string()].into());
+            auth
+        })
+    }
+
+    #[test]
+    fn a_restricted_user_or_api_key_is_refused_in_plain_words() {
+        for auth in restricted(&[permissions::HUNTS_MANAGE, permissions::AUDIT_VIEW]) {
+            let message = forbidden_message(ensure_may_write_hunts(&auth));
+            assert!(message.contains("hides some log sources"), "{message}");
+            assert!(!message.contains("hr_payroll"), "the hidden source is not named");
+        }
+    }
+
+    /// A missing `audit:view` is not a source restriction: most analysts lack it.
+    #[test]
+    fn a_user_or_api_key_without_source_restrictions_is_not() {
+        for auth in both_principals(&[permissions::HUNTS_MANAGE]) {
+            assert!(ensure_may_write_hunts(&auth).is_ok());
+            assert!(ensure_target_effects(&auth, &[TargetEffect::HuntCreate]).is_ok());
+            assert!(held_target_grants(&auth).allows(TargetEffect::HuntCreate));
+        }
+    }
+
+    /// A single import refuses a hunt; the bulk paths let the caller through for
+    /// the rest and never grant the hunt.
+    #[test]
+    fn repository_imports_refuse_hunts_and_keep_response_playbooks() {
+        let held = [permissions::HUNTS_MANAGE, permissions::PLAYBOOKS_MANAGE, permissions::PLAYBOOKS_PUBLISH];
+        for auth in restricted(&held) {
+            let playbook = [TargetEffect::PlaybookCreate, TargetEffect::PlaybookPublish];
+            assert!(ensure_target_effects(&auth, &playbook).is_ok());
+            let message = forbidden_message(ensure_target_effects(&auth, &[TargetEffect::HuntCreate]));
+            assert!(message.contains("hides some log sources"), "{message}");
+            let both = [playbook.as_slice(), &[TargetEffect::HuntCreate]].concat();
+            assert!(ensure_bulk_import_effects(&auth, &both).is_ok());
+            let grants = held_target_grants(&auth);
+            assert!(!grants.allows(TargetEffect::HuntCreate));
+            assert!(playbook.iter().all(|e| grants.allows(*e)));
+        }
+    }
+
+    /// Skipping is for the source restriction only: a missing permission still refuses.
+    #[test]
+    fn a_bulk_import_still_needs_every_permission() {
+        let both = [TargetEffect::PlaybookCreate, TargetEffect::HuntCreate];
+        for auth in restricted(&[permissions::PLAYBOOKS_MANAGE]) {
+            assert!(forbidden_message(ensure_bulk_import_effects(&auth, &both)).contains(permissions::HUNTS_MANAGE));
+        }
+        for auth in restricted(&[permissions::HUNTS_MANAGE]) {
+            assert!(forbidden_message(ensure_bulk_import_effects(&auth, &both)).contains(permissions::PLAYBOOKS_MANAGE));
+        }
+    }
+
+    /// Editing one hunt's rewrite in a parser change, `settings:system` included.
+    #[test]
+    fn a_restricted_caller_cannot_edit_a_hunt_in_a_parser_change() {
+        use crate::handlers::etch_impact::handlers::check_surface_mutation_permission as check;
+        let held = [permissions::SETTINGS_SYSTEM, permissions::HUNTS_MANAGE, permissions::DETECTIONS_EDIT];
+        for auth in restricted(&held) {
+            assert!(forbidden_message(check(&auth, "hunt", None)).contains("hides some log sources"));
+            assert!(check(&auth, "detection_rule", None).is_ok());
+        }
+        for auth in both_principals(&held) {
+            assert!(check(&auth, "hunt", None).is_ok());
+        }
+    }
+}

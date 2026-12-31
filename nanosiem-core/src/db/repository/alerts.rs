@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::auth::NO_RULE;
 use crate::models::{
     AcknowledgeAlert, Alert, AlertStatus, CloseAlert, Disposition, NewAlert, Severity,
 };
@@ -410,8 +411,8 @@ pub struct AlertListFilter<'a> {
     pub severity: Option<Severity>,
     pub rule_id: Option<Uuid>,
     pub kinds: Option<&'a [String]>,
-    /// Demo isolation: alerts of these rules are left out. Alerts with no
-    /// rule (observability, risk notables) are always kept.
+    /// Alerts of these rules are left out (tenant scope, demo isolation).
+    /// Alerts with no rule are kept unless [`NO_RULE`] is listed.
     pub exclude_rule_ids: &'a [Uuid],
     pub created_after: Option<DateTime<Utc>>,
     pub created_before: Option<DateTime<Utc>>,
@@ -419,6 +420,12 @@ pub struct AlertListFilter<'a> {
     /// alert id (typeid or UUID).
     pub q: Option<&'a str>,
     pub sort: AlertSort,
+}
+
+/// `column` is not one of the hidden rule ids bound to `$param`; a NULL rule
+/// counts as [`NO_RULE`].
+pub fn rule_not_hidden_sql(column: &'static str, param: usize) -> String {
+    format!("COALESCE({column}, '{NO_RULE}'::uuid) <> ALL(${param}::uuid[])")
 }
 
 /// `q` → (`ILIKE` pattern with `%`/`_`/`\` escaped, exact alert id if `q`
@@ -829,7 +836,7 @@ impl AlertRepository {
         }
         if !filter.exclude_rule_ids.is_empty() {
             let n = active.bind(filter.exclude_rule_ids)?;
-            active.and(&format!("(a.rule_id IS NULL OR NOT (a.rule_id = ANY(${n}::uuid[])))"));
+            active.and(&rule_not_hidden_sql("a.rule_id", n));
         }
         if let Some(created_after) = filter.created_after {
             let n = active.bind(created_after)?;
@@ -1209,8 +1216,7 @@ impl AlertRepository {
     /// firehose, so a full scan is acceptable.
     ///
     /// Scoped by the `kinds` filter (`None` = every kind but `hunt_finding`),
-    /// the demo-isolation rule exclusion (empty = none; rule-less alerts are
-    /// always kept) and the viewer's per-source deny set. Severity keys are the
+    /// the hidden rules (see [`AlertListFilter::exclude_rule_ids`]) and the viewer's per-source deny set. Severity keys are the
     /// lowercase names (`critical` … `informational`).
     pub async fn count_totals(
         &self,
@@ -1224,8 +1230,9 @@ impl AlertRepository {
         let sql = format!(
             r#"SELECT status, severity::text, COUNT(*) FROM alerts
                WHERE {kinds_sql}
-                 AND (rule_id IS NULL OR NOT (rule_id = ANY($2::uuid[]))){scope_sql}
-               GROUP BY status, severity"#
+                 AND {hidden_sql}{scope_sql}
+               GROUP BY status, severity"#,
+            hidden_sql = rule_not_hidden_sql("rule_id", 2),
         );
         let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(kinds_filter)
@@ -1290,10 +1297,11 @@ impl AlertRepository {
             WHERE a.created_at >= $1
               AND (a.created_at > $1 OR a.id > $2)
               AND a.created_at <= $4
-              AND (a.rule_id IS NULL OR NOT (a.rule_id = ANY($5::uuid[]))){kind_sql}{scope_sql}
+              AND {hidden_sql}{kind_sql}{scope_sql}
             ORDER BY a.created_at ASC, a.id ASC
             LIMIT $3
-            "#
+            "#,
+            hidden_sql = rule_not_hidden_sql("a.rule_id", 5),
         );
         let mut query = sqlx::query_as::<_, Alert>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(after_timestamp)

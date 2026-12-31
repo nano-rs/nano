@@ -569,8 +569,14 @@ body {
   overflow: auto;
 }
 
-.search-console-input-shell .cm-content {
-  padding-right: 160px;
+@media (min-width: 768px) {
+  .nano-scrollbar-gutter {
+    scrollbar-gutter: stable both-edges;
+  }
+
+  .search-console-input-shell .cm-content {
+    padding-right: 160px;
+  }
 }
 
 .search-console-input-shell .cm-gutters {

@@ -361,10 +361,15 @@ fn explanation_scope_fingerprint(auth: &AuthContext) -> String {
     // NAN-5612: a caller denied the detections dataset never shares an entry
     // with one that is not. Suffixed only when set, so existing keys hold
     // (source-type names cannot contain `|`).
-    if scope.signals_denied() {
+    let base = if scope.signals_denied() {
         format!("{base}|nan5612:signals_denied")
     } else {
         base
+    };
+    // NAN-6308: the prompt and the explanation are one tenant's own words.
+    match auth.explicit_tenant_id().filter(|_| auth.is_limited_to_one_tenant()) {
+        Some(tenant) => format!("{base}|nan6308:tenant={tenant}"),
+        None => base,
     }
 }
 
@@ -544,5 +549,13 @@ mod tests {
             super::explanation_scope_fingerprint(&auth_with(&[], true)),
             "0:|nan5612:signals_denied"
         );
+        // NAN-6308: two tenants never share an explanation.
+        let tenants = ["tenant:acme", "tenant:globex"].map(|role| {
+            let mut auth = admin.clone();
+            auth.claims.roles = vec![role.to_string()];
+            super::explanation_scope_fingerprint(&auth)
+        });
+        assert_eq!(tenants[0], "0:|nan6308:tenant=acme");
+        assert_eq!(tenants[1], "0:|nan6308:tenant=globex");
     }
 }

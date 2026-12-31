@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useEffect } from 'react';
 import type { TimeRangeValue } from '@/hooks/use-api';
+import { pathSegment } from '@/lib/api/path-segment';
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { invalidateFieldUsageCache } from '@/lib/query-autocomplete';
@@ -129,7 +130,7 @@ export function useSearchHistory() {
 
   const deleteHistoryEntry = useCallback(async (id: string) => {
     try {
-      const response = await authenticatedFetch(`/api/search/history/${id}`, resolveHistoryUrl(`/api/search/history/${id}`), {
+      const response = await authenticatedFetch(`/api/search/history/${pathSegment(id)}`, resolveHistoryUrl(`/api/search/history/${pathSegment(id)}`), {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });

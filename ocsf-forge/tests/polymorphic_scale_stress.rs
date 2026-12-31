@@ -301,7 +301,7 @@ async fn gcp_cloud_logging_1000_multi_project_variations_and_fallback_parity() {
                 2 => make_gcp_audit_activity(scope, idx),
                 _ => make_gcp_dns_query(scope, idx),
             };
-            let out = execute_vrl_on_sample(&compiled.program, &raw)
+            let out = execute_vrl_on_sample(&compiled, &raw)
                 .unwrap_or_else(|e| panic!("VRL runtime error on variation {idx}: {e}"));
             let class_uid = out["class_uid"].as_u64().unwrap_or(0) as u32;
             assert_ne!(
@@ -373,7 +373,7 @@ async fn gcp_cloud_logging_1000_multi_project_variations_and_fallback_parity() {
             "jsonPayload": { "novel_metric": u }
         })
         .to_string();
-        let out = execute_vrl_on_sample(&compiled.program, &raw)
+        let out = execute_vrl_on_sample(&compiled, &raw)
             .unwrap_or_else(|e| panic!("VRL runtime error on unseen GCP log {u}: {e}"));
         assert_eq!(out["class_uid"].as_u64(), Some(0));
         let time_ms = out["time"].as_i64().unwrap_or(0);
@@ -399,7 +399,7 @@ async fn gcp_cloud_logging_1000_multi_project_variations_and_fallback_parity() {
 
     // Framing-failed garbage line must also stamp `unmapped.parse_fallback = true` with `time == 0`.
     let garbage = "<<<NOT_JSON_GCP_GARBAGE_987654>>>";
-    let g_out = execute_vrl_on_sample(&compiled.program, garbage).expect("garbage fallback");
+    let g_out = execute_vrl_on_sample(&compiled, garbage).expect("garbage fallback");
     assert_eq!(g_out["class_uid"].as_u64(), Some(0));
     assert_eq!(g_out["time"].as_i64(), Some(0));
     assert_eq!(g_out["unmapped"]["parse_fallback"], Value::Bool(true));
@@ -942,7 +942,7 @@ fn crowdstrike_100_branch_polymorphic_scale_1000_variations() {
     let marker_compiled = compile_vrl_safe(&marker_vrl).unwrap();
     let mut hit_branches = BTreeSet::new();
     for g in &parsed_embedded.golden_samples {
-        let out = execute_vrl_on_sample(&marker_compiled.program, &g.raw).unwrap();
+        let out = execute_vrl_on_sample(&marker_compiled, &g.raw).unwrap();
         hit_branches.insert(out[BRANCH_MARKER_KEY].as_u64().unwrap() as usize);
     }
     assert_eq!(
@@ -989,7 +989,7 @@ fn crowdstrike_100_branch_polymorphic_scale_1000_variations() {
         let exp_class = expected_classes[branch_idx % 6];
         for var_idx in 0..12 {
             let raw = make_crowdstrike_event(branch_idx, var_idx);
-            let out = execute_vrl_on_sample(&compiled.program, &raw).unwrap_or_else(|e| {
+            let out = execute_vrl_on_sample(&compiled, &raw).unwrap_or_else(|e| {
                 panic!("VRL runtime error on branch {branch_idx} var {var_idx}: {e}")
             });
             assert_eq!(
@@ -1039,7 +1039,7 @@ fn crowdstrike_100_branch_polymorphic_scale_1000_variations() {
             "aid": "aid-unknown"
         })
         .to_string();
-        let out = execute_vrl_on_sample(&compiled.program, &raw).unwrap();
+        let out = execute_vrl_on_sample(&compiled, &raw).unwrap();
         assert_eq!(out["class_uid"].as_u64(), Some(0));
         assert!(out["time"].as_i64().unwrap_or(0) > 1_700_000_000_000);
         assert_eq!(out["unmapped"]["parse_fallback"], Value::Bool(true));
@@ -1322,7 +1322,7 @@ fn discriminator_normalize_rust_vs_vrl_parity_1000_variations_and_ends_with() {
             "op": "Invoke"
         })
         .to_string();
-        let out = execute_vrl_on_sample(&arn_compiled.program, &raw_ev).unwrap();
+        let out = execute_vrl_on_sample(&arn_compiled, &raw_ev).unwrap();
         assert_eq!(
             out["class_uid"].as_u64(),
             Some(u64::from(expected_from_rust)),
@@ -1376,7 +1376,7 @@ fn discriminator_normalize_rust_vs_vrl_parity_1000_variations_and_ends_with() {
             "op": "Get"
         })
         .to_string();
-        let out = execute_vrl_on_sample(&url_compiled.program, &raw_ev).unwrap();
+        let out = execute_vrl_on_sample(&url_compiled, &raw_ev).unwrap();
         assert_eq!(
             out["class_uid"].as_u64(),
             Some(u64::from(expected_from_rust)),
@@ -1424,7 +1424,7 @@ fn discriminator_normalize_rust_vs_vrl_parity_1000_variations_and_ends_with() {
             "op": "Audit"
         })
         .to_string();
-        let out = execute_vrl_on_sample(&ls_compiled.program, &raw_ev).unwrap();
+        let out = execute_vrl_on_sample(&ls_compiled, &raw_ev).unwrap();
         assert_eq!(
             out["class_uid"].as_u64(),
             Some(u64::from(expected_from_rust)),
@@ -1494,7 +1494,7 @@ fn discriminator_normalize_rust_vs_vrl_parity_1000_variations_and_ends_with() {
             "op": "Other"
         })
         .to_string();
-        let out = execute_vrl_on_sample(&ew_compiled.program, &raw_ev).unwrap();
+        let out = execute_vrl_on_sample(&ew_compiled, &raw_ev).unwrap();
         assert_eq!(out["class_uid"].as_u64(), Some(u64::from(exp_class)));
         if exp_class == 0 {
             assert_eq!(out["unmapped"]["parse_fallback"], Value::Bool(true));
@@ -1642,7 +1642,7 @@ fn fable_r1_regressions_after_delimiter_last_segment_spoof_golden_and_vrl_guard(
             "op": "Login"
         })
         .to_string();
-        let out = execute_vrl_on_sample(&slash_compiled.program, &raw_auth).unwrap();
+        let out = execute_vrl_on_sample(&slash_compiled, &raw_auth).unwrap();
         assert_eq!(
             out["class_uid"].as_u64(),
             Some(3002),
@@ -1693,7 +1693,7 @@ fn fable_r1_regressions_after_delimiter_last_segment_spoof_golden_and_vrl_guard(
                 "op": "Check"
             })
             .to_string();
-            let out = execute_vrl_on_sample(&compiled.program, &ev).unwrap();
+            let out = execute_vrl_on_sample(&compiled, &ev).unwrap();
             assert_eq!(
                 out["class_uid"].as_u64(),
                 Some(expected_class),
@@ -1716,7 +1716,7 @@ fn fable_r1_regressions_after_delimiter_last_segment_spoof_golden_and_vrl_guard(
         "benign_extra": "keep_me"
     })
     .to_string();
-    let spoof_out = execute_vrl_on_sample(&slash_compiled.program, &spoof_ev).unwrap();
+    let spoof_out = execute_vrl_on_sample(&slash_compiled, &spoof_ev).unwrap();
     assert_eq!(spoof_out["class_uid"].as_u64(), Some(3002));
     assert!(
         !has_truthy_parse_fallback(&spoof_out),

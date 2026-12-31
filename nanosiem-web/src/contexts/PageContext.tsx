@@ -125,6 +125,7 @@ const PAGE_ROUTES: ReadonlyArray<readonly [pattern: string, pageKey: string]> = 
   ['/notebooks/:id', 'notebook'],
 
   ['/ingestion/log-sources', 'log-sources'],
+  ['/ingestion/log-sources/connect', 'add-source'],
   ['/ingestion/log-sources/new', 'add-source'],
   ['/ingestion/log-sources/onboarding', 'source-onboarding'],
   ['/ingestion/log-sources/wizard', 'add-source'],

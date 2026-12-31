@@ -199,9 +199,9 @@ impl QueryLibraryRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Get all categories with counts
+    /// Get all categories with counts, of every entry or only those nano ships
     #[instrument(skip(self))]
-    pub async fn get_categories(&self) -> Result<Vec<CategoryCount>, sqlx::Error> {
+    pub async fn get_categories(&self, builtin_only: bool) -> Result<Vec<CategoryCount>, sqlx::Error> {
         if !self.table_exists().await {
             return Ok(Vec::new());
         }
@@ -210,10 +210,12 @@ impl QueryLibraryRepository {
             r#"
             SELECT category, COUNT(*) as count
             FROM query_library
+            WHERE is_builtin OR NOT $1
             GROUP BY category
             ORDER BY count DESC
             "#,
         )
+        .bind(builtin_only)
         .fetch_all(&self.pool)
         .await?;
 
@@ -226,9 +228,9 @@ impl QueryLibraryRepository {
             .collect())
     }
 
-    /// Get all unique tags
+    /// Get all unique tags, of every entry or only those nano ships
     #[instrument(skip(self))]
-    pub async fn get_tags(&self) -> Result<Vec<String>, sqlx::Error> {
+    pub async fn get_tags(&self, builtin_only: bool) -> Result<Vec<String>, sqlx::Error> {
         if !self.table_exists().await {
             return Ok(Vec::new());
         }
@@ -237,9 +239,11 @@ impl QueryLibraryRepository {
             r#"
             SELECT DISTINCT unnest(tags) as tag
             FROM query_library
+            WHERE is_builtin OR NOT $1
             ORDER BY tag
             "#,
         )
+        .bind(builtin_only)
         .fetch_all(&self.pool)
         .await?;
 

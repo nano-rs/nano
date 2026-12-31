@@ -281,6 +281,19 @@ fn walk_expr(expr: &SearchExpr, extra_allowed: &[String]) -> Result<(), AiComman
             }
             Ok(())
         }
+        // `ioc in feed("https://...")`: a feed is selected by name. An address here can only be an
+        // attempt to make the search service connect to it.
+        SearchExpr::IocMatch { feed: Some(feed), .. }
+            if feed.name.contains("://") || feed.arg.contains("://") =>
+        {
+            if allowed_by_admin("inputlookup", extra_allowed) {
+                return Ok(());
+            }
+            Err(AiCommandRefusal {
+                command: "inputlookup",
+                reason: "it names an external URL as an ioc feed",
+            })
+        }
         SearchExpr::Keyword(_)
         | SearchExpr::FieldFilter { .. }
         | SearchExpr::FunctionFilter { .. }

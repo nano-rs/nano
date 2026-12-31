@@ -43,6 +43,14 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -716,6 +724,10 @@ function SendDataSheet({
   );
 }
 
+/** An upgraded installation keeps accepting an install token that a new one refuses (NAN-6309). */
+const UPGRADE_GRACE =
+  'If you upgraded from an older version, nano may still accept the install token for now. SIEM Health then shows a warning.';
+
 type TokenStateFilter = 'all' | 'active' | 'unbound' | 'revoked';
 const TOKEN_PAGE_SIZES = [10, 25, 50] as const;
 
@@ -774,7 +786,7 @@ export function IngestTokensPanel() {
   const strict = useMutation({
     mutationFn: () => api.ingestTokens.setInstallTokenStrict(),
     onSuccess: () =>
-      toast({ title: 'Legacy multiplex mode ended', description: 'The install token is refused until it is bound.' }),
+      toast({ title: 'Legacy multiplex mode ended', description: `The install token is refused until it is bound. ${UPGRADE_GRACE}` }),
     onError: (error) => toast({ title: 'Update failed', description: errorText(error), variant: 'destructive' }),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: INGEST_TOKENS_QUERY_KEY }),
   });
@@ -897,8 +909,8 @@ export function IngestTokensPanel() {
           data-testid="public-install-token-alert"
         >
           <span>
-            The install token (<span className="font-mono">NANO_INGEST_TOKEN</span>) is a publicly known default and is
-            refused (HTTP 401). Re-run <span className="font-mono">install.sh</span> or{' '}
+            The install token (<span className="font-mono">VECTOR_AUTH_TOKEN</span>) is a publicly known default, so
+            nano refuses it (HTTP 401). {UPGRADE_GRACE} Re-run <span className="font-mono">install.sh</span> or{' '}
             <span className="font-mono">nano upgrade</span> to replace it, then move senders to named tokens.
           </span>
         </Notice>
@@ -952,6 +964,7 @@ export function IngestTokensPanel() {
             {unbound + (installUnbound ? 1 : 0)} token{unbound + (installUnbound ? 1 : 0) === 1 ? ' is' : 's are'} not
             bound to a source and {unbound + (installUnbound ? 1 : 0) === 1 ? 'is' : 'are'} refused (HTTP 401). Bind
             each one to its sender&apos;s source.
+            {installUnbound && <> {UPGRADE_GRACE}</>}
           </span>
         </Notice>
       )}
@@ -998,160 +1011,162 @@ export function IngestTokensPanel() {
           )}
         </div>
 
-        <div
-          tabIndex={0}
-          role="region"
-          aria-label="Ingest tokens table"
-          className="overflow-x-auto focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+        <Table
+          density="compact"
+          bleed
+          wrapperClassName="focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          wrapperProps={{
+            tabIndex: 0,
+            role: 'region',
+            'aria-label': 'Ingest tokens table',
+          }}
         >
-          <table className="w-full text-[12px]">
-            <thead>
-              <tr className="h-8 border-b border-border text-left text-[11.5px] text-muted-foreground">
-                <th scope="col" className="pl-0 pr-3 font-medium">Name</th>
-                <th scope="col" className="px-3 font-medium">Source</th>
-                <th scope="col" className="px-3 font-medium">Prefix</th>
-                <th scope="col" className="px-3 font-medium">State</th>
-                <th scope="col" className="px-3 font-medium text-right">Requests</th>
-                <th scope="col" className="px-3 font-medium">Last used (UTC)</th>
-                <th scope="col" className="px-3 font-medium">Created (UTC)</th>
-                <th scope="col" className="px-3 w-36" aria-label="Actions" />
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {showInstallRow && (
-                <tr className="h-9 transition-colors hover:bg-card/50" data-testid="install-token-row">
-                  <td className="pl-0 pr-3 text-[12.5px] font-medium text-foreground">{installToken.name}</td>
-                  <td className="px-3">
-                    {installLegacy ? (
-                      <span className="font-mono text-[11px] text-warning">X-Source-Type (multiplex)</span>
-                    ) : (
-                      <SourceCell name={installToken.source_name} routeKey={installToken.route_key} />
-                    )}
-                  </td>
-                  <td className="px-3 font-mono text-[11px] text-muted-foreground">VECTOR_AUTH_TOKEN</td>
-                  <td className="px-3">
-                    <TokenState state={installToken.state === 'active' ? 'enabled' : installToken.state.replace(/_/g, ' ')} />
-                  </td>
-                  <td className="px-3 text-right font-mono text-[11px] text-muted-foreground">-</td>
-                  <td className="px-3 font-mono text-[11px] text-muted-foreground">-</td>
-                  <td className="px-3 text-[11px] text-muted-foreground">install</td>
-                  <td className="px-3 text-right whitespace-nowrap">
-                    {canManage && !installPublic && (installUnbound || installLegacy) && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-[11.5px] text-warning"
-                        onClick={() => setBindTarget({ kind: 'install' })}
+          <TableHeader>
+            <TableRow>
+              <TableHead scope="col">Name</TableHead>
+              <TableHead scope="col">Source</TableHead>
+              <TableHead scope="col">Prefix</TableHead>
+              <TableHead scope="col">State</TableHead>
+              <TableHead scope="col" className="text-right">Requests</TableHead>
+              <TableHead scope="col">Last used (UTC)</TableHead>
+              <TableHead scope="col">Created (UTC)</TableHead>
+              <TableHead scope="col" className="w-36" aria-label="Actions" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {showInstallRow && (
+              <TableRow className="h-9" data-testid="install-token-row">
+                <TableCell className="text-[12.5px] font-medium text-foreground">{installToken.name}</TableCell>
+                <TableCell>
+                  {installLegacy ? (
+                    <span className="font-mono text-[11px] text-warning">X-Source-Type (multiplex)</span>
+                  ) : (
+                    <SourceCell name={installToken.source_name} routeKey={installToken.route_key} />
+                  )}
+                </TableCell>
+                <TableCell mono className="text-[11px] text-muted-foreground">VECTOR_AUTH_TOKEN</TableCell>
+                <TableCell>
+                  <TokenState state={installToken.state === 'active' ? 'enabled' : installToken.state.replace(/_/g, ' ')} />
+                </TableCell>
+                <TableCell mono className="text-right text-[11px] text-muted-foreground">-</TableCell>
+                <TableCell mono className="text-[11px] text-muted-foreground">-</TableCell>
+                <TableCell className="text-[11px] text-muted-foreground">install</TableCell>
+                <TableCell className="text-right">
+                  {canManage && !installPublic && (installUnbound || installLegacy) && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11.5px] text-warning"
+                      onClick={() => setBindTarget({ kind: 'install' })}
+                    >
+                      Bind
+                    </Button>
+                  )}
+                  {canManage && installToken.state !== 'not_configured' && !installPublic && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11.5px]"
+                      disabled={install.isPending}
+                      onClick={() => setInstallConfirm(!installToken.enabled)}
+                    >
+                      {installToken.enabled ? 'Disable' : 'Enable'}
+                    </Button>
+                  )}
+                </TableCell>
+              </TableRow>
+            )}
+            {pagedTokens.map((token) => (
+              <TableRow key={token.credential_id} className="h-9" data-testid="ingest-token-row">
+                <TableCell className={cn(token.state === 'revoked' ? 'text-muted-foreground' : 'text-foreground')}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="text-[12.5px] font-medium">{token.name}</span>
+                    <IngestModeBadge mode={token.ingest_mode} />
+                  </span>
+                </TableCell>
+                <TableCell>
+                  {token.state === 'revoked' ? (
+                    <span className="font-mono text-[11px] text-muted-foreground">{token.route_key ?? '-'}</span>
+                  ) : (
+                    <SourceCell
+                      name={token.source_name}
+                      routeKey={token.route_key}
+                      tokenName={token.name}
+                    />
+                  )}
+                </TableCell>
+                <TableCell mono className="text-[11px]">{token.token_prefix}…</TableCell>
+                <TableCell>
+                  <TokenState state={token.state} />
+                </TableCell>
+                <TableCell mono className="text-right text-[11px] text-muted-foreground">
+                  {(token.request_count ?? 0).toLocaleString('en-US')}
+                </TableCell>
+                <TableCell mono className="text-[11px] text-muted-foreground">
+                  {token.state === 'revoked' ? `revoked ${shortTime(token.revoked_at)}` : shortTime(token.last_used_at)}
+                </TableCell>
+                <TableCell mono className="text-[11px] text-muted-foreground">{shortTime(token.created_at)}</TableCell>
+                <TableCell className="text-right">
+                  {canManage && token.state === 'unbound' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11.5px] text-warning"
+                      onClick={() => setBindTarget({ kind: 'token', token })}
+                    >
+                      Bind
+                    </Button>
+                  )}
+                  {canManage && token.state === 'active' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11.5px]"
+                      disabled={rotate.isPending}
+                      onClick={() => setRotateTarget(token)}
+                    >
+                      Rotate
+                    </Button>
+                  )}
+                  {canManage && token.revocable && token.state !== 'revoked' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11.5px] text-destructive hover:text-destructive"
+                      onClick={() => setRevokeTarget(token)}
+                    >
+                      Revoke
+                    </Button>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+            {!showInstallRow && pagedTokens.length === 0 && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={8} wrap className="py-6 text-[12px] text-muted-foreground">
+                  {tokens.length === 0 ? (
+                    'No named tokens yet. Issue one per sender and source so each can be revoked on its own.'
+                  ) : (
+                    <>
+                      No tokens match your filter.{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setStateFilter('all');
+                          setPage(1);
+                        }}
+                        className="text-primary hover:underline"
                       >
-                        Bind
-                      </Button>
-                    )}
-                    {canManage && installToken.state !== 'not_configured' && !installPublic && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-[11.5px]"
-                        disabled={install.isPending}
-                        onClick={() => setInstallConfirm(!installToken.enabled)}
-                      >
-                        {installToken.enabled ? 'Disable' : 'Enable'}
-                      </Button>
-                    )}
-                  </td>
-                </tr>
-              )}
-              {pagedTokens.map((token) => (
-                <tr key={token.credential_id} className="h-9 transition-colors hover:bg-card/50" data-testid="ingest-token-row">
-                  <td className={cn('pl-0 pr-3', token.state === 'revoked' ? 'text-muted-foreground' : 'text-foreground')}>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="text-[12.5px] font-medium">{token.name}</span>
-                      <IngestModeBadge mode={token.ingest_mode} />
-                    </span>
-                  </td>
-                  <td className="px-3">
-                    {token.state === 'revoked' ? (
-                      <span className="font-mono text-[11px] text-muted-foreground">{token.route_key ?? '-'}</span>
-                    ) : (
-                      <SourceCell
-                        name={token.source_name}
-                        routeKey={token.route_key}
-                        tokenName={token.name}
-                      />
-                    )}
-                  </td>
-                  <td className="px-3 font-mono text-[11px]">{token.token_prefix}…</td>
-                  <td className="px-3">
-                    <TokenState state={token.state} />
-                  </td>
-                  <td className="px-3 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
-                    {(token.request_count ?? 0).toLocaleString('en-US')}
-                  </td>
-                  <td className="px-3 font-mono text-[11px] text-muted-foreground">
-                    {token.state === 'revoked' ? `revoked ${shortTime(token.revoked_at)}` : shortTime(token.last_used_at)}
-                  </td>
-                  <td className="px-3 font-mono text-[11px] text-muted-foreground">{shortTime(token.created_at)}</td>
-                  <td className="px-3 text-right whitespace-nowrap">
-                    {canManage && token.state === 'unbound' && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-[11.5px] text-warning"
-                        onClick={() => setBindTarget({ kind: 'token', token })}
-                      >
-                        Bind
-                      </Button>
-                    )}
-                    {canManage && token.state === 'active' && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-[11.5px]"
-                        disabled={rotate.isPending}
-                        onClick={() => setRotateTarget(token)}
-                      >
-                        Rotate
-                      </Button>
-                    )}
-                    {canManage && token.revocable && token.state !== 'revoked' && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-[11.5px] text-destructive hover:text-destructive"
-                        onClick={() => setRevokeTarget(token)}
-                      >
-                        Revoke
-                      </Button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {!showInstallRow && pagedTokens.length === 0 && (
-                <tr>
-                  <td colSpan={8} className="py-6 text-[12px] text-muted-foreground">
-                    {tokens.length === 0 ? (
-                      'No named tokens yet. Issue one per sender and source so each can be revoked on its own.'
-                    ) : (
-                      <>
-                        No tokens match your filter.{' '}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSearchQuery('');
-                            setStateFilter('all');
-                            setPage(1);
-                          }}
-                          className="text-primary hover:underline"
-                        >
-                          Clear filter
-                        </button>
-                      </>
-                    )}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+                        Clear filter
+                      </button>
+                    </>
+                  )}
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
 
         {filteredTokens.length > 0 && (
           <div
@@ -1290,7 +1305,7 @@ export function IngestTokensPanel() {
           <>
             Within a few seconds, nano refuses every sender that uses{' '}
             <span className="font-mono text-foreground">VECTOR_AUTH_TOKEN</span> on the HEC, HTTP and <Term id="otlp">OTLP</Term> endpoints, until
-            you tie the token to one source.
+            you tie the token to one source. {UPGRADE_GRACE}{' '}
             Built-in <Term id="collector">collectors</Term> use their own credential and keep working. Give each sender its own token first. This
             can&apos;t be undone.
           </>
@@ -1362,20 +1377,20 @@ export function IngestTokensPanel() {
           installConfirm ? (
             installToken.mode === 'legacy_multiplex' ? (
               <>
-                Senders using <span className="font-mono text-foreground">NANO_INGEST_TOKEN</span> are accepted again,
+                Senders using <span className="font-mono text-foreground">VECTOR_AUTH_TOKEN</span> are accepted again,
                 routed by the source type they declare (legacy multiplex, deprecated).
               </>
             ) : installToken.route_key ? (
               <>
-                Senders using <span className="font-mono text-foreground">NANO_INGEST_TOKEN</span> are accepted again;
+                Senders using <span className="font-mono text-foreground">VECTOR_AUTH_TOKEN</span> are accepted again;
                 their events land in <span className="font-mono text-foreground">{installToken.route_key}</span>.
               </>
             ) : (
-              'The install token stays refused until it is bound to a source.'
+              `The install token stays refused until it is bound to a source. ${UPGRADE_GRACE}`
             )
           ) : (
             <>
-              Senders using <span className="font-mono text-foreground">NANO_INGEST_TOKEN</span> are refused on the
+              Senders using <span className="font-mono text-foreground">VECTOR_AUTH_TOKEN</span> are refused on the
               nano/spool HEC, HTTP, and OTLP ingest endpoints within a few seconds. Built-in collector integrations use
               their own platform credential and keep delivering. Move every sender to a named token first.
             </>

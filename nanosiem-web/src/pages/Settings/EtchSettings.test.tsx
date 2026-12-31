@@ -25,6 +25,7 @@ const rollbackProposal = vi.hoisted(() => vi.fn());
 const toast = vi.hoisted(() => vi.fn());
 const perms = vi.hoisted(() => ({
   list: ['settings:system', 'settings:view', 'parsers:edit'] as string[],
+  user: undefined as { source_restricted?: boolean } | undefined,
 }));
 const caps = vi.hoisted(() => ({
   melod: true,
@@ -48,7 +49,7 @@ vi.mock('@/lib/api', () => ({
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast }) }));
 vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({ hasPermission: (p: string) => perms.list.includes(p) }),
+  useAuth: () => ({ user: perms.user, hasPermission: (p: string) => perms.list.includes(p) }),
 }));
 vi.mock('@/hooks/use-capabilities', () => ({
   useCapabilities: () => ({
@@ -213,6 +214,7 @@ const sampleBeneficialItem: EtchImpactItem = {
 
 beforeEach(() => {
   perms.list = ['settings:system', 'settings:view', 'parsers:edit'];
+  perms.user = undefined;
   caps.melod = true;
   caps.hunts = true;
   clearPivtPageRegistration();
@@ -819,3 +821,39 @@ test('formatEtchProposalTrigger maps canonical backend trigger kinds', () => {
   expect(formatEtchProposalTrigger('manual_promote')).toBe('Manual promote');
 });
 
+// NAN-6318: hiding a log source stops someone changing hunts, not parsers.
+test('a source-restricted user can approve the parser and is told which hunts were skipped', async () => {
+  const hunt: EtchImpactItem = { ...sampleUnvalidatedItem, id: 'item_h', object_type: 'hunt', object_id: 'hunt_01', object_name: 'DNS tunneling' };
+  getAutoHealSettings.mockResolvedValue({ ...defaultSettings, pending_review_count: 1 });
+  listProposals.mockResolvedValue({ proposals: [samplePendingProposal], total: 1, pending_review_count: 1 });
+  getProposal.mockResolvedValue({ proposal: samplePendingProposal, items: [hunt] });
+  approveProposal.mockResolvedValue({
+    proposal: { ...samplePendingProposal, status: 'promoted_after_review', promoted_revision: 4 },
+    items: [{ ...hunt, apply_status: 'skipped' }],
+    promoted: true,
+    promoted_revision: 4,
+    hunts_left_unchanged: [{ hunt_id: 'hunt_01', name: 'DNS tunneling', reason: 'r' }],
+  });
+  const open = async () => {
+    fireEvent.click(await screen.findByTestId('etch-inspect-proposal-prop_01'));
+    const sheet = await screen.findByTestId('etch-proposal-detail-sheet');
+    await within(sheet).findByText('DNS tunneling');
+    return sheet;
+  };
+
+  // With access to every source the hunt still has to be validated first.
+  const page = renderPage();
+  expect((within(await open()).getByTestId('etch-proposal-approve-btn') as HTMLButtonElement).disabled).toBe(true);
+  page.unmount();
+
+  perms.user = { source_restricted: true };
+  renderPage();
+  const sheet = await open();
+  expect(within(sheet).queryByTestId('etch-item-edit-btn-item_h')).toBeNull();
+  within(sheet).getByText(/needs to update this hunt/);
+  fireEvent.click(within(sheet).getByTestId('etch-proposal-approve-btn'));
+  await waitFor(() => expect(approveProposal).toHaveBeenCalledWith('prop_01', { apply_migrations: true }));
+  await waitFor(() =>
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining('hunt DNS tunneling') })),
+  );
+});

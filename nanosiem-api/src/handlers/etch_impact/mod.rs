@@ -285,6 +285,7 @@ pub(crate) async fn evaluate_and_gate_auto_heal_candidate(
     }
 
     let (field_diff, candidate_outputs) = compute_parser_field_diff(
+        crate::handlers::parsers_forge_auto_heal::AUTO_HEAL,
         input.prior_yaml.as_deref(),
         &input.candidate_yaml,
         &input.extra_samples,

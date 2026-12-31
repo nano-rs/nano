@@ -47,6 +47,7 @@ fn existing(
     lookback_minutes: Option<i32>,
 ) -> ExistingImportTarget {
     ExistingImportTarget {
+        name: "imported".into(),
         id: Uuid::now_v7(),
         dataset: None,
         risk_score: None,

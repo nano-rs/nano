@@ -39,6 +39,14 @@ import { DatePicker } from '@/components/ui/date-picker';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { FilterTabs } from '@/components/ui/filter-tabs';
 import { FormSheet } from '@/components/ui/detail-sheet';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { cn } from '@/lib/utils';
 
 type SourceFilter = 'all' | TelemetryFlowState | 'migrated_waiting';
@@ -559,184 +567,180 @@ export function SourceOnboarding({
                 )}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[1120px] text-left border-collapse">
-                  <thead className="text-[11.5px] font-medium text-muted-foreground">
-                    <tr className="border-b border-border">
-                      <th className="py-2 pr-3 font-medium">Source</th>
-                      <th className="px-3 py-2 font-medium">Telemetry status</th>
-                      <th className="px-3 py-2 font-medium">Onboarding readiness</th>
-                      <th className="px-3 py-2 font-medium">Required <Term id="ocsf">OCSF</Term> 1.10</th>
-                      <th className="px-3 py-2 font-medium text-right">Live rules</th>
-                      <th className="px-3 py-2 font-medium text-right">Migrated waiting</th>
-                      <th className="px-3 py-2 font-medium">Owner / Target</th>
-                      <th className="px-3 py-2 font-medium text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/60">
-                    {shown.map((item) => {
-                      const statusMeta = telemetryStatusMeta(item.telemetry.state);
-                      const waitingHighlight =
-                        item.migratedRuleCount > 0 && item.telemetry.state !== 'flowing';
-                      const onboardHref = `/ingestion/log-sources/new?source=${encodeURIComponent(item.sourceKey)}`;
-                      const secondaryParts = [
-                        item.priority === 1 ? 'P1' : null,
-                        item.status !== 'planned' ? planStatusLabel(item.status) : null,
-                        item.vendor || null,
-                        item.wave || null,
-                        item.notes || null,
-                      ].filter(Boolean);
+              <Table density="comfortable" bleed tableClassName="min-w-[1120px] text-left">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Source</TableHead>
+                    <TableHead>Telemetry status</TableHead>
+                    <TableHead>Onboarding readiness</TableHead>
+                    <TableHead>Required <Term id="ocsf">OCSF</Term> 1.10</TableHead>
+                    <TableHead className="text-right">Live rules</TableHead>
+                    <TableHead className="text-right">Migrated waiting</TableHead>
+                    <TableHead>Owner / Target</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {shown.map((item) => {
+                    const statusMeta = telemetryStatusMeta(item.telemetry.state);
+                    const waitingHighlight =
+                      item.migratedRuleCount > 0 && item.telemetry.state !== 'flowing';
+                    const onboardHref = `/ingestion/log-sources/new?source=${encodeURIComponent(item.sourceKey)}`;
+                    const secondaryParts = [
+                      item.priority === 1 ? 'P1' : null,
+                      item.status !== 'planned' ? planStatusLabel(item.status) : null,
+                      item.vendor || null,
+                      item.wave || null,
+                      item.notes || null,
+                    ].filter(Boolean);
 
-                      return (
-                        <tr
-                          key={item.sourceKey}
-                          data-testid={`onboarding-row-${item.sourceKey}`}
+                    return (
+                      <TableRow
+                        key={item.sourceKey}
+                        selected={selectedKey === item.sourceKey}
+                        data-testid={`onboarding-row-${item.sourceKey}`}
+                      >
+                        <TableCell className="align-top">
+                          <button
+                            type="button"
+                            onClick={() => openEditor(item)}
+                            className="text-left group block w-full"
+                          >
+                            <div className="flex items-baseline gap-2 flex-wrap">
+                              <span className="text-[12.5px] font-medium text-foreground group-hover:text-primary transition-colors">
+                                {item.displayName}
+                              </span>
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {item.sourceKey}
+                              </span>
+                            </div>
+                            {secondaryParts.length > 0 && (
+                              <MetaRow
+                                className="mt-0.5 gap-x-2.5 text-[11px]"
+                                items={secondaryParts}
+                              />
+                            )}
+                          </button>
+                        </TableCell>
+
+                        <TableCell className="align-top">
+                          <StatusText
+                            tone={item.telemetry.state === 'flowing' ? 'neutral' : statusMeta.tone}
+                            dot={item.telemetry.state !== 'flowing'}
+                          >
+                            {statusMeta.label}
+                          </StatusText>
+                          <MetaRow
+                            className="mt-0.5 gap-x-2.5 text-[11px] font-mono tabular-nums"
+                            items={
+                              item.telemetry.state === 'missing'
+                                ? ['No events received']
+                                : [
+                                    item.telemetry.eps != null
+                                      ? `${item.telemetry.eps.toLocaleString(undefined, { maximumFractionDigits: 1 })} eps`
+                                      : item.telemetry.eventsLast24h != null
+                                        ? `${item.telemetry.eventsLast24h.toLocaleString()} / 24h`
+                                        : 'Live',
+                                    item.telemetry.parseSuccessPct != null
+                                      ? `${item.telemetry.parseSuccessPct.toFixed(1)}% parsed`
+                                      : null,
+                                  ]
+                            }
+                          />
+                        </TableCell>
+
+                        <TableCell className="align-top">
+                          <ProgressBar item={item} />
+                        </TableCell>
+
+                        <TableCell className="align-top">
+                          {item.requiredOcsfClasses.length > 0 ? (
+                            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 max-w-[220px] font-mono text-[11px] text-foreground">
+                              {item.requiredOcsfClasses.map((cls) => (
+                                <span key={cls}>{formatOcsfClass(cls)}</span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="font-mono text-[11px] text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
+
+                        <TableCell mono className="align-top text-right">
+                          {item.liveRuleCount}
+                        </TableCell>
+
+                        <TableCell
+                          mono
                           className={cn(
-                            'transition-colors hover:bg-card/50',
-                            selectedKey === item.sourceKey && 'bg-primary/5',
+                            'align-top text-right',
+                            waitingHighlight
+                              ? 'text-warning font-medium'
+                              : 'text-muted-foreground',
                           )}
                         >
-                          <td className="py-2.5 pr-3 align-top">
-                            <button
-                              type="button"
-                              onClick={() => openEditor(item)}
-                              className="text-left group block w-full"
-                            >
-                              <div className="flex items-baseline gap-2 flex-wrap">
-                                <span className="text-[12.5px] font-medium text-foreground group-hover:text-primary transition-colors">
-                                  {item.displayName}
-                                </span>
-                                <span className="font-mono text-[11px] text-muted-foreground">
-                                  {item.sourceKey}
-                                </span>
-                              </div>
-                              {secondaryParts.length > 0 && (
-                                <MetaRow
-                                  className="mt-0.5 gap-x-2.5 text-[11px]"
-                                  items={secondaryParts}
-                                />
-                              )}
-                            </button>
-                          </td>
+                          {item.migratedRuleCount}
+                          {waitingHighlight && (
+                            <div className="font-sans text-[11px] font-normal">waiting on source</div>
+                          )}
+                        </TableCell>
 
-                          <td className="px-3 py-2.5 align-top">
-                            <StatusText
-                              tone={item.telemetry.state === 'flowing' ? 'neutral' : statusMeta.tone}
-                              dot={item.telemetry.state !== 'flowing'}
-                            >
-                              {statusMeta.label}
-                            </StatusText>
-                            <MetaRow
-                              className="mt-0.5 gap-x-2.5 text-[11px] font-mono tabular-nums"
-                              items={
-                                item.telemetry.state === 'missing'
-                                  ? ['No events received']
-                                  : [
-                                      item.telemetry.eps != null
-                                        ? `${item.telemetry.eps.toLocaleString(undefined, { maximumFractionDigits: 1 })} eps`
-                                        : item.telemetry.eventsLast24h != null
-                                          ? `${item.telemetry.eventsLast24h.toLocaleString()} / 24h`
-                                          : 'Live',
-                                      item.telemetry.parseSuccessPct != null
-                                        ? `${item.telemetry.parseSuccessPct.toFixed(1)}% parsed`
-                                        : null,
-                                    ]
-                              }
-                            />
-                          </td>
-
-                          <td className="px-3 py-2.5 align-top">
-                            <ProgressBar item={item} />
-                          </td>
-
-                          <td className="px-3 py-2.5 align-top">
-                            {item.requiredOcsfClasses.length > 0 ? (
-                              <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 max-w-[220px] font-mono text-[11px] text-foreground">
-                                {item.requiredOcsfClasses.map((cls) => (
-                                  <span key={cls}>{formatOcsfClass(cls)}</span>
-                                ))}
-                              </div>
-                            ) : (
-                              <span className="font-mono text-[11px] text-muted-foreground">-</span>
+                        <TableCell className="align-top text-[11px]">
+                          <div className="font-mono text-foreground">
+                            {item.owner || <span className="font-sans text-muted-foreground">Unassigned</span>}
+                          </div>
+                          <MetaRow className="gap-x-2 text-[11px]">
+                            <span className="font-mono tabular-nums">{item.targetDate ?? 'No target'}</span>
+                            {item.progress.late && (
+                              <span className="text-destructive font-medium">Past due</span>
                             )}
-                          </td>
+                          </MetaRow>
+                        </TableCell>
 
-                          <td className="px-3 py-2.5 align-top text-right font-mono text-[11.5px] tabular-nums">
-                            {item.liveRuleCount}
-                          </td>
-
-                          <td
-                            className={cn(
-                              'px-3 py-2.5 align-top text-right font-mono text-[11.5px] tabular-nums',
-                              waitingHighlight
-                                ? 'text-warning font-medium'
-                                : 'text-muted-foreground',
-                            )}
-                          >
-                            {item.migratedRuleCount}
-                            {waitingHighlight && (
-                              <div className="font-sans text-[11px] font-normal">waiting on source</div>
-                            )}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-top text-[11px]">
-                            <div className="font-mono text-foreground">
-                              {item.owner || <span className="font-sans text-muted-foreground">Unassigned</span>}
-                            </div>
-                            <MetaRow className="gap-x-2 text-[11px]">
-                              <span className="font-mono tabular-nums">{item.targetDate ?? 'No target'}</span>
-                              {item.progress.late && (
-                                <span className="text-destructive font-medium">Past due</span>
-                              )}
-                            </MetaRow>
-                          </td>
-
-                          <td className="px-3 py-2.5 align-top text-right">
-                            <div className="inline-flex items-center justify-end gap-1.5">
-                              {item.telemetry.state !== 'flowing' ? (
-                                <Button
-                                  asChild
-                                  size="sm"
-                                  variant="outline"
-                                  className={cn(btnCls, 'border-primary/40 text-primary hover:bg-primary/10')}
-                                >
-                                  <Link to={onboardHref} data-testid={`onboard-source-link-${item.sourceKey}`}>
-                                    <Plus className="w-3 h-3" strokeWidth={1.5} />
-                                    Onboard source
-                                  </Link>
-                                </Button>
-                              ) : item.linkedLogSourceId ? (
-                                <Button asChild size="sm" variant="ghost" className={btnCls}>
-                                  <Link to={`/ingestion/log-sources/${encodeURIComponent(item.linkedLogSourceId)}`}>
-                                    View source
-                                    <ArrowUpRight className="w-3 h-3" strokeWidth={1.5} />
-                                  </Link>
-                                </Button>
-                              ) : (
-                                <Button asChild size="sm" variant="outline" className={btnCls}>
-                                  <Link to={onboardHref} data-testid={`onboard-source-link-${item.sourceKey}`}>
-                                    Onboard source
-                                  </Link>
-                                </Button>
-                              )}
+                        <TableCell className="align-top text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {item.telemetry.state !== 'flowing' ? (
                               <Button
-                                type="button"
+                                asChild
                                 size="sm"
-                                variant="ghost"
-                                className="h-7 w-7 p-0"
-                                aria-label={`Edit ${item.displayName}`}
-                                onClick={() => openEditor(item)}
+                                variant="outline"
+                                className={cn(btnCls, 'border-primary/40 text-primary hover:bg-primary/10')}
                               >
-                                <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
+                                <Link to={onboardHref} data-testid={`onboard-source-link-${item.sourceKey}`}>
+                                  <Plus className="w-3 h-3" strokeWidth={1.5} />
+                                  Onboard source
+                                </Link>
                               </Button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            ) : item.linkedLogSourceId ? (
+                              <Button asChild size="sm" variant="ghost" className={btnCls}>
+                                <Link to={`/ingestion/log-sources/${encodeURIComponent(item.linkedLogSourceId)}`}>
+                                  View source
+                                  <ArrowUpRight className="w-3 h-3" strokeWidth={1.5} />
+                                </Link>
+                              </Button>
+                            ) : (
+                              <Button asChild size="sm" variant="outline" className={btnCls}>
+                                <Link to={onboardHref} data-testid={`onboard-source-link-${item.sourceKey}`}>
+                                  Onboard source
+                                </Link>
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 w-7 p-0"
+                              aria-label={`Edit ${item.displayName}`}
+                              onClick={() => openEditor(item)}
+                            >
+                              <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
             )}
 
             {hasItems && (

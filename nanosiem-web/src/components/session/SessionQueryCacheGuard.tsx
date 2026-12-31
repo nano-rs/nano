@@ -16,6 +16,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/contexts/AuthContext';
 import { onAuthSessionChange } from '@/lib/auth-token';
 import { clearSearchResultCache } from '@/lib/search-result-cache';
+import { runSessionCleanup } from '@/lib/session-cleanup';
 
 export function SessionQueryCacheGuard() {
   const { user } = useAuth();
@@ -32,6 +33,7 @@ export function SessionQueryCacheGuard() {
   const purge = useCallback(() => {
     queryClient.clear();
     clearSearchResultCache();
+    runSessionCleanup();
   }, [queryClient]);
 
   useEffect(() => onAuthSessionChange((prevOwner) => {

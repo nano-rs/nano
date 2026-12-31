@@ -12,6 +12,13 @@
 //! - [`neutralize_formula`] prefixes a single `'` (the "treat as text" marker)
 //!   to every such cell. Genuine numbers (`-5`, `-1.25`, `+3e2`) are data and
 //!   stay numeric.
+//! - Text after an embedded `;`, tab, CR or LF is guarded too when it starts with
+//!   `=`, or starts with `+`, `-` or `@` and a marker follows: `(`, `|`, `!` or `#$`,
+//!   anywhere up to the next `;`, CR or LF (a tab may be a space in the formula).
+//!   Where `;` is the list separator (most of Europe) Excel splits `x;=cmd` into two
+//!   cells, and RFC 4180 quoting does not stop it (NAN-6321). Without a marker there
+//!   is no function call, DDE link or sheet reference, and log text is full of such
+//!   parts: command flags, list bullets, diffs, phone numbers, @names.
 //! - A cell that is already `'`-prefixed formula text (`'=x`, `''=x`) gets one
 //!   more `'`, so the mapping is injective and [`restore_formula`] (used by CSV
 //!   *imports*) can strip exactly the one marker this module added. Import →
@@ -63,12 +70,70 @@ fn needs_guard(field: &str) -> bool {
     is_formula_like(field.trim_start_matches('\''))
 }
 
-/// Prefix `'` to a cell a spreadsheet would evaluate as a formula.
-pub fn neutralize_formula(field: &str) -> Cow<'_, str> {
-    if needs_guard(field) {
-        Cow::Owned(format!("'{field}"))
+/// Characters a spreadsheet may split a cell on, whatever the CSV quoting says:
+/// `;` is the list separator in most of Europe, and there a quote in the middle
+/// of a line no longer protects tabs or line breaks either.
+const EMBEDDED_SEPARATORS: [char; 4] = [';', '\t', '\r', '\n'];
+
+/// Separators that end a formula. A tab does not: it may be a space inside one.
+const FORMULA_ENDS: [char; 3] = [';', '\r', '\n'];
+
+/// Where the last function call, DDE link or sheet reference marker of `text` is.
+fn last_marker(text: &str) -> Option<usize> {
+    text.rfind(['(', '|', '!']).max(text.rfind("#$"))
+}
+
+/// Whether the text after an embedded separator would start a formula cell that
+/// can do harm (see the module contract). `marked`: a marker follows its start.
+fn embedded_needs_guard(field: &str, marked: bool) -> bool {
+    let core = field.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+    core.starts_with('=') || (marked && core.starts_with(['+', '-', '@']))
+}
+
+/// Rewrite each part of `field` that follows an embedded separator with `edit`
+/// (`None` keeps it); `edit` also gets whether a marker follows the part's start.
+/// Borrows when nothing changes.
+fn map_embedded<'a>(field: &'a str, edit: impl Fn(&str, bool) -> Option<String>) -> Cow<'a, str> {
+    if !field.contains(EMBEDDED_SEPARATORS) {
+        return Cow::Borrowed(field);
+    }
+    let mut out = String::with_capacity(field.len() + 4);
+    let mut changed = false;
+    // One marker lookup per formula, not per part, so many tabs stay linear.
+    let (mut start, mut formula_end, mut marker) = (0, 0, None);
+    for (i, part) in field.split_inclusive(EMBEDDED_SEPARATORS).enumerate() {
+        if start >= formula_end {
+            let rest = &field[start..];
+            let len = rest.find(FORMULA_ENDS).unwrap_or(rest.len());
+            formula_end = start + len + 1;
+            marker = last_marker(&rest[..len]).map(|at| start + at);
+        }
+        let marked = marker.is_some_and(|at| at >= start);
+        start += part.len();
+        let edited = if i == 0 {
+            None
+        } else {
+            let text = part.strip_suffix(EMBEDDED_SEPARATORS).unwrap_or(part);
+            edit(text, marked).map(|new| new + &part[text.len()..])
+        };
+        changed |= edited.is_some();
+        out.push_str(edited.as_deref().unwrap_or(part));
+    }
+    if changed {
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(field)
+    }
+}
+
+/// Prefix `'` to every part of a cell a spreadsheet would evaluate as a formula:
+/// the cell itself, and harmful text after an embedded `;`, tab, CR or LF.
+pub fn neutralize_formula(field: &str) -> Cow<'_, str> {
+    let safe = map_embedded(field, |part, marked| embedded_needs_guard(part, marked).then(|| format!("'{part}")));
+    if needs_guard(field) {
+        Cow::Owned(format!("'{safe}"))
+    } else {
+        safe
     }
 }
 
@@ -89,13 +154,26 @@ pub fn escape_field_quoted(field: &str) -> String {
 }
 
 /// Inverse of [`neutralize_formula`] for CSV imports (cells already unquoted
-/// by the CSV reader): strips the single `'` marker an export added, and
-/// nothing else. `'hello` and `'-5` are kept verbatim because no export would
-/// have produced them from a different value.
-pub fn restore_formula(field: &str) -> &str {
-    match field.strip_prefix('\'') {
-        Some(rest) if needs_guard(rest) => rest,
-        _ => field,
+/// by the CSV reader): strips the `'` markers an export added, and nothing else.
+/// `'hello` and `'-5` are kept verbatim because no export would have produced
+/// them from a different value.
+pub fn restore_formula(field: &str) -> Cow<'_, str> {
+    // The export's steps in reverse: `needs_guard` saw the cell before its embedded
+    // parts were guarded, so those guards must go first.
+    let cell = map_embedded(field, |part, marked| {
+        part.strip_prefix('\'')
+            .filter(|rest| embedded_needs_guard(rest, marked))
+            .map(str::to_string)
+    });
+    if !cell.strip_prefix('\'').is_some_and(needs_guard) {
+        return cell;
+    }
+    match cell {
+        Cow::Borrowed(cell) => Cow::Borrowed(&cell[1..]),
+        Cow::Owned(mut cell) => {
+            cell.remove(0);
+            Cow::Owned(cell)
+        }
     }
 }
 
@@ -112,13 +190,33 @@ mod tests {
         "-cmd",
         "  =1+1",
         " @SUM(A1)",
-        "\t=1+1",
-        "\r=1+1",
-        "\n=1+1",
         "\tplain",
         "\rplain",
         "-inf",
     ];
+
+    /// `(value, exported)` pairs, shared with `nanosiem-web/src/lib/csv-safe.test.ts`.
+    fn embedded_cases() -> Vec<(String, String)> {
+        let file: serde_json::Value = serde_json::from_str(include_str!("csv_safe_cases.json")).unwrap();
+        let text = |case: &serde_json::Value, key: &str| case[key].as_str().unwrap().to_string();
+        file["cases"].as_array().unwrap().iter().map(|c| (text(c, "value"), text(c, "csv"))).collect()
+    }
+
+    #[test]
+    fn neutralizes_a_formula_after_an_embedded_separator() {
+        for (value, want) in embedded_cases() {
+            assert_eq!(neutralize_formula(&value), want, "{value:?}");
+            assert_eq!(restore_formula(&want), value, "{want:?}");
+        }
+    }
+
+    #[test]
+    fn many_tabs_stay_linear() {
+        let value = format!("x{}|", "\t-a".repeat(100_000));
+        let exported = neutralize_formula(&value).into_owned();
+        assert_eq!(exported, format!("x{}|", "\t'-a".repeat(100_000)));
+        assert_eq!(restore_formula(&exported), value);
+    }
 
     #[test]
     fn neutralizes_every_formula_lead() {
@@ -151,12 +249,48 @@ mod tests {
     #[test]
     fn restore_inverts_neutralize_without_accumulating() {
         let mut all: Vec<String> = PAYLOADS.iter().map(|s| s.to_string()).collect();
+        all.extend(embedded_cases().into_iter().flat_map(|(a, b)| [a, b]));
         all.extend(["'=x", "''=x", "' =x", "'hello", "'-5", "-5", "plain", "'", "''"].map(String::from));
+        // Spaces before an embedded separator: both guards are added.
+        all.extend(
+            [" \n=1+1", " \t-1\t-cmd|'/C calc'!A0", " \t+'file:///etc/passwd'#$a.A1"].map(String::from),
+        );
         for v in &all {
             let exported = neutralize_formula(v).into_owned();
-            assert_eq!(restore_formula(&exported), v, "round trip {v:?} via {exported:?}");
+            assert_eq!(restore_formula(&exported), v.as_str(), "round trip {v:?} via {exported:?}");
             // A second export of the restored value is byte-identical: no growth.
-            assert_eq!(neutralize_formula(restore_formula(&exported)), exported, "{v:?}");
+            assert_eq!(neutralize_formula(&restore_formula(&exported)), exported, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn restore_inverts_neutralize_on_random_cells() {
+        const PIECES: [&str; 17] =
+            [" ", "\t", "\r", "\n", ";", "'", "\"", "=", "+", "-", "@", "(", "|", "!", "#$", "1", "a"];
+        // SplitMix64 with a fixed seed: the same cells on every run.
+        let mut state = 6321_u64;
+        let mut next = |bound: usize| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % bound as u64) as usize
+        };
+        for _ in 0..100_000 {
+            let cell: String = (0..next(11)).map(|_| PIECES[next(PIECES.len())]).collect();
+            let mut value = cell.clone();
+            for cycle in 1..=2 {
+                let exported = neutralize_formula(&value).into_owned();
+                value = restore_formula(&exported).into_owned();
+                assert_eq!(value, cell, "cycle {cycle} via {exported:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_borrows_when_nothing_is_copied() {
+        for v in ["plain", "a;b", "'hello", "'=x", "'\tplain"] {
+            assert!(matches!(restore_formula(v), Cow::Borrowed(_)), "{v:?}");
         }
     }
 

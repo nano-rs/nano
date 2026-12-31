@@ -4,8 +4,11 @@
 //!
 //! Handles parsing of JSON files containing arrays of objects.
 
+use serde::de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 
+use super::limits::{Meter, LIMITS};
 use super::types::{ParseError, ParseResult, ParsedRecord, ParserConfig, RecordError};
 use super::FileParser;
 
@@ -49,22 +52,21 @@ impl FileParser {
             return Err(ParseError::EmptyFile);
         }
 
-        // Parse as complete JSON array
-        let array: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
-
-        result.total_lines = array.len();
-
-        for (index, value) in array.into_iter().enumerate() {
-            // Check max records limit (bound total elements scanned as well as valid records
-            // so arrays of millions of non-objects cannot do unbounded work).
-            if let Some(max) = config.max_records {
-                if result.successful >= max || index >= max {
-                    break;
-                }
+        // Parse as complete JSON array, one element at a time.
+        let mut failure = None;
+        let mut deserializer = serde_json::Deserializer::from_str(trimmed);
+        let parsed = ArrayReader { result: &mut result, config, failure: &mut failure }
+            .deserialize(&mut deserializer)
+            .and_then(|()| deserializer.end());
+        match (parsed, failure) {
+            // A failure that ended the read early; anything else that ends it
+            // early is a syntax error, which wins over a rejected element.
+            (Err(_), Some(error @ (ParseError::TooLarge(_) | ParseError::InvalidJson(_)))) => {
+                return Err(error)
             }
-
-            let line_number = index + 1;
-            Self::push_json_element(&mut result, value, line_number, config)?;
+            (Err(error), _) => return Err(error.into()),
+            (Ok(()), Some(error)) => return Err(error),
+            (Ok(()), None) => {}
         }
 
         if result.records.is_empty() && result.errors.is_empty() && result.failed == 0 {
@@ -134,19 +136,22 @@ impl FileParser {
         Ok((closed, elements_seen, raw_span))
     }
 
+    /// Add one array element, still text, to `result`.
     fn push_json_element(
         result: &mut ParseResult,
-        value: serde_json::Value,
+        meter: &mut Meter,
+        raw: &str,
         line_number: usize,
         config: &ParserConfig,
     ) -> Result<(), ParseError> {
-        match value {
-            serde_json::Value::Object(obj) => {
-                let fields: HashMap<String, serde_json::Value> = obj.into_iter().collect();
+        match raw.starts_with('{') {
+            true => {
+                meter.charge_json(raw)?;
+                let fields: HashMap<String, serde_json::Value> = serde_json::from_str(raw)?;
                 result.add_record(ParsedRecord::new(fields, line_number));
                 Ok(())
             }
-            _ => {
+            false => {
                 if config.skip_invalid {
                     let max_errors = config
                         .max_records
@@ -184,7 +189,7 @@ impl FileParser {
         }
 
         if !trimmed.starts_with('[') {
-            let _: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
+            let _: Vec<IgnoredAny> = serde_json::from_str(trimmed)?;
             return Err(ParseError::InvalidFormat(
                 "Expected JSON array starting with '['".to_string(),
             ));
@@ -199,11 +204,12 @@ impl FileParser {
 
         if let Some(after_close) = rest.strip_prefix(']') {
             if !after_close.trim().is_empty() {
-                let _: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
+                let _: Vec<IgnoredAny> = serde_json::from_str(trimmed)?;
             }
             return Err(ParseError::NoValidRecords);
         }
 
+        let mut meter = Meter::new(LIMITS);
         let mut elements_seen: usize = 0;
         let mut last_complete_end: usize = 1;
 
@@ -213,18 +219,18 @@ impl FileParser {
                 if elements_seen > 0 {
                     break;
                 }
-                let _: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
+                let _: Vec<IgnoredAny> = serde_json::from_str(trimmed)?;
                 return Err(ParseError::NoValidRecords);
             }
 
             let mut stream =
-                serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+                serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
             let (value, elem_end_in_trimmed, rest_after_elem) = match stream.next() {
                 Some(Ok(val)) => {
                     let consumed = stream.byte_offset();
                     let after = &rest[consumed..];
                     let end_off = (after.as_ptr() as usize).saturating_sub(start_ptr);
-                    (val, end_off, after)
+                    (val.get(), end_off, after)
                 }
                 Some(Err(err)) => {
                     if err.is_eof() && elements_seen > 0 {
@@ -236,7 +242,7 @@ impl FileParser {
                     if elements_seen > 0 {
                         break;
                     }
-                    let _: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
+                    let _: Vec<IgnoredAny> = serde_json::from_str(trimmed)?;
                     return Err(ParseError::NoValidRecords);
                 }
             };
@@ -246,12 +252,7 @@ impl FileParser {
             // already parsed at least one complete element before it.
             let after_ws = rest_after_elem.trim_start();
             let is_primitive_at_eof = after_ws.is_empty()
-                && !matches!(
-                    value,
-                    serde_json::Value::Object(_)
-                        | serde_json::Value::Array(_)
-                        | serde_json::Value::String(_)
-                );
+                && !value.starts_with(['{', '[', '"']);
             if is_primitive_at_eof && elements_seen > 0 {
                 break;
             }
@@ -259,7 +260,7 @@ impl FileParser {
             elements_seen += 1;
             last_complete_end = elem_end_in_trimmed;
             let line_number = elements_seen;
-            Self::push_json_element(&mut result, value, line_number, config)?;
+            Self::push_json_element(&mut result, &mut meter, value, line_number, config)?;
 
             if let Some(after_comma) = after_ws.strip_prefix(',') {
                 rest = after_comma;
@@ -270,7 +271,7 @@ impl FileParser {
                 }
             } else if let Some(after_close) = after_ws.strip_prefix(']') {
                 if !after_close.trim().is_empty() {
-                    let _: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
+                    let _: Vec<IgnoredAny> = serde_json::from_str(trimmed)?;
                 }
                 break;
             } else if after_ws.is_empty() {
@@ -291,6 +292,68 @@ impl FileParser {
         }
 
         Ok((result, last_complete_end, elements_seen))
+    }
+}
+
+/// Reads a JSON array one element at a time, so only the elements that are
+/// kept are ever unpacked.
+struct ArrayReader<'a> {
+    result: &'a mut ParseResult,
+    config: &'a ParserConfig,
+    /// Why the file is refused, when that is not a syntax error.
+    failure: &'a mut Option<ParseError>,
+}
+
+impl<'de> DeserializeSeed<'de> for ArrayReader<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ArrayReader<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut meter = Meter::new(LIMITS);
+        loop {
+            // Bound total elements scanned as well as valid records, so arrays
+            // of millions of non-objects cannot do unbounded work. The rest is
+            // still read, for its syntax and to count it.
+            let index = self.result.total_lines;
+            let enough = self
+                .config
+                .max_records
+                .is_some_and(|max| self.result.successful >= max || index >= max);
+            if enough || self.failure.is_some() {
+                if seq.next_element::<IgnoredAny>()?.is_none() {
+                    return Ok(());
+                }
+                self.result.total_lines += 1;
+                continue;
+            }
+            let Some(raw) = seq.next_element::<&RawValue>()? else {
+                return Ok(());
+            };
+            self.result.total_lines += 1;
+            if let Err(error) = FileParser::push_json_element(
+                self.result,
+                &mut meter,
+                raw.get(),
+                index + 1,
+                self.config,
+            ) {
+                let stop = !matches!(error, ParseError::InvalidFormat(_));
+                *self.failure = Some(error);
+                if stop {
+                    return Err(serde::de::Error::custom("stopped"));
+                }
+            }
+        }
     }
 }
 

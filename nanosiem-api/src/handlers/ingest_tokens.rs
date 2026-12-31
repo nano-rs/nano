@@ -33,10 +33,10 @@ use nanosiem_core::audit::{
 use nanosiem_core::auth::permissions;
 use nanosiem_core::enrichment::nano_feeds;
 use nanosiem_core::ingest_tokens::{
-    ready_wait_from, BindableSource, IngestMode, IngestReadiness, IngestToken, IngestTokenPolicy,
-    IngestTokenService,
-    IngestTokenServiceError, IngestTokenSettings, InstallTokenMode, TokenDelivery, TokenFileEntry,
-    MULTIPLEX_ROUTE, READY_WAIT_ENV,
+    ready_wait_from, report_kept_install_token, BindableSource, IngestMode, IngestReadiness,
+    IngestToken, IngestTokenPolicy, IngestTokenService, IngestTokenServiceError,
+    IngestTokenSettings, InstallTokenMode, InstallTokenOnNanostore, TokenDelivery, TokenFileEntry,
+    INSTALL_CREDENTIAL_ID, MULTIPLEX_ROUTE, READY_WAIT_ENV,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -267,6 +267,21 @@ pub fn build_nanostore_tokens_payload_for_tenant(
     NanostoreIngestTokensPayload { tokens }
 }
 
+/// Tells `nanostore` to refuse the install token, which an in-place install also configures there as
+/// a static key. An older `nanostore` and the hosted edge ignore entries that are not enabled.
+fn refused_install_token_entry(sha256: String) -> NanostoreDynamicToken {
+    NanostoreDynamicToken {
+        id: INSTALL_CREDENTIAL_ID.to_string(),
+        token_hash: sha256,
+        source_type: None,
+        tenant_id: None,
+        enabled: false,
+        ingest_mode: IngestMode::Standard,
+        skip_enrichment: false,
+        skip_pipelines: false,
+    }
+}
+
 /// Build the `nanostore` dynamic token payload from active PostgreSQL token entries using the
 /// deployment's canonical tenant scope (`NANO_TENANT_ID`, defaulting to `"default"`).
 pub fn build_nanostore_tokens_payload(entries: &[TokenFileEntry]) -> NanostoreIngestTokensPayload {
@@ -360,7 +375,15 @@ pub async fn sync_ingest_tokens_to_nanostore_for_tenant(
         .active_entries_for_sync_on_conn(&mut tx)
         .await
         .map_err(|e| format!("reading active ingest tokens: {e}"))?;
-    let payload = build_nanostore_tokens_payload_for_tenant(&entries, tenant_id);
+    let mut payload = build_nanostore_tokens_payload_for_tenant(&entries, tenant_id);
+    let install_token = state
+        .ingest_token_service
+        .install_token_on_nanostore_on_conn(&mut tx, &entries)
+        .await
+        .map_err(|e| format!("reading the install token state: {e}"))?;
+    if let InstallTokenOnNanostore::Refused(sha256) = &install_token {
+        payload.tokens.push(refused_install_token_entry(sha256.clone()));
+    }
     if let Ok(val) = serde_json::to_value(&payload) {
         if let Err(err) = nanosiem_core::nanostore_control_plane::publish_control_state_on_conn(
             &mut tx,
@@ -380,6 +403,10 @@ pub async fn sync_ingest_tokens_to_nanostore_for_tenant(
             error = %err,
             "Failed committing dynamic_tokens control-state publish tx"
         );
+    }
+    let health = nanosiem_core::system_health::SystemHealthRepository::new(state.pool.clone());
+    if let Err(error) = report_kept_install_token(&health, &install_token).await {
+        tracing::warn!(%error, "Failed updating the install token health warning");
     }
     let base_urls =
         nanosiem_core::nanostore_control_plane::resolve_active_ingest_base_urls(&state.pool).await;
@@ -401,6 +428,19 @@ pub async fn sync_ingest_tokens_to_nanostore_for_tenant(
 pub async fn sync_ingest_tokens_to_nanostore(state: &AppState) -> Result<usize, String> {
     let tenant_id = crate::handlers::parsers_forge::resolve_deployment_tenant_id();
     sync_ingest_tokens_to_nanostore_for_tenant(state, Some(&tenant_id)).await
+}
+
+/// Push the token list right after a log source was deployed, published,
+/// undeployed, deleted, renamed or switched on or off, so its token stops (or
+/// starts) now and not at the next reconcile. A failure is
+/// logged only: the reconcile loop repeats the push.
+pub(crate) async fn sync_ingest_tokens_after_source_change(state: &AppState) {
+    if !is_nano_ocsf(state) {
+        return;
+    }
+    if let Err(error) = sync_ingest_tokens_to_nanostore(state).await {
+        tracing::warn!(%error, "Failed pushing ingest tokens after a log source changed");
+    }
 }
 
 fn is_nano_ocsf(state: &AppState) -> bool {
@@ -1167,5 +1207,15 @@ mod tenant_scope_tests {
 
         let wire = received.lock().unwrap().clone().expect("wire payload received");
         assert_eq!(wire["tokens"][0]["tenant_id"], "tenant-alpha");
+    }
+
+    /// f031: the refused install token goes out as a disabled entry, which carries no rights.
+    #[test]
+    fn f031_refused_install_token_is_published_as_a_disabled_entry() {
+        let wire = serde_json::to_value(refused_install_token_entry("d".repeat(64))).unwrap();
+        assert_eq!(wire["enabled"], false);
+        assert_eq!(wire["token_hash"], "d".repeat(64));
+        assert_eq!(wire["id"], INSTALL_CREDENTIAL_ID.to_string());
+        assert_eq!(wire["ingest_mode"], "standard");
     }
 }

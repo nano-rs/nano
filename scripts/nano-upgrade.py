@@ -9,6 +9,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import datetime as dt
+import decimal
 import errno
 import fcntl
 import hashlib
@@ -158,6 +159,25 @@ INGEST_SERVICES = (
     "app-api-proxy", "vector", "vector-config-consumer", "vector-tap", "ingest-edge", "clickhouse-proxy",
 )
 APP_EDGE_SERVICES = ("nginx", "lb", "app-internal-edge")
+# NAN-6292: first-party app containers recreated on the target release during
+# rollout. A healthy newly upgraded app container starts with RestartCount == 0
+# and stays running without OOM kills or restarts through the post-verify
+# settle window.
+FIRST_PARTY_APP_SERVICES = frozenset({
+    "nano-api", "nanosiem-api",
+    "nano-jobs", "nanosiem-jobs",
+    "nano-search", "nanosiem-search",
+    "nano-web", "nanosiem-web",
+    "connector-runner",
+    "nano-spool", "nano-ocsf-poc",
+    "nano-backup",
+})
+API_SERVICE_NAMES = frozenset({"nano-api", "nanosiem-api"})
+# NAN-6292: post-verify stability settle window after services report healthy
+# (nanosiem-api transiently spiked to ~566 MiB at t+5s in the v2.7.6 rehearsal,
+# OOM-looping under a legacy 522M cgroup limit right after passing /health).
+POST_VERIFY_SETTLE_SECONDS = 10
+POST_VERIFY_POLL_SECONDS = 2
 # NAN-5419: a (re)started Vector compiles its whole parser tree before its
 # sources listen (about 44 s for five OCSF sources on a 6-vCPU host), so
 # "container running" is not "accepting events". The wait for its API health
@@ -1151,17 +1171,41 @@ PG_POOL_SIZING_KEYS = (
 )
 SIZING_BLOCK_END = "# END NANO AUTO SIZING"
 SIZING_DIR_DEFAULT = ".nano-generated/sizing"
+# NAN-6292: fallback floor for NANO_API_MEM_LIMIT when resource-sizing.sh is
+# absent or predates --api-mem-floor. Kept in step with OPEN_API_MIN_MIB and
+# ENTERPRISE_API_REFUSE_MIB in scripts/lib/resource-sizing.sh.
+API_MEM_FLOOR_MIB = 768
+
+
+def format_memory_mib(mib: int) -> str:
+    """Format MiB the way scripts/lib/resource-sizing.sh's memory_string does."""
+    if mib % 1024 == 0:
+        return f"{mib // 1024}G"
+    return f"{mib}M"
 
 
 def memory_limit_mib(value: str) -> int | None:
-    """A Docker memory value (POSTGRES_MEM_LIMIT: 512M, 1g, 1073741824) in MiB,
-    or None when it is not one."""
-    match = re.fullmatch(r"([1-9][0-9]*)([KkMmGgTt]?)(i?[Bb]?)", value.strip())
+    """A Docker memory value (e.g. 512M, 0.5G, 1.5g, 1GiB, 1073741824) in MiB
+    (floored), or None when it is not a positive memory value."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KkMmGgTt]?)(i?[Bb]?)", value.strip())
     if not match:
         return None
-    number, unit = int(match.group(1)), match.group(2).upper()
-    return {"": number // 1048576, "K": number // 1024, "M": number,
-            "G": number * 1024, "T": number * 1048576}[unit]
+    try:
+        amount = decimal.Decimal(match.group(1))
+    except decimal.InvalidOperation:
+        return None
+    if amount <= 0:
+        return None
+    unit = match.group(2).upper()
+    if unit == "":
+        return int(amount // decimal.Decimal(1048576))
+    if unit == "K":
+        return int(amount // decimal.Decimal(1024))
+    if unit == "M":
+        return int(amount)
+    if unit == "G":
+        return int(amount * decimal.Decimal(1024))
+    return int(amount * decimal.Decimal(1048576))
 
 
 def key_set_by_operator(lines: Sequence[str], key: str) -> bool:
@@ -3422,6 +3466,168 @@ def add_keys_to_managed_block(
     return [*lines[:stop], *new, *lines[stop:]]
 
 
+def _parse_env_assignment_value(raw: str) -> str:
+    """Parse the RHS of a `.env` assignment as Docker Compose reads it:
+    unquote matching single/double quotes (allowing trailing inline comments
+    after the closing quote) and strip unquoted trailing ` # ...` comments."""
+    value = raw.rstrip("\r").strip()
+    if not value:
+        return ""
+    if value[0] in "\"'":
+        quote = value[0]
+        quoted = re.fullmatch(rf"{quote}([^{quote}]*){quote}(?:\s+#.*)?", value)
+        if quoted:
+            return quoted.group(1)
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def raise_memory_key_in_env_lines(
+    lines: list[str], key: str, target_value: str, floor_mib: int,
+) -> list[str]:
+    """NAN-6292: rewrite every assignment of `key` whose memory limit is below
+    `floor_mib` in place to `KEY=target_value`, leaving line order, comments,
+    managed-block markers, and any assignment already >= `floor_mib` intact."""
+    out: list[str] = []
+    for line in lines:
+        match = ENV_ASSIGNMENT.match(line)
+        if match and match.group(1) == key:
+            raw_value = _parse_env_assignment_value(line[match.end():])
+            parsed = memory_limit_mib(raw_value)
+            if parsed is not None and parsed < floor_mib:
+                out.append(f"{key}={target_value}")
+                continue
+        out.append(line)
+    return out
+
+
+def effective_env_value(lines: Sequence[str], key: str) -> str:
+    """Last assignment of `key` in `.env` lines (matching Docker Compose /
+    ENV_ASSIGNMENT semantics, including `export`, indented lines, and unquoted
+    trailing inline comments)."""
+    found = ""
+    for line in lines:
+        match = ENV_ASSIGNMENT.match(line)
+        if match and match.group(1) == key:
+            found = _parse_env_assignment_value(line[match.end():])
+    return found
+
+
+def ip_allowlist_warnings(nodes: Sequence["Node"], executors: dict[str, Any], runner: Any) -> list[str]:
+    """NAN-6347: the hosts whose .env switches the IP allowlist off. Up to v2.7.6
+    that line did nothing on Compose. Read-only and advisory: it never raises.
+
+    The other hosts still have the old release, so scripts/lib/allowlist-switch.sh
+    of this package goes to them over SSH, on stdin."""
+    try:
+        library = (SCRIPT_DIR / "lib/allowlist-switch.sh").read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"could not check if NANO_IP_ALLOWLIST_DISABLED in .env switches the IP allowlist off: {error}"]
+    warnings = []
+    for node in nodes:
+        if "app" not in node.roles:
+            continue  # the API, search and Agent Lane services enforce the allowlist
+        executor = executors[node.name]
+        where = f"{node.name}: " if len(nodes) > 1 else ""
+        try:
+            command = ["bash", "-s", "--", str(executor.remote_install_dir / ".env")]
+            if not executor.local:
+                ssh, target, _ = executor._remote_command("", [])
+                command = [*ssh, target, shlex.join(command)]
+            result = runner.run(
+                command, timeout=30, check=False,
+                # A tagged line, because a login shell can print text of its own.
+                input_text=library + """
+code=0; nano_ip_allowlist_off "$1" || code=$?
+if [ "$code" = 1 ]; then text=on; else text=$(nano_ip_allowlist_warning "$code"); fi
+printf '\\n__NANO_ALLOWLIST__=%s\\n' "$text"
+""",
+            )
+            tag = "__NANO_ALLOWLIST__="
+            answer = next((line[len(tag):] for line in result.stdout.splitlines() if line.startswith(tag)), "")
+            if not answer:
+                raise UpgradeError("no answer")
+        except Exception:  # noqa: BLE001 - advisory
+            warnings.append(f"{where}could not read .env to see if NANO_IP_ALLOWLIST_DISABLED switches the IP allowlist off. Look for that line yourself.")
+            continue
+        if answer != "on":
+            warnings.append(where + answer)
+    return warnings
+
+
+def _container_stability_failure(
+    service: str,
+    state: dict[str, Any],
+    *,
+    baseline: dict[str, Any] | None = None,
+    settle_seconds: int = 0,
+    api_floor_mib: int = API_MEM_FLOOR_MIB,
+    api_floor_resolver: Callable[[], int] | None = None,
+) -> str | None:
+    """NAN-6292: detect OOM kills, exit-code-137 SIGKILLs, unexpected restarts,
+    or unhealthy/stopped states after post-verify health checks pass."""
+    status = str(state.get("status") or "")
+    exit_code = int(state.get("exit_code") or 0)
+    oom_killed = bool(state.get("oom_killed"))
+    restart_count = int(state.get("restart_count") or 0)
+    started_at = str(state.get("started_at") or "")
+    health = str(state.get("health") or "")
+    mem_bytes = int(state.get("memory_limit_bytes") or 0)
+    container = str(state.get("container") or "")
+
+    reason = ""
+    restarted_during_settle = False
+    if baseline is not None:
+        base_restarts = int(baseline.get("restart_count") or 0)
+        base_started = str(baseline.get("started_at") or "")
+        base_container = str(baseline.get("container") or "")
+        if (
+            restart_count > base_restarts
+            or (base_started and started_at and started_at != base_started)
+            or (base_container and container and container != base_container)
+        ):
+            restarted_during_settle = True
+
+    if oom_killed:
+        reason = "container was OOM-killed (OOMKilled=true)"
+    elif exit_code == 137:
+        reason = "container exited with code 137 (SIGKILL/OOM)"
+    elif restarted_during_settle:
+        base_restarts = int((baseline or {}).get("restart_count") or 0)
+        reason = (
+            f"container restarted during {settle_seconds}s settle window "
+            f"(RestartCount {base_restarts} -> {restart_count})"
+        )
+    elif status != "running":
+        reason = f"container is not running (status={status or 'unknown'})"
+    elif health == "unhealthy":
+        reason = "container healthcheck is unhealthy"
+    elif service in FIRST_PARTY_APP_SERVICES and restart_count > 0:
+        reason = f"upgraded app container already restarted after boot (RestartCount={restart_count})"
+    else:
+        return None
+
+    details = [
+        f"status={status or 'unknown'}",
+        f"exit_code={exit_code}",
+        f"OOMKilled={str(oom_killed).lower()}",
+        f"RestartCount={restart_count}",
+    ]
+    if health:
+        details.append(f"health={health}")
+    if mem_bytes > 0:
+        details.append(f"memory_limit={mem_bytes // 1048576} MiB")
+    hint = ""
+    if service in API_SERVICE_NAMES and (
+        oom_killed or exit_code == 137 or restart_count > 0 or restarted_during_settle
+    ):
+        resolved_floor = api_floor_resolver() if api_floor_resolver is not None else api_floor_mib
+        hint = (
+            f" Check docker logs and raise NANO_API_MEM_LIMIT in .env "
+            f"(at least {format_memory_mib(resolved_floor)}) before retrying."
+        )
+    return f"post-verify stability check failed for {service}: {reason} ({', '.join(details)}).{hint}"
+
+
 class EnvFile:
     def __init__(self, path: pathlib.Path):
         self.path = path
@@ -3491,6 +3697,21 @@ class EnvFile:
             return False
         if merged != lines:
             self._write_lines(merged)
+        return True
+
+    def raise_memory_key(self, key: str, target_value: str, floor_mib: int) -> bool:
+        """NAN-6292: raise any assignment of `key` below `floor_mib` in place
+        to `target_value` without disturbing comments, line order, or managed
+        block markers. Returns True when .env was updated."""
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            raise UpgradeError("unsafe environment key")
+        if "\n" in target_value or "\r" in target_value:
+            raise UpgradeError("unsafe environment value")
+        lines = secure_read_text(self.path, "environment file").splitlines()
+        updated = raise_memory_key_in_env_lines(lines, key, target_value, floor_mib)
+        if updated == lines:
+            return False
+        self._write_lines(updated)
         return True
 
     def _write_lines(self, kept: list[str]) -> None:
@@ -4217,6 +4438,7 @@ class LocalOps:
             return
         self._vector_native_pki_checked = True
         if getattr(self, "storage_engine", "clickhouse") == "nanostore":
+            self._grant_spool_key_access()
             return
         helper = self.install_dir / "scripts/lib/vector-native-pki.sh"
         role_env = getattr(self, "role_env", None) or {}
@@ -4272,6 +4494,23 @@ class LocalOps:
             for line in (expiring.stdout or "").splitlines():
                 if line.strip():
                     eprint(f"warning: {line.strip()}")
+
+    def _grant_spool_key_access(self) -> None:
+        """NAN-6340: the rollout starts nano-spool with `up --no-deps`, which
+        skips the one-shot that lets it (uid 999) read the :6000 listener key.
+        Run that one-shot here. An in-place nanostore has no port 6000 listener
+        and an older release has no such service."""
+        if self.env.get("NANO_STORAGE_INPLACE") == "1" or not self._service_exists("spool-key-access"):
+            return
+        result = self.compose(
+            ["run", "--rm", "--no-deps", "--pull", "never", "-T", "spool-key-access"],
+            timeout=120, check=False,
+        )
+        if result.returncode != 0:
+            eprint(
+                "warning: nano-spool may not be able to read the port 6000 listener key: "
+                + self._safe_service_failure(result)
+            )
 
     def _network_pin_owned(self) -> bool:
         """NAN-5435: a canonical single node, where install.sh pins nano's
@@ -4465,7 +4704,83 @@ class LocalOps:
             values[key] = value
         return values
 
-    def fill_missing_sizing_keys(self) -> list[str]:
+    def _api_mem_floor_mib(self) -> int:
+        """NAN-6292: query this release's scripts/lib/resource-sizing.sh for
+        nano-api's minimum memory floor (api_refuse_mib), falling back to
+        API_MEM_FLOOR_MIB when the sizer is absent or predates --api-mem-floor."""
+        script = self.install_dir / RESOURCE_SIZING_SCRIPT
+        runner = getattr(self, "runner", None)
+        if script.is_file() and runner is not None:
+            edition = (getattr(self, "edition", "") or self.env.get("NANO_EDITION", "") or "open").strip() or "open"
+            try:
+                result = runner.run(
+                    ["bash", str(script), "--edition", edition, "--api-mem-floor"],
+                    timeout=30, check=False,
+                )
+                if result.returncode == 0:
+                    values = self._sizing_values(result.stdout)
+                    floor = values.get("NANO_API_MEM_FLOOR_MIB", "")
+                    if floor.isdigit() and int(floor) > 0:
+                        return int(floor)
+            except (UpgradeError, OSError, ValueError, subprocess.SubprocessError):
+                pass
+        return API_MEM_FLOOR_MIB
+
+    def ensure_api_mem_floor(self) -> dict[str, str] | None:
+        """NAN-6292: on a single-node upgrade, automatically raise an existing
+        NANO_API_MEM_LIMIT in .env that is below this release's safe floor
+        (768 MiB, preventing the v2.7.x 566 MiB startup spike from OOM-looping
+        on legacy 8-10 GiB installs that recorded 384M-522M). Any configured
+        value already >= the floor (auto-sized or operator override) is kept
+        untouched. Returns a summary dict when .env was updated, else None."""
+        if (
+            getattr(self, "role_env", None)
+            or getattr(self, "legacy_layout", None) is not None
+        ):
+            return None
+        env_path = self.install_dir / ".env"
+        if not env_path.is_file():
+            return None
+        lines = secure_read_text(env_path, "environment file").splitlines()
+        current_raw = effective_env_value(lines, "NANO_API_MEM_LIMIT") or self.env.get("NANO_API_MEM_LIMIT", "").strip()
+        current_mib = memory_limit_mib(current_raw)
+        if current_mib is None:
+            return None
+        floor_mib = self._api_mem_floor_mib()
+        if current_mib >= floor_mib:
+            return None
+        operator_line = key_set_by_operator(lines, "NANO_API_MEM_LIMIT")
+        target_value = format_memory_mib(floor_mib)
+        if not self.env_file.raise_memory_key("NANO_API_MEM_LIMIT", target_value, floor_mib):
+            return None
+        self.env = self.env_file.values()
+        if operator_line:
+            eprint(
+                f"note: raised NANO_API_MEM_LIMIT in .env from {current_raw} to {target_value} "
+                f"(configured value was below this release's {floor_mib} MiB minimum for nano-api, "
+                "which causes startup out-of-memory kills). Re-run ./install.sh after the upgrade "
+                "to recalculate all container limits together."
+            )
+        else:
+            eprint(
+                f"note: raised auto-sized NANO_API_MEM_LIMIT in .env from {current_raw} to {target_value} "
+                f"(below this release's {floor_mib} MiB minimum for nano-api, which causes startup "
+                "out-of-memory kills). Re-run ./install.sh after the upgrade to recalculate all "
+                "container limits together."
+            )
+        return {"key": "NANO_API_MEM_LIMIT", "previous": current_raw, "value": target_value}
+
+    def _best_effort_ensure_api_mem_floor(self) -> dict[str, str] | None:
+        try:
+            return self.ensure_api_mem_floor()
+        except (UpgradeError, OSError, ValueError, AttributeError) as error:
+            eprint(
+                f"warning: could not check NANO_API_MEM_LIMIT against this release's memory floor ({error}); "
+                "keeping the installed value."
+            )
+            return None
+
+    def fill_missing_sizing_keys(self, *, ensure_api_floor: bool = True) -> list[str]:
         """NAN-5669: a single-node upgrade keeps the installed host sizing (the
         installer-managed block of .env and the ClickHouse sizing XML), so a
         sizing key a release introduces (v2.0.33's ClickHouse spill caps,
@@ -4490,6 +4805,10 @@ class LocalOps:
             return []
         if not (self.install_dir / RESOURCE_SIZING_SCRIPT).is_file():
             return []
+        # NAN-6292: raise a legacy below-floor NANO_API_MEM_LIMIT before pass 2
+        # renders host.env and even when no new sizing keys are missing.
+        if ensure_api_floor:
+            self._best_effort_ensure_api_mem_floor()
         try:
             missing = self._fill_missing_sizing_keys()
         except (UpgradeError, OSError, ValueError, AttributeError) as error:
@@ -5367,6 +5686,21 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             timeout=timeout,
         )
         return result.stdout.strip()
+
+    def pre_upgrade_check(self, *arguments: str) -> dict[str, Any]:
+        """NAN-6339: what the new version changes for this installation.
+
+        Read-only and advisory: a check that cannot run is a note, never a
+        failure, so it can never stop an upgrade. The script stops itself after
+        90 seconds; the limit here is for a script that cannot.
+        """
+        try:
+            return pre_upgrade_result(self.runner.run(
+                ["bash", str(SCRIPT_DIR / "lib/pre-upgrade-check.sh"), "--install-dir", str(self.install_dir), *arguments],
+                timeout=pre_upgrade_timeout(arguments), check=False,
+            ))
+        except Exception as error:  # noqa: BLE001 - advisory
+            return {"ok": False, "report": f"Pre-upgrade check: not run ({type(error).__name__})."}
 
     def _selected_image_sizes(self, manifest: dict[str, Any]) -> list[int]:
         images = manifest.get("images", [])
@@ -8124,6 +8458,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         rotated_install_token = False
         pinned_delivery_mode = False
         filled_sizing_keys: list[str] = []
+        bumped_api_mem_limit: dict[str, str] | None = None
         inplace_nanostore_overlay: dict[str, Any] | None = None
         agentlane_gate: dict[str, Any] | None = None
         if getattr(self, "role_env", None):
@@ -8154,10 +8489,14 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             # NAN-5880: before the ClickHouse rollout, which recreates
             # ClickHouse into the clickhouse-netns anchor and starts the gate.
             agentlane_gate = self._prepare_agentlane_gate()
+            # NAN-6292: ensure legacy below-floor NANO_API_MEM_LIMIT values are
+            # raised before rollout (covers both ClickHouse and in-place
+            # nano/spool single-node hosts; preserves values >= floor).
+            bumped_api_mem_limit = self._best_effort_ensure_api_mem_floor()
             # NAN-5669: after the bundle load (the sizer's disk probe runs the
             # release's pinned Vector image), before the ClickHouse rollout.
             if getattr(self, "storage_engine", "clickhouse") != "nanostore":
-                filled_sizing_keys = self.fill_missing_sizing_keys()
+                filled_sizing_keys = self.fill_missing_sizing_keys(ensure_api_floor=False)
             rotated_install_token = rotate_public_install_token(self.env_file)
             if rotated_install_token:
                 self.env["VECTOR_AUTH_TOKEN"] = self.env_file.values()["VECTOR_AUTH_TOKEN"]
@@ -8192,6 +8531,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             "pinned_schema_profile": pinned_schema_profile,
             "pruned_control_pins": pruned_control_pins,
             "filled_sizing_keys": filled_sizing_keys,
+            "bumped_api_mem_limit": bumped_api_mem_limit,
             "inplace_nanostore_overlay": inplace_nanostore_overlay,
             "agentlane_gate": agentlane_gate,
         }
@@ -10034,6 +10374,7 @@ printf 'consumer generation %s ready\n' "$generation"
             if self._service_exists(service)
         ]
         health = self._wait_app_readiness(expected, timeout)
+        stability = self._verify_container_stability(expected, timeout)
         record["state"] = "complete"
         write_json_atomic(self.bridge_record, record)
         self.version = target
@@ -10042,6 +10383,7 @@ printf 'consumer generation %s ready\n' "$generation"
             "service_version": str(health.get("version", "unavailable")),
             "first_party_images": [images[name].ref for name in nano_legacy_bridge.APP_SERVICES],
             "legacy_bridge": True,
+            "container_stability": stability,
         }
 
     # ---- NAN-5214: PostgreSQL / Valkey HA member operations -------------
@@ -10546,6 +10888,124 @@ printf 'consumer generation %s ready\n' "$generation"
             result["ingest_edge_reconciled"] = ingest_edge_reconciled
         return self._with_lb_hooks(result)
 
+    def _inspect_service_state(
+        self, service: str, container: str | None = None,
+    ) -> dict[str, Any]:
+        """NAN-6292: inspect a service container's running/OOM/restart state
+        using `compose ps -a -q` so an exited or restarting container is still
+        diagnosed accurately instead of disappearing. Pass `container` during
+        settle polls to avoid re-parsing the Compose model on every tick."""
+        if container is None:
+            ps = self.compose(["ps", "-a", "-q", service], timeout=30)
+            containers = [line.strip() for line in (ps.stdout or "").splitlines() if line.strip()]
+            if len(containers) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", containers[0]):
+                raise UpgradeError(
+                    f"post-verify stability check failed for {service}: container is not uniquely present"
+                )
+            container = containers[0]
+        fmt = (
+            "{{.State.Status}}\t{{.State.ExitCode}}\t{{.State.OOMKilled}}\t"
+            "{{.RestartCount}}\t{{.State.StartedAt}}\t"
+            "{{if .State.Health}}{{.State.Health.Status}}{{end}}\t{{.HostConfig.Memory}}"
+        )
+        result = self.runner.run(
+            ["docker", "inspect", "--format", fmt, container],
+            timeout=20,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise UpgradeError(
+                f"post-verify stability check failed for {service}: "
+                f"could not inspect container {container}"
+            )
+        raw = (result.stdout or "").strip().splitlines()
+        fields = (raw[-1] if raw else "").split("\t")
+        if len(fields) < 5:
+            raise UpgradeError(
+                f"post-verify stability check failed for {service}: "
+                "unexpected docker inspect output"
+            )
+        fields += [""] * max(0, 7 - len(fields))
+        try:
+            exit_code = int(fields[1]) if fields[1] else 0
+        except ValueError:
+            exit_code = 0
+        try:
+            restart_count = int(fields[3]) if fields[3] else 0
+        except ValueError:
+            restart_count = 0
+        try:
+            mem_bytes = int(fields[6]) if fields[6] else 0
+        except ValueError:
+            mem_bytes = 0
+        return {
+            "service": service,
+            "container": container,
+            "status": fields[0],
+            "exit_code": exit_code,
+            "oom_killed": fields[2].lower() == "true",
+            "restart_count": restart_count,
+            "started_at": fields[4],
+            "health": fields[5],
+            "memory_limit_bytes": mem_bytes,
+        }
+
+    def _verify_container_stability(self, services: Sequence[str], timeout: int) -> dict[str, Any]:
+        """NAN-6292: verify expected containers remain stable without OOM kills,
+        exit-code-137 SIGKILLs, or post-boot restart loops through a short
+        settle window after health checks pass."""
+        checked = list(dict.fromkeys(services))
+        if not checked:
+            return {"checked": [], "settle_seconds": 0, "restart_counts": {}}
+
+        def resolve_api_floor() -> int:
+            if hasattr(self, "install_dir") and (self.install_dir / RESOURCE_SIZING_SCRIPT).is_file():
+                return self._api_mem_floor_mib()
+            return API_MEM_FLOOR_MIB
+
+        def fail_if_unstable(
+            service: str, state: dict[str, Any], baseline_state: dict[str, Any] | None = None,
+            settle: int = 0,
+        ) -> None:
+            failure = _container_stability_failure(
+                service,
+                state,
+                baseline=baseline_state,
+                settle_seconds=settle,
+                api_floor_resolver=resolve_api_floor,
+            )
+            if failure is not None:
+                raise UpgradeError(failure)
+
+        baseline: dict[str, dict[str, Any]] = {}
+        for service in checked:
+            state = self._inspect_service_state(service)
+            fail_if_unstable(service, state)
+            baseline[service] = state
+        settle_seconds = min(
+            self._env_seconds("NANO_POST_VERIFY_SETTLE_SECONDS", POST_VERIFY_SETTLE_SECONDS, maximum=300),
+            max(0, int(timeout)),
+        )
+        latest = dict(baseline)
+        if settle_seconds > 0:
+            deadline = time.monotonic() + settle_seconds
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(POST_VERIFY_POLL_SECONDS, remaining))
+                for service in checked:
+                    state = self._inspect_service_state(
+                        service, container=baseline[service]["container"],
+                    )
+                    fail_if_unstable(service, state, baseline[service], settle_seconds)
+                    latest[service] = state
+        return {
+            "checked": checked,
+            "settle_seconds": settle_seconds,
+            "restart_counts": {service: latest[service]["restart_count"] for service in checked},
+        }
+
     def post_verify(self, target: str, timeout: int) -> dict[str, Any]:
         if getattr(self, "_legacy_bridge_rollout", False):
             return self._post_verify_legacy_bridge(target, timeout)
@@ -10571,7 +11031,13 @@ printf 'consumer generation %s ready\n' "$generation"
         if "app" in self.roles:
             health = self._probe_app_route()
             service_version = str(health.get("version", "unavailable"))
-        return {"release": target, "service_version": service_version, "first_party_images": first_party}
+        stability = self._verify_container_stability(expected, timeout)
+        return {
+            "release": target,
+            "service_version": service_version,
+            "first_party_images": first_party,
+            "container_stability": stability,
+        }
 
     def _single_node_tls_edge(self) -> bool:
         """NAN-5511: the single-node nginx serves HTTPS on :443 and only
@@ -11715,6 +12181,25 @@ class NodeExecutor:
             return self.local_ops.smoke_search(marker, timeout)
         return json_object(self._remote("smoke-search", ["--marker", marker, "--timeout", str(timeout)], timeout + 60), "remote smoke search")
 
+    def pre_upgrade_check(self, *arguments: str) -> dict[str, Any]:
+        """The other hosts still have the old version, which does not know this
+        check. So the script and the SQL of this package go over SSH, on stdin."""
+        if self.local:
+            return self.local_ops.pre_upgrade_check(*arguments)
+        ssh, target, _ = self._remote_command("", [])
+        program = "".join(
+            f"{name}={shlex.quote(path.read_text(encoding='utf-8'))}\n" if path.is_file() else ""
+            for name, path in (
+                ("NANO_PRE_CHECK_SQL", SCRIPT_DIR / "lib/pre-upgrade-check.sql"),
+                ("NANO_PRE_CHECK_PUBLIC", SCRIPT_DIR.parent / "config/known-public-secrets.txt"),
+            )
+        ) + "".join((SCRIPT_DIR / "lib" / name).read_text(encoding="utf-8") for name in ("allowlist-switch.sh", "pre-upgrade-check.sh"))
+        command = shlex.join(["bash", "-s", "--", "--install-dir", str(self.remote_install_dir), *arguments])
+        return pre_upgrade_result(
+            self.runner.run([*ssh, target, command], timeout=pre_upgrade_timeout(arguments), check=False, input_text=program),
+            self.node.name,
+        )
+
     def siem_health(self) -> dict[str, Any]:
         if self.local:
             return self.local_ops.siem_health()
@@ -12290,6 +12775,99 @@ def enforce_signed_backup_policy(
             "a skipped backup"
         )
     return mandatory
+
+
+# The first words of a report that stops the upgrade (scripts/lib/pre-upgrade-check.sql).
+PRE_UPGRADE_STOP = "Pre-upgrade check: DO NOT UPGRADE YET."
+
+
+def pre_upgrade_timeout(arguments: Sequence[str]) -> int:
+    """The script's own limit, and 5 seconds for a script or SSH that hangs."""
+    return (int(arguments[arguments.index("--limit") + 1]) if "--limit" in arguments else 90) + 5
+
+
+def pre_upgrade_result(result: Any, host: str = "") -> dict[str, Any]:
+    """The report, or the script's own sentence on why there is none."""
+    if result.returncode == 0 and result.stdout.strip():
+        return {"ok": True, "report": result.stdout.strip()[-1_000_000:]}
+    said = [line.strip() for line in result.stderr.splitlines() if line.startswith("Pre-upgrade check: not run.")]
+    where = f" Host {host} did not run it (exit {result.returncode})." if host else ""
+    return {"ok": False, "report": (said[-1][:500] if said else "Pre-upgrade check: not run.") + where}
+
+
+def pre_upgrade_settings(nodes: Sequence[Node], executors: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """NAN-6339: the settings of the hosts that run nano's services, as arguments
+    for the check on the PostgreSQL host, and the hosts that did not answer."""
+    roles = {node.name: node.roles for node in nodes}
+    hosts = [name for name, held in roles.items() if held & {"app", "ingest"}]
+    answers: list[dict[str, str]] = []
+    silent: list[str] = []
+
+    def ask(host: str) -> dict[str, str]:
+        result = executors[host].pre_upgrade_check("--settings", "--limit", "20")
+        if not result.get("ok"):
+            raise UpgradeError("no answer")
+        return dict(line.split("=", 1) for line in str(result["report"]).splitlines() if "=" in line)
+
+    if hosts:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+            for host, future in [(host, pool.submit(ask, host)) for host in hosts]:
+                try:
+                    answers.append(future.result() | {"app": "yes" if "app" in roles[host] else "no"})
+                    if answers[-1].get("settings_incomplete") != "no":
+                        silent.append(host)
+                except Exception:  # noqa: BLE001 - advisory
+                    silent.append(host)
+
+    def strongest(key: str, *order: str) -> str:
+        return next((value for value in order if any(answer.get(key) == value for answer in answers)), order[-1])
+
+    # Off only when it is off on every host that enforces it, and all answered.
+    enforcing = [answer for answer in answers if answer.get("uses_allowlist") == "yes"]
+    allowlist_off = not silent and bool(enforcing) and all(a.get("allowlist_off") == "yes" for a in enforcing)
+    settings = {
+        "engine": strongest("engine", "nano", "clickhouse", "unknown"),
+        "install_token": strongest("install_token", "public", "private", "none"),
+        "install_shared": strongest("install_shared", "yes", "no"),
+        "log_filter_core": strongest("log_filter_core", "yes", "no"),
+        "allowlist_off": "yes" if allowlist_off else "no",
+        # Only the app hosts enforce it; the line does nothing on the others.
+        "allowlist_leftover": "yes" if any(a["app"] == "yes" and a.get("allowlist_leftover") == "yes" for a in answers) else "no",
+        # Never the settings of the PostgreSQL host instead: it does not know them.
+        "settings_incomplete": "yes" if silent or not answers else "no",
+    }
+    return [part for key, value in settings.items() for part in ("--use", f"{key}={value}")], silent
+
+
+def pre_upgrade_report(nodes: Sequence[Node], executors: dict[str, Any], postgres: str, role_split: bool) -> str:
+    """NAN-6339: the advisory report as text. It never raises."""
+    try:
+        arguments: list[str] = []
+        silent: list[str] = []
+        if role_split:
+            arguments, silent = pre_upgrade_settings(nodes, executors)
+            arguments += ["--limit", "60"]  # with the 20 above: 90 seconds in total
+        report = str(executors[postgres].pre_upgrade_check(*arguments).get("report") or "Pre-upgrade check: not run.")
+        if silent:
+            headline, newline, rest = report.partition("\n")
+            report = f"{headline}\nThe settings of these hosts could not be read: {', '.join(silent)}." + newline + rest
+        return report
+    except Exception as error:  # noqa: BLE001 - advisory
+        return f"Pre-upgrade check: not run ({type(error).__name__})."
+
+
+def say_allowlist_line_once(report: str, warnings: list[str]) -> tuple[str, list[str]]:
+    """The report can already list the .env line that the warnings are about. Then
+    the report names the hosts, and only the other warnings are left. Only the line of
+    the item counts: its title is also in the list of what could not be checked."""
+    off = "The IP allowlist is OFF"
+    line = "\n     - The .env file has NANO_IP_ALLOWLIST_DISABLED"
+    if line not in report:
+        return report, warnings
+    hosts = [host[:-2] for host, found, _ in (warning.partition(off) for warning in warnings) if found and host]
+    if hosts:
+        report = report.replace(line, line.replace("file has", f"file on {', '.join(hosts)} has"), 1)
+    return report, [warning for warning in warnings if off not in warning]
 
 
 def print_checks(checks: Sequence[Check]) -> None:
@@ -14027,10 +14605,33 @@ def upgrade_command(args: argparse.Namespace) -> int:
                     checks.append(Check("config-render", True, detail, node.name))
                     if preview.get("diff"):
                         render_diffs.append((node.name, str(preview["diff"])))
+            report = ""
+            accept_text_loss = getattr(args, "ack_event_text_loss", False) or os.environ.get("NANO_ACK_EVENT_TEXT_LOSS") == "1"
+            if state is None:
+                # NAN-6339: a resumed run may already have the new database.
+                report = pre_upgrade_report(nodes, executors, postgres_nodes[0].name, role_split)
+                if report.startswith(PRE_UPGRADE_STOP):
+                    checks.append(Check(
+                        "event-text", accept_text_loss,
+                        "accepted: nano will not keep the text of the events of the log sources in item 1 of the report below"
+                        if accept_text_loss else
+                        "nano would lose the text of some events. Item 1 of the report below names the log sources and the fix. "
+                        "To upgrade anyway and lose that text: --ack-event-text-loss (NANO_ACK_EVENT_TEXT_LOSS=1)",
+                        postgres_nodes[0].name, warning=accept_text_loss,
+                    ))
             print_checks(checks)
             for host, diff in render_diffs:
                 print(f"\n--- rendered configuration diff for {host} (applied by the upgrade) ---")
                 print(diff)
+            # Before anything changes, and again at the end.
+            allowlist_warnings = ip_allowlist_warnings(nodes, executors, runner)
+            first_warnings = allowlist_warnings
+            if report:
+                report, first_warnings = say_allowlist_line_once(report, allowlist_warnings)
+                print()
+                print(report)
+            for warning in first_warnings:
+                eprint(f"WARNING: {warning}")
             if any(not check.passed for check in checks):
                 raise UpgradeError("preflight failed; no installation state was changed")
             if args.dry_run:
@@ -14052,6 +14653,7 @@ def upgrade_command(args: argparse.Namespace) -> int:
                     "remote_install_dir": str(remote_install), "remote_bundle": str(remote_bundle),
                     "deployment": normalized_deployment, "workers": runtime_identities,
                     "backup_skip_override": args.skip_backup_I_understand,
+                    "event_text_loss_accepted": accept_text_loss and report.startswith(PRE_UPGRADE_STOP),
                     "legacy_layout": legacy_transition,
                     "backup_output": str(args.backup_output or ""),
                     "include_clickhouse_data": bool(getattr(args, "include_clickhouse_data", False)),
@@ -14455,6 +15057,8 @@ def upgrade_command(args: argparse.Namespace) -> int:
             with contextlib.suppress(Exception):
                 for line in ops.vector_native_cutover_summary():
                     print(line)
+            for warning in allowlist_warnings:
+                eprint(f"WARNING: {warning}")
             return 0
         except BaseException as error:
             if state is not None:
@@ -14857,6 +15461,11 @@ def parser() -> argparse.ArgumentParser:
     )
     upgrade.add_argument("--lb-drain-command")
     upgrade.add_argument("--lb-rejoin-command")
+    upgrade.add_argument(
+        "--ack-event-text-loss", action="store_true",
+        help="upgrade although the pre-upgrade check says that nano will not keep the text "
+        "of some events (NANO_ACK_EVENT_TEXT_LOSS=1)",
+    )
     upgrade.add_argument(
         "--ack-clickhouse-network-lockout", action="store_true",
         help="continue although clients outside the upgraded ClickHouse network "

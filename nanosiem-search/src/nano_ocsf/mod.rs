@@ -7,6 +7,7 @@
 
 pub mod prevalence_cutover;
 pub(crate) mod prevalence_extract;
+pub(crate) mod scoped_prevalence;
 pub mod cold_tier;
 pub mod adapter;
 pub mod backend;
@@ -49,6 +50,8 @@ pub mod risk_aggregate;
 pub mod risk_audit;
 pub mod signals;
 pub mod stragglers;
+#[cfg(test)]
+mod tenant_findings_tests;
 
 pub use signals::{
     build_tier0_rule_specs, classify_npl_tier, compute_signal_dedup_hash,
@@ -63,3 +66,6 @@ pub use agentlane::{
     AgentLaneNplResponse, AgentLaneQuota, AgentLaneQuotaTier, AgentLaneSqlRequest,
     AgentLaneSqlResponse,
 };
+
+#[cfg(test)]
+mod exact_term_tests;

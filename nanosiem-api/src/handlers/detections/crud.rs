@@ -46,7 +46,7 @@ pub async fn list_detections(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<ListDetectionsQuery>,
-) -> Result<Json<Vec<DetectionRule>>, ApiError> {
+) -> Result<Json<Vec<RuleForCaller>>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
 
     let mut rules = if query.include_archived {
@@ -63,6 +63,9 @@ pub async fn list_detections(
     } else {
         state.detection_service.list_rules().await?
     };
+
+    let read_scope = auth.rule_read_scope();
+    rules.retain(|r| read_scope.allows(&r.tags));
 
     // Apply mode filter if provided
     if let Some(ref mode_str) = query.mode {
@@ -112,7 +115,7 @@ pub async fn list_detections(
         }
     }
 
-    Ok(Json(rules))
+    Ok(Json(rules.into_iter().map(|rule| RuleForCaller::new(&auth, rule)).collect()))
 }
 
 /// Get a detection rule by ID
@@ -134,7 +137,7 @@ pub async fn list_detections(
         GetDetectionQuery
     ),
     responses(
-        (status = 200, description = "Detection rule details", body = DetectionRule),
+        (status = 200, description = "Detection rule details. `match_count`, `live_match_count` and `last_match_at` are absent when the caller is denied a source", body = DetectionRule),
         (status = 403, description = "Missing permission: detections:view", body = ErrorResponse),
         (status = 404, description = "Rule not found, or deleted (archived) and include_archived not set", body = ErrorResponse),
     ),
@@ -145,7 +148,7 @@ pub async fn get_detection(
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<TypeIdParam>,
     Query(query): Query<GetDetectionQuery>,
-) -> Result<Json<DetectionRule>, ApiError> {
+) -> Result<Json<RuleForCaller>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
 
     let rule = if query.include_archived {
@@ -153,6 +156,10 @@ pub async fn get_detection(
     } else {
         state.detection_service.get_active_rule(*id).await?
     };
+
+    if !auth.rule_read_scope().allows(&rule.tags) {
+        return Err(ApiError::NotFound("Detection rule not found".to_string()));
+    }
 
     // Demo isolation: block access to rules created by other demo users
     if auth.claims.roles.contains(&"demo_analyst".to_string()) {
@@ -164,7 +171,7 @@ pub async fn get_detection(
         }
     }
 
-    Ok(Json(rule))
+    Ok(Json(RuleForCaller::new(&auth, rule)))
 }
 
 /// Create a new detection rule
@@ -197,6 +204,8 @@ pub async fn create_detection(
 ) -> Result<Json<DetectionResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_CREATE)?;
     request.tags = reconcile_rule_tags_for_create_caller(&auth, request.tags)?;
+    ensure_case_groups_in_reach(&state, &auth, &request.case_group_ids, request.case_assigned_group)
+        .await?;
 
     // Production-activation fields require detections:promote, matching the gate
     // on update/lifecycle/bulk-update. Without it, a create-only key could mint
@@ -377,7 +386,7 @@ pub async fn create_detection(
         warning
     );
 
-    Ok(Json(DetectionResponse { rule, warning }))
+    Ok(Json(DetectionResponse { rule: RuleForCaller::new(&auth, rule), warning }))
 }
 
 /// Update a detection rule
@@ -423,6 +432,9 @@ pub async fn update_detection(
     request.tags =
         reconcile_rule_tags_for_update_caller(&auth, &old_rule.tags, raw_requested_tags.clone())?;
 
+    ensure_case_groups_in_reach(&state, &auth, &request.case_group_ids, request.case_assigned_group)
+        .await?;
+
     // NAN-5672: archiving IS deleting (NAN-3816). `{"archived": true}` (the
     // console's Archive action) runs the delete teardown, so the rule is
     // stopped, its real-time view dropped and its repo import unlinked,
@@ -448,7 +460,7 @@ pub async fn update_detection(
         ));
         let rule = state.detection_service.get_rule(*id).await?;
         return Ok(Json(DetectionResponse {
-            rule,
+            rule: RuleForCaller::new(&auth, rule),
             warning: None,
         }));
     }
@@ -764,7 +776,7 @@ pub async fn update_detection(
             .build(),
     );
 
-    Ok(Json(DetectionResponse { rule, warning }))
+    Ok(Json(DetectionResponse { rule: RuleForCaller::new(&auth, rule), warning }))
 }
 
 // NAN-3816: delete archives instead of erasing, parity with hosted.
@@ -928,6 +940,54 @@ pub(crate) fn ensure_caller_can_mutate_rule_scope(
         is_unscoped_system_admin,
     )
     .map_err(|e| ApiError::Forbidden(e.to_string()))
+}
+
+/// The groups a rule's cases are shared with or assigned to.
+pub(super) async fn ensure_case_groups_in_reach(
+    state: &AppState,
+    auth: &AuthContext,
+    shared_with: &Option<Vec<uuid::Uuid>>,
+    assigned_to: Option<uuid::Uuid>,
+) -> Result<(), ApiError> {
+    let mut groups = shared_with.clone().unwrap_or_default();
+    groups.extend(assigned_to);
+    auth.ensure_groups_in_reach(&state.pool, &groups).await
+}
+
+/// 404 unless the caller may read rule `rule_id`: a tenant-scoped caller sees
+/// only rules pinned to its own tenant (NAN-6308). A hidden rule and a missing
+/// one give the same answer. No query for callers without a tenant claim.
+pub(crate) async fn ensure_rule_visible(
+    pool: &sqlx::PgPool,
+    auth: &AuthContext,
+    rule_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    if auth.rule_read_scope().allows_rule(pool, rule_id).await? {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("Detection rule not found".to_string()))
+    }
+}
+
+/// [`ensure_rule_visible`] for the rule behind a stored detection match.
+pub(super) async fn ensure_match_visible(
+    pool: &sqlx::PgPool,
+    auth: &AuthContext,
+    match_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    let scope = auth.rule_read_scope();
+    if scope.is_unrestricted() {
+        return Ok(());
+    }
+    let rule_id: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT rule_id FROM detection_matches WHERE id = $1")
+            .bind(match_id)
+            .fetch_optional(pool)
+            .await?;
+    match rule_id {
+        Some(rule_id) if scope.allows_rule(pool, rule_id).await? => Ok(()),
+        _ => Err(ApiError::NotFound(format!("Match not found: {match_id}"))),
+    }
 }
 
 /// Validate and canonicalize detection-rule tags on CREATE / IMPORT using the

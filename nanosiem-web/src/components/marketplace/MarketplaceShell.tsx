@@ -151,7 +151,7 @@ export function MarketplacePageShell<Filter extends string>({
   }, []);
 
   return (
-    <div className="flex w-full flex-col px-6 pt-5 pb-6">
+    <div className="flex w-full flex-col px-1 sm:px-6 pt-5 pb-6">
       {/* Header */}
       <PageHeader
         title="Marketplace"

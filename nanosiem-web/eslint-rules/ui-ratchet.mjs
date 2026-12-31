@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Per-file caps for the raw `<button>` and fixed palette color rules (NAN-6262).
+// Per-file caps for the raw `<button>`, raw `<table>`, and fixed palette color rules (NAN-6262, NAN-6290).
 //
 // Counts can only fall. `npm run lint:ui-ratchet` fails when a file goes over
 // its cap (the node test suite runs the same check in CI, which does not run
@@ -22,10 +22,11 @@ const OPEN_FILE = path.join(ROOT, 'eslint-rules/ui-ratchet.json');
 const PRIVATE_FILE = path.join(ROOT, 'src/enterprise/ui-ratchet.json');
 const PRIVATE_PATH_RE = /^src\/(?:enterprise|mssp)\//;
 
-export const RATCHET_RULES = ['no-raw-button', 'no-fixed-palette-color'];
+export const RATCHET_RULES = ['no-raw-button', 'no-raw-table', 'no-fixed-palette-color'];
 
-/** The shared components are where raw elements belong. */
+/** The shared components are where raw elements belong; Search tables are exempt (NAN-6290). */
 const RAW_BUTTON_EXEMPT_RE = /^src\/components\/ui\//;
+const RAW_TABLE_EXEMPT_RE = /^(?:src\/components\/ui\/table\.tsx$|src\/components\/search\/)/;
 const TEST_FILE_RE = /\.(?:test|spec)\.tsx?$|\/__tests__\//;
 
 function readCaps(file) {
@@ -60,7 +61,7 @@ export function currentCounts() {
   for (const file of sourceFiles().sort()) {
     const text = readFileSync(path.join(ROOT, file), 'utf8');
     // Cheap prefilter: parsing every file takes far longer than reading it.
-    if (!/<button\b|-(?:50|[1-9]00|950)\b/.test(text)) continue;
+    if (!/<(?:button|table)\b|-(?:50|[1-9]00|950)\b/.test(text)) continue;
     const messages = linter.verify(
       text,
       [
@@ -82,6 +83,7 @@ export function currentCounts() {
       if (message.fatal) throw new Error(`${file}: ${message.message}`);
       const rule = message.ruleId.replace('nano/', '');
       if (rule === 'no-raw-button' && RAW_BUTTON_EXEMPT_RE.test(file)) continue;
+      if (rule === 'no-raw-table' && RAW_TABLE_EXEMPT_RE.test(file)) continue;
       counts[rule][file] = (counts[rule][file] ?? 0) + 1;
     }
   }

@@ -4,6 +4,14 @@
 // /rules/repositories.
 
 import type { ReactNode } from 'react';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Term } from '@/components/ui/term';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
@@ -167,76 +175,76 @@ export function ReposTable({
   const empty = emptyStateCopy(activeCat);
 
   return (
-    <div
-      className="w-full overflow-x-auto"
-      style={{ containerType: 'inline-size' }}
+    <Table
+      density="comfortable"
+      bleed
+      containerQuery
+      tableClassName="table-fixed tabular-nums"
     >
-      <table className="w-full border-collapse tabular-nums" style={{ tableLayout: 'fixed' }}>
-        <thead className="border-b border-input-border">
-          <tr className="text-[12px] font-medium text-muted-foreground">
-            <th scope="col" className="py-2.5 pl-1.5 pr-1 w-[34px] text-left align-middle">
-              <Chk
-                checked={allSel}
-                indeterminate={someSel}
-                onChange={() => onToggleSelectAll(!allSel)}
-                ariaLabel="Select all rules"
-              />
-            </th>
-            <th scope="col" className="py-2.5 pr-4 text-left font-medium align-middle">
-              Rule
-            </th>
-            <th
-              scope="col"
-              className="py-2.5 pr-4 text-left font-medium w-[150px] align-middle @max-[680px]:hidden"
-            >
-              Source
-            </th>
-            <th scope="col" className="py-2.5 pr-4 text-left font-medium w-[86px] align-middle">
-              Severity
-            </th>
-            <th scope="col" className="py-2.5 pr-4 text-left font-medium w-[96px] align-middle">
-              Status
-            </th>
-            <th scope="col" className="py-2.5 pr-1.5 text-right font-medium w-[76px] align-middle">
-              <span className="sr-only">Action</span>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {rules.map((r) => (
-            <RepoRuleRow
-              key={r.id}
-              rule={r}
-              selected={selected.has(r.id)}
-              active={selectedRuleId === r.id}
-              onToggleSelect={() => onToggleSelect(r.id)}
-              onSelect={() => onSelectRule(r.id)}
-              onAction={() => onAction(r)}
-              actionAccess={getActionAccess(r)}
+      <TableHeader>
+        <TableRow>
+          <TableHead scope="col" className="w-[40px] pr-1">
+            <Chk
+              checked={allSel}
+              indeterminate={someSel}
+              onChange={() => onToggleSelectAll(!allSel)}
+              ariaLabel="Select all rules"
             />
-          ))}
-          {rules.length === 0 && (
-            <tr>
-              <td colSpan={6} className="py-10 text-left">
-                <p className="m-0 text-[13.5px] font-medium text-foreground">{empty.title}</p>
-                <p className="mt-1 mb-0 text-[13px] text-muted-foreground">
-                  {empty.hint}{' '}
-                  {hasActiveFilters && onClearFilters && (
-                    <button
-                      type="button"
-                      onClick={onClearFilters}
-                      className="text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
-                    >
-                      Clear filters
-                    </button>
-                  )}
-                </p>
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
-    </div>
+          </TableHead>
+          <TableHead scope="col">
+            Rule
+          </TableHead>
+          <TableHead
+            scope="col"
+            className="w-[158px] @max-[680px]:hidden"
+          >
+            Source
+          </TableHead>
+          <TableHead scope="col" className="w-[94px]">
+            Severity
+          </TableHead>
+          <TableHead scope="col" className="w-[104px]">
+            Status
+          </TableHead>
+          <TableHead scope="col" className="w-[84px] text-right">
+            <span className="sr-only">Action</span>
+          </TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rules.map((r) => (
+          <RepoRuleRow
+            key={r.id}
+            rule={r}
+            selected={selected.has(r.id)}
+            active={selectedRuleId === r.id}
+            onToggleSelect={() => onToggleSelect(r.id)}
+            onSelect={() => onSelectRule(r.id)}
+            onAction={() => onAction(r)}
+            actionAccess={getActionAccess(r)}
+          />
+        ))}
+        {rules.length === 0 && (
+          <TableRow className="hover:bg-transparent">
+            <TableCell colSpan={6} className="py-10 text-left">
+              <p className="m-0 text-[13.5px] font-medium text-foreground">{empty.title}</p>
+              <p className="mt-1 mb-0 text-[13px] text-muted-foreground">
+                {empty.hint}{' '}
+                {hasActiveFilters && onClearFilters && (
+                  <button
+                    type="button"
+                    onClick={onClearFilters}
+                    className="text-primary hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </p>
+            </TableCell>
+          </TableRow>
+        )}
+      </TableBody>
+    </Table>
   );
 }
 
@@ -264,31 +272,28 @@ function RepoRuleRow({
   const hasDesc = Boolean(rule.desc && rule.desc !== '-');
 
   return (
-    <tr
+    <TableRow
+      interactive
+      selected={selected && !active}
       onClick={onSelect}
       data-testid="repo-rule-row"
       data-path={rule.raw.file_path}
       data-status={rule.status}
       data-selected={active ? 'true' : undefined}
       className={cn(
-        'border-b border-border cursor-pointer transition-colors',
-        active
-          ? 'bg-card'
-          : selected
-            ? 'bg-primary/5'
-            : 'hover:bg-card/50',
+        active && 'bg-card hover:bg-card',
         deleted && 'opacity-70',
       )}
     >
-      <td className="py-2.5 pl-1.5 pr-1 align-middle" onClick={(e) => e.stopPropagation()}>
+      <TableCell className="pr-1" onClick={(e) => e.stopPropagation()}>
         <Chk
           checked={selected}
           onChange={onToggleSelect}
           disabled={deleted}
           ariaLabel={`Select ${rule.name}`}
         />
-      </td>
-      <td className="py-2.5 pr-4 min-w-0 align-middle">
+      </TableCell>
+      <TableCell className="min-w-0">
         <button
           type="button"
           onClick={(e) => {
@@ -304,8 +309,8 @@ function RepoRuleRow({
             {rule.desc}
           </div>
         )}
-      </td>
-      <td className="py-2.5 pr-4 min-w-0 align-middle @max-[680px]:hidden">
+      </TableCell>
+      <TableCell className="min-w-0 @max-[680px]:hidden">
         <span
           title={rule.source}
           className={cn(
@@ -315,17 +320,17 @@ function RepoRuleRow({
         >
           {rule.source}
         </span>
-      </td>
-      <td className="py-2.5 pr-4 align-middle">
+      </TableCell>
+      <TableCell>
         <SeverityDot sev={rule.severity} className="text-[12.5px]" />
-      </td>
-      <td className="py-2.5 pr-4 align-middle">
+      </TableCell>
+      <TableCell>
         <StatusChip status={rule.status} />
-      </td>
-      <td className="py-2.5 pr-1.5 text-right align-middle" onClick={(e) => e.stopPropagation()}>
+      </TableCell>
+      <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
         <RowAction rule={rule} onAction={onAction} access={actionAccess} />
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }
 

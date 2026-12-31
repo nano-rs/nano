@@ -11,6 +11,7 @@
 // Types
 // =============================================================================
 
+import { pathSegment } from './path-segment';
 export interface MarketplaceCatalogEntry {
   id: string;
   slug: string;
@@ -458,7 +459,7 @@ export class MarketplaceApi {
   }
 
   async updateRepo(id: string, request: UpdateMarketplaceRepoRequest): Promise<EnrichmentMarketplaceRepo> {
-    return this.request<EnrichmentMarketplaceRepo>(`/api/marketplace/repos/${id}`, {
+    return this.request<EnrichmentMarketplaceRepo>(`/api/marketplace/repos/${pathSegment(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
@@ -466,19 +467,19 @@ export class MarketplaceApi {
   }
 
   async deleteRepo(id: string): Promise<{ message: string }> {
-    return this.request<{ message: string }>(`/api/marketplace/repos/${id}`, {
+    return this.request<{ message: string }>(`/api/marketplace/repos/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
 
   async syncRepo(id: string): Promise<{ message: string }> {
-    return this.request<{ message: string }>(`/api/marketplace/repos/${id}/sync`, {
+    return this.request<{ message: string }>(`/api/marketplace/repos/${pathSegment(id)}/sync`, {
       method: 'POST',
     });
   }
 
   async browseRepo(id: string): Promise<RepoBrowseEntry[]> {
-    const response = await this.request<{ entries: RepoBrowseEntry[] }>(`/api/marketplace/repos/${id}/browse`);
+    const response = await this.request<{ entries: RepoBrowseEntry[] }>(`/api/marketplace/repos/${pathSegment(id)}/browse`);
     return response.entries;
   }
 }
