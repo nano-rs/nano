@@ -85,9 +85,10 @@ pub use dashboard::{
     DashboardWithContext, DashboardWithOwner, NewDashboard, ShareDashboardRequest, UpdateDashboard,
 };
 pub use detection_rule::{
-    AiTriageHints, AlertMode, DetectionMode, DetectionRule, DetectionRuleWithCaseGroups,
-    NewDetectionRule, RiskValidationError, RuleMode, Severity, UpdateDetectionRule,
-    UpdateRuleCasePermissionsRequest,
+    canary_ocsf_warnings, validate_canary_events, AiTriageHints, AlertMode, CanaryEventFixture,
+    DetectionMode, DetectionRule, DetectionRuleWithCaseGroups, NewDetectionRule,
+    RiskValidationError, RuleMode, Severity, UpdateDetectionRule, UpdateRuleCasePermissionsRequest,
+    MAX_CANARY_EVENTS_PER_RULE, MAX_CANARY_EVENTS_TOTAL_BYTES, MAX_CANARY_EVENT_BYTES,
 };
 pub use incident::{
     CreateIncidentRequest, Incident, IncidentSummary, IncidentWithCases, NewIncident,

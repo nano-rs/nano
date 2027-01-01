@@ -52,6 +52,18 @@ pub enum LookupError {
     ConcurrentModification(String),
 }
 
+/// Action to apply to a lookup row's allowlist TTL metadata during an update
+/// (`LookupService::update_row_with_expiration`, NAN-6447).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowTtlUpdate {
+    /// Leave any existing per-row TTL entry untouched.
+    Unchanged,
+    /// Set or extend the row's expiration timestamp.
+    Set(chrono::DateTime<chrono::Utc>),
+    /// Explicitly clear the row's expiration (making it permanent).
+    Clear,
+}
+
 impl From<LookupRepositoryError> for LookupError {
     fn from(err: LookupRepositoryError) -> Self {
         match err {
@@ -580,6 +592,18 @@ impl LookupService {
         records: Vec<HashMap<String, serde_json::Value>>,
     ) -> Result<usize, LookupError> {
         let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+        let (inserted, _cleared_ttls) = self.replace_records_locked(table_name, records).await?;
+        Ok(inserted)
+    }
+
+    /// Caller MUST hold `self.repository.lock_logical_table(table_name)`.
+    /// Truncates existing data, clears any tracked per-row allowlist TTLs,
+    /// inserts replacement records, and updates table stats.
+    async fn replace_records_locked(
+        &self,
+        table_name: &str,
+        records: Vec<HashMap<String, serde_json::Value>>,
+    ) -> Result<(usize, u64), LookupError> {
         let table = self.repository.get_table(table_name).await?;
 
         // Check row limit
@@ -587,10 +611,11 @@ impl LookupService {
             return Err(LookupError::RowLimitExceeded(MAX_LOOKUP_TABLE_ROWS));
         }
 
-        // Truncate existing data
+        // Truncate existing data and clear stale per-row allowlist TTLs
         self.repository
             .truncate_dynamic_table(&table.table_name)
             .await?;
+        let cleared_ttls = self.repository.clear_table_row_ttls(table.id).await?;
 
         // Insert new records
         let inserted = self
@@ -612,7 +637,7 @@ impl LookupService {
             .update_table_stats(table_name, new_count, size)
             .await?;
 
-        Ok(inserted)
+        Ok((inserted, cleared_ttls))
     }
 
     // ========================================================================
@@ -745,6 +770,73 @@ impl LookupService {
         }
 
         let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+        let (_table, row_ids) = self.insert_rows_locked(table_name, records).await?;
+        Ok(row_ids)
+    }
+
+    /// Insert rows and durably record optional per-row allowlist expirations under
+    /// one logical table mutation lock (NAN-6447).
+    ///
+    /// Fails closed when explicit TTL metadata cannot be persisted: best-effort
+    /// deletes the newly inserted `row_ids` while still holding the table lock,
+    /// then returns the database error.
+    #[instrument(skip(self, records, per_row_expires, ttl_repo))]
+    pub async fn insert_rows_with_expirations(
+        &self,
+        table_name: &str,
+        records: Vec<HashMap<String, serde_json::Value>>,
+        per_row_expires: Vec<Option<chrono::DateTime<chrono::Utc>>>,
+        created_by: Option<Uuid>,
+        ttl_repo: &super::allowlist_ttl::LookupAllowlistTtlRepository,
+    ) -> Result<(Vec<i64>, u64), LookupError> {
+        if records.is_empty() {
+            return Ok((vec![], 0));
+        }
+
+        let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+        let (table, row_ids) = self.insert_rows_locked(table_name, records).await?;
+
+        let ttl_entries: Vec<(i64, chrono::DateTime<chrono::Utc>)> = row_ids
+            .iter()
+            .zip(per_row_expires.into_iter())
+            .filter_map(|(&row_id, exp)| exp.map(|ts| (row_id, ts)))
+            .collect();
+
+        if ttl_entries.is_empty() {
+            return Ok((row_ids, 0));
+        }
+
+        match ttl_repo
+            .upsert_row_expirations(table.id, &table.name, &ttl_entries, created_by)
+            .await
+        {
+            Ok(recorded) => Ok((row_ids, recorded)),
+            Err(err) => {
+                tracing::error!(
+                    table = %table_name,
+                    rows = row_ids.len(),
+                    error = %format!("{err:#}"),
+                    "Failed to persist lookup allowlist row TTLs; rolling back inserted rows"
+                );
+                if let Err(rb_err) = self.delete_rows_locked(table_name, &row_ids).await {
+                    tracing::error!(
+                        table = %table_name,
+                        rows = row_ids.len(),
+                        error = %format!("{rb_err:#}"),
+                        "Best-effort rollback of lookup rows after TTL persistence failure also failed"
+                    );
+                }
+                Err(LookupError::from(LookupRepositoryError::DatabaseError(err)))
+            }
+        }
+    }
+
+    /// Caller MUST hold `self.repository.lock_logical_table(table_name)`.
+    async fn insert_rows_locked(
+        &self,
+        table_name: &str,
+        records: Vec<HashMap<String, serde_json::Value>>,
+    ) -> Result<(LookupTable, Vec<i64>), LookupError> {
         let table = self.repository.get_table(table_name).await?;
 
         // Check row limit once for the entire batch
@@ -779,7 +871,7 @@ impl LookupService {
             .update_table_stats(table_name, new_count, size)
             .await?;
 
-        Ok(row_ids)
+        Ok((table, row_ids))
     }
 
     /// Update a single row by _row_id
@@ -791,6 +883,62 @@ impl LookupService {
         record: HashMap<String, serde_json::Value>,
     ) -> Result<(), LookupError> {
         let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+        let _ = self.update_row_locked(table_name, row_id, record).await?;
+        Ok(())
+    }
+
+    /// Update a single row and atomically coordinate its allowlist TTL metadata
+    /// under the same logical table lock (serializing against `sweep_expired_entries`
+    /// and failing closed if TTL persistence fails).
+    #[instrument(skip(self, record, ttl_repo))]
+    pub async fn update_row_with_expiration(
+        &self,
+        table_name: &str,
+        row_id: i64,
+        record: HashMap<String, serde_json::Value>,
+        ttl_update: RowTtlUpdate,
+        created_by: Option<Uuid>,
+        ttl_repo: &super::allowlist_ttl::LookupAllowlistTtlRepository,
+    ) -> Result<u64, LookupError> {
+        let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+        let table = self.update_row_locked(table_name, row_id, record).await?;
+
+        match ttl_update {
+            RowTtlUpdate::Unchanged => Ok(0),
+            RowTtlUpdate::Set(exp) => ttl_repo
+                .upsert_row_expirations(table.id, &table.name, &[(row_id, exp)], created_by)
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        table = %table_name,
+                        row_id,
+                        error = %format!("{err:#}"),
+                        "Failed to persist updated lookup allowlist row TTL"
+                    );
+                    LookupError::from(LookupRepositoryError::DatabaseError(err))
+                }),
+            RowTtlUpdate::Clear => ttl_repo
+                .delete_row_expirations(&table.name, &[row_id])
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        table = %table_name,
+                        row_id,
+                        error = %format!("{err:#}"),
+                        "Failed to clear lookup allowlist row TTL"
+                    );
+                    LookupError::from(LookupRepositoryError::DatabaseError(err))
+                }),
+        }
+    }
+
+    /// Caller MUST hold `self.repository.lock_logical_table(table_name)`.
+    async fn update_row_locked(
+        &self,
+        table_name: &str,
+        row_id: i64,
+        record: HashMap<String, serde_json::Value>,
+    ) -> Result<LookupTable, LookupError> {
         let table = self.repository.get_table(table_name).await?;
         self.repository
             .update_row(&table.table_name, row_id, &table.columns, &record)
@@ -810,7 +958,7 @@ impl LookupService {
             .update_table_stats(table_name, count, size)
             .await?;
 
-        Ok(())
+        Ok(table)
     }
 
     /// Delete a single row by _row_id
@@ -843,6 +991,15 @@ impl LookupService {
     #[instrument(skip(self, row_ids))]
     pub async fn delete_rows(&self, table_name: &str, row_ids: &[i64]) -> Result<u64, LookupError> {
         let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+        self.delete_rows_locked(table_name, row_ids).await
+    }
+
+    /// Caller MUST hold `self.repository.lock_logical_table(table_name)`.
+    async fn delete_rows_locked(
+        &self,
+        table_name: &str,
+        row_ids: &[i64],
+    ) -> Result<u64, LookupError> {
         let table = self.repository.get_table(table_name).await?;
         let deleted = self
             .repository
@@ -864,6 +1021,113 @@ impl LookupService {
             .await?;
 
         Ok(deleted)
+    }
+
+    /// Acquire the logical table mutation lock once, re-verify which candidate
+    /// TTL entries are still expired, delete those rows from the lookup backend,
+    /// and delete those exact expired TTL records before releasing the lock.
+    pub(crate) async fn expire_due_rows_locked(
+        &self,
+        table_name: &str,
+        candidate_ttl_ids: &[Uuid],
+        pg_pool: &sqlx::PgPool,
+    ) -> Result<(u64, u64), LookupError> {
+        if candidate_ttl_ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+
+        let still_expired: Vec<(Uuid, i64)> = sqlx::query_as(
+            r#"
+            SELECT id, row_id
+            FROM lookup_allowlist_row_ttls
+            WHERE id = ANY($1::uuid[])
+              AND expires_at IS NOT NULL
+              AND expires_at <= NOW()
+            "#,
+        )
+        .bind(candidate_ttl_ids)
+        .fetch_all(pg_pool)
+        .await
+        .map_err(|e| LookupError::from(LookupRepositoryError::DatabaseError(e)))?;
+
+        if still_expired.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let ttl_ids: Vec<Uuid> = still_expired.iter().map(|(id, _)| *id).collect();
+        let row_ids: Vec<i64> = still_expired.iter().map(|(_, row_id)| *row_id).collect();
+
+        let deleted_count = match self.delete_rows_locked(table_name, &row_ids).await {
+            Ok(n) => n,
+            Err(LookupError::TableNotFound(_)) => 0,
+            Err(err) => return Err(err),
+        };
+
+        let cleared = sqlx::query(
+            "DELETE FROM lookup_allowlist_row_ttls \
+             WHERE id = ANY($1::uuid[]) \
+               AND expires_at IS NOT NULL \
+               AND expires_at <= NOW()",
+        )
+        .bind(&ttl_ids)
+        .execute(pg_pool)
+        .await
+        .map_err(|e| LookupError::from(LookupRepositoryError::DatabaseError(e)))?
+        .rows_affected();
+
+        Ok((deleted_count, cleared))
+    }
+
+    /// Acquire the logical table mutation lock once, re-verify table-level
+    /// `expires_at <= NOW()`, clear all rows via `replace_records_locked`, and
+    /// conditionally reset `expires_at = NULL`. Returns `Ok(None)` if the table
+    /// was renewed or deleted before the lock was acquired.
+    pub(crate) async fn expire_table_if_due_locked(
+        &self,
+        table_id: Uuid,
+        table_name: &str,
+        pg_pool: &sqlx::PgPool,
+    ) -> Result<Option<(u64, u64)>, LookupError> {
+        let _mutation_lock = self.repository.lock_logical_table(table_name).await?;
+
+        let prev_row_count: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT row_count
+            FROM lookup_tables_registry
+            WHERE id = $1
+              AND expires_at IS NOT NULL
+              AND expires_at <= NOW()
+            "#,
+        )
+        .bind(table_id)
+        .fetch_optional(pg_pool)
+        .await
+        .map_err(|e| LookupError::from(LookupRepositoryError::DatabaseError(e)))?;
+
+        let Some(prev_row_count) = prev_row_count else {
+            return Ok(None);
+        };
+
+        let cleared_ttls = match self.replace_records_locked(table_name, Vec::new()).await {
+            Ok((_inserted, cleared)) => cleared,
+            Err(LookupError::TableNotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        sqlx::query(
+            "UPDATE lookup_tables_registry \
+             SET expires_at = NULL, updated_at = NOW() \
+             WHERE id = $1 \
+               AND expires_at IS NOT NULL \
+               AND expires_at <= NOW()",
+        )
+        .bind(table_id)
+        .execute(pg_pool)
+        .await
+        .map_err(|e| LookupError::from(LookupRepositoryError::DatabaseError(e)))?;
+
+        Ok(Some((prev_row_count.max(0) as u64, cleared_ttls)))
     }
 
     // ========================================================================
@@ -1308,5 +1572,337 @@ mod tests {
         assert!(!LookupService::looks_like_timestamp("hello"));
         assert!(!LookupService::looks_like_timestamp("123"));
         assert!(!LookupService::looks_like_timestamp(""));
+    }
+
+    mod ttl_coordination_tests {
+        use super::*;
+        use crate::lookup::allowlist_ttl::LookupAllowlistTtlRepository;
+        use crate::lookup::repository::{LookupMutationGuard, LookupStore};
+        use async_trait::async_trait;
+        use chrono::{Duration, Utc};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct RecordingLookupStore {
+            table: LookupTable,
+            next_row_id: AtomicUsize,
+            lock_acquisitions: AtomicUsize,
+            active_locks: AtomicUsize,
+            reentrant_lock_detected: AtomicUsize,
+            deleted_row_ids: Mutex<Vec<i64>>,
+            cleared_ttl_table_ids: Mutex<Vec<Uuid>>,
+        }
+
+        impl RecordingLookupStore {
+            fn new(name: &str) -> Self {
+                Self {
+                    table: LookupTable {
+                        id: Uuid::now_v7(),
+                        name: name.to_string(),
+                        description: None,
+                        table_name: format!("lookup_{name}"),
+                        columns: vec![LookupColumn {
+                            name: "user".to_string(),
+                            data_type: ColumnType::Text,
+                            nullable: false,
+                        }],
+                        primary_key: None,
+                        row_count: 1,
+                        size_bytes: 0,
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                        created_by: None,
+                    },
+                    next_row_id: AtomicUsize::new(100),
+                    lock_acquisitions: AtomicUsize::new(0),
+                    active_locks: AtomicUsize::new(0),
+                    reentrant_lock_detected: AtomicUsize::new(0),
+                    deleted_row_ids: Mutex::new(Vec::new()),
+                    cleared_ttl_table_ids: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl LookupStore for RecordingLookupStore {
+            async fn lock_logical_table(
+                &self,
+                _name: &str,
+            ) -> Result<LookupMutationGuard, LookupRepositoryError> {
+                self.lock_acquisitions.fetch_add(1, Ordering::SeqCst);
+                let prev = self.active_locks.fetch_add(1, Ordering::SeqCst);
+                if prev > 0 {
+                    self.reentrant_lock_detected.fetch_add(1, Ordering::SeqCst);
+                }
+                // Release marker immediately after check since noop guard carries no drop hook;
+                // tests also assert total lock_acquisitions == 1 per operation.
+                self.active_locks.fetch_sub(1, Ordering::SeqCst);
+                Ok(LookupMutationGuard::noop())
+            }
+
+            async fn list_tables(&self) -> Result<Vec<LookupTable>, LookupRepositoryError> {
+                Ok(vec![self.table.clone()])
+            }
+            async fn get_table(&self, name: &str) -> Result<LookupTable, LookupRepositoryError> {
+                if name == self.table.name {
+                    Ok(self.table.clone())
+                } else {
+                    Err(LookupRepositoryError::TableNotFound(name.to_string()))
+                }
+            }
+            async fn table_exists(&self, name: &str) -> Result<bool, LookupRepositoryError> {
+                Ok(name == self.table.name)
+            }
+            async fn register_table(
+                &self,
+                _new_table: &NewLookupTable,
+                _actual_table_name: &str,
+                _created_by_user_id: Option<Uuid>,
+            ) -> Result<LookupTable, LookupRepositoryError> {
+                Ok(self.table.clone())
+            }
+            async fn update_table_stats(
+                &self,
+                _name: &str,
+                _row_count: i64,
+                _size_bytes: i64,
+            ) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn unregister_table(
+                &self,
+                _name: &str,
+            ) -> Result<LookupTable, LookupRepositoryError> {
+                Ok(self.table.clone())
+            }
+            async fn update_table_columns(
+                &self,
+                _name: &str,
+                _columns: &[LookupColumn],
+                _primary_key: Option<&str>,
+            ) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn find_rules_referencing(
+                &self,
+                _table_name: &str,
+            ) -> Result<Vec<RuleReferenceRow>, LookupRepositoryError> {
+                Ok(vec![])
+            }
+            async fn create_dynamic_table(
+                &self,
+                _table_name: &str,
+                _columns: &[LookupColumn],
+                _primary_key: Option<&str>,
+            ) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn drop_dynamic_table(&self, _table_name: &str) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn truncate_dynamic_table(
+                &self,
+                _table_name: &str,
+            ) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn clear_table_row_ttls(
+                &self,
+                table_id: Uuid,
+            ) -> Result<u64, LookupRepositoryError> {
+                self.cleared_ttl_table_ids.lock().unwrap().push(table_id);
+                Ok(1)
+            }
+            async fn swap_staged_table(
+                &self,
+                _old_physical: &str,
+                _staging_physical: &str,
+                _registry_name: &str,
+                _columns: &[LookupColumn],
+                _primary_key: Option<&str>,
+                _row_count: i64,
+            ) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn insert_records(
+                &self,
+                _table_name: &str,
+                _columns: &[LookupColumn],
+                records: &[HashMap<String, serde_json::Value>],
+            ) -> Result<usize, LookupRepositoryError> {
+                Ok(records.len())
+            }
+            async fn get_table_row_count(&self, _table_name: &str) -> Result<i64, LookupRepositoryError> {
+                Ok(1)
+            }
+            async fn get_table_size(&self, _table_name: &str) -> Result<i64, LookupRepositoryError> {
+                Ok(0)
+            }
+            async fn lookup(
+                &self,
+                _table_name: &str,
+                _columns: &[LookupColumn],
+                _key_field: &str,
+                _key_value: &serde_json::Value,
+                _output_fields: Option<&[String]>,
+                _case_insensitive: bool,
+            ) -> Result<Option<HashMap<String, serde_json::Value>>, LookupRepositoryError> {
+                Ok(None)
+            }
+            async fn lookup_batch(
+                &self,
+                _table_name: &str,
+                _columns: &[LookupColumn],
+                _key_field: &str,
+                _key_values: &[serde_json::Value],
+                _output_fields: Option<&[String]>,
+                _case_insensitive: bool,
+            ) -> Result<HashMap<String, HashMap<String, serde_json::Value>>, LookupRepositoryError> {
+                Ok(HashMap::new())
+            }
+            async fn sample_rows(
+                &self,
+                _table_name: &str,
+                _limit: i64,
+            ) -> Result<Vec<HashMap<String, serde_json::Value>>, LookupRepositoryError> {
+                Ok(vec![])
+            }
+            async fn list_rows(
+                &self,
+                _table_name: &str,
+                _columns: &[LookupColumn],
+                _limit: i64,
+                _offset: i64,
+            ) -> Result<(Vec<HashMap<String, serde_json::Value>>, i64), LookupRepositoryError> {
+                Ok((vec![], 0))
+            }
+            async fn insert_row(
+                &self,
+                _table_name: &str,
+                _columns: &[LookupColumn],
+                _record: &HashMap<String, serde_json::Value>,
+            ) -> Result<i64, LookupRepositoryError> {
+                Ok(self.next_row_id.fetch_add(1, Ordering::SeqCst) as i64)
+            }
+            async fn update_row(
+                &self,
+                _table_name: &str,
+                _row_id: i64,
+                _columns: &[LookupColumn],
+                _record: &HashMap<String, serde_json::Value>,
+            ) -> Result<(), LookupRepositoryError> {
+                Ok(())
+            }
+            async fn delete_row(&self, _table_name: &str, row_id: i64) -> Result<(), LookupRepositoryError> {
+                self.deleted_row_ids.lock().unwrap().push(row_id);
+                Ok(())
+            }
+            async fn delete_rows(
+                &self,
+                _table_name: &str,
+                row_ids: &[i64],
+            ) -> Result<u64, LookupRepositoryError> {
+                self.deleted_row_ids.lock().unwrap().extend_from_slice(row_ids);
+                Ok(row_ids.len() as u64)
+            }
+        }
+
+        fn unreachable_pg_pool() -> sqlx::PgPool {
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(25))
+                .connect_lazy("postgres://127.0.0.1:1/nonexistent")
+                .expect("lazy pool parses")
+        }
+
+        #[tokio::test]
+        async fn replace_records_clears_stale_allowlist_row_ttls_under_single_lock() {
+            let store = Arc::new(RecordingLookupStore::new("svc_allowlist"));
+            let table_id = store.table.id;
+            let svc = LookupService::from_store(store.clone());
+
+            svc.replace_records("svc_allowlist", vec![]).await.unwrap();
+
+            assert_eq!(store.lock_acquisitions.load(Ordering::SeqCst), 1);
+            assert_eq!(*store.cleared_ttl_table_ids.lock().unwrap(), vec![table_id]);
+        }
+
+        #[tokio::test]
+        async fn insert_rows_with_expirations_fails_closed_and_rolls_back_on_ttl_error() {
+            let store = Arc::new(RecordingLookupStore::new("svc_allowlist"));
+            let svc = LookupService::from_store(store.clone());
+            let ttl_repo = LookupAllowlistTtlRepository::new(unreachable_pg_pool());
+            let rows = vec![
+                HashMap::from([("user".to_string(), serde_json::json!("svc-a"))]),
+                HashMap::from([("user".to_string(), serde_json::json!("svc-b"))]),
+            ];
+            let exp = Some(Utc::now() + Duration::days(30));
+
+            let res = svc
+                .insert_rows_with_expirations("svc_allowlist", rows, vec![exp, exp], None, &ttl_repo)
+                .await;
+
+            assert!(res.is_err(), "TTL persistence failure must fail closed");
+            assert_eq!(
+                store.lock_acquisitions.load(Ordering::SeqCst),
+                1,
+                "insert + rollback must run under a single logical table lock (no re-entrant deadlock)"
+            );
+            assert_eq!(
+                *store.deleted_row_ids.lock().unwrap(),
+                vec![100, 101],
+                "newly inserted row_ids must be rolled back when TTL write fails"
+            );
+        }
+
+        #[tokio::test]
+        async fn update_row_with_expiration_fails_closed_on_ttl_error_and_succeeds_when_unchanged() {
+            let store = Arc::new(RecordingLookupStore::new("svc_allowlist"));
+            let svc = LookupService::from_store(store.clone());
+            let ttl_repo = LookupAllowlistTtlRepository::new(unreachable_pg_pool());
+            let row = HashMap::from([("user".to_string(), serde_json::json!("svc-a"))]);
+
+            // Unchanged skips PG TTL write and succeeds under one lock.
+            let unchanged = svc
+                .update_row_with_expiration(
+                    "svc_allowlist",
+                    100,
+                    row.clone(),
+                    RowTtlUpdate::Unchanged,
+                    None,
+                    &ttl_repo,
+                )
+                .await
+                .unwrap();
+            assert_eq!(unchanged, 0);
+            assert_eq!(store.lock_acquisitions.load(Ordering::SeqCst), 1);
+
+            // Set fails closed when TTL DB write fails.
+            let set_res = svc
+                .update_row_with_expiration(
+                    "svc_allowlist",
+                    100,
+                    row.clone(),
+                    RowTtlUpdate::Set(Utc::now() + Duration::days(30)),
+                    None,
+                    &ttl_repo,
+                )
+                .await;
+            assert!(set_res.is_err(), "explicit TTL update failure must fail closed");
+            assert_eq!(store.lock_acquisitions.load(Ordering::SeqCst), 2);
+
+            // Clear also fails closed when TTL DB delete fails.
+            let clear_res = svc
+                .update_row_with_expiration(
+                    "svc_allowlist",
+                    100,
+                    row,
+                    RowTtlUpdate::Clear,
+                    None,
+                    &ttl_repo,
+                )
+                .await;
+            assert!(clear_res.is_err(), "explicit TTL clear failure must fail closed");
+            assert_eq!(store.lock_acquisitions.load(Ordering::SeqCst), 3);
+        }
     }
 }

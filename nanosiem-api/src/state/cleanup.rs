@@ -513,4 +513,144 @@ impl AppState {
             }
         })
     }
+
+    /// Leader-only hourly sweeper for expiring rule exceptions and allowlist
+    /// lookup row TTLs (NAN-6447).
+    ///
+    /// Runs in BOTH ClickHouse and NanoStore modes (fenced by `leader_fence`):
+    /// 1. Transitions `rule_exception_leases` with `status IN ('active', 'renewed')`
+    ///    and `expires_at <= NOW() + INTERVAL '7 days'` to `status = 'review_due'`
+    ///    in bounded batches and emits `rule_exception.review_due` audit events.
+    /// 2. Purges expired allowlist lookup rows/tables (`expires_at <= NOW()`) in
+    ///    bounded batches, invalidates the `nano/spool` lookup cache when active,
+    ///    and emits `lookup_allowlist.expired` audit events.
+    pub fn start_rule_exception_and_allowlist_ttl_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        let fence = self.leader_fence.clone();
+        let shutdown = self.shutdown_token();
+        let interval_secs: u64 = std::env::var("NANO_EXCEPTION_SWEEP_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v >= 60)
+            .unwrap_or(60 * 60);
+
+        tokio::spawn(async move {
+            use crate::handlers::AuditExt;
+            use nanosiem_core::audit::{
+                AuditEvent, AuditSource, LOOKUP_ALLOWLIST_EXPIRED, RULE_EXCEPTION_REVIEW_DUE,
+            };
+            use nanosiem_core::lookup::{
+                LookupAllowlistTtlRepository, DEFAULT_EXPIRY_BATCH_LIMIT,
+                DEFAULT_MAX_BATCHES_PER_PASS,
+            };
+            use nanosiem_rules::tuning::{
+                RuleExceptionLeaseRepository, DEFAULT_EXCEPTION_SWEEP_BATCH_LIMIT,
+                DEFAULT_EXCEPTION_SWEEP_MAX_BATCHES,
+            };
+
+            // Brief initial delay so startup migrations/warmups aren't contended.
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(tokio::time::Duration::from_secs(60)) => {}
+            }
+
+            let mut ticker =
+                tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let lease_repo = RuleExceptionLeaseRepository::new(state.pool.clone());
+            let allowlist_ttl_repo = LookupAllowlistTtlRepository::new(state.pool.clone());
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                if !fence.still_leader(&state.pool).await {
+                    continue;
+                }
+
+                // 1. Transition rule exception leases due within 7 days (or already expired) to `review_due`.
+                match lease_repo
+                    .sweep_due_leases(
+                        DEFAULT_EXCEPTION_SWEEP_BATCH_LIMIT,
+                        DEFAULT_EXCEPTION_SWEEP_MAX_BATCHES,
+                    )
+                    .await
+                {
+                    Ok(due_leases) => {
+                        if !due_leases.is_empty() {
+                            tracing::info!(
+                                count = due_leases.len(),
+                                "Rule exception TTL sweep marked leases as review_due"
+                            );
+                        }
+                        for lease in due_leases {
+                            state.emit_audit(
+                                AuditEvent::builder(AuditSource::Tuning, RULE_EXCEPTION_REVIEW_DUE)
+                                    .resource(
+                                        "rule_exception_lease",
+                                        Some(lease.id),
+                                        Some(lease.rule_name.clone()),
+                                    )
+                                    .details(serde_json::json!({
+                                        "lease_id": lease.id,
+                                        "rule_id": lease.rule_id,
+                                        "proposal_id": lease.proposal_id,
+                                        "exclusion_summary": lease.exclusion_summary,
+                                        "expires_at": lease.expires_at,
+                                    }))
+                                    .build(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %format!("{err:#}"),
+                            "Rule exception TTL review-due sweep failed"
+                        );
+                    }
+                }
+
+                // 2. Purge expired allowlist lookup rows/tables in bounded batches.
+                let report = allowlist_ttl_repo
+                    .sweep_expired_entries(
+                        &state.lookup_service,
+                        DEFAULT_EXPIRY_BATCH_LIMIT,
+                        DEFAULT_MAX_BATCHES_PER_PASS,
+                    )
+                    .await;
+                if !report.tables_touched.is_empty() || report.errors > 0 {
+                    tracing::info!(
+                        tables = report.tables_touched.len(),
+                        rows_deleted = report.total_rows_deleted,
+                        ttl_records_cleared = report.total_ttl_records_cleared,
+                        errors = report.errors,
+                        "Allowlist lookup TTL expiry sweep completed"
+                    );
+                }
+                for touched in &report.tables_touched {
+                    if let Some(provider) = state
+                        .nano_ocsf
+                        .as_ref()
+                        .and_then(|nano| nano.lookup_provider())
+                    {
+                        provider.invalidate_table(&touched.lookup_table_name);
+                    }
+                    state.emit_audit(
+                        AuditEvent::builder(AuditSource::Lookup, LOOKUP_ALLOWLIST_EXPIRED)
+                            .resource("lookup_table", None, Some(touched.lookup_table_name.clone()))
+                            .details(serde_json::json!({
+                                "lookup_table_name": touched.lookup_table_name,
+                                "expired_rows_deleted": touched.expired_rows_deleted,
+                                "ttl_records_cleared": touched.ttl_records_cleared,
+                                "table_level_expired": touched.table_level_expired,
+                            }))
+                            .build(),
+                    );
+                }
+            }
+        })
+    }
 }

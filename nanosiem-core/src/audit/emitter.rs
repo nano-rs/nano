@@ -21,7 +21,7 @@ pub const DEFAULT_NANO_OCSF_INGEST_URL: &str = "http://127.0.0.1:18080/ingest";
 /// Timeout for HTTP audit delivery to `nanostore` ingest (15s accommodates WAL
 /// flush / compaction bursts without premature client timeouts that trigger
 /// in-flight `409 Conflict` idempotency retries).
-const NANO_INGEST_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const NANO_INGEST_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn normalize_nano_ingest_endpoint_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');

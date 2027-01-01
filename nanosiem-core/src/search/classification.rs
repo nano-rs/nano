@@ -164,10 +164,15 @@ pub const OCSF_EVENT_KIND_SQL: &str = concat!(
     " WHEN class_uid = 1005 THEN 'IMAGE_LOAD'",
     " WHEN class_uid = 1007 THEN 'PROCESS'",
     " WHEN class_uid = 1001 THEN 'FILE'",
+    " WHEN class_uid = 1006 THEN 'SCHEDULED_JOB'",
+    " WHEN class_uid = 1008 THEN 'EVENT_LOG'",
+    " WHEN class_uid = 1009 THEN 'SCRIPT'",
     // NAN-5271 E: Windows registry key/value classes were classified EVENT.
     " WHEN class_uid IN (201001, 201002) THEN 'REGISTRY'",
     " WHEN category_uid = 4 THEN 'NETWORK'",
+    " WHEN (class_uid = 6003 OR category_uid = 6) THEN 'API'",
     " WHEN `dst_endpoint.ip` != '' THEN 'NETWORK'",
+    " WHEN category_uid = 1 THEN 'SYSTEM'",
     " ELSE 'EVENT'",
     " END",
 );
@@ -333,6 +338,26 @@ mod tests {
             assert!(OCSF_EVENT_KIND_SQL.contains(&body(pred)), "event kind lacks {pred}");
         }
         assert!(OCSF_EVENT_KIND_SQL.contains(&format!("WHEN {} THEN 'REGISTRY'", body(p::REGISTRY_EVENT))));
+        for expected in [
+            "WHEN class_uid = 1006 THEN 'SCHEDULED_JOB'",
+            "WHEN class_uid = 1008 THEN 'EVENT_LOG'",
+            "WHEN class_uid = 1009 THEN 'SCRIPT'",
+            "WHEN (class_uid = 6003 OR category_uid = 6) THEN 'API'",
+            "WHEN category_uid = 1 THEN 'SYSTEM'",
+        ] {
+            assert!(
+                OCSF_EVENT_KIND_SQL.contains(expected),
+                "OCSF_EVENT_KIND_SQL missing {expected}: {OCSF_EVENT_KIND_SQL}"
+            );
+        }
+        // Specific system classes (1006/1008/1009) and API must precede the generic
+        // `dst_endpoint.ip != ''` network fallback, and `category_uid = 1` SYSTEM must come after it.
+        let pos = |needle: &str| OCSF_EVENT_KIND_SQL.find(needle).expect(needle);
+        assert!(pos("class_uid = 1008") < pos("`dst_endpoint.ip` != ''"));
+        assert!(pos("class_uid = 1006") < pos("`dst_endpoint.ip` != ''"));
+        assert!(pos("class_uid = 1009") < pos("`dst_endpoint.ip` != ''"));
+        assert!(pos("class_uid = 6003") < pos("`dst_endpoint.ip` != ''"));
+        assert!(pos("`dst_endpoint.ip` != ''") < pos("category_uid = 1"));
         assert!(OCSF_LANE_SQL.contains(&body(p::IAM_EVENT)));
         assert!(OCSF_LANE_SQL.contains("class_uid IN (1001, 201001, 201002) THEN 3"));
     }

@@ -28,7 +28,17 @@ import { DnsCard } from './sections/DnsCard';
 import { AssetPrevalenceCard } from './AssetPrevalenceCard';
 import { AssetBaselineCard } from './AssetBaselineCard';
 import { AssetStream } from './AssetStream';
-import { computeBucketWindow, formatTimestampHMS, withAssetIdentity } from './helpers';
+import {
+  computeBucketWindow,
+  formatTimestampHMS,
+  hostMatchesAssetFamily,
+  isBuiltinServiceAccount,
+  isNonRoutableAssetIp,
+  isPlaceholderAssetValue,
+  userMatchesPrincipal,
+  withAssetIdentity,
+  type AssetIdentityRecordLike,
+} from './helpers';
 import { nplExactEquals } from '@/lib/npl-quote';
 import { prevalencePivotFilter } from '@/lib/prevalence/pivot';
 import type { PrevalenceScatterArtifactType } from '@/components/prevalence/PrevalenceScatterPlot';
@@ -119,6 +129,90 @@ function hasIdentityGuardSignal(id: AssetIdentityRecord): boolean {
       id.identity_gap_secs != null ||
       (id.identity_candidates && id.identity_candidates.length > 0),
   );
+}
+
+/**
+ * Collect strictly entity-kind-scoped, clean identity values to pass to
+ * `api.getEntityContext(entityType, identifierValue, idValues)`.
+ *
+ * Prevents cross-host contamination (e.g. a host view passing shared users like
+ * `SYSTEM`/`unknown`, foreign hostnames, unattributed IP tuples, `0.0.0.0`/`127.0.0.1`,
+ * `network_observed`, or `reassignment_suspected` IPs into entity risk/alerts lookup,
+ * or a user view pulling in `SYSTEM` / unrelated accounts).
+ */
+export function collectContextIdentityValues(
+  entityType: string,
+  identifierValue: string,
+  identities: AssetIdentityRecord[],
+): string[] {
+  const target = identifierValue.trim();
+  const targetLower = target.toLowerCase();
+  const kind = entityType.trim().toLowerCase();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (val: string) => {
+    const trimmed = val.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  };
+
+  const seedIpRoutable = target !== '' && !isNonRoutableAssetIp(target);
+
+  for (const id of identities) {
+    const reassignmentSuspected = Boolean(id.reassignment_suspected);
+    const isNetworkObserved =
+      typeof id.identity_source === 'string' &&
+      id.identity_source.trim().toLowerCase() === 'network_observed';
+    const rawHost = (id.hostname ?? '').trim();
+    const validHost = !isPlaceholderAssetValue(rawHost) ? rawHost : '';
+    const rawIp = (id.ip ?? '').trim();
+    const validIp = !isNonRoutableAssetIp(rawIp) ? rawIp : '';
+    const rawUser = (id.user ?? '').trim();
+    const validUser = !isPlaceholderAssetValue(rawUser) ? rawUser : '';
+
+    if (kind === 'host') {
+      const hostMatches = Boolean(validHost && targetLower && hostMatchesAssetFamily(validHost, targetLower));
+      if (hostMatches) {
+        add(validHost);
+        if (validIp && !reassignmentSuspected && !isNetworkObserved) {
+          add(validIp);
+        }
+      }
+    } else if (kind === 'user') {
+      if (
+        validUser &&
+        targetLower &&
+        !isBuiltinServiceAccount(validUser) &&
+        userMatchesPrincipal(validUser, targetLower)
+      ) {
+        add(validUser);
+      }
+    } else if (kind === 'ip') {
+      if (!seedIpRoutable) continue;
+      const ipMatches = Boolean(validIp && validIp.toLowerCase() === targetLower);
+      if (ipMatches) {
+        add(validIp);
+        if (validHost && !reassignmentSuspected && !isNetworkObserved) {
+          add(validHost);
+        }
+      }
+    } else {
+      // Unknown entityType fallback: never cross-expand into users for host/IP targets.
+      if (targetLower.includes('@')) {
+        if (validUser && !isBuiltinServiceAccount(validUser) && userMatchesPrincipal(validUser, targetLower)) {
+          add(validUser);
+        }
+      } else if (validHost && targetLower && hostMatchesAssetFamily(validHost, targetLower)) {
+        add(validHost);
+      }
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -403,7 +497,7 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
       onDrilldown(
         withAssetIdentity(
           scoped,
-          identities as { ip?: string | null; hostname?: string | null; user?: string | null }[],
+          identities as AssetIdentityRecordLike[],
           identifierField && identifierValue ? { field: identifierField, value: identifierValue } : null,
           schemaMap.profile,
         ),
@@ -504,18 +598,15 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
   // Entity context (risk + alerts + cases) fetched in parallel from nanosiem-api
   const [entityContext, setEntityContext] = useState<EntityContextResponse | null>(null);
   useEffect(() => {
+    setEntityContext(null);
     if (!identifierField || !identifierValue) return;
     const controller = new AbortController();
     const entityType = mapFieldToEntityType(identifierField);
-    const idValues: string[] = [];
-    for (const id of identities) {
-      const ip = (id.ip as string) ?? '';
-      const hostname = (id.hostname as string) ?? '';
-      const user = (id.user as string) ?? '';
-      if (ip && !idValues.includes(ip)) idValues.push(ip);
-      if (hostname && !idValues.includes(hostname)) idValues.push(hostname);
-      if (user && !idValues.includes(user)) idValues.push(user);
-    }
+    const idValues = collectContextIdentityValues(
+      entityType,
+      identifierValue,
+      identities as AssetIdentityRecord[],
+    );
 
     api
       .getEntityContext(entityType, identifierValue, idValues.length ? idValues : undefined, controller.signal)
@@ -734,6 +825,7 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
 const IDENTIFIER_ENTITY_TYPE: Partial<Record<SemanticField, string>> = {
   srcIp: 'ip',
   destIp: 'ip',
+  deviceIp: 'ip',
   srcHost: 'host',
   destHost: 'host',
   host: 'host',

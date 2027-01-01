@@ -10922,12 +10922,14 @@ parser_vrl: |
 
     #[tokio::test]
     async fn astra_r2_p1_01_pg_control_plane_sync_scalar_match_values_never_wedges_readyz_and_warm_fresh_converge_to_lkg() {
-        let Ok(pg_url) = std::env::var("ASTRA_R2_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("bridge").await else {
             return;
         };
+        let pg_url = test_db.url.clone();
         let pool = sqlx::PgPool::connect(&pg_url)
             .await
-            .expect("connect ASTRA_R2_PG_URL");
+            .expect("connect test Postgres");
+        sqlx::migrate!("../migrations/postgres").run(&pool).await.expect("apply open migrations");
         let tenant = "tenant-p101-sync";
         let sample = r#"{"timestamp":"2026-12-01T00:00:00Z","src_ip":"192.0.2.55","dst_ip":"198.51.100.55","action":"allow","proto":"tcp"}"#;
         let fp = structural_fingerprint(sample);

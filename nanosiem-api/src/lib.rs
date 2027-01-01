@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod error;
+pub mod git_sync;
 pub mod handlers;
 #[cfg(feature = "enterprise")]
 pub mod license_admission;

@@ -1102,6 +1102,10 @@ where
 
 /// Run a parallel map over `items` on the shared bounded storage I/O pool (`IO_POOL`), avoiding
 /// per-query `std::thread::scope` OS thread storms (`FP-5A` / `CP-9`).
+///
+/// A worker of a pool made for object-store fan-out ([`mark_io_fanout_worker`]) keeps the work in
+/// its own pool. Sending it to `IO_POOL` (16 threads at most) put a cap of 16 GETs in flight on
+/// callers sized for up to 256, so 200 cold event fetches took 49 round trips instead of 5.
 pub fn io_pool_par_map<T, R, F>(items: &[T], f: F) -> Vec<R>
 where
     T: Sync,
@@ -1112,7 +1116,20 @@ where
         return items.iter().map(f).collect();
     }
     use rayon::prelude::*;
+    if IO_FANOUT_WORKER.get() {
+        return items.par_iter().map(f).collect();
+    }
     io_thread_pool().install(|| items.par_iter().map(f).collect())
+}
+
+thread_local! {
+    static IO_FANOUT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the current thread as a worker of a Rayon pool sized for object-store fan-out. Call it
+/// from the pool's `start_handler`; never for a CPU pool.
+pub(crate) fn mark_io_fanout_worker() {
+    IO_FANOUT_WORKER.set(true);
 }
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 

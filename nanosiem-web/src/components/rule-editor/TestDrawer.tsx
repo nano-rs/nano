@@ -36,7 +36,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
-import type { TestDetectionResult, TimeRange } from '@/lib/api/types';
+import type { CanaryEventFixture, TestDetectionResult, TimeRange } from '@/lib/api/types';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import { QueryEditor } from '@/components/editor';
 import { CodeBlock } from '@/components/ui/code-block';
@@ -138,6 +138,7 @@ interface TestDrawerProps {
     id: string;
     days?: number;
     timeRange?: TimeRange;
+    canaryEvents?: CanaryEventFixture[];
   }) => Promise<TestDetectionResult>;
   /** `useTestQuery` mutation. Takes an explicit `timeRange` when set, so the
    *  full Search date picker range (incl. custom absolute windows) is honored. */
@@ -148,7 +149,13 @@ interface TestDrawerProps {
     dataset?: string;
     scheduleCron?: string;
     lookbackMinutes?: number;
+    ruleId?: string;
+    canaryEvents?: CanaryEventFixture[];
   }) => Promise<TestDetectionResult>;
+  /** Saved rule ID for canary replay even while testing an unsaved edit (NAN-6444). */
+  canaryRuleId?: string;
+  /** Live editor canary fixtures to replay alongside historical test runs (NAN-6444). */
+  canaryEvents?: CanaryEventFixture[];
   /** The editor's parsed `dataset` (logs / spans / metrics / risk). Sent with
    *  unsaved tests so a risk, spans or metrics rule is tested against the
    *  dataset it queries, not logs. */
@@ -169,6 +176,8 @@ export function TestDrawer({
   ruleId,
   runSavedTest,
   runUnsavedTest,
+  canaryRuleId,
+  canaryEvents,
   onApplyQuery,
   dataset,
   scheduleCron,
@@ -312,13 +321,20 @@ export function TestDrawer({
       // just because the user picked a non-default preset.
       const useSaved = !!ruleId && !queryDirty;
       const result = useSaved
-        ? await runSavedTest({ id: ruleId, days, timeRange: apiRange })
+        ? await runSavedTest({
+            id: ruleId,
+            days,
+            timeRange: apiRange,
+            ...(canaryEvents ? { canaryEvents } : {}),
+          })
         : await runUnsavedTest({
             query: workingQuery,
             timeRange: apiRange,
             dataset,
             scheduleCron,
             lookbackMinutes,
+            ruleId: canaryRuleId,
+            ...(canaryEvents ? { canaryEvents } : {}),
           });
       const prevEvents = prevEventsRef.current;
       prevEventsRef.current = result.sample_events;
@@ -387,6 +403,8 @@ export function TestDrawer({
     dataset,
     scheduleCron,
     lookbackMinutes,
+    canaryRuleId,
+    canaryEvents,
   ]);
 
   runRef.current = runOnce;
@@ -564,6 +582,35 @@ export function TestDrawer({
         >
           <span className="font-medium">Backtest note.</span>{' '}
           <span>{run.warning}</span>
+        </div>
+      )}
+
+      {!runError && run?.canary_results && run.canary_results.total > 0 && (
+        <div
+          role="status"
+          data-testid="test-rule-canary-summary"
+          data-canary-state={run.canary_results.all_passed ? 'passed' : 'failed'}
+          className={cn(
+            'px-4 py-1.5 border-b border-border text-[11.5px] flex flex-wrap items-center gap-x-3 gap-y-1',
+            run.canary_results.all_passed
+              ? 'bg-success/10 text-success'
+              : 'bg-destructive/10 text-destructive',
+          )}
+        >
+          <span className="font-medium tabular-nums">
+            {run.canary_results.all_passed
+              ? `${run.canary_results.passed}/${run.canary_results.total} canaries fired`
+              : `Canary regression (${run.canary_results.passed}/${run.canary_results.total} fired)`}
+          </span>
+          {!run.canary_results.all_passed && (
+            <span className="text-foreground/85 truncate">
+              Failed:{' '}
+              {run.canary_results.results
+                .filter((r) => !r.fired)
+                .map((r) => (r.reason ? `${r.name} (${r.reason})` : r.name))
+                .join('; ')}
+            </span>
+          )}
         </div>
       )}
 

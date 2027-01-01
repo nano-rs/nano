@@ -2,7 +2,7 @@
 
 import { useMemo } from 'react';
 import type { CloudDossierTimeline, TimeRange } from '@/lib/api/types';
-import { CloudCard } from '../cloud-overview/shared';
+import { CloudCard, computeRulerTickBuckets } from '../cloud-overview/shared';
 
 interface TimelineLanesProps {
   timeline: CloudDossierTimeline;
@@ -28,16 +28,12 @@ export function TimelineLanes({ timeline, timeRange }: TimelineLanesProps) {
     return m;
   }, [lanes, buckets, points]);
 
-  // Ruler ticks across the bucket grid — 8 evenly-spaced HH:MM labels in UTC
-  // derived from the search window. Falls back to "bucket N" when the time
-  // range isn't provided (defensive; the dossier always passes one).
+  // Ruler ticks across the bucket grid — evenly-spaced HH:MM labels in UTC
+  // derived from the search window with uniform intervals so the penultimate
+  // and end ticks never collide. Falls back to "bucket N" when timeRange is
+  // absent.
   const rulerTicks = useMemo(() => {
-    const every = Math.max(1, Math.floor(buckets / 7));
-    const tickBuckets: number[] = [];
-    for (let i = 0; i < buckets; i += every) tickBuckets.push(i);
-    if (tickBuckets[tickBuckets.length - 1] !== buckets - 1) {
-      tickBuckets.push(buckets - 1);
-    }
+    const tickBuckets = computeRulerTickBuckets(buckets, 6);
     return tickBuckets.map((b) => {
       if (!timeRange) return { b, label: `${b}` };
       const startMs = new Date(timeRange.start).getTime();
@@ -69,18 +65,27 @@ export function TimelineLanes({ timeline, timeRange }: TimelineLanesProps) {
             <div className="flex items-center gap-2 mb-1">
               <div className="w-[108px] shrink-0" />
               <div className="flex-1 relative h-3 font-mono text-[9.5px] text-muted-foreground/70">
-                {rulerTicks.map(({ b, label: tickLabel }) => (
-                  <span
-                    key={b}
-                    className="absolute tabular-nums whitespace-nowrap"
-                    style={{
-                      left: `${(b / Math.max(1, buckets - 1)) * 100}%`,
-                      transform: 'translateX(-50%)',
-                    }}
-                  >
-                    {tickLabel}
-                  </span>
-                ))}
+                {rulerTicks.map(({ b, label: tickLabel }, idx) => {
+                  const isFirst = idx === 0;
+                  const isLast = idx === rulerTicks.length - 1 && rulerTicks.length > 1;
+                  const transform = isFirst
+                    ? 'translateX(0)'
+                    : isLast
+                    ? 'translateX(-100%)'
+                    : 'translateX(-50%)';
+                  return (
+                    <span
+                      key={b}
+                      className="absolute tabular-nums whitespace-nowrap"
+                      style={{
+                        left: `${(b / Math.max(1, buckets - 1)) * 100}%`,
+                        transform,
+                      }}
+                    >
+                      {tickLabel}
+                    </span>
+                  );
+                })}
               </div>
             </div>
             {lanes.map((lane) => (

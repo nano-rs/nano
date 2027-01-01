@@ -2194,15 +2194,16 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
 mod tests {
     use super::*;
 
-    /// Wave 6C pull-in 2, against a throwaway Postgres (`R2FIX_PG_URL`): after the physical
+    /// Wave 6C pull-in 2, against a throwaway Postgres: after the physical
     /// erasure is verified (`done`), no plaintext subject remains in `gdpr_erasure_tombstones`;
     /// before that, and for tombstones with no job, nothing changes.
     #[tokio::test]
     async fn w6c_tombstone_plaintext_is_scrubbed_after_physical_erasure_completes() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-            eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("gdpr").await else {
+            eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
         for t in ["nanostore_gdpr_erase_jobs", "gdpr_erasure_tombstones"] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {t}"))).execute(&pool).await.unwrap();
@@ -2732,9 +2733,10 @@ mod tests {
     ///    `barrier_tenant_gdpr_generation_locked` (`FOR UPDATE`)!
     #[tokio::test]
     async fn r2_pg_new_p2_04_keyset_paged_gdpr_scrub_and_for_share_barrier() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("gdpr").await else {
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(6)
             .connect(&url)
@@ -3145,9 +3147,10 @@ mod tests {
     /// row exceeds the hard single-row decoded byte limit.
     #[tokio::test]
     async fn astra_r3_new_p2_04_toast_compressed_512kib_decoded_byte_bound() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("gdpr").await else {
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(&url)

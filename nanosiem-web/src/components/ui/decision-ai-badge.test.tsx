@@ -61,9 +61,11 @@ describe('DecisionAiBadge', () => {
   it('renders Suppressed auto-resolved badge with Geist sans label and mono confidence, zero sparkle icons or pulsing dots', () => {
     render(<DecisionAiBadge provenance={suppressedProvenance} />);
     const badge = screen.getByTestId('decision-ai-badge');
-    expect(badge.textContent).toContain('Decision AI');
+    expect(badge.textContent).toContain('Decision pivt');
+    expect(badge.textContent).not.toContain('Decision AI');
     expect(badge.textContent).toContain('Suppressed');
     expect(badge.textContent).toContain('93%');
+    expect(badge.getAttribute('aria-label')).toContain('Decision pivt:');
     expect(badge.getAttribute('aria-label')).toContain('Auto-resolved');
     expect(badge.innerHTML).not.toContain('animate-ping');
     expect(badge.innerHTML).not.toContain('animate-pulse');
@@ -83,8 +85,10 @@ describe('DecisionAiBadge', () => {
     expect(watch.getAttribute('aria-label')).toContain('Handed off to pivt');
 
     const escalate = screen.getByTestId('escalate-badge');
+    expect(escalate.textContent).toContain('Decision pivt');
     expect(escalate.textContent).toContain('Escalated');
     expect(escalate.textContent).toContain('96%');
+    expect(escalate.getAttribute('aria-label')).toContain('Decision pivt: Escalated');
     expect(escalate.getAttribute('aria-label')).toContain('Handed off to pivt');
   });
 
@@ -94,6 +98,7 @@ describe('DecisionAiBadge', () => {
     fireEvent.focus(badge);
 
     const tooltip = await screen.findByTestId('decision-ai-badge-tooltip');
+    expect(tooltip.textContent).toContain('Decision pivt');
     expect(tooltip.textContent).toContain('@cf/cloudflare/clef');
     expect(tooltip.textContent).toContain('Cloudflare Workers AI');
     expect(tooltip.textContent).toContain('85ms');
@@ -143,6 +148,27 @@ describe('DecisionAiBadge', () => {
     expect(pplxTooltip.textContent).toContain('perplexity/guardian-1-decider');
     expect(pplxTooltip.textContent).toContain('Decisions API');
     expect(pplxTooltip.textContent).toContain('71ms');
+  });
+
+  it('shows blind audit holdback provenance and original Tier-1 verdict in tooltip (NAN-6445)', async () => {
+    const blindSampled: DecisionAiProvenance = {
+      model: '@cf/cloudflare/clef',
+      provider: 'cloudflare_workers_ai',
+      verdict: 'watch',
+      confidence: 0.94,
+      latency_ms: 48,
+      handed_off_to_main_ai: true,
+      blind_audit_sample: true,
+      original_tier1_verdict: 'suppress',
+      decided_at: '2026-12-30T21:00:00Z',
+    };
+    render(<DecisionAiBadge provenance={blindSampled} testId="blind-badge" />);
+    const badge = screen.getByTestId('blind-badge');
+    fireEvent.focus(badge);
+    const tooltip = await screen.findByTestId('blind-badge-tooltip');
+    expect(tooltip.textContent).toContain('Blind audit');
+    expect(tooltip.textContent).toContain('independent pivt verification');
+    expect(tooltip.textContent).toContain('orig: suppress');
   });
 
   it('formats verdict, handoff, provider, and confidence helpers accurately', () => {

@@ -62,28 +62,32 @@ const LENS_RING_PATH = `${LENS_OUTER_PATH}${LENS_HOLE_PATH}`;
 
 export interface SearchEmptyStateProps {
   className?: string;
+  /** Override `data-testid`; pass `null` on decorative exiting clones. */
+  testId?: string | null;
 }
 
 /**
- * Frameless pre-search empty state for `/search` (NAN-6153).
+ * Decorative pre-search empty-state illustration for `/search` (NAN-6153 /
+ * NAN-6454).
  *
  * Renders the animated nano magnifying lens sweeping over dimmed log rows and
- * revealing lit tokens inside the lens aperture, with keyboard shortcut hints.
+ * revealing lit tokens inside the lens aperture, positioned below the centered
+ * pre-search query bar and recent-search chips.
  */
 export const SearchEmptyState = memo(function SearchEmptyState({
   className,
+  testId = 'search-empty-state',
 }: SearchEmptyStateProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const holeId = `nano-empty-hole-${uid}`;
   const fadeId = `nano-empty-fade-${uid}`;
   const edgeId = `nano-empty-edge-${uid}`;
-  const titleId = `nano-empty-title-${uid}`;
 
   return (
-    <section
+    <div
       className={cn('nano-empty', className)}
-      data-testid="search-empty-state"
-      aria-labelledby={titleId}
+      data-testid={testId ?? undefined}
+      aria-hidden="true"
     >
       <svg
         className="nano-empty__art"
@@ -156,23 +160,6 @@ export const SearchEmptyState = memo(function SearchEmptyState({
           />
         </g>
       </svg>
-
-      <h2 id={titleId} className="nano-empty__title">
-        No search yet
-      </h2>
-      <p className="nano-empty__body">
-        Run a search to see the event stream and results.
-      </p>
-      <div className="nano-empty__keys">
-        <span>
-          <kbd>⌘↵</kbd>
-          run
-        </span>
-        <span>
-          <kbd>↓</kbd>
-          history
-        </span>
-      </div>
-    </section>
+    </div>
   );
 });

@@ -96,10 +96,14 @@ const ADMIN_ONLY: &[&str] = &[
 
 /// `system.<x>` tokens in code that are not reads of a system table: OCSF
 /// field paths (`device.os.system.*`, `autonomous_system.number`), operator
-/// messages and comments, and the raw-SQL validator's rejection tests.
+/// messages and comments, a vendor field path (`unmapped.system.version`), the raw-SQL validator's rejection tests, Okta event
+/// types (`system.api_token.create`, `system.idp.lifecycle.*`,
+/// `system.log_streaming.*`), the systemd cgroup `system.slice`, and a String
+/// method call (`tool_system.push_str`). ClickHouse has no such tables.
 const NOT_READS: &[&str] = &[
     "number", "name", "cpu", "memory", "network", "clone", "stack_trace",
     "distributed_ddl_queue",
+    "api_token", "idp", "log_streaming", "push_str", "slice", "version",
 ];
 
 fn grant_columns(stmt: &str) -> Option<(String, BTreeSet<String>)> {

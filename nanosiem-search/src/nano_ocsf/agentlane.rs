@@ -4589,6 +4589,7 @@ fn materialize_agentlane_records_sync(
     let mut entity_dir_sensors: Vec<ExportedSensorBinding> = Vec::new();
     let (needs_ed_leases, needs_ed_sensors) = validated.reads_entity_directory();
     if allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
+        let snap = backend.ensure_single_vm_entity_directory_if_cold(Arc::clone(&snap));
         if let Some(ed) = snap.entity_directory.as_deref() {
             let eff_tenant = backend
                 .tenant_filter()

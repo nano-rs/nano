@@ -5328,7 +5328,15 @@ impl EvalExpr {
             EVAL_DEPTH_EXCEEDED.with(|f| f.set(true));
             return EvalVal::Null;
         }
-        let next_depth = depth + 1;
+        // One frame holds the locals of every function below: over 16 KiB in a debug build, so
+        // 128 levels do not fit in a 2 MiB thread. Continue on a new stack segment before the
+        // current one is full, whatever thread this runs on.
+        stacker::maybe_grow(EVAL_STACK_RED_ZONE_BYTES, EVAL_STACK_SEGMENT_BYTES, || {
+            self.eval_val_node(lookup, depth + 1)
+        })
+    }
+
+    fn eval_val_node(&self, lookup: &dyn Fn(&str) -> String, next_depth: usize) -> EvalVal {
         match self {
             Self::Field(f) => EvalVal::Str(lookup(f)),
             Self::StrLit(s) => EvalVal::Str(s.clone()),
@@ -9890,6 +9898,11 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
 /// error instead of overflowing the Rust call stack.
 const MAX_PARSE_DEPTH: usize = 128;
 
+/// Stack left below which `eval` continues on a new segment (more than one debug frame plus the
+/// functions it calls), and the size of that segment.
+const EVAL_STACK_RED_ZONE_BYTES: usize = 256 * 1024;
+const EVAL_STACK_SEGMENT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Parse a standalone nPL filter expression (search head or `| where <expr>`).
 pub fn parse_filter_expr(input: &str) -> Result<FilterExpr> {
     let mut idx = 0usize;
@@ -14069,6 +14082,26 @@ mod tests {
         while let EvalExpr::Unary { expr: inner, .. } = deep {
             deep = *inner;
         }
+
+        // The deepest tree that is allowed evaluates on a small thread, with function calls too.
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let mut calls = EvalExpr::StrLit("Ab".to_string());
+                for i in 0..EvalExpr::MAX_EVAL_DEPTH {
+                    calls = EvalExpr::FuncCall {
+                        name: if i % 2 == 0 { "lower" } else { "upper" }.to_string(),
+                        args: vec![calls],
+                    };
+                }
+                assert!(
+                    matches!(calls.eval_val(&|_| String::new()), EvalVal::Str(s) if s == "AB"),
+                    "a tree of MAX_EVAL_DEPTH function calls must evaluate"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

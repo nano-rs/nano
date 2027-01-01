@@ -7,28 +7,14 @@ import { SearchEmptyState } from './SearchEmptyState';
 
 afterEach(cleanup);
 
-describe('SearchEmptyState (NAN-6153)', () => {
-  it('renders the expected heading, body copy, and keyboard shortcut hints without dashes', () => {
+describe('SearchEmptyState (NAN-6153 / NAN-6454)', () => {
+  it('renders a decorative aria-hidden illustration without redundant pre-search heading copy', () => {
     render(<SearchEmptyState />);
 
-    const region = screen.getByTestId('search-empty-state');
-    expect(region.tagName).toBe('SECTION');
-
-    const heading = screen.getByRole('heading', { level: 2, name: 'No search yet' });
-    expect(heading.className).toContain('nano-empty__title');
-    expect(region.getAttribute('aria-labelledby')).toBe(heading.id);
-
-    expect(
-      screen.getByText('Run a search to see the event stream and results.'),
-    ).toBeTruthy();
-
-    const kbds = Array.from(region.querySelectorAll('kbd')).map((el) => el.textContent);
-    expect(kbds).toEqual(['⌘↵', '↓']);
-
-    const text = region.textContent ?? '';
-    expect(text).toContain('run');
-    expect(text).toContain('history');
-    expect(text).not.toMatch(/[—–]/);
+    const container = screen.getByTestId('search-empty-state');
+    expect(container.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.queryByRole('heading', { name: /No search yet/i })).toBeNull();
+    expect(screen.queryByText(/Run a search to see the event stream and results/i)).toBeNull();
   });
 
   it('renders the animated nano lens SVG with matching dim and lit bar geometries', () => {

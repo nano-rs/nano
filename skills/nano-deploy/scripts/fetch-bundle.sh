@@ -88,7 +88,7 @@ if [[ "$LICENSE_URL" =~ ^(https://[A-Za-z0-9.-]+(:[0-9]+)?)/ || "$LICENSE_URL" =
 else
     echo "LICENSE_URL must be an https:// URL" >&2; exit 2
 fi
-[[ -z "$version" || "$version" =~ ^v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] || { echo "--version must look like 2.0.7" >&2; exit 2; }
+[[ -z "$version" || "$version" =~ ^v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-rc\.[1-9][0-9]*)?$ ]] || { echo "--version must look like 2.0.7 or 2.7.8-rc.1" >&2; exit 2; }
 version=${version#v}
 
 # ── tools ───────────────────────────────────────────────────────────────────
@@ -114,7 +114,7 @@ if [[ -z "$version" ]]; then
     version=$(api "bundle?edition=enterprise" | json_field version) \
         || die "the license API refused the bundle request (check the license values, that the deployment is paid or in trial, and that this machine reaches $API)"
 fi
-[[ "$version" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] || die "the license API returned an unexpected version"
+[[ "$version" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-rc\.[1-9][0-9]*)?$ ]] || die "the license API returned an unexpected version"
 
 bundle="nano-compose-enterprise-$version.tar.gz"
 mkdir -p "$out"

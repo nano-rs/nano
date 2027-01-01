@@ -245,7 +245,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
     async fn the_sql_form_agrees_with_the_tag_parser() {
-        let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+        let url = nanosiem_test_db::require_pg_url();
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let rules: Vec<Vec<String>> = [
             &[][..],

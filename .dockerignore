@@ -63,6 +63,10 @@ deploy/parsers-ocsf/**/samples/
 # at compile time via include_str! (nanosiem-behavior/src/definitions.rs).
 !deploy/baselines-pack/
 !deploy/baselines-pack/**
+# NAN-6456: nanosiem-enterprise embeds deploy/release/upgrade-policy.json at
+# compile time via include_str! (nanosiem-enterprise/src/system_updates/policy.rs).
+!deploy/release/
+!deploy/release/upgrade-policy.json
 
 # Database
 *.db

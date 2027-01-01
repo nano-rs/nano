@@ -545,6 +545,119 @@ body {
   gap: 0.625rem; /* 10px == gap-2.5 */
 }
 
+/* Centered-to-docked pre-search bar transition (NAN-6454).
+   The single .search-console-sticky element stays in normal flex flow while
+   data-search-stage="idle" so multi-line queries grow downward without ever
+   covering recent searches or the floating lens illustration. */
+.search-console-sticky {
+  width: 100%;
+  margin-inline: auto;
+}
+
+.search-console-page[data-search-stage="idle"] .search-console-sticky {
+  position: relative;
+  top: auto;
+  z-index: 30;
+  max-width: 780px;
+  background: transparent;
+}
+
+.search-console-page[data-dock-transitioning="true"] .search-console-sticky {
+  z-index: 30;
+  background: transparent;
+}
+
+.search-console-page[data-search-stage="idle"] .search-console-error-drawer {
+  width: 100%;
+  max-width: 780px;
+  margin-inline: auto;
+}
+
+.search-idle-top-spacer {
+  flex: 1 1 0;
+  min-height: 4px;
+}
+
+.search-idle-bottom-spacer {
+  flex: 1.35 1 0;
+  min-height: 0;
+}
+
+.search-idle-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  padding-top: 8px;
+  width: 100%;
+}
+
+@media (max-height: 700px) {
+  .search-idle-stage {
+    gap: 12px;
+    padding-top: 4px;
+  }
+}
+
+.search-idle-stage--exiting {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.search-workspace-shell--waiting {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-console-card {
+    transition:
+      border-color 220ms ease,
+      box-shadow 300ms ease,
+      background-color 300ms ease;
+  }
+
+  .search-idle-stage--exiting {
+    animation:
+      search-idle-exit-fade 280ms ease-out forwards,
+      search-idle-exit-move 460ms cubic-bezier(0.22, 0.9, 0.24, 1) forwards;
+  }
+
+  .search-workspace-shell--entering {
+    animation: search-results-rise 360ms cubic-bezier(0.22, 0.9, 0.24, 1) backwards;
+  }
+}
+
+@keyframes search-idle-exit-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes search-idle-exit-move {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    transform: translate3d(0, -40px, 0) scale(0.96);
+  }
+}
+
+@keyframes search-results-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .search-workspace-attached {
   /* No-op now: retained for backward-compat with existing className usage */
 }
@@ -618,20 +731,9 @@ body {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .search-console-input-shell .cm-lineNumbers .cm-gutterElement {
-    opacity: 1;
-    translate: 0 0;
-    transition:
-      opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      translate 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      color 140ms ease-out;
-
-    @starting-style {
-      opacity: 0;
-      translate: 0 -4px;
-    }
-  }
-
+  /* Never put @starting-style opacity/translate on .cm-lineNumbers .cm-gutterElement:
+     CodeMirror recreates line-1 gutter DOM nodes on empty -> non-empty edits, which
+     caused line 1's active gutter highlight to flicker out and jump on the first keystroke. */
   .search-editor-ghost-num {
     opacity: 1;
     translate: 0 0;

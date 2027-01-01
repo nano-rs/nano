@@ -1097,7 +1097,7 @@ pub async fn import_siem_migration_rules(
         )));
     }
     let ai_allowed_commands: Vec<String> = state
-        .search_service
+        .event_search_service()
         .query_limits()
         .read()
         .await
@@ -1474,6 +1474,7 @@ pub async fn import_siem_migration_rules(
             source_repo_url: None,
             alert_cooldown_minutes: None,
             baseline_version: None,
+            canary_events: None,
         };
 
         if let Err(e) = new_rule.validate_fields() {

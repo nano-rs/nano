@@ -41,6 +41,21 @@ vi.mock('@/hooks/use-capabilities', () => ({
 vi.mock('./ConnectionsTab', () => ({ ConnectionsTab: () => null }));
 vi.mock('./PreviewModal', () => ({ PreviewModal: () => null }));
 
+vi.mock('@/lib/api/marketplace', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    marketplaceApi: {
+      getCatalogEntry: mocks.getCatalogEntry,
+      configureEnrichment: mocks.configureEnrichment,
+      uninstallEnrichment: vi.fn(),
+      syncEnrichment: vi.fn(),
+      updateEnrichment: vi.fn(),
+      exportEnrichment: vi.fn(),
+    },
+  };
+});
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
@@ -51,14 +66,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
         total: mocks.credentials.length,
       })),
       getPlatformFeeds: mocks.getPlatformFeeds,
-      marketplace: {
-        getCatalogEntry: mocks.getCatalogEntry,
-        configureEnrichment: mocks.configureEnrichment,
-        uninstallEnrichment: vi.fn(),
-        syncEnrichment: vi.fn(),
-        updateEnrichment: vi.fn(),
-        exportEnrichment: vi.fn(),
-      },
       integrations: {
         listInstances: vi.fn().mockResolvedValue({ instances: [] }),
         deleteCustomCollector: vi.fn(),

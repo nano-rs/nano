@@ -78,7 +78,7 @@ pub use config::{SearchBackend, SearchConfig};
 pub use external_executor::ExternalSearchExecutor;
 // NAN-2001: `inject_audit_filter` retired — the audit gate is enforced by the
 // ClickHouse `nanosiem_rawsql_noaudit` row policy, not by AST rewriting.
-pub use execution::validate_sql_query;
+pub use execution::{validate_duckdb_sql_query, validate_sql_query};
 /// NAN-5793: for generated SQL that goes to the driver outside the search
 /// executor (it doubles `?` in literals, quoted identifiers and comments).
 pub use execution::escape_question_marks_in_strings;
@@ -115,7 +115,9 @@ pub use service::cloud_dossier::{
     CloudDossierUserAgent,
 };
 pub use service::{
-    touches_signals_dataset, touches_signals_dataset_parsed, RawSqlAuditAccess, SearchService,
+    host_matches_family, is_builtin_service_account, is_non_routable_asset_ip,
+    is_placeholder_asset_value, touches_signals_dataset, touches_signals_dataset_parsed,
+    user_matches_principal, RawSqlAuditAccess, SearchService,
 };
 // NAN-4943: prevalence pushdown predicate SQL, for the cross-path parity suite.
 #[doc(hidden)]

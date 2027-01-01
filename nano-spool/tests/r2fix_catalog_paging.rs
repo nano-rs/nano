@@ -3,7 +3,7 @@
 //! R2 A-6 fix proof: the Postgres catalog is read in keyset pages, and paging returns exactly
 //! the rows one unpaged read would (no row lost or repeated at page edges).
 //!
-//! Needs a throwaway Postgres: R2FIX_PG_URL=postgres://postgres:r2@127.0.0.1:18432/<db>
+//! Needs a test Postgres: NANOSIEM_TEST_DATABASE_URL=postgres://postgres:r2@127.0.0.1:18432/<db>
 
 use nano_spool::storage::catalog::{PgSegmentCatalog, SegmentCatalog};
 use std::collections::HashSet;
@@ -14,10 +14,11 @@ static PG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2fix_catalog_reads_page_without_losing_or_repeating_rows() {
     let _serial = PG_LOCK.lock().await;
-    let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-        println!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+    let Ok(test_db) = nanosiem_test_db::PgDatabase::create("paging").await else {
+        println!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let catalog = PgSegmentCatalog::connect(&url).await.expect("connect");
     catalog.ensure_schema().await.expect("ensure_schema");
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -80,10 +81,11 @@ async fn r2fix_catalog_reads_page_without_losing_or_repeating_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_7_pg_tombstone_segments_is_all_or_nothing() {
     let _serial = PG_LOCK.lock().await;
-    let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-        println!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+    let Ok(test_db) = nanosiem_test_db::PgDatabase::create("paging").await else {
+        println!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let catalog = PgSegmentCatalog::connect(&url).await.expect("connect");
     catalog.ensure_schema().await.expect("ensure_schema");
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();

@@ -92,7 +92,7 @@ fn rule(i: u128, query: &str, mode: RuleMode, mods: usize) -> DetectionRule {
         ai_triage_hints: sqlx::types::Json(AiTriageHints::default()), lookback_minutes: Some(15), dataset: None, auto_tuning_enabled: false, auto_tuning_min_confidence: 0.8,
         auto_tuning_critical: false, auto_tuning_disabled_until: None, case_visibility: "public".into(), case_assigned_group: None, alert_mode: AlertMode::Grouped,
         next_run_at: None, claimed_by: None, claimed_at: None, playbook_selector_mode: "none".into(), playbook_id: None, source_path: None, source_repo_url: None,
-        kind: "standard".into(), alert_cooldown_minutes: None, baseline_version: None, consecutive_failures: 0, failing_since: None, last_error: None, last_error_at: None,
+        kind: "standard".into(), alert_cooldown_minutes: None, baseline_version: None, consecutive_failures: 0, failing_since: None, last_error: None, last_error_at: None, canary_events: sqlx::types::Json(vec![]),
     }
 }
 

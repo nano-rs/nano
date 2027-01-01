@@ -661,6 +661,22 @@ impl RuleRepositoryService {
                 })
         });
 
+        // Canary attack fixtures come straight from nPL frontmatter when declared (NAN-6444).
+        // `None` (key omitted) preserves existing DB canaries on sync; `Some(vec![])`
+        // (explicit `canary_events: []`) clears them.
+        let canary_events = match npl_parsed
+            .as_ref()
+            .and_then(|npl| npl.canary_events.as_ref())
+        {
+            Some(fixtures) => {
+                nanosiem_core::models::validate_canary_events(fixtures).map_err(|e| {
+                    RuleRepositoryError::ConversionFailed(format!("Invalid canary_events: {e}"))
+                })?;
+                Some(fixtures.clone())
+            }
+            None => None,
+        };
+
         // Severity, mode, real-time flag, detection mode, schedule and lookback
         // all come from the ONE derivation `plan_import` preflighted against, so
         // the promotion gate below cannot drift from the authorization decision.
@@ -710,6 +726,7 @@ impl RuleRepositoryService {
             auto_tuning_min_confidence: Some(0.8),
             auto_tuning_critical: Some(false),
             ai_triage_hints,
+            canary_events,
             folder: req
                 .folder
                 .clone()
@@ -862,6 +879,7 @@ impl RuleRepositoryService {
                     mitre_tactics = $5, mitre_techniques = $6,
                     schedule_cron = $7, lookback_minutes = $8,
                     tags = $9, source_rule_path = $10,
+                    canary_events = COALESCE($12, canary_events),
                     updated_at = NOW()
                 WHERE id = $1 AND archived = FALSE AND source_repository_id = $11
                 "#,
@@ -877,6 +895,7 @@ impl RuleRepositoryService {
             .bind(reconciled_tags.as_deref())
             .bind(path)
             .bind(repo_id)
+            .bind(new_rule.canary_events.as_ref().map(|c| sqlx::types::Json(c)))
             .execute(&self.pg_pool)
             .await
             .map_err(map_rule_mitre_write_error)?;
@@ -1373,6 +1392,7 @@ mod version_sync_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         }
     }
 

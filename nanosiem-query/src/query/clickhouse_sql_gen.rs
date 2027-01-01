@@ -55,7 +55,7 @@ pub use eval_functions::typed_eval_expression_to_sql_with_field_override;
 #[doc(hidden)]
 pub use helpers::*;
 #[doc(hidden)]
-pub use keyword_terms::{keyword_matches, keyword_predicate};
+pub use keyword_terms::{keyword_matches, keyword_predicate, wildcard_keyword_regex_pattern};
 
 use super::ast::*;
 use super::sql_gen::{SqlGenError, TimeRange};

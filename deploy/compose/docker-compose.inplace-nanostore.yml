@@ -25,6 +25,15 @@
 # On commit the cutover copies this file to the install dir and records it in
 # NANO_COMPOSE_OVERLAYS, so scripts/nano restart and upgrades keep it.
 
+# NAN-6455: default 262144 matches docker-compose.opensource.yml so unprivileged
+# LXCs and hosts with RLIMIT_NOFILE < 1048576 boot cleanly; install.sh /
+# storage-cutover / nano upgrade write a dynamically detected NANO_NOFILE_LIMIT
+# (clamped up to 1048576) into .env.
+x-nofile-ulimits: &nofile-ulimits
+  nofile:
+    soft: ${NANO_NOFILE_LIMIT:-262144}
+    hard: ${NANO_NOFILE_LIMIT:-262144}
+
 x-nanostore-engine-env: &nanostore-engine-env
   MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
   NANO_STORAGE_ENGINE: nanostore
@@ -55,6 +64,7 @@ services:
   nano-spool:
     image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:?NANO_VERSION is required}
     restart: unless-stopped
+    ulimits: *nofile-ulimits
     security_opt:
       - no-new-privileges:true
     networks:
@@ -141,6 +151,7 @@ services:
         condition: service_healthy
 
   nano-api:
+    ulimits: *nofile-ulimits
     environment:
       <<: *nanostore-engine-env
       NANO_OCSF_SEARCH_URL: ${NANO_OCSF_SEARCH_URL:-http://nano-search:3002}
@@ -175,6 +186,7 @@ services:
           cpus: ${NANO_SPOOL_API_CPU_LIMIT:-2}
 
   nano-search:
+    ulimits: *nofile-ulimits
     environment:
       <<: *nanostore-engine-env
       NANO_AGENTLANE_MAX_CONCURRENT: ${NANO_AGENTLANE_MAX_CONCURRENT:-auto}
@@ -200,6 +212,7 @@ services:
           cpus: ${NANO_SPOOL_SEARCH_CPU_LIMIT:-4}
 
   nano-jobs:
+    ulimits: *nofile-ulimits
     environment:
       <<: *nanostore-engine-env
       NANO_OCSF_SEARCH_URL: ${NANO_OCSF_SEARCH_URL:-http://nano-search:3002}
@@ -247,6 +260,7 @@ services:
         condition: service_started
 
   connector-runner:
+    ulimits: *nofile-ulimits
     environment:
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       NANO_OCSF_INGEST_URLS: http://nano-spool:18080

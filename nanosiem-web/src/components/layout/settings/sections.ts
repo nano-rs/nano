@@ -49,6 +49,8 @@ import {
   Flag,
   Image as ImageIcon,
   Workflow,
+  ArrowUpCircle,
+  GitBranch,
   type LucideIcon,
 } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
@@ -104,6 +106,11 @@ export interface SettingsSection {
    * (e.g. standalone Agent Lane, which lives under Settings -> API Keys on nano/spool).
    */
   onlyOnClickHouse?: boolean;
+  /**
+   * Hide on platform-managed (hosted / Cloudflare) deployments and MSSP
+   * customer enclaves (NAN-6458: self-hosted Enterprise only).
+   */
+  selfHostedOnly?: boolean;
   children?: SettingsSectionChild[];
 }
 
@@ -114,6 +121,14 @@ export interface SectionVisibilityContext {
   isAirGap: boolean;
   /** Active storage engine (`"nanostore"` | `"clickhouse"`), or undefined when unknown. */
   storageEngine?: string;
+  /** True when the deployment is platform-managed (`DEPLOYMENT_MODE=managed` or hosted edge). Fails closed unless strictly `false`. */
+  isManaged?: boolean;
+  /** True when running inside an MSSP customer enclave (`/t/<slug>`). */
+  isMsspEnclave?: boolean;
+  /** True when the license entitlement operator is platform-hosted. */
+  isHostedOperator?: boolean;
+  /** False when the current session/user is ineligible for self-upgrade controls (API key, tenant-limited, MSSP role, or non-admin). */
+  isSelfUpgradeCallerEligible?: boolean;
   hasPermission: (p: string) => boolean;
   hasAnyPermission: (p: string[]) => boolean;
 }
@@ -125,6 +140,15 @@ export function isSectionVisible(s: SettingsSection, ctx: SectionVisibilityConte
   if (s.onlyOnClickHouse && ctx.storageEngine !== 'clickhouse') return false;
   if (s.demoHidden && ctx.isDemoUser) return false;
   if (s.airgapOnly && !ctx.isAirGap) return false;
+  if (
+    s.selfHostedOnly &&
+    (ctx.isManaged !== false ||
+      ctx.isMsspEnclave === true ||
+      ctx.isHostedOperator === true ||
+      ctx.isSelfUpgradeCallerEligible === false)
+  ) {
+    return false;
+  }
   return !s.permissions
     || (Array.isArray(s.permissions) ? ctx.hasAnyPermission(s.permissions) : ctx.hasPermission(s.permissions));
 }
@@ -299,6 +323,21 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     // NAN-5310: the license page is how an unlicensed enterprise install gets
     // licensed, so it can't hide behind air-gap mode or a license capability.
     enterpriseOnly: true,
+  },
+  {
+    id: 'updates',
+    label: 'Updates',
+    group: 'admin',
+    icon: ArrowUpCircle,
+    desc: 'Inspect available releases, run preflight checks, and upgrade nano.',
+    href: '/settings/updates',
+    matchPrefixes: ['/settings/updates'],
+    permissions: 'settings:system',
+    demoHidden: true,
+    // NAN-6458: Enterprise self-hosted only (hidden on Open Core, managed, demo,
+    // and MSSP enclaves; stays reachable even when license is upgrade-locked).
+    enterpriseOnly: true,
+    selfHostedOnly: true,
   },
 
   // ------- Workspace -------
@@ -525,6 +564,15 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Automatic parser synthesis and drift self-healing.',
     href: '/settings/etch',
     permissions: ['settings:view', 'settings:system', 'parsers:view'],
+  },
+  {
+    id: 'git-integration',
+    label: 'Git Integration',
+    group: 'detection',
+    icon: GitBranch,
+    desc: 'Bidirectional customer GitHub repository sync for rules, parsers, etch, playbooks, hunts, and SOAR.',
+    href: '/settings/git',
+    permissions: 'settings:system',
   },
   {
     // NAN-5443: hosts `inputlookup url=` may fetch from (admin list merged

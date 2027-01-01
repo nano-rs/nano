@@ -58,6 +58,7 @@ tikv-jemallocator = { version = "0.7", features = ["stats"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
+nanosiem-test-db = { path = "../nanosiem-test-db" }
 
 [features]
 default = []

@@ -67,6 +67,13 @@ pub async fn import_detections(
     let has_promote = auth.has_permission(permissions::DETECTIONS_PROMOTE);
 
     for rule in rules {
+        // NAN-6444 (P1-3): enforce NewDetectionRule field bounds (including
+        // canary_events count/size/ID/OCSF validation) before persisting.
+        if let Err(e) = rule.validate_fields() {
+            failed += 1;
+            errors.push(format!("Rule '{}': {}", rule.name, e));
+            continue;
+        }
         if !has_promote && super::crud::requires_promote_for_create(&rule) {
             failed += 1;
             errors.push(format!(

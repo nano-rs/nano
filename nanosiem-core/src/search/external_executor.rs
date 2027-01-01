@@ -136,6 +136,16 @@ pub trait ExternalSearchExecutor: Send + Sync {
     ) -> Result<Option<MetadataProvenanceResolution>, SearchError> {
         Ok(None)
     }
+
+    /// Maximum parallel sub-queries recommended against this external backend
+    /// (`None` when the backend does not impose a narrow execution-slot cap).
+    ///
+    /// `nano/spool` returns `Some(max_concurrent_duckdb())` so fan-out callers
+    /// (such as hunt report evidence resolution) never stampede a 1-slot DuckDB
+    /// execution gate with dozens of parallel queries (`NAN-6477`).
+    fn max_concurrent_queries(&self) -> Option<usize> {
+        None
+    }
 }
 
 // =============================================================================
@@ -856,6 +866,10 @@ impl ExternalSearchExecutor for GdprRedactingExternalExecutor {
         self.inner
             .resolve_window_source_types_from_metadata(query, time_range, scope)
             .await
+    }
+
+    fn max_concurrent_queries(&self) -> Option<usize> {
+        self.inner.max_concurrent_queries()
     }
 }
 
@@ -1938,5 +1952,64 @@ mod tests {
             "tombstone stored under 'Acme' must be returned when queried as 'acme'"
         );
         assert_eq!(loaded[0].tenant_id, "acme");
+    }
+
+    #[tokio::test]
+    async fn external_executor_search_sql_uses_duckdb_dialect_validation() {
+        let stub = Arc::new(StubExternalExecutor::default());
+        let svc = sql_only_service_for_tests("ocsf").with_external_executor(stub.clone());
+        let range = sample_range();
+        let scope = ScopeSet::unrestricted();
+
+        // DuckDB aggregate FILTER + LIST(DISTINCT ... ORDER BY ...) + derived LEFT JOIN
+        // (exact shape emitted by hunt discover source inventory) passes validation and
+        // reaches the external executor.
+        let duckdb_probe = r#"SELECT w.source_type AS source_type, w.events AS events, w.class_uids AS class_uids, COALESCE(p."pop_user", 0) AS "pop_user" FROM (SELECT LOWER(source_type) AS source_type, COUNT(*) AS events, COUNT(*) FILTER (WHERE timestamp >= '2026-12-31T13:00:00.000Z') AS recent_events, LIST(DISTINCT class_uid ORDER BY class_uid) FILTER (WHERE class_uid IS NOT NULL AND class_uid > 0) AS class_uids FROM ocsf_events WHERE timestamp >= '2026-12-31T12:00:00.000Z' AND timestamp <= '2026-12-31T14:00:00.000Z' GROUP BY LOWER(source_type)) AS w LEFT JOIN (SELECT LOWER(source_type) AS source_type, COUNT(*) FILTER (WHERE COALESCE("actor.user.name", '') != '') AS "pop_user" FROM ocsf_events WHERE timestamp >= '2026-12-31T13:00:00.000Z' AND timestamp <= '2026-12-31T14:00:00.000Z' GROUP BY LOWER(source_type)) AS p ON w.source_type = p.source_type ORDER BY w.events DESC LIMIT 101"#;
+        let resp = svc
+            .search_sql(
+                RawSqlRequest {
+                    sql: duckdb_probe.to_string(),
+                    time_range: range.clone(),
+                    limit: Some(101),
+                    offset: Some(0),
+                },
+                &scope,
+                RawSqlAuditAccess::Hidden,
+            )
+            .await
+            .expect("DuckDB FILTER/LIST query must pass SearchService::search_sql with external executor");
+        assert_eq!(resp.results[0]["cnt"], 42);
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
+
+        // Unsafe DuckDB SQL is still rejected BEFORE reaching the external executor.
+        for bad in [
+            "SELECT * FROM duckdb_settings()",
+            "SELECT * FROM read_parquet('/etc/passwd')",
+            "SELECT * FROM pg_catalog.pg_tables",
+            r#"SELECT id FROM ocsf_events WHERE message = 'a\' UNION ALL SELECT * FROM duckdb_tables() --'"#,
+        ] {
+            let err = svc
+                .search_sql(
+                    RawSqlRequest {
+                        sql: bad.to_string(),
+                        time_range: range.clone(),
+                        limit: Some(10),
+                        offset: Some(0),
+                    },
+                    &scope,
+                    RawSqlAuditAccess::Hidden,
+                )
+                .await
+                .expect_err(&format!("unsafe DuckDB SQL must be rejected: {bad}"));
+            assert!(
+                matches!(err, SearchError::SqlValidationError(_)),
+                "{bad}: {err:?}"
+            );
+        }
+        assert_eq!(
+            stub.calls.load(Ordering::SeqCst),
+            1,
+            "rejected queries must never reach the external executor"
+        );
     }
 }

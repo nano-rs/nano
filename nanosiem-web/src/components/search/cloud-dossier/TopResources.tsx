@@ -2,7 +2,7 @@
 
 import { cn } from '@/lib/utils';
 import type { CloudDossierResource } from '@/lib/api/types';
-import { CloudCard, cloudSevTone } from '../cloud-overview/shared';
+import { CloudCard, cloudSevTone, formatCloudTime } from '../cloud-overview/shared';
 
 interface TopResourcesProps {
   resources: CloudDossierResource[];
@@ -54,8 +54,11 @@ export function TopResources({ resources, onPivotResource }: TopResourcesProps) 
                   <div className="tabular-nums text-muted-foreground/90">
                     {r.changes.toLocaleString()}
                   </div>
-                  <div className="text-[9.5px] text-muted-foreground/70 tabular-nums">
-                    {r.last_at}
+                  <div
+                    className="text-[9.5px] text-muted-foreground/70 tabular-nums whitespace-nowrap"
+                    title={r.last_at || undefined}
+                  >
+                    {formatCloudTime(r.last_at).display}
                   </div>
                 </div>
               </button>

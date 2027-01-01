@@ -17,7 +17,11 @@ vi.mock('@/enterprise/components/risk/watchlists/AddToWatchlistMenu', () => ({
   AddToWatchlistMenu: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
-import { mergeAssetHeaderIdentity, type AssetIdentityRecord } from './index';
+import {
+  collectContextIdentityValues,
+  mergeAssetHeaderIdentity,
+  type AssetIdentityRecord,
+} from './index';
 import { AssetIdentityHeader } from './AssetIdentityHeader';
 
 const baseIdentity: AssetDossierIdentity = {
@@ -170,5 +174,64 @@ describe('Asset header multi-identity confidence guard (R2-27)', () => {
     expect(merged.identity_confidence).toBe('low');
     expect(merged.identity_source).toBe('edr_observed');
     expect(merged.identity_gap_secs).toBe(120);
+  });
+});
+
+describe('collectContextIdentityValues (NAN-6507)', () => {
+  const mixedIdentities: AssetIdentityRecord[] = [
+    { hostname: 'web01.corp.local', ip: '10.10.1.20', user: 'SYSTEM' },
+    { hostname: 'web01.corp.local', ip: '0.0.0.0', user: 'unknown' },
+    { hostname: 'web01.corp.local', ip: '::', user: '-' },
+    { hostname: 'web01.corp.local', ip: '127.0.0.1', user: 'n/a' },
+    { hostname: 'web01.corp.local', ip: '::1', user: 'null' },
+    {
+      hostname: 'web01.corp.local',
+      ip: '10.10.1.21',
+      reassignment_suspected: true,
+    },
+    {
+      hostname: 'web01.corp.local',
+      ip: '10.10.1.22',
+      identity_source: 'network_observed',
+    },
+    { ip: '10.10.1.23' },
+    { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'adm.r.cruz' },
+    { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'CORP\\adm.r.cruz' },
+    { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'adm.r.cruz@corp.local' },
+    { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'NT AUTHORITY\\SYSTEM' },
+    { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'alice' },
+  ];
+
+  it('scopes host lookups to matching hostnames and clean explicitly-attributed IPs, never users', () => {
+    const vals = collectContextIdentityValues('host', 'web01', mixedIdentities);
+    expect(vals).toEqual(['web01.corp.local', '10.10.1.20']);
+  });
+
+  it('scopes user lookups to same-principal aliases only, never SYSTEM, unrelated users, hosts, or IPs', () => {
+    const vals = collectContextIdentityValues('user', 'adm.r.cruz', mixedIdentities);
+    expect(vals).toEqual(['adm.r.cruz', 'CORP\\adm.r.cruz', 'adm.r.cruz@corp.local']);
+    expect(vals).not.toContain('SYSTEM');
+    expect(vals).not.toContain('NT AUTHORITY\\SYSTEM');
+    expect(vals).not.toContain('alice');
+    expect(vals).not.toContain('web01.corp.local');
+    expect(vals).not.toContain('10.10.1.20');
+    expect(vals).not.toContain('unknown');
+    expect(vals).not.toContain('-');
+  });
+
+  it('scopes ip lookups to matching routable IP and verified matching hostnames, never users or 0.0.0.0 expansion', () => {
+    const ipIdentities: AssetIdentityRecord[] = [
+      { ip: '10.10.1.20', hostname: 'web01.corp.local', user: 'SYSTEM' },
+      { ip: '10.10.1.20', hostname: 'stale-host', reassignment_suspected: true },
+      { ip: '10.10.1.20', hostname: 'net-host', identity_source: 'network_observed' },
+      { hostname: 'ip-less-host' },
+      { ip: '10.10.2.15', hostname: 'ws06.corp.local' },
+      { ip: '0.0.0.0', hostname: 'bogus-host' },
+    ];
+    expect(collectContextIdentityValues('ip', '10.10.1.20', ipIdentities)).toEqual([
+      '10.10.1.20',
+      'web01.corp.local',
+    ]);
+    expect(collectContextIdentityValues('ip', '0.0.0.0', ipIdentities)).toEqual([]);
   });
 });

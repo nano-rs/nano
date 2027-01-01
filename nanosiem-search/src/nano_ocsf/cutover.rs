@@ -9,7 +9,7 @@
 //! 2. Header-only `O(segments)` log telemetry, source volumes, health & hourly series
 //! 3. Stepped detection rule live-testing (`HistoricalAnalysisResult`)
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,20 +34,21 @@ use nanosiem_core::log_sources::connect::SourceActivity;
 use nanosiem_core::log_sources::health_series::{hour_floor, source_route_keys, HourlyCount};
 use nanosiem_core::log_sources::{HealthStatus, IngestionTrend, LogSource, LogSourceHealth};
 use nanosiem_core::search::{
-    AssetActivityTimeline, AssetAuthSummary, AssetDnsSummary, AssetDossier, AssetEventFilters,
-    AssetFacets, AssetFilesSummary, AssetIdentity, AssetLogSource, AssetNetworkSummary,
-    AssetProcessesSummary, AuthRecent, CloudDossier, CloudDossierFacetFilters, CloudEventFilters,
-    CloudFacets, CloudOverview, CloudUserActivity, CloudUserSessionSummary, DnsTop,
-    EntityCrossReference, FileRecent, NetworkDest, NetworkRareCountry, ProcessRare, ProcessTop,
-    RetroIndicatorSummary, RetroListRow, RetroPivotRow, RetroRequest, RetroResponse,
-    RetroTopEntity, RetroVerdict,
+    host_matches_family, is_builtin_service_account, is_non_routable_asset_ip,
+    is_placeholder_asset_value, user_matches_principal, AssetActivityTimeline, AssetAuthSummary,
+    AssetDnsSummary, AssetDossier, AssetEventFilters, AssetFacets, AssetFilesSummary,
+    AssetIdentity, AssetLogSource, AssetNetworkSummary, AssetProcessesSummary, AuthRecent,
+    CloudDossier, CloudDossierFacetFilters, CloudEventFilters, CloudFacets, CloudOverview,
+    CloudUserActivity, CloudUserSessionSummary, DnsTop, EntityCrossReference, FileRecent,
+    NetworkDest, NetworkRareCountry, ProcessRare, ProcessTop, RetroIndicatorSummary, RetroListRow,
+    RetroPivotRow, RetroRequest, RetroResponse, RetroTopEntity, RetroVerdict,
 };
 use nanosiem_core::search::service::cloud_dossier::{
-    CloudDossierActionRow, CloudDossierAssumeChain, CloudDossierAssumeHop,
-    CloudDossierAuthPosture, CloudDossierErrorCode, CloudDossierErrorRate, CloudDossierFacetItem,
-    CloudDossierFacets, CloudDossierIdentity, CloudDossierIp, CloudDossierKeyAction,
-    CloudDossierPosturePrincipal, CloudDossierRegion, CloudDossierResource, CloudDossierRisk,
-    CloudDossierRiskFactor, CloudDossierStreamEvent, CloudDossierTimeline,
+    is_benign_cloud_status_value, CloudDossierActionRow, CloudDossierAssumeChain,
+    CloudDossierAssumeHop, CloudDossierAuthPosture, CloudDossierErrorCode, CloudDossierErrorRate,
+    CloudDossierFacetItem, CloudDossierFacets, CloudDossierIdentity, CloudDossierIp,
+    CloudDossierKeyAction, CloudDossierPosturePrincipal, CloudDossierRegion, CloudDossierResource,
+    CloudDossierRisk, CloudDossierRiskFactor, CloudDossierStreamEvent, CloudDossierTimeline,
     CloudDossierTimelineLane, CloudDossierTimelineMarker, CloudDossierUserAgent,
 };
 use nanosiem_core::search::service::cloud_overview::{
@@ -232,7 +233,11 @@ fn interactive_view_scan_cap(base: usize, multi_vm_cap: usize, is_multi_vm: bool
 }
 
 /// Multi-VM remote object-store interactive scan cap for `| asset` pagination & facets.
-const ASSET_EVENTS_MULTI_VM_SCAN_CAP: usize = 1_000;
+const ASSET_EVENTS_MULTI_VM_SCAN_CAP: usize = 10_000;
+/// Multi-VM remote object-store interactive scan cap for `| asset` dossier aggregation.
+const ASSET_DOSSIER_MULTI_VM_SCAN_CAP: usize = 10_000;
+/// Multi-VM remote object-store interactive scan cap for `| asset` artifact prevalence.
+const ASSET_ARTIFACTS_MULTI_VM_SCAN_CAP: usize = 10_000;
 
 /// Multi-VM remote object-store segment budget for `| baseline` current-window `Stats` scans.
 /// Keeps uncompacted multi-thousand-segment bursts inside interactive SLAs while preserving
@@ -761,7 +766,7 @@ impl NanoOcsfBackend {
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
             let dossier_cap = interactive_view_scan_cap(
                 ASSET_DOSSIER_SCAN_CAP,
-                1_500,
+                ASSET_DOSSIER_MULTI_VM_SCAN_CAP,
                 this.is_multi_vm(),
             );
             let pre_open_filter = CiCompiledFilter::compile(&search).ok();
@@ -834,6 +839,7 @@ impl NanoOcsfBackend {
                 &qres.rows,
                 &time_range,
                 &hostnames,
+                &ips,
                 fleet_size,
                 prev_snap,
                 tenant_id,
@@ -1064,8 +1070,189 @@ impl NanoOcsfBackend {
                 return Ok((page, total_count, facets));
             }
 
+            // On Multi-VM, Gear-1 Pure Rust escalates unprojected (`select_all_fields`)
+            // `Sort | Head(k)` queries to Gear-2 DuckDB whenever `k > 1_000`. Use a
+            // two-step Gear-1-pure path for Multi-VM filtered or deep-paginated requests:
+            //   1. Narrow-projected scan up to `asset_cap` (10k, stays 100% Gear-1 Pure Rust)
+            //      to compute exact filtered `total_count`, facets, and page `[min_ts, max_ts]` + IDs.
+            //   2. Full-row page fetch over `[min_ts, max_ts]` with `Head(<= 1_000)` (also 100% Gear-1).
+            let effective_search = if let Some(ref f) = filters {
+                push_asset_event_filters(search.clone(), f)
+            } else {
+                search.clone()
+            };
+
+            if this.is_multi_vm() {
+                const MULTI_VM_WIDE_HEAD_CAP: usize = 1_000;
+                let narrow_plan = optimize_plan(NplPlan {
+                    search: effective_search.clone(),
+                    stages: vec![
+                        PipeStage::Sort(vec![SortKey {
+                            field: "event_time_ms".to_string(),
+                            descending: true,
+                        }]),
+                        PipeStage::Head(asset_cap),
+                        PipeStage::Table(asset_event_filter_scan_columns()),
+                    ],
+                });
+                let scan_qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                    &narrow_plan,
+                    &active_live,
+                    &snap,
+                    &rbac,
+                    &scope,
+                    Some(&cancel),
+                    cancel_ctx,
+                )?;
+                if let Some(ref vm) = vm_ctx {
+                    vm.charge_rows(&scan_qres.rows)?;
+                }
+
+                let mut st_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut kind_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut user_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let page_limit = capped_limit.min(MULTI_VM_WIDE_HEAD_CAP);
+                let mut total_matched: u64 = 0;
+                let mut page_meta: Vec<(i64, Option<String>)> = Vec::with_capacity(page_limit);
+                let mut pre_offset_ts: Vec<i64> = Vec::new();
+                let mut max_page_ts: Option<i64> = None;
+                let mut min_page_ts: Option<i64> = None;
+
+                for row in &scan_qres.rows {
+                    let kind = classify_ocsf_event_kind(row);
+                    if !has_filters {
+                        if let Some(st) = row_non_empty_str(row, &["source_type", "_source_type"]) {
+                            *st_counts.entry(st.to_string()).or_insert(0) += 1;
+                        }
+                        *kind_counts.entry(kind.to_string()).or_insert(0) += 1;
+                        if let Some(u) = row_non_empty_str(row, &["actor.user.name", "user.name"]) {
+                            *user_counts.entry(u.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                    if let Some(ref f) = filters {
+                        if !row_matches_asset_filters(row, kind, f) {
+                            continue;
+                        }
+                    }
+                    let idx = total_matched as usize;
+                    total_matched += 1;
+                    let ts_ms = row.get("event_time_ms").and_then(json_to_i64).unwrap_or(0);
+                    if idx < offset {
+                        pre_offset_ts.push(ts_ms);
+                    } else if page_meta.len() < page_limit {
+                        // Prefer native NanoStore `_id` (which Gear-1 & cold Parquet both resolve
+                        // in `FilterExpr::InSet { field: "_id", .. }`), falling back to `id`.
+                        let row_id = row_non_empty_str(row, &["_id", "id"]).map(str::to_string);
+                        if ts_ms > 0 {
+                            min_page_ts = min_opt(min_page_ts, ts_ms);
+                            max_page_ts = max_opt(max_page_ts, ts_ms);
+                        }
+                        page_meta.push((ts_ms, row_id));
+                    }
+                }
+
+                let facets = if has_filters {
+                    AssetFacets::default()
+                } else {
+                    AssetFacets {
+                        source_type: sort_facets(st_counts, 50),
+                        event_kind: sort_facets(kind_counts, 50),
+                        user: sort_facets(user_counts, 50),
+                    }
+                };
+
+                if page_meta.is_empty() {
+                    return Ok((Vec::new(), total_matched, facets));
+                }
+
+                let all_have_native_ids = page_meta.iter().all(|(_, id)| id.is_some());
+                let skip_at_max_ts = max_page_ts
+                    .map(|max_ts| pre_offset_ts.iter().filter(|&&t| t == max_ts).count())
+                    .unwrap_or(0);
+                let bounded_search = with_time_bounds(effective_search, min_page_ts, max_page_ts);
+                let page_search = if all_have_native_ids {
+                    let ids: Vec<String> = page_meta
+                        .iter()
+                        .filter_map(|(_, id)| id.clone())
+                        .collect();
+                    let id_filter = FilterExpr::InSet {
+                        field: "_id".to_string(),
+                        values: Arc::new(ids),
+                    };
+                    FilterExpr::And(vec![bounded_search, id_filter])
+                } else {
+                    bounded_search
+                };
+                let page_head = if all_have_native_ids {
+                    page_meta.len().min(MULTI_VM_WIDE_HEAD_CAP).max(1)
+                } else {
+                    MULTI_VM_WIDE_HEAD_CAP
+                };
+                let page_plan = optimize_plan(NplPlan {
+                    search: page_search,
+                    stages: vec![
+                        PipeStage::Sort(vec![SortKey {
+                            field: "event_time_ms".to_string(),
+                            descending: true,
+                        }]),
+                        PipeStage::Head(page_head),
+                    ],
+                });
+                let page_qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                    &page_plan,
+                    &active_live,
+                    &snap,
+                    &rbac,
+                    &scope,
+                    Some(&cancel),
+                    cancel_ctx,
+                )?;
+                if let Some(ref vm) = vm_ctx {
+                    vm.charge_rows(&page_qres.rows)?;
+                }
+
+                let use_id_match = all_have_native_ids
+                    && page_qres
+                        .rows
+                        .iter()
+                        .any(|r| row_non_empty_str(r, &["_id", "id"]).is_some());
+                let page_id_set: std::collections::HashSet<&str> = if use_id_match {
+                    page_meta
+                        .iter()
+                        .filter_map(|(_, id)| id.as_deref())
+                        .collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
+
+                let mut page = Vec::with_capacity(page_meta.len());
+                let mut skipped_at_max = 0usize;
+                for row in page_qres.rows {
+                    let kind = classify_ocsf_event_kind(&row);
+                    if let Some(ref f) = filters {
+                        if !row_matches_asset_filters(&row, kind, f) {
+                            continue;
+                        }
+                    }
+                    if use_id_match {
+                        let rid = row_non_empty_str(&row, &["_id", "id"]);
+                        if !rid.is_some_and(|id| page_id_set.contains(id)) {
+                            continue;
+                        }
+                    } else if !all_have_native_ids && skipped_at_max < skip_at_max_ts {
+                        skipped_at_max += 1;
+                        continue;
+                    }
+                    page.push(format_asset_page_row(row, kind));
+                    if page.len() >= page_meta.len() {
+                        break;
+                    }
+                }
+                return Ok((page, total_matched, facets));
+            }
+
             let plan = optimize_plan(NplPlan {
-                search,
+                search: effective_search,
                 stages: vec![
                     PipeStage::Sort(vec![SortKey {
                         field: "event_time_ms".to_string(),
@@ -1358,7 +1545,7 @@ impl NanoOcsfBackend {
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
             let artifacts_cap = interactive_view_scan_cap(
                 ASSET_ARTIFACTS_SCAN_CAP,
-                1_500,
+                ASSET_ARTIFACTS_MULTI_VM_SCAN_CAP,
                 this.is_multi_vm(),
             );
             let pre_open_filter = CiCompiledFilter::compile(&search).ok();
@@ -4072,9 +4259,11 @@ impl NanoOcsfBackend {
                 .map(|r| r.end)
                 .unwrap_or(clamped_range.end);
             let this_snap = Arc::clone(self);
-            let snap = tokio::task::spawn_blocking(move || this_snap.straggler_snapshot())
-                .await
-                .unwrap_or_else(|_| self.store().snapshot());
+            let snap = tokio::task::spawn_blocking(move || {
+                this_snap.ensure_single_vm_entity_directory_if_cold(this_snap.straggler_snapshot())
+            })
+            .await
+            .unwrap_or_else(|_| self.store().snapshot());
             if let Some(ed) = snap.entity_directory.as_deref() {
                 let rbac =
                     self.rbac_for_scope_and_tenant(scope, &snap, tenant_owned.as_deref());
@@ -4805,7 +4994,7 @@ impl NanoOcsfBackend {
             let is_user_seed = seed_field == "user"
                 || seed_field.contains("user")
                 || lateral_info.seed_type == LateralSeedType::User;
-            let seed_user = is_user_seed.then(|| seed_value.to_ascii_lowercase());
+            let seed_user = is_user_seed.then(|| seed_value.trim().to_ascii_lowercase());
 
             let mut visited_hosts: BTreeSet<String> = BTreeSet::new();
             let mut frontier_hosts: BTreeSet<String> = BTreeSet::new();
@@ -4839,7 +5028,7 @@ impl NanoOcsfBackend {
 
             let is_multi_vm = this.is_multi_vm();
             let lateral_hop_scan_cap: usize =
-                interactive_view_scan_cap(20_000, 1_000, is_multi_vm);
+                interactive_view_scan_cap(20_000, 10_000, is_multi_vm);
             const LATERAL_MAX_EDGES: usize = 5_000;
             const LATERAL_MAX_PUSHDOWN_FRONTIER: usize = 64;
 
@@ -5001,15 +5190,16 @@ impl NanoOcsfBackend {
                                     continue;
                                 };
                                 let matches_hop = if let Some(su) = hop_seed_user {
-                                    edge.user.eq_ignore_ascii_case(su)
+                                    edge.user.trim().eq_ignore_ascii_case(su)
                                         || (!frontier_hosts.is_empty()
                                             && (frontier_hosts
                                                 .contains(&normalize_short_host(&edge.src_host))
-                                                || frontier_hosts
-                                                    .contains(&edge.src_ip.to_ascii_lowercase())))
+                                                || frontier_hosts.contains(
+                                                    &edge.src_ip.trim().to_ascii_lowercase(),
+                                                )))
                                 } else {
                                     let s_host = normalize_short_host(&edge.src_host);
-                                    let s_ip = edge.src_ip.to_ascii_lowercase();
+                                    let s_ip = edge.src_ip.trim().to_ascii_lowercase();
                                     frontier_hosts.contains(&s_host)
                                         || frontier_hosts.contains(&s_ip)
                                 };
@@ -5083,11 +5273,11 @@ impl NanoOcsfBackend {
                     let mut next_frontier = BTreeSet::new();
                     for e in &hop_edges {
                         let dh = normalize_short_host(&e.dest_host);
-                        if !dh.is_empty() && !visited_hosts.contains(&dh) {
+                        if !is_lateral_noise_endpoint(&dh) && !visited_hosts.contains(&dh) {
                             next_frontier.insert(dh);
                         }
-                        let di = e.dest_ip.to_ascii_lowercase();
-                        if !di.is_empty() && !visited_hosts.contains(&di) {
+                        let di = e.dest_ip.trim().to_ascii_lowercase();
+                        if !is_lateral_noise_endpoint(&di) && !visited_hosts.contains(&di) {
                             next_frontier.insert(di);
                         }
                     }
@@ -5114,24 +5304,7 @@ impl NanoOcsfBackend {
             }
 
             // Deduplicate edges by `(src, dest, method, minute)`.
-            all_edges.sort_by_key(|e| e.ts_ms);
-            let mut dedup_seen: BTreeSet<(String, String, String, i64)> = BTreeSet::new();
-            let deduped: Vec<NanoLateralEdge> = all_edges
-                .into_iter()
-                .filter(|e| {
-                    let src = if !e.src_host.is_empty() {
-                        normalize_short_host(&e.src_host)
-                    } else {
-                        e.src_ip.to_ascii_lowercase()
-                    };
-                    let dst = if !e.dest_host.is_empty() {
-                        normalize_short_host(&e.dest_host)
-                    } else {
-                        e.dest_ip.to_ascii_lowercase()
-                    };
-                    dedup_seen.insert((src, dst, e.method.clone(), e.ts_ms / 60_000))
-                })
-                .collect();
+            let deduped = dedup_nano_lateral_edges(all_edges);
 
             let (mut meta_row, mut edge_rows) = build_nano_lateral_output(
                 &deduped,
@@ -5404,7 +5577,7 @@ impl NanoOcsfBackend {
             };
 
             let retro_scan_cap: usize =
-                interactive_view_scan_cap(10_000, 1_000, this.is_multi_vm());
+                interactive_view_scan_cap(10_000, 10_000, this.is_multi_vm());
             let cancel = this.default_cancel_token();
             let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
             let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
@@ -5828,11 +6001,11 @@ impl NanoOcsfBackend {
             let is_multi_vm = this.is_multi_vm();
             // Aggregated `(dim_cols) -> (_cnt, _first_ms)` tuples are narrow, so keep the current
             // tuple cap up to `GEAR1_MAX_TIME_TOPK_HEAD - 1` (`65_535`, Fable RC5 P2-1) while
-            // keeping the raw lookback wave scan bounded on Multi-VM (`2_000`).
+            // keeping the raw lookback wave scan bounded on Multi-VM (`10_000`).
             let baseline_current_cap: usize =
                 GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1);
             let baseline_lookback_cap: usize =
-                interactive_view_scan_cap(100_000, 2_000, is_multi_vm);
+                interactive_view_scan_cap(100_000, 10_000, is_multi_vm);
 
             let dim_specs: Vec<(&str, &[&str])> = vec![
                 ("process_name", &["process.name", "actor.process.name"]),
@@ -8700,15 +8873,29 @@ fn cloud_row_is_failed(row: &BTreeMap<String, Value>) -> bool {
     if http_code >= 400 {
         return true;
     }
-    if let Some(st) = row_non_empty_str(row, &["status", "api.response.error", "status_code"]) {
-        let lc = st.to_ascii_lowercase();
-        if lc.contains("fail")
-            || lc.contains("error")
-            || lc.contains("denied")
-            || lc.contains("unauthorized")
-            || lc.contains("forbidden")
-        {
+    if let Some(err) = row_non_empty_str(row, &["api.response.error"]) {
+        if !is_benign_cloud_status_value(err) {
             return true;
+        }
+    }
+    for col in ["status", "status_code"] {
+        if let Some(st) = row_non_empty_str(row, &[col]) {
+            if let Ok(code) = st.trim().parse::<i64>() {
+                if code >= 400 {
+                    return true;
+                }
+            }
+            let lc = st.to_ascii_lowercase();
+            if lc.contains("fail")
+                || lc.contains("error")
+                || lc.contains("denied")
+                || lc.contains("unauthorized")
+                || lc.contains("forbidden")
+                || lc.contains("aadsts")
+                || lc.contains("throttl")
+            {
+                return true;
+            }
         }
     }
     false
@@ -8739,17 +8926,26 @@ fn cloud_row_is_denied(row: &BTreeMap<String, Value>) -> bool {
 }
 
 fn cloud_row_error_code(row: &BTreeMap<String, Value>) -> Option<String> {
-    row_non_empty_str(row, &["api.response.error", "status_code", "status_detail"])
-        .map(str::to_string)
-        .or_else(|| {
-            let code = row
-                .get("http_response.code")
-                .or_else(|| row.get("api.response.code"))
-                .and_then(json_to_i64)
-                .unwrap_or(0);
-            (code >= 400).then(|| format!("HTTP_{code}"))
-        })
-        .or_else(|| cloud_row_is_failed(row).then(|| "FAILURE".to_string()))
+    if !cloud_row_is_failed(row) {
+        return None;
+    }
+    for col in ["api.response.error", "status_code", "status_detail"] {
+        if let Some(val) = row_non_empty_str(row, &[col]) {
+            if !is_benign_cloud_status_value(val) {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    let http_code = row
+        .get("http_response.code")
+        .or_else(|| row.get("api.response.code"))
+        .and_then(json_to_i64)
+        .unwrap_or(0);
+    if http_code >= 400 {
+        Some(format!("HTTP_{http_code}"))
+    } else {
+        Some("FAILURE".to_string())
+    }
 }
 
 /// Extract all `(uid, name, type)` tuples from an OCSF cloud row.
@@ -9789,16 +9985,16 @@ impl NanoOcsfBackend {
                 .enumerate()
                 .map(|(i, (sid, (evs, errs, err_codes, trend)))| {
                     let rate = if evs > 0 {
-                        (errs as f64 / evs as f64) * 100.0
+                        (errs as f64) / (evs as f64)
                     } else {
                         0.0
                     };
-                    let status = if rate >= 20.0 {
-                        "degraded"
-                    } else if rate >= 5.0 {
-                        "elevated"
+                    let status = if rate >= 0.05 {
+                        "bad"
+                    } else if rate >= 0.01 {
+                        "warn"
                     } else {
-                        "healthy"
+                        "ok"
                     };
                     let top_error = err_codes
                         .into_iter()
@@ -10285,18 +10481,29 @@ impl NanoOcsfBackend {
 
             let mut top_errors: Vec<CloudDossierErrorCode> = err_counts
                 .into_iter()
-                .map(|(code, count)| CloudDossierErrorCode {
-                    code,
-                    count,
-                    pct: if failed_calls > 0 {
-                        (count as f64 / failed_calls as f64) * 100.0
-                    } else {
-                        0.0
-                    },
-                    severity: "medium".to_string(),
+                .map(|(code, count)| {
+                    let code_lc = code.to_ascii_lowercase();
+                    let severity =
+                        if code_lc.contains("accessdenied") || code_lc.contains("unauthorized") {
+                            "critical"
+                        } else if code_lc.contains("throttl") {
+                            "medium"
+                        } else {
+                            "high"
+                        };
+                    CloudDossierErrorCode {
+                        code,
+                        count,
+                        pct: if events_total > 0 {
+                            count as f64 / events_total as f64
+                        } else {
+                            0.0
+                        },
+                        severity: severity.to_string(),
+                    }
                 })
                 .collect();
-            top_errors.sort_by(|a, b| b.count.cmp(&a.count));
+            top_errors.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.code.cmp(&b.code)));
             top_errors.truncate(10);
 
             let ips: Vec<CloudDossierIp> = ip_stats
@@ -12758,18 +12965,28 @@ fn extract_nano_lateral_edge(
         .unwrap_or("")
         .to_string();
     let src_ip = row_non_empty_str(row, &["src_endpoint.ip"])
+        .map(str::trim)
+        .filter(|s| !is_lateral_placeholder_host(s))
         .unwrap_or("")
         .to_string();
     let dest_ip = row_non_empty_str(row, &["dst_endpoint.ip"])
+        .map(str::trim)
+        .filter(|s| !is_lateral_placeholder_host(s))
         .unwrap_or("")
         .to_string();
     let mut src_host = row_non_empty_str(row, &["src_endpoint.hostname"])
+        .map(str::trim)
+        .filter(|s| !is_lateral_placeholder_host(s))
         .unwrap_or("")
         .to_string();
     let mut dest_host = row_non_empty_str(row, &["dst_endpoint.hostname"])
+        .map(str::trim)
+        .filter(|s| !is_lateral_placeholder_host(s))
         .unwrap_or("")
         .to_string();
     let device_host = row_non_empty_str(row, &["device.hostname"])
+        .map(str::trim)
+        .filter(|s| !is_lateral_placeholder_host(s))
         .unwrap_or("")
         .to_string();
 
@@ -12790,13 +13007,16 @@ fn extract_nano_lateral_edge(
         }
     }
 
-    if (src_host.is_empty() && src_ip.is_empty()) || (dest_host.is_empty() && dest_ip.is_empty()) {
+    let src_label = resolve_lateral_endpoint(&src_host, &src_ip);
+    let dst_label = resolve_lateral_endpoint(&dest_host, &dest_ip);
+    if is_lateral_noise_endpoint(&src_label)
+        || is_lateral_noise_endpoint(&dst_label)
+        || is_lateral_noise_ip(&src_ip)
+        || is_lateral_noise_ip(&dest_ip)
+    {
         return None;
     }
-    if !src_host.is_empty()
-        && !dest_host.is_empty()
-        && normalize_short_host(&src_host) == normalize_short_host(&dest_host)
-    {
+    if normalize_short_host(&src_label) == normalize_short_host(&dst_label) {
         return None;
     }
 
@@ -12884,6 +13104,542 @@ fn extract_nano_lateral_edge(
     })
 }
 
+const LATERAL_MAX_NODES_PER_HOP: usize = 30;
+const LATERAL_MAX_TOTAL_NODES: usize = 200;
+const LATERAL_CRITICAL_PATH_MAX_HOPS: usize = 8;
+const LATERAL_EVIDENCE_PER_TAB: usize = 12;
+
+fn parse_lateral_ip(s: &str) -> Option<std::net::IpAddr> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip_candidate = unbracketed
+        .split_once('%')
+        .map(|(ip, _)| ip)
+        .unwrap_or(unbracketed);
+    ip_candidate.parse::<std::net::IpAddr>().ok()
+}
+
+fn is_lateral_placeholder_host(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("unknown")
+}
+
+fn is_lateral_noise_ip(s: &str) -> bool {
+    let Some(ip) = parse_lateral_ip(s) else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() {
+                    return true;
+                }
+            }
+            // IPv6 link-local: fe80::/10 (0xfe80..=0xfebf).
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_lateral_noise_endpoint(s: &str) -> bool {
+    let trimmed = s.trim();
+    if is_lateral_placeholder_host(trimmed) {
+        return true;
+    }
+    let host_no_dot = trimmed.trim_end_matches('.');
+    if host_no_dot.is_empty()
+        || host_no_dot.eq_ignore_ascii_case("localhost")
+        || host_no_dot
+            .to_ascii_lowercase()
+            .starts_with("localhost.")
+    {
+        return true;
+    }
+    is_lateral_noise_ip(trimmed)
+}
+
+fn resolve_lateral_endpoint(host: &str, ip: &str) -> String {
+    if !is_lateral_placeholder_host(host) {
+        host.trim().to_string()
+    } else {
+        ip.trim().to_string()
+    }
+}
+
+fn dedup_nano_lateral_edges(mut edges: Vec<NanoLateralEdge>) -> Vec<NanoLateralEdge> {
+    edges.sort_by_key(|e| e.ts_ms);
+    let mut dedup_seen: BTreeSet<(String, String, String, i64)> = BTreeSet::new();
+    edges
+        .into_iter()
+        .filter(|e| {
+            let src = normalize_short_host(&resolve_lateral_endpoint(&e.src_host, &e.src_ip));
+            let dst = normalize_short_host(&resolve_lateral_endpoint(&e.dest_host, &e.dest_ip));
+            dedup_seen.insert((src, dst, e.method.clone(), e.ts_ms / 60_000))
+        })
+        .collect()
+}
+
+fn lateral_token_matches_prefix(token: &str, prefix: &str) -> bool {
+    if token == prefix {
+        return true;
+    }
+    token
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn is_lateral_dc_host(norm_key: &str) -> bool {
+    let key = norm_key.trim().to_ascii_lowercase();
+    if key.is_empty() || key.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    key.split(['-', '_'])
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| lateral_token_matches_prefix(tok, "dc"))
+}
+
+fn is_lateral_crown_jewel_host(norm_key: &str) -> bool {
+    let key = norm_key.trim().to_ascii_lowercase();
+    if key.is_empty() || key.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if key.contains("krbtgt") || key.contains("ntds") {
+        return true;
+    }
+    // Short prefixes require exact token or immediate digit suffix (`dc01`, `ca01`, `ad01`, `db01`)
+    // so normal hosts like `cache01`, `admin-ws01`, `cdn01`, `canary` are never misclassified.
+    const STRICT_CROWN_PREFIXES: &[&str] = &["dc", "ca", "ad", "db", "idp", "kms", "hsm", "pam"];
+    const LONG_CROWN_PREFIXES: &[&str] = &[
+        "kdc", "vault", "pki", "subca", "adfs", "adds", "adcs", "ldap", "sql", "mssql", "mysql",
+        "postgres", "oracle", "backup",
+    ];
+    key.split(['-', '_'])
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            STRICT_CROWN_PREFIXES
+                .iter()
+                .any(|&pfx| lateral_token_matches_prefix(tok, pfx))
+                || LONG_CROWN_PREFIXES.iter().any(|&pfx| tok.starts_with(pfx))
+        })
+}
+
+fn is_lateral_internal_ip(s: &str) -> bool {
+    match parse_lateral_ip(s) {
+        Some(std::net::IpAddr::V4(v4)) => v4.is_private(),
+        Some(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_private();
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        None => false,
+    }
+}
+
+fn lateral_host_sub(norm_key: &str) -> &'static str {
+    let key = norm_key.trim().to_ascii_lowercase();
+    let has_strict = |pfx: &str| {
+        key.split(['-', '_'])
+            .filter(|t| !t.is_empty())
+            .any(|t| lateral_token_matches_prefix(t, pfx))
+    };
+    let has_long = |pfx: &str| {
+        key.split(['-', '_'])
+            .filter(|t| !t.is_empty())
+            .any(|t| t.starts_with(pfx))
+    };
+    if has_strict("dc") {
+        "domain controller"
+    } else if has_strict("ca") || has_long("pki") || has_long("subca") || has_long("adcs") {
+        "certificate authority"
+    } else if has_long("kdc")
+        || has_strict("ad")
+        || has_long("adfs")
+        || has_long("adds")
+        || has_long("ldap")
+        || has_strict("idp")
+    {
+        "identity infrastructure"
+    } else if has_long("vault") || has_strict("kms") || has_strict("hsm") || has_strict("pam") {
+        "secrets vault"
+    } else if has_long("backup") {
+        "backup repo"
+    } else if has_strict("db")
+        || has_long("sql")
+        || has_long("mssql")
+        || has_long("mysql")
+        || has_long("postgres")
+        || has_long("oracle")
+    {
+        "database server"
+    } else if key.contains("web") {
+        "web server"
+    } else if key.contains("fs") {
+        "file server"
+    } else if key.contains("srv") || key.contains("server") {
+        "server"
+    } else {
+        "workstation"
+    }
+}
+
+fn lateral_user_sub(user: &str) -> &'static str {
+    let lower = user.trim().to_ascii_lowercase();
+    if lower.ends_with('$') || lower.starts_with("svc_") || lower.starts_with("svc-") {
+        "service account"
+    } else if lower.starts_with("adm_") || lower.starts_with("admin") {
+        "admin · domain"
+    } else if lower == "krbtgt" {
+        "kerberos · tgt"
+    } else {
+        "domain user"
+    }
+}
+
+fn lateral_mockup_method(method: &str, detail: &str) -> String {
+    let d = detail.to_ascii_lowercase();
+    match method {
+        "auth" => match d.as_str() {
+            "rdp" | "ssh" => "auth-rdp".into(),
+            "smb" => "auth-smb".into(),
+            "winrm" => "auth-winrm".into(),
+            _ => "auth-kerberos".into(),
+        },
+        "network" => match d.as_str() {
+            "rdp" => "network-rdp".into(),
+            "smb" => "network-smb".into(),
+            "winrm" => "network-winrm".into(),
+            _ => "network-other".into(),
+        },
+        "process" => match d.as_str() {
+            "psexec" => "process-psexec".into(),
+            "wmic" => "process-wmic".into(),
+            _ => "process-psrem".into(),
+        },
+        _ => format!("{method}-other"),
+    }
+}
+
+fn lateral_band_rank(band: &str) -> i32 {
+    match band {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+fn lateral_role_rank(role: &str) -> i32 {
+    match role {
+        "crown-jewel" => 5,
+        "crown" => 4,
+        "pivot" => 3,
+        "identity" | "tooling" => 2,
+        "spread" => 1,
+        _ => 0,
+    }
+}
+
+fn lateral_max_band(a: &'static str, b: &'static str) -> &'static str {
+    if lateral_band_rank(a) >= lateral_band_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+struct NanoLateralNode {
+    key: String,
+    id: String,
+    kind: &'static str,
+    hop: u32,
+    label: String,
+    sub: &'static str,
+    band: &'static str,
+    role: &'static str,
+    first_seen: String,
+    events: u64,
+    flags: Vec<&'static str>,
+}
+
+struct NanoLateralGraphEdge {
+    from_key: String,
+    to_key: String,
+    from: String,
+    to: String,
+    method: String,
+    detail: String,
+    count: u64,
+    first_ts_ms: Option<i64>,
+    first_seen: String,
+    band: &'static str,
+}
+
+struct NanoLateralNodeAcc {
+    label: String,
+    kind: &'static str,
+    hop: u32,
+    events: u64,
+    first_ts_ms: Option<i64>,
+    first_seen: String,
+}
+
+struct NanoLateralEdgeAcc {
+    count: u64,
+    first_ts_ms: Option<i64>,
+    first_seen: String,
+    detail: String,
+}
+
+fn update_lateral_first_seen(
+    first_ts_ms: &mut Option<i64>,
+    first_seen: &mut String,
+    ts_ms: i64,
+    hhmm: &str,
+) {
+    if ts_ms > 0 {
+        if first_ts_ms.is_none_or(|cur| ts_ms < cur) {
+            *first_ts_ms = Some(ts_ms);
+            *first_seen = hhmm.to_string();
+        }
+    } else if first_seen.is_empty() && hhmm != "—" {
+        *first_seen = hhmm.to_string();
+    }
+}
+
+fn ip_matches_lateral_seed(
+    ip: &str,
+    seed_ip_parsed: Option<std::net::IpAddr>,
+    seed_value: &str,
+) -> bool {
+    let trimmed = ip.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let (Some(seed_ip), Some(cand_ip)) = (seed_ip_parsed, parse_lateral_ip(trimmed)) {
+        return seed_ip == cand_ip;
+    }
+    trimmed.eq_ignore_ascii_case(seed_value.trim())
+}
+
+fn compute_nano_critical_path(
+    seed_norm: &str,
+    nodes: &[NanoLateralNode],
+    edges: &[NanoLateralGraphEdge],
+) -> (Vec<String>, Vec<[String; 2]>) {
+    if seed_norm.is_empty() || nodes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut node_by_key: HashMap<&str, &NanoLateralNode> = HashMap::with_capacity(nodes.len());
+    for n in nodes {
+        node_by_key.insert(n.key.as_str(), n);
+    }
+    let Some(seed_node) = node_by_key.get(seed_norm) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let mut adj: HashMap<&str, Vec<&NanoLateralGraphEdge>> = HashMap::new();
+    let mut rev_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in edges {
+        adj.entry(e.from_key.as_str()).or_default().push(e);
+        rev_adj
+            .entry(e.to_key.as_str())
+            .or_default()
+            .push(e.from_key.as_str());
+    }
+
+    let is_critical_target = |k: &str| -> bool {
+        if k == seed_norm {
+            return false;
+        }
+        node_by_key.get(k).is_some_and(|n| {
+            n.band == "critical" || matches!(n.role, "crown" | "crown-jewel")
+        })
+    };
+
+    // Reverse BFS from critical/crown targets (bounded by max hops) so intermediate
+    // hosts leading to a crown jewel outrank higher-volume dead-end branches.
+    let mut dist_to_critical: HashMap<&str, u32> = HashMap::new();
+    let mut rev_queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+    for n in nodes {
+        if is_critical_target(n.key.as_str()) {
+            dist_to_critical.insert(n.key.as_str(), 0);
+            rev_queue.push_back(n.key.as_str());
+        }
+    }
+    while let Some(u) = rev_queue.pop_front() {
+        let d = dist_to_critical[u];
+        if d as usize >= LATERAL_CRITICAL_PATH_MAX_HOPS {
+            continue;
+        }
+        if let Some(preds) = rev_adj.get(u) {
+            for &prev in preds {
+                if !dist_to_critical.contains_key(prev) {
+                    dist_to_critical.insert(prev, d + 1);
+                    rev_queue.push_back(prev);
+                }
+            }
+        }
+    }
+
+    let mut path: Vec<String> = vec![seed_node.id.clone()];
+    let mut path_keys: Vec<&str> = vec![seed_norm];
+    let mut path_edges: Vec<[String; 2]> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(seed_norm);
+    let mut current: &str = seed_norm;
+
+    for step in 0..LATERAL_CRITICAL_PATH_MAX_HOPS {
+        let remaining_hops = (LATERAL_CRITICAL_PATH_MAX_HOPS - step) as u32;
+        let Some(neighbors) = adj.get(current) else {
+            break;
+        };
+
+        let mut best: Option<&NanoLateralGraphEdge> = None;
+        let mut best_score: Option<(u8, i32, i32, i32, u8, u64, u64, std::cmp::Reverse<&str>)> =
+            None;
+
+        for &e in neighbors {
+            let to_key = e.to_key.as_str();
+            if visited.contains(to_key) {
+                continue;
+            }
+            let Some(target_node) = node_by_key.get(to_key) else {
+                continue;
+            };
+            let target_tier: u8 = if is_critical_target(to_key) {
+                2
+            } else if dist_to_critical
+                .get(to_key)
+                .is_some_and(|&d| d < remaining_hops)
+            {
+                1
+            } else {
+                0
+            };
+            let neg_dist: i32 = if target_tier == 1 {
+                -(dist_to_critical[to_key] as i32)
+            } else {
+                0
+            };
+            let score = (
+                target_tier,
+                neg_dist,
+                lateral_role_rank(target_node.role),
+                lateral_band_rank(target_node.band),
+                u8::from(target_node.kind == "host"),
+                e.count,
+                target_node.events,
+                std::cmp::Reverse(to_key),
+            );
+            if best_score.is_none_or(|cur| score > cur) {
+                best_score = Some(score);
+                best = Some(e);
+            }
+        }
+
+        let Some(chosen) = best else {
+            break;
+        };
+        let to_key = chosen.to_key.as_str();
+        path.push(chosen.to.clone());
+        path_keys.push(to_key);
+        path_edges.push([chosen.from.clone(), chosen.to.clone()]);
+        visited.insert(to_key);
+
+        if node_by_key
+            .get(to_key)
+            .is_some_and(|n| matches!(n.role, "crown" | "crown-jewel"))
+        {
+            break;
+        }
+        current = to_key;
+    }
+
+    let reaches_something_critical = path_keys.iter().skip(1).any(|&k| is_critical_target(k));
+    if !reaches_something_critical {
+        return (Vec::new(), Vec::new());
+    }
+
+    (path, path_edges)
+}
+
+fn prune_nano_lateral_graph(
+    nodes: &mut Vec<NanoLateralNode>,
+    edges: &mut Vec<NanoLateralGraphEdge>,
+    protected: &HashSet<String>,
+) -> bool {
+    let total = nodes.len();
+    let hop_overflow = {
+        let mut counts: HashMap<u32, usize> = HashMap::new();
+        for n in nodes.iter() {
+            *counts.entry(n.hop).or_insert(0) += 1;
+        }
+        counts.values().any(|&c| c > LATERAL_MAX_NODES_PER_HOP)
+    };
+    if total <= LATERAL_MAX_TOTAL_NODES && !hop_overflow {
+        return false;
+    }
+
+    let mut by_hop: BTreeMap<u32, Vec<NanoLateralNode>> = BTreeMap::new();
+    for n in nodes.drain(..) {
+        by_hop.entry(n.hop).or_default().push(n);
+    }
+
+    let mut kept: Vec<NanoLateralNode> = Vec::new();
+    for (_hop, bucket) in by_hop {
+        let (mut preserved, mut rest): (Vec<_>, Vec<_>) = bucket
+            .into_iter()
+            .partition(|n| protected.contains(&n.key));
+        rest.sort_by(|a, b| {
+            lateral_band_rank(b.band)
+                .cmp(&lateral_band_rank(a.band))
+                .then_with(|| lateral_role_rank(b.role).cmp(&lateral_role_rank(a.role)))
+                .then_with(|| (b.kind == "host").cmp(&(a.kind == "host")))
+                .then_with(|| b.events.cmp(&a.events))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        let per_hop_budget = LATERAL_MAX_NODES_PER_HOP.saturating_sub(preserved.len());
+        rest.truncate(per_hop_budget);
+        kept.append(&mut preserved);
+        kept.append(&mut rest);
+    }
+
+    if kept.len() > LATERAL_MAX_TOTAL_NODES {
+        kept.sort_by(|a, b| {
+            let ap = protected.contains(&a.key);
+            let bp = protected.contains(&b.key);
+            bp.cmp(&ap)
+                .then_with(|| lateral_band_rank(b.band).cmp(&lateral_band_rank(a.band)))
+                .then_with(|| lateral_role_rank(b.role).cmp(&lateral_role_rank(a.role)))
+                .then_with(|| (b.kind == "host").cmp(&(a.kind == "host")))
+                .then_with(|| b.events.cmp(&a.events))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        kept.truncate(LATERAL_MAX_TOTAL_NODES);
+    }
+
+    *nodes = kept;
+    let surviving: HashSet<&str> = nodes.iter().map(|n| n.key.as_str()).collect();
+    edges.retain(|e| surviving.contains(e.from_key.as_str()) && surviving.contains(e.to_key.as_str()));
+
+    nodes.len() < total
+}
+
 fn build_nano_lateral_output(
     edges: &[NanoLateralEdge],
     seed_field: &str,
@@ -12891,74 +13647,64 @@ fn build_nano_lateral_output(
     lateral_info: &nanosiem_core::search::query_processing::LateralCommandInfo,
     elapsed_ms: u128,
 ) -> (Value, Vec<Value>) {
+    use nanosiem_core::query::LateralSeedType;
     use serde_json::json;
 
-    let seed_kind = if seed_field.contains("user") {
+    let seed_kind = if seed_field.contains("user")
+        || lateral_info.seed_type == LateralSeedType::User
+    {
         "user"
     } else {
         "host"
     };
-    let seed_norm = normalize_short_host(seed_value);
-    let mut nodes_map: BTreeMap<String, (String, &'static str, u32, u64, String)> = BTreeMap::new();
-    let mut agg_edges: BTreeMap<(String, String, String), (u64, String, String)> = BTreeMap::new();
+    let seed_ip_parsed = if seed_kind == "user" {
+        None
+    } else {
+        parse_lateral_ip(seed_value)
+    };
+    let seed_norm = if seed_kind == "user" {
+        seed_value.trim().to_ascii_lowercase()
+    } else if let Some(ip) = seed_ip_parsed {
+        ip.to_string()
+    } else {
+        normalize_short_host(seed_value)
+    };
+
+    let mut nodes_map: BTreeMap<String, NanoLateralNodeAcc> = BTreeMap::new();
+    // (src_key, dst_key, mockup_method) -> aggregated edge metrics
+    let mut agg_edges: BTreeMap<(String, String, String), NanoLateralEdgeAcc> = BTreeMap::new();
     let mut unique_hosts: BTreeSet<String> = BTreeSet::new();
-    let mut evidence: BTreeMap<String, Value> = BTreeMap::new();
+    // Evidence keyed by normalized node key; mapped to surviving display IDs after pruning.
+    let mut evidence_by_key: BTreeMap<String, Value> = BTreeMap::new();
+    let mut kept_edges: Vec<&NanoLateralEdge> = Vec::with_capacity(edges.len());
 
-    nodes_map.insert(
-        seed_norm.clone(),
-        (seed_value.to_string(), seed_kind, 0, 0, "00:00".to_string()),
-    );
+    let seed_node_kind = if seed_kind == "user" {
+        "user"
+    } else if seed_ip_parsed.is_some() {
+        "ip"
+    } else {
+        "host"
+    };
+    if !seed_norm.is_empty() {
+        nodes_map.insert(
+            seed_norm.clone(),
+            NanoLateralNodeAcc {
+                label: seed_value.to_string(),
+                kind: seed_node_kind,
+                hop: 0,
+                events: 0,
+                first_ts_ms: None,
+                first_seen: String::new(),
+            },
+        );
+    }
 
-    for e in edges {
-        let src_label = if !e.src_host.is_empty() {
-            e.src_host.clone()
-        } else {
-            e.src_ip.clone()
-        };
-        let dst_label = if !e.dest_host.is_empty() {
-            e.dest_host.clone()
-        } else {
-            e.dest_ip.clone()
-        };
-        if !src_label.is_empty() {
-            unique_hosts.insert(normalize_short_host(&src_label));
-        }
-        if !dst_label.is_empty() {
-            unique_hosts.insert(normalize_short_host(&dst_label));
-        }
-        let hhmm = e
-            .timestamp
-            .get(11..16)
-            .unwrap_or("00:00")
-            .to_string();
-
-        let src_key = normalize_short_host(&src_label);
-        let dst_key = normalize_short_host(&dst_label);
-
-        let se = nodes_map.entry(src_key.clone()).or_insert_with(|| {
-            (src_label.clone(), "host", e.hop_number, 0, hhmm.clone())
-        });
-        se.2 = se.2.min(e.hop_number);
-        se.3 += 1;
-
-        let de = nodes_map.entry(dst_key.clone()).or_insert_with(|| {
-            (dst_label.clone(), "host", e.hop_number + 1, 0, hhmm.clone())
-        });
-        de.2 = de.2.min(e.hop_number + 1);
-        de.3 += 1;
-
-        let m_full = format!("{}-{}", e.method, e.method_detail);
-        let detail = if !e.user.is_empty() {
-            format!("{} · {}", e.method_detail, e.user)
-        } else {
-            e.method_detail.clone()
-        };
-        let ae = agg_edges
-            .entry((src_label.clone(), dst_label.clone(), m_full))
-            .or_insert_with(|| (0, hhmm.clone(), detail));
-        ae.0 += 1;
-
-        let ev_entry = evidence.entry(dst_label.clone()).or_insert_with(|| {
+    let push_ev = |map: &mut BTreeMap<String, Value>,
+                   node_key: &str,
+                   e: &NanoLateralEdge,
+                   hhmm: &str,
+                   counterpart: &str| {
+        let ev_entry = map.entry(node_key.to_string()).or_insert_with(|| {
             json!({ "auth": [], "network": [], "process": [] })
         });
         let tab = match e.method.as_str() {
@@ -12967,66 +13713,439 @@ fn build_nano_lateral_output(
             _ => "network",
         };
         if let Some(arr) = ev_entry.get_mut(tab).and_then(Value::as_array_mut) {
-            if arr.len() < 12 {
+            if arr.len() < LATERAL_EVIDENCE_PER_TAB {
                 arr.push(json!({
                     "at": hhmm,
                     "user": e.user,
-                    "source": src_label,
-                    "peer": dst_label,
+                    "logonType": e.auth_type,
+                    "source": counterpart,
+                    "peer": counterpart,
                     "port": e.dest_port,
+                    "proto": e.method_detail,
                     "result": e.auth_result,
                     "name": e.process_name,
+                    "host": counterpart,
                 }));
+            }
+        }
+    };
+
+    let mut min_ts_ms: Option<i64> = None;
+    let mut max_ts_ms: Option<i64> = None;
+
+    for e in edges {
+        let raw_src_label = resolve_lateral_endpoint(&e.src_host, &e.src_ip);
+        let raw_dst_label = resolve_lateral_endpoint(&e.dest_host, &e.dest_ip);
+        if is_lateral_noise_endpoint(&raw_src_label)
+            || is_lateral_noise_endpoint(&raw_dst_label)
+            || is_lateral_noise_ip(&e.src_ip)
+            || is_lateral_noise_ip(&e.dest_ip)
+        {
+            continue;
+        }
+
+        // For IP-seeded graphs, bind hostname-bearing edges whose src_ip / dest_ip matches the
+        // seed IP directly onto `seed_norm` (preserving `seed_value` as the node ID so `seedId`
+        // matches in LateralGraph and the seed is never stranded as an isolated hop-0 island).
+        let src_is_ip_seed = seed_node_kind == "ip"
+            && !seed_norm.is_empty()
+            && (ip_matches_lateral_seed(&e.src_ip, seed_ip_parsed, seed_value)
+                || ip_matches_lateral_seed(&raw_src_label, seed_ip_parsed, seed_value));
+        let dst_is_ip_seed = seed_node_kind == "ip"
+            && !seed_norm.is_empty()
+            && (ip_matches_lateral_seed(&e.dest_ip, seed_ip_parsed, seed_value)
+                || ip_matches_lateral_seed(&raw_dst_label, seed_ip_parsed, seed_value));
+
+        let (src_key, src_label, src_kind) = if src_is_ip_seed {
+            (seed_norm.clone(), seed_value.to_string(), "ip")
+        } else {
+            let parsed_ip = parse_lateral_ip(&raw_src_label);
+            let k = parsed_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| normalize_short_host(&raw_src_label));
+            let kind = if parsed_ip.is_some() { "ip" } else { "host" };
+            (k, raw_src_label, kind)
+        };
+        let (dst_key, dst_label, dst_kind) = if dst_is_ip_seed {
+            (seed_norm.clone(), seed_value.to_string(), "ip")
+        } else {
+            let parsed_ip = parse_lateral_ip(&raw_dst_label);
+            let k = parsed_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| normalize_short_host(&raw_dst_label));
+            let kind = if parsed_ip.is_some() { "ip" } else { "host" };
+            (k, raw_dst_label, kind)
+        };
+
+        if src_key.is_empty() || dst_key.is_empty() || src_key == dst_key {
+            continue;
+        }
+
+        kept_edges.push(e);
+        if e.ts_ms > 0 {
+            min_ts_ms = Some(min_ts_ms.map_or(e.ts_ms, |m| m.min(e.ts_ms)));
+            max_ts_ms = Some(max_ts_ms.map_or(e.ts_ms, |m| m.max(e.ts_ms)));
+        }
+
+        unique_hosts.insert(src_key.clone());
+        unique_hosts.insert(dst_key.clone());
+
+        let hhmm = e
+            .timestamp
+            .get(11..16)
+            .unwrap_or("—")
+            .to_string();
+
+        // For user-seeded graphs, the user seed owns hop 0 (`SEED`), so origin hosts sit at
+        // hop 1 and targets at hop 2+ (shifted by +1).
+        let hop_offset: u32 = u32::from(seed_kind == "user");
+        let src_hop = e.hop_number.saturating_add(hop_offset);
+        let dst_hop = e.hop_number.saturating_add(hop_offset + 1);
+
+        let se = nodes_map
+            .entry(src_key.clone())
+            .or_insert_with(|| NanoLateralNodeAcc {
+                label: src_label.clone(),
+                kind: src_kind,
+                hop: src_hop,
+                events: 0,
+                first_ts_ms: None,
+                first_seen: String::new(),
+            });
+        se.hop = se.hop.min(src_hop);
+        se.events += 1;
+        update_lateral_first_seen(&mut se.first_ts_ms, &mut se.first_seen, e.ts_ms, &hhmm);
+
+        let de = nodes_map
+            .entry(dst_key.clone())
+            .or_insert_with(|| NanoLateralNodeAcc {
+                label: dst_label.clone(),
+                kind: dst_kind,
+                hop: dst_hop,
+                events: 0,
+                first_ts_ms: None,
+                first_seen: String::new(),
+            });
+        de.hop = de.hop.min(dst_hop);
+        de.events += 1;
+        update_lateral_first_seen(&mut de.first_ts_ms, &mut de.first_seen, e.ts_ms, &hhmm);
+
+        let m_full = lateral_mockup_method(&e.method, &e.method_detail);
+        let detail = if !e.user.is_empty() && e.method == "auth" {
+            if !e.auth_type.is_empty() {
+                format!("{} · {} · as {}", e.method_detail, e.auth_type, e.user)
+            } else {
+                format!("{} · as {}", e.method_detail, e.user)
+            }
+        } else if !e.user.is_empty() {
+            format!("{} · {}", e.method_detail, e.user)
+        } else {
+            e.method_detail.clone()
+        };
+
+        // Connect user seed (hop 0) to hop-0 origin hosts authored by the seed user so
+        // critical-path traversal starts from `seed_norm` and protects the origin chain.
+        if seed_kind == "user"
+            && e.hop_number == 0
+            && !seed_norm.is_empty()
+            && src_key != seed_norm
+            && e.user.trim().eq_ignore_ascii_case(seed_value.trim())
+        {
+            if let Some(seed_acc) = nodes_map.get_mut(&seed_norm) {
+                seed_acc.events += 1;
+                update_lateral_first_seen(
+                    &mut seed_acc.first_ts_ms,
+                    &mut seed_acc.first_seen,
+                    e.ts_ms,
+                    &hhmm,
+                );
+            }
+            let origin_detail = format!("identity observed · {}", seed_value.trim());
+            let oe = agg_edges
+                .entry((seed_norm.clone(), src_key.clone(), m_full.clone()))
+                .or_insert_with(|| NanoLateralEdgeAcc {
+                    count: 0,
+                    first_ts_ms: None,
+                    first_seen: String::new(),
+                    detail: origin_detail,
+                });
+            oe.count += 1;
+            update_lateral_first_seen(&mut oe.first_ts_ms, &mut oe.first_seen, e.ts_ms, &hhmm);
+            push_ev(&mut evidence_by_key, &seed_norm, e, &hhmm, &src_label);
+        }
+
+        let ae = agg_edges
+            .entry((src_key.clone(), dst_key.clone(), m_full))
+            .or_insert_with(|| NanoLateralEdgeAcc {
+                count: 0,
+                first_ts_ms: None,
+                first_seen: String::new(),
+                detail,
+            });
+        ae.count += 1;
+        update_lateral_first_seen(&mut ae.first_ts_ms, &mut ae.first_seen, e.ts_ms, &hhmm);
+
+        push_ev(&mut evidence_by_key, &src_key, e, &hhmm, &dst_label);
+        push_ev(&mut evidence_by_key, &dst_key, e, &hhmm, &src_label);
+    }
+
+    // Compute directed degrees across aggregated edges for role inference.
+    let mut in_deg: HashMap<String, u32> = HashMap::new();
+    let mut out_deg: HashMap<String, u32> = HashMap::new();
+    for (from_key, to_key, _) in agg_edges.keys() {
+        *out_deg.entry(from_key.clone()).or_default() += 1;
+        *in_deg.entry(to_key.clone()).or_default() += 1;
+    }
+
+    let id_to_display: HashMap<String, String> = nodes_map
+        .iter()
+        .map(|(k, acc)| (k.clone(), acc.label.clone()))
+        .collect();
+
+    let mut nodes: Vec<NanoLateralNode> = nodes_map
+        .iter()
+        .map(|(k, acc)| {
+            let label = &acc.label;
+            let kind = acc.kind;
+            let hop = acc.hop;
+            let count = acc.events;
+            let first_seen = &acc.first_seen;
+            let in_d = *in_deg.get(k).unwrap_or(&0);
+            let out_d = *out_deg.get(k).unwrap_or(&0);
+            let is_seed = k == &seed_norm;
+            let is_crown_id = k == "krbtgt" || k.contains("ntds.dit");
+            let is_crown_host = kind == "host" && is_lateral_crown_jewel_host(k);
+
+            let role = if is_seed {
+                "seed"
+            } else if is_crown_id {
+                "crown-jewel"
+            } else if is_crown_host {
+                "crown"
+            } else {
+                match kind {
+                    "user" => "identity",
+                    "process" => "tooling",
+                    "ip" => "edge",
+                    _ => {
+                        if out_d == 0 && in_d > 0 {
+                            "dead-end"
+                        } else if out_d >= 2 && in_d >= 1 {
+                            "pivot"
+                        } else {
+                            "spread"
+                        }
+                    }
+                }
+            };
+
+            let band = if k.contains("krbtgt") || k.contains("ntds") || is_crown_host {
+                "critical"
+            } else if kind == "ip" {
+                if in_d >= 1 && out_d >= 1 {
+                    "medium"
+                } else {
+                    "low"
+                }
+            } else if role == "pivot" || hop >= 2 {
+                "high"
+            } else {
+                "medium"
+            };
+
+            let mut flags: Vec<&'static str> = Vec::new();
+            if role == "crown-jewel" {
+                flags.push("golden-ticket-risk");
+            } else if role == "crown" && band == "critical" {
+                if is_lateral_dc_host(k) {
+                    flags.push("ntds-touched");
+                } else {
+                    flags.push("crown-asset");
+                }
+            }
+
+            let sub = match kind {
+                "user" => lateral_user_sub(label),
+                "ip" => {
+                    if is_lateral_internal_ip(label) {
+                        "internal address"
+                    } else {
+                        "external address"
+                    }
+                }
+                _ => lateral_host_sub(k),
+            };
+
+            NanoLateralNode {
+                key: k.clone(),
+                id: label.clone(),
+                kind,
+                hop,
+                label: label.clone(),
+                sub,
+                band,
+                role,
+                first_seen: if first_seen.is_empty() {
+                    "—".to_string()
+                } else {
+                    first_seen.clone()
+                },
+                events: count,
+                flags,
+            }
+        })
+        .collect();
+
+    let node_band: HashMap<String, &'static str> =
+        nodes.iter().map(|n| (n.key.clone(), n.band)).collect();
+
+    let mut graph_edges: Vec<NanoLateralGraphEdge> = agg_edges
+        .into_iter()
+        .filter_map(|((from_key, to_key, method), acc)| {
+            let from = id_to_display.get(&from_key)?.clone();
+            let to = id_to_display.get(&to_key)?.clone();
+            let band = lateral_max_band(
+                *node_band.get(&from_key).unwrap_or(&"low"),
+                *node_band.get(&to_key).unwrap_or(&"low"),
+            );
+            Some(NanoLateralGraphEdge {
+                from_key,
+                to_key,
+                from,
+                to,
+                method,
+                detail: acc.detail,
+                count: acc.count,
+                first_ts_ms: acc.first_ts_ms,
+                first_seen: if acc.first_seen.is_empty() {
+                    "—".to_string()
+                } else {
+                    acc.first_seen
+                },
+                band,
+            })
+        })
+        .collect();
+    graph_edges.sort_by(|a, b| {
+        a.first_ts_ms
+            .unwrap_or(i64::MAX)
+            .cmp(&b.first_ts_ms.unwrap_or(i64::MAX))
+            .then_with(|| a.first_seen.cmp(&b.first_seen))
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| a.method.cmp(&b.method))
+    });
+
+    // Compute critical path BEFORE pruning so seed + critical chain are always preserved.
+    let (critical_path, critical_edges) =
+        compute_nano_critical_path(&seed_norm, &nodes, &graph_edges);
+
+    let original_node_count = nodes.len();
+    let mut protected: HashSet<String> = HashSet::new();
+    if !seed_norm.is_empty() {
+        protected.insert(seed_norm.clone());
+    }
+    for id in &critical_path {
+        let key = if id.eq_ignore_ascii_case(seed_value) {
+            seed_norm.clone()
+        } else {
+            parse_lateral_ip(id)
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| normalize_short_host(id))
+        };
+        protected.insert(key);
+    }
+    let pruned = prune_nano_lateral_graph(&mut nodes, &mut graph_edges, &protected);
+
+    // Final display ordering: hop ASC, band DESC, role DESC, named host before IP, events DESC, label ASC.
+    // Guarantees crown/critical/high-signal hosts sit right at the top of every hop column!
+    nodes.sort_by(|a, b| {
+        a.hop
+            .cmp(&b.hop)
+            .then_with(|| lateral_band_rank(b.band).cmp(&lateral_band_rank(a.band)))
+            .then_with(|| lateral_role_rank(b.role).cmp(&lateral_role_rank(a.role)))
+            .then_with(|| (b.kind == "host").cmp(&(a.kind == "host")))
+            .then_with(|| b.events.cmp(&a.events))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    let surviving_keys: HashSet<&str> = nodes.iter().map(|n| n.key.as_str()).collect();
+    let mut evidence: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, ev) in evidence_by_key {
+        if surviving_keys.contains(k.as_str()) {
+            if let Some(display) = id_to_display.get(&k) {
+                evidence.insert(display.clone(), ev);
             }
         }
     }
 
-    let mut nodes: Vec<Value> = nodes_map
+    let max_hop = nodes.iter().map(|n| n.hop).max().unwrap_or(0);
+    let reach_critical = nodes.iter().filter(|n| n.band == "critical").count();
+    let reach_crown = nodes
         .iter()
-        .map(|(k, (label, kind, hop, count, first_seen))| {
-            let role = if k == &seed_norm { "seed" } else { "pivot" };
-            let band = if *hop >= 2 { "high" } else { "medium" };
+        .filter(|n| matches!(n.role, "crown" | "crown-jewel"))
+        .count();
+    let dead_ends = nodes.iter().filter(|n| n.role == "dead-end").count();
+
+    let (window_start, window_end, window_label) = match (min_ts_ms, max_ts_ms) {
+        (Some(lo), Some(hi)) => {
+            let start_rfc = format_epoch_ms_rfc3339(lo);
+            let end_rfc = format_epoch_ms_rfc3339(hi);
+            let ws = start_rfc.get(11..16).unwrap_or("—").to_string();
+            let we = end_rfc.get(11..16).unwrap_or("—").to_string();
+            let secs = hi.saturating_sub(lo).max(0) / 1000;
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let dur = if h > 0 {
+                format!("{h}h {m}m")
+            } else {
+                format!("{m}m")
+            };
+            let label = format!("{ws} — {we} · {dur}");
+            (ws, we, label)
+        }
+        _ => (String::new(), String::new(), String::new()),
+    };
+
+    let nodes_json: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            let mut obj = json!({
+                "id": n.id,
+                "type": n.kind,
+                "hop": n.hop,
+                "label": n.label,
+                "sub": n.sub,
+                "band": n.band,
+                "role": n.role,
+                "firstSeen": n.first_seen,
+                "events": n.events,
+            });
+            if !n.flags.is_empty() {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("flags".to_string(), json!(n.flags));
+                }
+            }
+            obj
+        })
+        .collect();
+
+    let graph_edges_json: Vec<Value> = graph_edges
+        .iter()
+        .map(|e| {
             json!({
-                "id": label,
-                "type": kind,
-                "hop": hop,
-                "label": label,
-                "sub": kind,
-                "band": band,
-                "role": role,
-                "firstSeen": first_seen,
-                "events": count,
+                "from": e.from,
+                "to": e.to,
+                "method": e.method,
+                "detail": e.detail,
+                "count": e.count,
+                "firstSeen": e.first_seen,
+                "band": e.band,
             })
         })
         .collect();
-    nodes.sort_by_key(|n| n["hop"].as_u64().unwrap_or(0));
 
-    let graph_edges: Vec<Value> = agg_edges
-        .into_iter()
-        .map(|((from, to, method), (count, first_seen, detail))| {
-            json!({
-                "from": from,
-                "to": to,
-                "method": method,
-                "detail": detail,
-                "count": count,
-                "firstSeen": first_seen,
-                "band": "medium",
-            })
-        })
-        .collect();
-
-    let max_hop = nodes
-        .iter()
-        .filter_map(|n| n["hop"].as_u64())
-        .max()
-        .unwrap_or(0);
     let method_names: Vec<&str> = lateral_info.methods.iter().map(|m| m.as_str()).collect();
-    let critical_path: Vec<String> = nodes
-        .iter()
-        .filter_map(|n| n["id"].as_str().map(str::to_string))
-        .collect();
-
     let meta_row = json!({
         "_display_type": "lateral",
         "_lateral_config": {
@@ -13034,36 +14153,36 @@ fn build_nano_lateral_output(
             "seed_value": seed_value,
             "max_hops": lateral_info.max_hops,
             "methods": method_names,
-            "total_edges": edges.len(),
+            "total_edges": kept_edges.len(),
             "unique_hosts": unique_hosts.len(),
             "elapsed_ms": elapsed_ms,
         },
         "_lateral_graph": {
-            "nodes": nodes,
-            "edges": graph_edges,
+            "nodes": nodes_json,
+            "edges": graph_edges_json,
             "critical_path": critical_path,
-            "critical_edges": [],
+            "critical_edges": critical_edges,
             "evidence": evidence,
             "summary": {
                 "seed": { "kind": seed_kind, "id": seed_value },
                 "method": "auto",
                 "maxHops": max_hop,
-                "windowLabel": "",
-                "windowStart": edges.first().map(|e| e.timestamp.clone()).unwrap_or_default(),
-                "windowEnd": edges.last().map(|e| e.timestamp.clone()).unwrap_or_default(),
+                "windowLabel": window_label,
+                "windowStart": window_start,
+                "windowEnd": window_end,
                 "hops": max_hop,
-                "nodes": nodes_map.len(),
-                "edges": edges.len(),
-                "reachCritical": 0,
-                "reachCrown": 0,
-                "deadEnds": 0,
-                "truncated": false,
-                "originalNodes": nodes_map.len(),
+                "nodes": nodes.len(),
+                "edges": graph_edges.len(),
+                "reachCritical": reach_critical,
+                "reachCrown": reach_crown,
+                "deadEnds": dead_ends,
+                "truncated": pruned,
+                "originalNodes": original_node_count,
             }
         }
     });
 
-    let edge_rows: Vec<Value> = edges
+    let edge_rows: Vec<Value> = kept_edges
         .iter()
         .map(|e| {
             json!({
@@ -14848,15 +15967,77 @@ fn extract_risk_row_mitre_tactics(row: &Value) -> Vec<String> {
     out
 }
 
-fn seed_asset_identity_json(identifier_field: &str, identifier_value: &str) -> Value {
-    let f = identifier_field.to_ascii_lowercase();
-    let (ip, hostname, user) = if f.contains("ip") {
-        (Some(identifier_value), None, None)
-    } else if f.contains("user") {
-        (None, None, Some(identifier_value))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetPrimaryKind {
+    Host,
+    Ip,
+    User,
+}
+
+fn classify_asset_identifier_kind(field: &str, value: &str) -> AssetPrimaryKind {
+    let field_lower = field.trim().to_ascii_lowercase();
+    match field_lower.as_str() {
+        "src_ip"
+        | "dest_ip"
+        | "dst_ip"
+        | "ip"
+        | "src_endpoint.ip"
+        | "dst_endpoint.ip"
+        | "device.ip" => AssetPrimaryKind::Ip,
+        "src_host"
+        | "dest_host"
+        | "dst_host"
+        | "host"
+        | "hostname"
+        | "device.hostname"
+        | "src_endpoint.hostname"
+        | "dst_endpoint.hostname" => AssetPrimaryKind::Host,
+        "user"
+        | "username"
+        | "user.name"
+        | "actor.user.name"
+        | "target.user.name"
+        | "user.uid"
+        | "actor.user.uid"
+        | "target.user.uid"
+        | "user.email_addr"
+        | "actor.user.email_addr"
+        | "target.user.email_addr" => AssetPrimaryKind::User,
+        _ => {
+            let val_trimmed = value.trim();
+            if val_trimmed.parse::<std::net::IpAddr>().is_ok() {
+                AssetPrimaryKind::Ip
+            } else if val_trimmed.contains('@') {
+                AssetPrimaryKind::User
+            } else {
+                AssetPrimaryKind::Host
+            }
+        }
+    }
+}
+
+/// True for local/system OCSF classes (`category_uid == 1` System or `class_uid == 4004` DHCP)
+/// where `src_endpoint.ip` without `dst_endpoint.*` plausibly identifies the reporting device
+/// when `device.ip` is omitted. Inbound-client classes (Auth 3xxx, Network 4001, HTTP 4002,
+/// DNS 4003, API 6xxx) must NOT adopt `src_endpoint.ip` as the reporting host's own IP unless
+/// `src_endpoint.hostname` matches `device.hostname`.
+#[inline]
+fn is_local_host_src_ip_class(class_uid: u32, category_uid: u32) -> bool {
+    let eff_cat = if category_uid != 0 {
+        category_uid
     } else {
-        (None, Some(identifier_value), None)
+        class_uid / 1000
     };
+    eff_cat == 1 || class_uid == 4004
+}
+
+fn seed_asset_identity_json(identifier_field: &str, identifier_value: &str) -> Value {
+    let (ip, hostname, user) =
+        match classify_asset_identifier_kind(identifier_field, identifier_value) {
+            AssetPrimaryKind::Ip => (Some(identifier_value), None, None),
+            AssetPrimaryKind::User => (None, None, Some(identifier_value)),
+            AssetPrimaryKind::Host => (None, Some(identifier_value), None),
+        };
     serde_json::json!({
         "ip": ip,
         "hostname": hostname,
@@ -14884,36 +16065,130 @@ fn build_identities_from_events(
         identity_gap_secs: Option<i64>,
         identity_candidates: Option<Value>,
     }
+    let primary_kind = classify_asset_identifier_kind(identifier_field, identifier_value);
+    let primary_lower = identifier_value.trim().to_ascii_lowercase();
     let mut grouped: BTreeMap<(String, String, String), IdentityAgg> = BTreeMap::new();
     for ev in events {
         let Some(obj) = ev.as_object() else {
             continue;
         };
-        let host = obj
-            .get("device.hostname")
-            .or_else(|| obj.get("src_endpoint.hostname"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let first_non_empty = |keys: &[&str]| -> String {
-            keys.iter()
-                .filter_map(|k| obj.get(*k).and_then(Value::as_str).map(str::trim))
-                .find(|s| !s.is_empty())
-                .unwrap_or("")
-                .to_string()
+        let clean_str = |key: &str| -> Option<&str> {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !is_placeholder_asset_value(s))
         };
-        let ip = first_non_empty(&["src_endpoint.ip", "device.ip"]);
-        // Account name first; the account uid / email address identify the same principal when
-        // the producer carries no name (they never describe a host).
-        let user = first_non_empty(&[
-            "actor.user.name",
-            "user.name",
-            "actor.user.uid",
-            "user.uid",
-            "actor.user.email_addr",
-            "user.email_addr",
-        ]);
+        let clean_ip = |key: &str| -> Option<&str> {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !is_non_routable_asset_ip(s))
+        };
+        let device_host = clean_str("device.hostname");
+        let src_host = clean_str("src_endpoint.hostname");
+        let dst_host = clean_str("dst_endpoint.hostname");
+        let effective_host = device_host.or(src_host);
+
+        let device_ip = clean_ip("device.ip");
+        let src_ip = clean_ip("src_endpoint.ip");
+        let dst_ip = clean_ip("dst_endpoint.ip");
+        let has_dst_ip = clean_str("dst_endpoint.ip").is_some();
+
+        let (host, ip) = if primary_kind == AssetPrimaryKind::Ip && !primary_lower.is_empty() {
+            // IP-centric investigation: bind ONLY to the endpoint slot that carries `primary_lower`,
+            // never misattributing the reporting host's `device.hostname`/`device.ip` to a remote
+            // `src_endpoint.ip` or `dst_endpoint.ip`!
+            if let Some(dip) = device_ip.filter(|ip| ip.eq_ignore_ascii_case(&primary_lower)) {
+                (device_host.unwrap_or("").to_string(), dip.to_string())
+            } else if let Some(sip) = src_ip.filter(|ip| ip.eq_ignore_ascii_case(&primary_lower)) {
+                (src_host.unwrap_or("").to_string(), sip.to_string())
+            } else if let Some(tip) = dst_ip.filter(|ip| ip.eq_ignore_ascii_case(&primary_lower)) {
+                (dst_host.unwrap_or("").to_string(), tip.to_string())
+            } else {
+                continue;
+            }
+        } else {
+            // On a host query, skip inbound rows reported by another host (or with no
+            // source/device host, which only matched via `dst_endpoint.hostname`) so
+            // remote peers never pollute this host's `identities`.
+            if primary_kind == AssetPrimaryKind::Host && !primary_lower.is_empty() {
+                match effective_host {
+                    Some(h) if host_matches_family(h, &primary_lower) => {}
+                    _ => continue,
+                }
+            }
+
+            let src_host_conflicts_device = match (device_host, src_host) {
+                (Some(dh), Some(sh)) => !host_matches_family(sh, dh),
+                _ => false,
+            };
+            let src_matches_device = match (device_host, src_host) {
+                (Some(dh), Some(sh)) => host_matches_family(sh, dh),
+                _ => false,
+            };
+            let class_uid = obj.get("class_uid").and_then(json_to_u64).unwrap_or(0) as u32;
+            let category_uid = obj
+                .get("category_uid")
+                .and_then(json_to_u64)
+                .unwrap_or_else(|| (class_uid / 1000) as u64) as u32;
+
+            // Read `device.ip` FIRST (the reporting host's own IP). Only fall back to
+            // `src_endpoint.ip` when `device.ip` is absent AND `device.hostname` is empty,
+            // `src_endpoint.hostname` matches `device.hostname`, OR the event is a local
+            // System (category 1) / DHCP (4004) row with no `dst_endpoint.*` and no
+            // conflicting `src_endpoint.hostname`.
+            let chosen_ip = if let Some(dip) = device_ip {
+                dip.to_string()
+            } else if let Some(sip) = src_ip {
+                let local_event_no_conflict = is_local_host_src_ip_class(class_uid, category_uid)
+                    && !has_dst_ip
+                    && dst_host.is_none()
+                    && !src_host_conflicts_device;
+                let allow_src_ip =
+                    device_host.is_none() || src_matches_device || local_event_no_conflict;
+                if allow_src_ip {
+                    sip.to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            (effective_host.unwrap_or("").to_string(), chosen_ip)
+        };
+
+        // User extraction:
+        // - On a User query, inspect all 9 OCSF user columns and prefer the slot matching
+        //   `primary_lower` (`user_matches_principal`) so `actor.user.name="SYSTEM"` never
+        //   shadows `user.name="adm.r.cruz"` or `target.user.name="adm.r.cruz"`.
+        // - On Host/IP queries, read account name first then uid/email (filtering placeholders).
+        let user = if primary_kind == AssetPrimaryKind::User && !primary_lower.is_empty() {
+            let Some(matched) = ASSET_USER_IDENTITY_COLUMNS
+                .iter()
+                .filter_map(|k| clean_str(k))
+                .find(|v| user_matches_principal(v, &primary_lower))
+            else {
+                continue;
+            };
+            matched.to_string()
+        } else {
+            [
+                "actor.user.name",
+                "user.name",
+                "target.user.name",
+                "actor.user.uid",
+                "user.uid",
+                "target.user.uid",
+                "actor.user.email_addr",
+                "user.email_addr",
+                "target.user.email_addr",
+            ]
+            .iter()
+            .filter_map(|k| clean_str(k))
+            .next()
+            .unwrap_or("")
+            .to_string()
+        };
         if host.is_empty() && ip.is_empty() && user.is_empty() {
             continue;
         }
@@ -15074,98 +16349,99 @@ fn collect_asset_identifiers(
     let mut hostnames: Vec<String> = Vec::new();
     let mut users: Vec<String> = Vec::new();
 
-    for ident in identities {
-        if let Some(ip) = ident
-            .get("ip")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let norm = ip.to_ascii_lowercase();
-            if !ips.contains(&norm) {
-                ips.push(norm);
-            }
-        }
-        if let Some(host) = ident
-            .get("hostname")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let norm = host.to_ascii_lowercase();
-            if !hostnames.contains(&norm) {
-                hostnames.push(norm);
-            }
-        }
-        if let Some(user) = ident
-            .get("user")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let norm = user.to_ascii_lowercase();
-            if !users.contains(&norm) {
-                users.push(norm);
-            }
+    let primary_kind = classify_asset_identifier_kind(identifier_field, identifier_value);
+    let val_trimmed = identifier_value.trim();
+    let val_lower = val_trimmed.to_ascii_lowercase();
+
+    if !val_trimmed.is_empty() {
+        match primary_kind {
+            AssetPrimaryKind::Ip => ips.push(val_lower.clone()),
+            AssetPrimaryKind::Host => hostnames.push(val_lower.clone()),
+            AssetPrimaryKind::User => users.push(val_lower.clone()),
         }
     }
 
-    let val_trimmed = identifier_value.trim();
-    if !val_trimmed.is_empty() {
-        let field_lower = identifier_field.trim().to_ascii_lowercase();
-        let val_lower = val_trimmed.to_ascii_lowercase();
-        match field_lower.as_str() {
-            "src_ip"
-            | "dest_ip"
-            | "dst_ip"
-            | "ip"
-            | "src_endpoint.ip"
-            | "dst_endpoint.ip"
-            | "device.ip" => {
-                if !ips.contains(&val_lower) {
-                    ips.push(val_lower);
-                }
-            }
-            "src_host"
-            | "dest_host"
-            | "dst_host"
-            | "host"
-            | "hostname"
-            | "device.hostname"
-            | "src_endpoint.hostname"
-            | "dst_endpoint.hostname" => {
-                if !hostnames.contains(&val_lower) {
-                    hostnames.push(val_lower);
-                }
-            }
-            "user"
-            | "username"
-            | "user.name"
-            | "actor.user.name"
-            | "target.user.name"
-            | "user.uid"
-            | "actor.user.uid"
-            | "target.user.uid"
-            | "user.email_addr"
-            | "actor.user.email_addr"
-            | "target.user.email_addr" => {
-                if !users.contains(&val_lower) {
-                    users.push(val_lower);
-                }
-            }
-            _ => {
-                // Fallback heuristic: an IP matches as IP, an email address as a user
-                // identifier (`*.user.email_addr`), anything else as a hostname.
-                if val_trimmed.parse::<std::net::IpAddr>().is_ok() {
-                    if !ips.contains(&val_lower) {
-                        ips.push(val_lower);
+    let seed_ip_routable = !val_trimmed.is_empty() && !is_non_routable_asset_ip(val_trimmed);
+
+    for ident in identities {
+        let reassignment_suspected = ident
+            .get("reassignment_suspected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_network_observed = ident
+            .get("identity_source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("network_observed"));
+        let ident_host = ident
+            .get("hostname")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !is_placeholder_asset_value(s));
+        let ident_ip = ident
+            .get("ip")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !is_non_routable_asset_ip(s));
+        let ident_user = ident
+            .get("user")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !is_placeholder_asset_value(s));
+
+        match primary_kind {
+            AssetPrimaryKind::Host => {
+                let host_matches = ident_host
+                    .is_some_and(|h| !val_lower.is_empty() && host_matches_family(h, &val_lower));
+                if host_matches {
+                    if let Some(host) = ident_host {
+                        let norm = host.to_ascii_lowercase();
+                        if !hostnames.contains(&norm) {
+                            hostnames.push(norm);
+                        }
                     }
-                } else if val_trimmed.contains('@') {
-                    if !users.contains(&val_lower) {
-                        users.push(val_lower);
+                    if !reassignment_suspected && !is_network_observed {
+                        if let Some(ip) = ident_ip {
+                            let norm = ip.to_ascii_lowercase();
+                            if !ips.contains(&norm) {
+                                ips.push(norm);
+                            }
+                        }
                     }
-                } else if !hostnames.contains(&val_lower) {
-                    hostnames.push(val_lower);
+                }
+            }
+            AssetPrimaryKind::User => {
+                if let Some(user) = ident_user {
+                    if !val_lower.is_empty()
+                        && !is_builtin_service_account(user)
+                        && user_matches_principal(user, &val_lower)
+                    {
+                        let norm = user.to_ascii_lowercase();
+                        if !users.contains(&norm) {
+                            users.push(norm);
+                        }
+                    }
+                }
+            }
+            AssetPrimaryKind::Ip => {
+                if !seed_ip_routable {
+                    continue;
+                }
+                let ip_matches = ident_ip.is_some_and(|ip| ip.eq_ignore_ascii_case(&val_lower));
+                if ip_matches {
+                    if let Some(ip) = ident_ip {
+                        let norm = ip.to_ascii_lowercase();
+                        if !ips.contains(&norm) {
+                            ips.push(norm);
+                        }
+                    }
+                    if !reassignment_suspected && !is_network_observed {
+                        if let Some(host) = ident_host {
+                            let norm = host.to_ascii_lowercase();
+                            if !hostnames.contains(&norm) {
+                                hostnames.push(norm);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -15247,6 +16523,91 @@ fn asset_event_facet_columns() -> Vec<String> {
         "actor.user.name".to_string(),
         "user.name".to_string(),
     ]
+}
+
+/// Narrow projection column list for Multi-VM filtered / deep-paginated `| asset` scans.
+/// Keeps the up-to-10k scan strictly inside Gear-1 Pure Rust (`select_all_fields == false`)
+/// while carrying every field inspected by `classify_ocsf_event_kind`, `AssetFacets`,
+/// `row_matches_asset_filters`, and row ID correlation for the bounded full-row page fetch.
+fn asset_event_filter_scan_columns() -> Vec<String> {
+    vec![
+        "event_time_ms".to_string(),
+        "id".to_string(),
+        "_id".to_string(),
+        "metadata.uid".to_string(),
+        "class_uid".to_string(),
+        "category_uid".to_string(),
+        "status_id".to_string(),
+        "dst_endpoint.ip".to_string(),
+        "source_type".to_string(),
+        "_source_type".to_string(),
+        "actor.user.name".to_string(),
+        "user.name".to_string(),
+        "message".to_string(),
+        "process.cmd_line".to_string(),
+        "process.name".to_string(),
+        "file.path".to_string(),
+        "query.hostname".to_string(),
+        "dst_endpoint.hostname".to_string(),
+    ]
+}
+
+/// Push `source_types` and `users` asset event filters into `FilterExpr` so segment/stripe
+/// pruning skips non-matching sources and users before row materialization. Exact post-filtering
+/// still runs via `row_matches_asset_filters`.
+fn push_asset_event_filters(base: FilterExpr, f: &AssetEventFilters) -> FilterExpr {
+    let mut parts = vec![base];
+    if let Some(ref sts) = f.source_types {
+        let mut st_or = Vec::new();
+        for st in sts {
+            let trimmed = st.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            for col in ["source_type", "_source_type"] {
+                st_or.push(FilterExpr::Compare {
+                    field: col.to_string(),
+                    op: CmpOp::Eq,
+                    value: trimmed.to_string(),
+                });
+            }
+        }
+        if !st_or.is_empty() {
+            parts.push(if st_or.len() == 1 {
+                st_or.pop().unwrap()
+            } else {
+                FilterExpr::Or(st_or)
+            });
+        }
+    }
+    if let Some(ref users) = f.users {
+        let mut u_or = Vec::new();
+        for u in users {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            for col in ["actor.user.name", "user.name"] {
+                u_or.push(FilterExpr::Compare {
+                    field: col.to_string(),
+                    op: CmpOp::Eq,
+                    value: trimmed.to_string(),
+                });
+            }
+        }
+        if !u_or.is_empty() {
+            parts.push(if u_or.len() == 1 {
+                u_or.pop().unwrap()
+            } else {
+                FilterExpr::Or(u_or)
+            });
+        }
+    }
+    if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        FilterExpr::And(parts)
+    }
 }
 
 /// Narrow projection column list for `| retro` IOC hunt summary (stays 100% in Gear-1 Pure Rust
@@ -15931,6 +17292,7 @@ fn build_asset_dossier_from_rows(
     rows: &[BTreeMap<String, Value>],
     time_range: &TimeRangeInput,
     self_hosts: &[String],
+    self_ips: &[String],
     fleet_size: f32,
     prev_snap: Option<&nano_spool::types::PrevalenceSnapshot>,
     tenant_id: &str,
@@ -15988,6 +17350,41 @@ fn build_asset_dossier_from_rows(
     // domain -> (count, nx)
     let mut dns_domains: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
+    let mut matched_identity = AssetIdentity::default();
+    let mut matched_device_ip: Option<String> = None;
+    let mut matched_src_ip: Option<String> = None;
+    let mut has_self_host_match = false;
+
+    let mut ip_device_identity = AssetIdentity::default();
+    let mut ip_device_ip: Option<String> = None;
+    let mut has_self_ip_device_match = false;
+    let mut ip_endpoint_hostname: Option<String> = None;
+
+    let mut fallback_identity = AssetIdentity::default();
+    let mut fallback_device_ip: Option<String> = None;
+    let mut fallback_src_ip: Option<String> = None;
+
+    fn row_clean_str<'a>(row: &'a BTreeMap<String, Value>, keys: &[&str]) -> Option<&'a str> {
+        for &k in keys {
+            if let Some(Value::String(s)) = row.get(k) {
+                let t = s.trim();
+                if !is_placeholder_asset_value(t) {
+                    return Some(t);
+                }
+            }
+        }
+        None
+    }
+    fn row_clean_ip<'a>(row: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
+        if let Some(Value::String(s)) = row.get(key) {
+            let t = s.trim();
+            if !is_non_routable_asset_ip(t) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
     // Rows are ordered descending by event_time_ms, so first non-empty seen = latest!
     for row in rows {
         let ts_ms = row.get("event_time_ms").and_then(json_to_i64).unwrap_or(0);
@@ -15996,30 +17393,101 @@ fn build_asset_dossier_from_rows(
             last_ms = max_opt(last_ms, ts_ms);
         }
 
-        if identity.hostname.is_none() {
-            identity.hostname =
-                row_non_empty_str(row, &["device.hostname", "src_endpoint.hostname"])
-                    .map(String::from);
+        let class_uid = row.get("class_uid").and_then(json_to_u64).unwrap_or(0) as u32;
+        let category_uid = row
+            .get("category_uid")
+            .and_then(json_to_u64)
+            .unwrap_or_else(|| (class_uid / 1000) as u64) as u32;
+
+        let device_host = row_clean_str(row, &["device.hostname"]);
+        let src_host = row_clean_str(row, &["src_endpoint.hostname"]);
+        let dst_host_raw = row_clean_str(row, &["dst_endpoint.hostname"]);
+        let effective_host = device_host.or(src_host);
+        let row_matches_self = self_hosts.is_empty()
+            || effective_host
+                .is_some_and(|h| self_hosts.iter().any(|sh| host_matches_family(h, sh)));
+        if !self_hosts.is_empty() && row_matches_self {
+            has_self_host_match = true;
         }
-        if identity.ip.is_none() {
-            identity.ip =
-                row_non_empty_str(row, &["src_endpoint.ip", "device.ip"]).map(String::from);
+
+        let dev_ip = row_clean_ip(row, "device.ip");
+        let src_ip = row_clean_ip(row, "src_endpoint.ip");
+        let dst_ip_clean = row_clean_ip(row, "dst_endpoint.ip");
+        let has_dst_ip = row_clean_str(row, &["dst_endpoint.ip"]).is_some();
+        let src_host_conflicts_device = match (device_host, src_host) {
+            (Some(dh), Some(sh)) => !host_matches_family(sh, dh),
+            _ => false,
+        };
+        let src_matches_device = match (device_host, src_host) {
+            (Some(dh), Some(sh)) => host_matches_family(sh, dh),
+            _ => false,
+        };
+        let safe_src_ip = src_ip.filter(|_| {
+            device_host.is_none()
+                || src_matches_device
+                || (is_local_host_src_ip_class(class_uid, category_uid)
+                    && !has_dst_ip
+                    && dst_host_raw.is_none()
+                    && !src_host_conflicts_device)
+        });
+        let row_mac = row_clean_str(row, &["device.mac", "src_endpoint.mac"]);
+        let row_user = row_clean_str(row, &["actor.user.name", "user.name"]);
+        let row_vendor = row_clean_str(
+            row,
+            &["metadata.product.name", "metadata.product.vendor_name"],
+        );
+
+        let record_identity = |target: &mut AssetIdentity,
+                               target_dev_ip: &mut Option<String>,
+                               target_src_ip: &mut Option<String>| {
+            if target.hostname.is_none() {
+                target.hostname = effective_host.map(String::from);
+            }
+            if target_dev_ip.is_none() {
+                *target_dev_ip = dev_ip.map(String::from);
+            }
+            if target_src_ip.is_none() {
+                *target_src_ip = safe_src_ip.map(String::from);
+            }
+            if target.mac.is_none() {
+                target.mac = row_mac.map(String::from);
+            }
+            if target.user.is_none() {
+                target.user = row_user.map(String::from);
+            }
+            if target.vendor_product.is_none() {
+                target.vendor_product = row_vendor.map(String::from);
+            }
+        };
+
+        if self_hosts.is_empty() && !self_ips.is_empty() {
+            if dev_ip.is_some_and(|ip| self_ips.iter().any(|si| si.eq_ignore_ascii_case(ip))) {
+                has_self_ip_device_match = true;
+                let mut unused_src = None;
+                record_identity(&mut ip_device_identity, &mut ip_device_ip, &mut unused_src);
+            } else if ip_endpoint_hostname.is_none() {
+                if src_ip.is_some_and(|ip| self_ips.iter().any(|si| si.eq_ignore_ascii_case(ip))) {
+                    ip_endpoint_hostname = src_host.map(String::from);
+                } else if dst_ip_clean
+                    .is_some_and(|ip| self_ips.iter().any(|si| si.eq_ignore_ascii_case(ip)))
+                {
+                    ip_endpoint_hostname = dst_host_raw.map(String::from);
+                }
+            }
         }
-        if identity.mac.is_none() {
-            identity.mac =
-                row_non_empty_str(row, &["device.mac", "src_endpoint.mac"]).map(String::from);
+
+        if row_matches_self {
+            record_identity(
+                &mut matched_identity,
+                &mut matched_device_ip,
+                &mut matched_src_ip,
+            );
         }
-        if identity.user.is_none() {
-            identity.user =
-                row_non_empty_str(row, &["actor.user.name", "user.name"]).map(String::from);
-        }
-        if identity.vendor_product.is_none() {
-            identity.vendor_product = row_non_empty_str(
-                row,
-                &["metadata.product.name", "metadata.product.vendor_name"],
-            )
-            .map(String::from);
-        }
+        record_identity(
+            &mut fallback_identity,
+            &mut fallback_device_ip,
+            &mut fallback_src_ip,
+        );
 
         if let Some(st) = row_non_empty_str(row, &["source_type", "_source_type"]) {
             let entry = log_sources_map.entry(st.to_string()).or_insert((0, ts_ms));
@@ -16039,12 +17507,6 @@ fn build_asset_dossier_from_rows(
                 }
             }
         }
-
-        let class_uid = row.get("class_uid").and_then(json_to_u64).unwrap_or(0) as u32;
-        let category_uid = row
-            .get("category_uid")
-            .and_then(json_to_u64)
-            .unwrap_or_else(|| (class_uid / 1000) as u64) as u32;
 
         // Processes card
         if let Some(pname) = row_non_empty_str(row, &["process.name"]) {
@@ -16153,7 +17615,7 @@ fn build_asset_dossier_from_rows(
             if host_prev_count < 5 {
                 net_new_domains.insert(norm_host.clone());
             }
-            if !self_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            if !self_hosts.iter().any(|h| host_matches_family(host, h)) {
                 let entry = net_dsts.entry(host.to_string()).or_insert_with(|| NetDstAgg {
                     ip: dst_ip.map(String::from),
                     country: dst_country.map(String::from),
@@ -16285,7 +17747,40 @@ fn build_asset_dossier_from_rows(
         }
     }
 
-    // Finalize identity
+    // Finalize identity:
+    // - When `self_hosts` is empty and `self_ips` is non-empty (IP-only query, e.g. external
+    //   IP `37.27.52.19`): prefer rows whose `device.ip` matches `self_ips`; otherwise never
+    //   mislabel the external IP with the reporting server's `device.hostname`/`device.ip`!
+    // - When `self_hosts` is non-empty: prefer rows matching `self_hosts`, falling back only if
+    //   no row matched `self_hosts`.
+    if self_hosts.is_empty() && !self_ips.is_empty() {
+        if has_self_ip_device_match {
+            identity.hostname = ip_device_identity.hostname;
+            identity.ip = ip_device_ip;
+            identity.mac = ip_device_identity.mac;
+            identity.user = ip_device_identity.user;
+            identity.vendor_product = ip_device_identity.vendor_product;
+        } else {
+            identity.hostname = ip_endpoint_hostname;
+            identity.ip = self_ips
+                .iter()
+                .find(|ip| !is_non_routable_asset_ip(ip))
+                .cloned()
+                .or_else(|| self_ips.first().cloned());
+        }
+    } else if self_hosts.is_empty() || has_self_host_match {
+        identity.hostname = matched_identity.hostname;
+        identity.ip = matched_device_ip.or(matched_src_ip);
+        identity.mac = matched_identity.mac;
+        identity.user = matched_identity.user;
+        identity.vendor_product = matched_identity.vendor_product;
+    } else {
+        identity.hostname = fallback_identity.hostname;
+        identity.ip = fallback_device_ip.or(fallback_src_ip);
+        identity.mac = fallback_identity.mac;
+        identity.user = fallback_identity.user;
+        identity.vendor_product = fallback_identity.vendor_product;
+    }
     identity.first_seen_in_range = first_ms.map(format_epoch_ms_rfc3339);
     identity.last_seen_in_range = last_ms.map(format_epoch_ms_rfc3339);
     if let Some(ref host) = identity.hostname {
@@ -16497,10 +17992,22 @@ fn classify_ocsf_event_kind(row: &BTreeMap<String, Value>) -> &'static str {
         "PROCESS"
     } else if class_uid == 1001 {
         "FILE"
+    } else if class_uid == 1006 {
+        "SCHEDULED_JOB"
+    } else if class_uid == 1008 {
+        "EVENT_LOG"
+    } else if class_uid == 1009 {
+        "SCRIPT"
     } else if matches!(class_uid, 201001 | 201002) {
         "REGISTRY"
-    } else if category_uid == 4 || row_non_empty_str(row, &["dst_endpoint.ip"]).is_some() {
+    } else if category_uid == 4 {
         "NETWORK"
+    } else if class_uid == 6003 || category_uid == 6 {
+        "API"
+    } else if row_non_empty_str(row, &["dst_endpoint.ip"]).is_some() {
+        "NETWORK"
+    } else if category_uid == 1 {
+        "SYSTEM"
     } else {
         "EVENT"
     }
@@ -17968,9 +19475,10 @@ impl DetectionMatchAccumulator {
         }
         if let Some(&prev_tick) = self.sample_tick_by_digest.get(&digest) {
             if earliest < prev_tick {
-                if let Some(existing_row) = self.samples_by_order.remove(&(prev_tick, digest)) {
-                    self.samples_by_order
-                        .insert((earliest, digest), existing_row);
+                // Rows of one entity differ between ticks (its risk score), so the sample must be
+                // the row of the earliest tick, whichever window finished first.
+                if self.samples_by_order.remove(&(prev_tick, digest)).is_some() {
+                    self.samples_by_order.insert((earliest, digest), row);
                     self.sample_tick_by_digest.insert(digest, earliest);
                 }
             }
@@ -18053,6 +19561,7 @@ fn build_historical_analysis_result(
         failed_windows,
         error_sample,
         warning,
+        canary_results: None,
     }
 }
 
@@ -19407,6 +20916,27 @@ mod tests {
         assert!(agg_res.total_matches >= 1, "expected burst matches for alice/bob/carol");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Windows run in parallel and finish in any order; the sample of an entity is always the row
+    /// of its earliest window (NAN-6478).
+    #[test]
+    fn detection_sample_is_the_earliest_window_in_any_order() {
+        let tick = |min: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + min * 60, 0).unwrap();
+        let row = |score: i64| {
+            serde_json::json!({ "risk_entity": "alice", "entity": "alice", "entity_type": "user", "risk_score": score })
+        };
+        let windows = [(tick(5), row(65)), (tick(10), row(150)), (tick(15), row(200))];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut acc = DetectionMatchAccumulator::new_with_entity_dedup(100, true);
+            for i in order {
+                acc.record(windows[i].0, windows[i].1.clone());
+            }
+            let (total, samples, first_seen) = acc.finish();
+            assert_eq!(total, 1, "order {order:?}: one entity");
+            assert_eq!(samples, vec![row(65)], "order {order:?}");
+            assert_eq!(first_seen.values().copied().collect::<Vec<_>>(), vec![tick(5)], "order {order:?}");
+        }
     }
 
     #[tokio::test]
@@ -21508,6 +23038,652 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_err);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nan_6508_is_lateral_noise_endpoint_filters_loopback_unspecified_and_link_local() {
+        for noise in [
+            "",
+            "   ",
+            "-",
+            " - ",
+            "unknown",
+            "UNKNOWN",
+            "localhost",
+            "localhost.",
+            "localhost.localdomain",
+            "localhost.localdomain.",
+            "localhost.corp.internal",
+            "127.0.0.1",
+            "127.42.0.9",
+            "::1",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+            "0000:0000:0000:0000:0000:0000:0000:0001",
+            "0.0.0.0",
+            "::",
+            "0:0:0:0:0:0:0:0",
+            "169.254.0.1",
+            "169.254.169.254",
+            "fe80::1",
+            "fe80::1%eth0",
+            "[fe80::abcd:1234%en0]",
+            "febf::1",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+            "::ffff:169.254.1.1",
+        ] {
+            assert!(
+                is_lateral_noise_endpoint(noise),
+                "expected noise endpoint to be filtered: {noise:?}"
+            );
+        }
+
+        for valid in [
+            "10.0.1.5",
+            "192.168.10.20",
+            "104.18.22.1",
+            "2001:db8::1",
+            "web01",
+            "dc01.corp.local",
+            "ca01",
+            "cache01",
+        ] {
+            assert!(
+                !is_lateral_noise_endpoint(valid),
+                "expected valid endpoint to be retained: {valid:?}"
+            );
+        }
+
+        // IPv4-mapped & bracketed IPv6 internal address classification.
+        for internal in [
+            "10.0.1.5",
+            "172.16.4.2",
+            "192.168.1.9",
+            "fd00::1",
+            "[fd00::1]",
+            "::ffff:10.0.1.5",
+            "[::ffff:192.168.1.5]",
+        ] {
+            assert!(
+                is_lateral_internal_ip(internal),
+                "expected internal IP: {internal:?}"
+            );
+        }
+        for external in ["104.18.22.1", "2001:db8::1", "::ffff:104.18.22.1"] {
+            assert!(
+                !is_lateral_internal_ip(external),
+                "expected external IP: {external:?}"
+            );
+        }
+
+        // Table test for crown-jewel host positives & negatives.
+        for crown in [
+            "dc01",
+            "dc-01",
+            "ca01",
+            "kdc01",
+            "ad01",
+            "vault-prod",
+            "db01",
+            "krbtgt",
+            "ntds",
+        ] {
+            assert!(
+                is_lateral_crown_jewel_host(crown),
+                "expected crown-jewel host: {crown:?}"
+            );
+        }
+        for non_crown in ["cache01", "admin-ws01", "cdn01", "canary", "web01", "10.0.1.5"] {
+            assert!(
+                !is_lateral_crown_jewel_host(non_crown),
+                "expected non-crown host: {non_crown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6508_lateral_high_fanout_critical_path_crown_jewels_and_noise_filter() {
+        use nanosiem_core::query::{LateralMethod, LateralSeedType};
+        use nanosiem_core::search::query_processing::LateralCommandInfo;
+
+        let base_ms: i64 = 1_760_000_000_000;
+        let mk_edge = |offset_sec: i64,
+                       src_host: &str,
+                       src_ip: &str,
+                       dest_host: &str,
+                       dest_ip: &str,
+                       method: &str,
+                       detail: &str,
+                       hop: u32| NanoLateralEdge {
+            ts_ms: base_ms + offset_sec * 1_000,
+            timestamp: format_epoch_ms_rfc3339(base_ms + offset_sec * 1_000),
+            user: if method == "auth" {
+                "svc_deploy".to_string()
+            } else {
+                String::new()
+            },
+            src_host: src_host.to_string(),
+            dest_host: dest_host.to_string(),
+            src_ip: src_ip.to_string(),
+            dest_ip: dest_ip.to_string(),
+            src_port: "51234".to_string(),
+            dest_port: if detail == "smb" {
+                "445".to_string()
+            } else {
+                "443".to_string()
+            },
+            method: method.to_string(),
+            method_detail: detail.to_string(),
+            hop_number: hop,
+            process_name: String::new(),
+            auth_type: if method == "auth" {
+                "Network".to_string()
+            } else {
+                String::new()
+            },
+            auth_result: if method == "auth" {
+                "Success".to_string()
+            } else {
+                String::new()
+            },
+            source_type: "windows_security".to_string(),
+        };
+
+        let mut edges: Vec<NanoLateralEdge> = Vec::new();
+        // High-fanout: 48 external CDN IPs with multiple events each (far more volume than dc01!).
+        for i in 1..=48 {
+            let cdn_ip = format!("104.18.22.{i}");
+            for rep in 0..5 {
+                edges.push(mk_edge(
+                    (i * 10 + rep) as i64,
+                    "web01",
+                    "10.0.1.10",
+                    "",
+                    &cdn_ip,
+                    "network",
+                    "other",
+                    0,
+                ));
+            }
+        }
+        // Noise edges (loopback / unspecified / link-local / placeholder / self-loop).
+        edges.push(mk_edge(1, "web01", "10.0.1.10", "", "127.0.0.1", "network", "other", 0));
+        edges.push(mk_edge(2, "web01", "10.0.1.10", "", "::1", "auth", "kerberos", 0));
+        edges.push(mk_edge(3, "web01", "10.0.1.10", "", "0:0:0:0:0:0:0:1", "auth", "kerberos", 0));
+        edges.push(mk_edge(4, "web01", "10.0.1.10", "", "0.0.0.0", "network", "other", 0));
+        edges.push(mk_edge(5, "web01", "10.0.1.10", "", "169.254.169.254", "network", "other", 0));
+        edges.push(mk_edge(6, "web01", "10.0.1.10", "", "fe80::1%eth0", "network", "other", 0));
+        edges.push(mk_edge(7, "web01", "10.0.1.10", "-", "-", "network", "other", 0));
+        edges.push(mk_edge(8, "web01", "10.0.1.10", "unknown", "", "network", "other", 0));
+        edges.push(mk_edge(9, "web01", "10.0.1.10", "web01.corp.local", "10.0.1.10", "auth", "smb", 0));
+
+        // Real lateral hops: web01 -> dc01 -> ca01, plus web01 -> app01 -> leaf-ws01 (dead-end).
+        edges.push(mk_edge(100, "web01", "10.0.1.10", "dc01", "10.0.0.5", "auth", "kerberos", 0));
+        edges.push(mk_edge(110, "web01", "10.0.1.10", "app01", "10.0.1.20", "network", "smb", 0));
+        edges.push(mk_edge(120, "dc01", "10.0.0.5", "ca01", "10.0.0.6", "auth", "kerberos", 1));
+        edges.push(mk_edge(130, "app01", "10.0.1.20", "leaf-ws01", "10.0.2.30", "network", "smb", 1));
+
+        let info = LateralCommandInfo {
+            entity_field: Some("device.hostname".to_string()),
+            seed_type: LateralSeedType::Host,
+            max_hops: 3,
+            methods: vec![LateralMethod::Auth, LateralMethod::Network],
+            time_window: None,
+        };
+
+        let (meta_row, edge_rows) = build_nano_lateral_output(&edges, "src_host", "web01", &info, 12);
+        let graph = &meta_row["_lateral_graph"];
+        let nodes = graph["nodes"].as_array().unwrap();
+        let graph_edges = graph["edges"].as_array().unwrap();
+        let crit_path: Vec<&str> = graph["critical_path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let crit_edges: Vec<(&str, &str)> = graph["critical_edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                Some((a.first()?.as_str()?, a.get(1)?.as_str()?))
+            })
+            .collect();
+        let summary = &graph["summary"];
+
+        // 1. Noise endpoints must be completely absent from nodes, graph edges, and raw edge rows.
+        for bad in [
+            "127.0.0.1",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "fe80::1%eth0",
+            "-",
+            "unknown",
+        ] {
+            assert!(
+                !nodes.iter().any(|n| n["id"] == bad),
+                "noise node leaked into graph: {bad}"
+            );
+            assert!(
+                !graph_edges.iter().any(|e| e["from"] == bad || e["to"] == bad),
+                "noise edge leaked into graph: {bad}"
+            );
+            assert!(
+                !edge_rows
+                    .iter()
+                    .any(|r| r["dest_ip"] == bad || r["dest_host"] == bad),
+                "noise edge leaked into edge_rows: {bad}"
+            );
+        }
+
+        // 2. Crown-jewel classification & summary counts.
+        let dc01 = nodes.iter().find(|n| n["id"] == "dc01").expect("dc01 must survive pruning");
+        let ca01 = nodes.iter().find(|n| n["id"] == "ca01").expect("ca01 must survive pruning");
+        let leaf = nodes
+            .iter()
+            .find(|n| n["id"] == "leaf-ws01")
+            .expect("leaf-ws01 must be present");
+        assert_eq!(dc01["role"], "crown");
+        assert_eq!(dc01["band"], "critical");
+        assert_eq!(ca01["role"], "crown");
+        assert_eq!(ca01["band"], "critical");
+        assert_eq!(leaf["role"], "dead-end");
+
+        assert_eq!(summary["reachCritical"], json!(2));
+        assert_eq!(summary["reachCrown"], json!(2));
+        assert_eq!(summary["deadEnds"], json!(1));
+        assert_eq!(summary["truncated"], json!(true));
+        assert!(summary["originalNodes"].as_u64().unwrap() > 50);
+
+        // 3. Per-hop cap + priority ordering (critical/crown sit at top of each hop column!).
+        let hop1: Vec<&Value> = nodes.iter().filter(|n| n["hop"] == 1).collect();
+        let hop2: Vec<&Value> = nodes.iter().filter(|n| n["hop"] == 2).collect();
+        assert_eq!(hop1.len(), LATERAL_MAX_NODES_PER_HOP);
+        assert_eq!(hop1[0]["id"], "dc01", "dc01 must be #1 in hop 1");
+        assert_eq!(hop1[1]["id"], "app01", "named host app01 must rank above raw CDN IPs");
+        assert_eq!(hop2[0]["id"], "ca01", "ca01 must be #1 in hop 2");
+
+        // 4. Critical path is a bounded single chain (<= 9 nodes), NOT every node in the graph!
+        assert!(crit_path.len() <= 9);
+        assert_eq!(crit_path, vec!["web01", "dc01"]);
+        assert_eq!(crit_edges, vec![("web01", "dc01")]);
+
+        // 5. Verify Multi-VM 10k interactive scan caps for lateral, retro, and baseline lookback
+        //    all remain strictly below `GEAR1_MAX_TIME_TOPK_HEAD` (Gear-1 Pure Rust retention).
+        assert_eq!(interactive_view_scan_cap(20_000, 10_000, true), 10_000);
+        assert_eq!(interactive_view_scan_cap(10_000, 10_000, true), 10_000);
+        assert_eq!(interactive_view_scan_cap(100_000, 10_000, true), 10_000);
+        assert!(interactive_view_scan_cap(20_000, 10_000, true) < GEAR1_MAX_TIME_TOPK_HEAD);
+        assert!(interactive_view_scan_cap(10_000, 10_000, true) < GEAR1_MAX_TIME_TOPK_HEAD);
+        assert!(interactive_view_scan_cap(100_000, 10_000, true) < GEAR1_MAX_TIME_TOPK_HEAD);
+    }
+
+    #[test]
+    fn nan_6508_lateral_multi_hop_critical_path_and_non_critical_empty() {
+        use nanosiem_core::query::{LateralMethod, LateralSeedType};
+        use nanosiem_core::search::query_processing::LateralCommandInfo;
+
+        let base_ms: i64 = 1_760_000_000_000;
+        let mk_edge = |offset_sec: i64, src: &str, dst: &str, hop: u32| NanoLateralEdge {
+            ts_ms: base_ms + offset_sec * 1_000,
+            timestamp: format_epoch_ms_rfc3339(base_ms + offset_sec * 1_000),
+            user: "alice".to_string(),
+            src_host: src.to_string(),
+            dest_host: dst.to_string(),
+            src_ip: String::new(),
+            dest_ip: String::new(),
+            src_port: String::new(),
+            dest_port: "445".to_string(),
+            method: "auth".to_string(),
+            method_detail: "smb".to_string(),
+            hop_number: hop,
+            process_name: String::new(),
+            auth_type: "Network".to_string(),
+            auth_result: "Success".to_string(),
+            source_type: "windows_security".to_string(),
+        };
+
+        let info = LateralCommandInfo {
+            entity_field: Some("device.hostname".to_string()),
+            seed_type: LateralSeedType::Host,
+            max_hops: 4,
+            methods: vec![LateralMethod::Auth],
+            time_window: None,
+        };
+
+        // Multi-hop chain: web01 -> app01 -> db01 (crown) beats higher-volume dead-end pivot branch.
+        let mut edges = vec![
+            mk_edge(1, "web01", "app01", 0),
+            mk_edge(2, "app01", "db01", 1),
+            mk_edge(3, "web01", "busy-pivot", 0),
+            mk_edge(4, "busy-pivot", "dead-a", 1),
+            mk_edge(5, "busy-pivot", "dead-b", 1),
+        ];
+        for i in 10..20 {
+            edges.push(mk_edge(i, "web01", "busy-pivot", 0));
+        }
+
+        let (meta_row, _) = build_nano_lateral_output(&edges, "src_host", "web01", &info, 5);
+        let graph = &meta_row["_lateral_graph"];
+        let crit_path: Vec<&str> = graph["critical_path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let crit_edges: Vec<(&str, &str)> = graph["critical_edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                Some((a.first()?.as_str()?, a.get(1)?.as_str()?))
+            })
+            .collect();
+        assert_eq!(crit_path, vec!["web01", "app01", "db01"]);
+        assert_eq!(crit_edges, vec![("web01", "app01"), ("app01", "db01")]);
+
+        // Graph with zero crown/critical nodes returns empty critical_path and critical_edges.
+        let benign_edges = vec![
+            mk_edge(1, "web01", "app01", 0),
+            mk_edge(2, "app01", "cache01", 1),
+        ];
+        let (benign_meta, _) =
+            build_nano_lateral_output(&benign_edges, "src_host", "web01", &info, 3);
+        let benign_graph = &benign_meta["_lateral_graph"];
+        assert!(benign_graph["critical_path"].as_array().unwrap().is_empty());
+        assert!(benign_graph["critical_edges"].as_array().unwrap().is_empty());
+        assert_eq!(benign_graph["summary"]["reachCritical"], json!(0));
+        assert_eq!(benign_graph["summary"]["reachCrown"], json!(0));
+        assert_eq!(benign_graph["summary"]["deadEnds"], json!(1));
+    }
+
+    #[test]
+    fn nan_6508_lateral_user_seed_and_ip_seed_critical_path() {
+        use nanosiem_core::query::{LateralMethod, LateralSeedType};
+        use nanosiem_core::search::query_processing::LateralCommandInfo;
+
+        let base_ms: i64 = 1_760_000_000_000;
+        let mk_edge = |offset_sec: i64,
+                       user: &str,
+                       src_host: &str,
+                       src_ip: &str,
+                       dest_host: &str,
+                       dest_ip: &str,
+                       method: &str,
+                       detail: &str,
+                       hop: u32| NanoLateralEdge {
+            ts_ms: base_ms + offset_sec * 1_000,
+            timestamp: format_epoch_ms_rfc3339(base_ms + offset_sec * 1_000),
+            user: user.to_string(),
+            src_host: src_host.to_string(),
+            dest_host: dest_host.to_string(),
+            src_ip: src_ip.to_string(),
+            dest_ip: dest_ip.to_string(),
+            src_port: "50000".to_string(),
+            dest_port: "445".to_string(),
+            method: method.to_string(),
+            method_detail: detail.to_string(),
+            hop_number: hop,
+            process_name: String::new(),
+            auth_type: if method == "auth" {
+                "Network".to_string()
+            } else {
+                String::new()
+            },
+            auth_result: if method == "auth" {
+                "Success".to_string()
+            } else {
+                String::new()
+            },
+            source_type: "windows_security".to_string(),
+        };
+
+        // 1. User-seeded graph (even when seed_field is not literally "user", LateralSeedType::User aligns seed_kind!).
+        let user_info = LateralCommandInfo {
+            entity_field: Some("actor.principal".to_string()),
+            seed_type: LateralSeedType::User,
+            max_hops: 3,
+            methods: vec![LateralMethod::Auth, LateralMethod::Network],
+            time_window: None,
+        };
+        let mut user_edges = vec![
+            mk_edge(
+                10,
+                "alice.secops",
+                "wkstn-01.corp.local",
+                "10.0.1.10",
+                "app01.corp.local",
+                "10.0.1.20",
+                "auth",
+                "smb",
+                0,
+            ),
+            mk_edge(
+                20,
+                "svc_system",
+                "app01.corp.local",
+                "10.0.1.20",
+                "dc01.corp.local",
+                "10.0.0.5",
+                "auth",
+                "kerberos",
+                1,
+            ),
+        ];
+        // Add 35 high-volume CDN IPs on hop 1 so pruning must protect the user-seed critical chain.
+        for i in 1..=35 {
+            for r in 0..3 {
+                user_edges.push(mk_edge(
+                    100 + i * 5 + r,
+                    "",
+                    "app01.corp.local",
+                    "10.0.1.20",
+                    "",
+                    &format!("104.18.30.{i}"),
+                    "network",
+                    "other",
+                    1,
+                ));
+            }
+        }
+        let (user_meta, _) =
+            build_nano_lateral_output(&user_edges, "actor.principal", "alice.secops", &user_info, 8);
+        let ugraph = &user_meta["_lateral_graph"];
+        assert_eq!(ugraph["summary"]["seed"]["kind"], json!("user"));
+        let unodes = ugraph["nodes"].as_array().unwrap();
+        let seed_node = unodes.iter().find(|n| n["id"] == "alice.secops").unwrap();
+        let wkstn_node = unodes.iter().find(|n| n["id"] == "wkstn-01.corp.local").unwrap();
+        let app_node = unodes.iter().find(|n| n["id"] == "app01.corp.local").unwrap();
+        let dc_node = unodes.iter().find(|n| n["id"] == "dc01.corp.local").unwrap();
+        assert_eq!(seed_node["hop"], json!(0));
+        assert_eq!(seed_node["role"], json!("seed"));
+        assert_eq!(wkstn_node["hop"], json!(1));
+        assert_eq!(app_node["hop"], json!(2));
+        assert_eq!(dc_node["hop"], json!(3));
+        assert_eq!(dc_node["role"], json!("crown"));
+        assert_eq!(dc_node["band"], json!("critical"));
+        assert_eq!(
+            ugraph["critical_path"],
+            json!([
+                "alice.secops",
+                "wkstn-01.corp.local",
+                "app01.corp.local",
+                "dc01.corp.local"
+            ])
+        );
+        assert_eq!(
+            ugraph["critical_edges"],
+            json!([
+                ["alice.secops", "wkstn-01.corp.local"],
+                ["wkstn-01.corp.local", "app01.corp.local"],
+                ["app01.corp.local", "dc01.corp.local"]
+            ])
+        );
+
+        // 2. Hostname-bearing IP-seeded graph: seed IP binds to hop-0 node without an isolated island
+        //    and rejects symmetric IP self-loops.
+        let ip_info = LateralCommandInfo {
+            entity_field: Some("src_endpoint.ip".to_string()),
+            seed_type: LateralSeedType::Host,
+            max_hops: 3,
+            methods: vec![LateralMethod::Auth, LateralMethod::Network],
+            time_window: None,
+        };
+        let ip_edges = vec![
+            // Self-loop where both src_ip and dest_ip equal the seed IP despite different hostnames.
+            mk_edge(
+                5,
+                "alice",
+                "web01.corp.local",
+                "10.0.1.10",
+                "web01-alias.corp.local",
+                "10.0.1.10",
+                "network",
+                "smb",
+                0,
+            ),
+            mk_edge(
+                10,
+                "alice",
+                "web01.corp.local",
+                "10.0.1.10",
+                "app01",
+                "10.0.1.20",
+                "auth",
+                "smb",
+                0,
+            ),
+            mk_edge(
+                20,
+                "alice",
+                "app01",
+                "10.0.1.20",
+                "dc01",
+                "10.0.0.5",
+                "auth",
+                "kerberos",
+                1,
+            ),
+        ];
+        let (ip_meta, _) =
+            build_nano_lateral_output(&ip_edges, "src_ip", "10.0.1.10", &ip_info, 4);
+        let igraph = &ip_meta["_lateral_graph"];
+        let inodes = igraph["nodes"].as_array().unwrap();
+        assert!(
+            !inodes.iter().any(|n| n["id"] == "web01.corp.local"),
+            "hostname-bearing IP seed must bind onto seed IP node instead of creating a duplicate hop-0 host"
+        );
+        let ip_seed = inodes.iter().find(|n| n["id"] == "10.0.1.10").unwrap();
+        assert_eq!(ip_seed["hop"], json!(0));
+        assert_eq!(ip_seed["role"], json!("seed"));
+        assert_eq!(ip_seed["events"], json!(1));
+        assert_eq!(igraph["critical_path"], json!(["10.0.1.10", "app01", "dc01"]));
+        assert_eq!(
+            igraph["critical_edges"],
+            json!([["10.0.1.10", "app01"], ["app01", "dc01"]])
+        );
+    }
+
+    #[test]
+    fn nan_6508_lateral_placeholder_hosts_dedup_fallback_and_cross_midnight_first_seen() {
+        use nanosiem_core::query::{LateralMethod, LateralSeedType};
+        use nanosiem_core::search::query_processing::LateralCommandInfo;
+
+        // 1. Auth event with dst_endpoint.hostname="-" and src_endpoint.hostname="unknown"
+        //    must fall back to device.hostname="dc01" and src_endpoint.ip="10.0.1.10".
+        let mut row: BTreeMap<String, Value> = BTreeMap::new();
+        row.insert("class_uid".to_string(), json!(3002));
+        row.insert("event_time_ms".to_string(), json!(1_760_140_500_000_i64)); // 2025-10-10T23:55:00Z
+        row.insert("user.name".to_string(), json!("alice"));
+        row.insert("src_endpoint.hostname".to_string(), json!("unknown"));
+        row.insert("src_endpoint.ip".to_string(), json!("10.0.1.10"));
+        row.insert("dst_endpoint.hostname".to_string(), json!("-"));
+        row.insert("device.hostname".to_string(), json!("dc01"));
+        row.insert("dst_endpoint.port".to_string(), json!(445));
+        row.insert("logon_type_id".to_string(), json!(3));
+        row.insert("status".to_string(), json!("Success"));
+
+        let extracted = extract_nano_lateral_edge(&row, 0, true, true, true)
+            .expect("placeholder dst_endpoint.hostname='-' must fall back to device.hostname='dc01'");
+        assert_eq!(extracted.src_host, "10.0.1.10");
+        assert_eq!(extracted.dest_host, "dc01");
+
+        // 2. Two distinct source IPs carrying src_host="-" must NOT collide during deduplication.
+        let t_before_midnight = chrono::DateTime::parse_from_rfc3339("2026-10-10T23:55:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t_after_midnight = chrono::DateTime::parse_from_rfc3339("2026-10-11T00:05:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        let mk_raw = |ts_ms: i64, src_host: &str, src_ip: &str, dest_host: &str| NanoLateralEdge {
+            ts_ms,
+            timestamp: format_epoch_ms_rfc3339(ts_ms),
+            user: "alice".to_string(),
+            src_host: src_host.to_string(),
+            dest_host: dest_host.to_string(),
+            src_ip: src_ip.to_string(),
+            dest_ip: "10.0.0.5".to_string(),
+            src_port: "51000".to_string(),
+            dest_port: "445".to_string(),
+            method: "auth".to_string(),
+            method_detail: "smb".to_string(),
+            hop_number: 0,
+            process_name: String::new(),
+            auth_type: "Network".to_string(),
+            auth_result: "Success".to_string(),
+            source_type: "windows_security".to_string(),
+        };
+
+        let deduped = dedup_nano_lateral_edges(vec![
+            mk_raw(t_before_midnight, "-", "10.0.1.10", "dc01"),
+            mk_raw(t_before_midnight + 5_000, "-", "10.0.1.11", "dc01"),
+            // Same src_ip & minute as the first edge -> should dedupe.
+            mk_raw(t_before_midnight + 10_000, "-", "10.0.1.10", "dc01"),
+        ]);
+        assert_eq!(
+            deduped.len(),
+            2,
+            "distinct src_ips with placeholder src_host='-' must not collapse into one edge"
+        );
+        let dedup_src_ips: BTreeSet<&str> = deduped.iter().map(|e| e.src_ip.as_str()).collect();
+        assert_eq!(dedup_src_ips, BTreeSet::from(["10.0.1.10", "10.0.1.11"]));
+
+        // 3. Cross-midnight UTC firstSeen must retain 23:55 (earlier epoch ms) over 00:05.
+        let info = LateralCommandInfo {
+            entity_field: Some("device.hostname".to_string()),
+            seed_type: LateralSeedType::Host,
+            max_hops: 2,
+            methods: vec![LateralMethod::Auth],
+            time_window: None,
+        };
+        let midnight_edges = vec![
+            mk_raw(t_after_midnight, "web01", "10.0.1.10", "dc01"),
+            mk_raw(t_before_midnight, "web01", "10.0.1.10", "dc01"),
+        ];
+        let (meta, _) = build_nano_lateral_output(&midnight_edges, "src_host", "web01", &info, 2);
+        let graph = &meta["_lateral_graph"];
+        let web01 = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "web01")
+            .unwrap();
+        let dc01 = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "dc01")
+            .unwrap();
+        let edge0 = &graph["edges"].as_array().unwrap()[0];
+        assert_eq!(web01["firstSeen"], json!("23:55"));
+        assert_eq!(dc01["firstSeen"], json!("23:55"));
+        assert_eq!(edge0["firstSeen"], json!("23:55"));
     }
 
 }
@@ -24080,17 +26256,47 @@ mod nan6140_cutover_tests {
 
     #[test]
     fn asset_identifiers_route_uid_and_email_to_users() {
-        let identities = vec![json!({
-            "ip": "10.0.0.5",
-            "hostname": "WS01",
-            "user": "S-1-5-21-1000",
-        })];
+        let identities = vec![
+            json!({
+                "ip": "10.0.0.5",
+                "hostname": "WS01",
+                "user": "CORP\\jdoe",
+            }),
+            json!({
+                "ip": "10.0.0.5",
+                "hostname": "WS01",
+                "user": "SYSTEM",
+            }),
+            json!({
+                "ip": "10.0.0.5",
+                "hostname": "WS01",
+                "user": "S-1-5-21-1000",
+            }),
+        ];
         for field in ["user.uid", "actor.user.uid", "user.email_addr", "actor.user.email_addr"] {
             let (ips, hosts, users) =
                 collect_asset_identifiers(&identities, field, "JDoe@Corp.Local");
             assert!(users.contains(&"jdoe@corp.local".to_string()), "{field}");
-            assert!(!hosts.contains(&"jdoe@corp.local".to_string()), "{field}");
-            assert_eq!(ips, vec!["10.0.0.5".to_string()]);
+            assert!(
+                users.contains(&"corp\\jdoe".to_string()),
+                "same-principal alias preserved: {field}"
+            );
+            assert!(
+                !users.contains(&"system".to_string()),
+                "built-in SYSTEM must not bleed into JDoe: {field} -> {users:?}"
+            );
+            assert!(
+                !users.contains(&"s-1-5-21-1000".to_string()),
+                "unmatched SID must not bleed into JDoe: {field} -> {users:?}"
+            );
+            assert!(
+                hosts.is_empty(),
+                "user query must not expand to hostnames: {field} -> {hosts:?}"
+            );
+            assert!(
+                ips.is_empty(),
+                "user query must not expand to IPs: {field} -> {ips:?}"
+            );
         }
         let (ips, _, _) = collect_asset_identifiers(&[], "device.ip", "10.9.9.9");
         assert_eq!(ips, vec!["10.9.9.9".to_string()]);
@@ -24127,6 +26333,295 @@ mod nan6140_cutover_tests {
         for col in ["device.ip", "user.uid", "actor.user.uid", "user.email_addr", "actor.user.email_addr"] {
             assert!(asset_dossier_columns().iter().any(|c| c == col), "{col}");
         }
+    }
+
+    #[test]
+    fn asset_identity_scoping_blocks_cross_host_bleed_and_non_routable_ips() {
+        // 1. Multi-VM scan caps bumped to 10_000 and strictly within Gear-1 limits.
+        assert_eq!(ASSET_EVENTS_MULTI_VM_SCAN_CAP, 10_000);
+        assert_eq!(ASSET_DOSSIER_MULTI_VM_SCAN_CAP, 10_000);
+        assert_eq!(ASSET_ARTIFACTS_MULTI_VM_SCAN_CAP, 10_000);
+        for (base, mvm) in [
+            (ASSET_EVENTS_SCAN_CAP, ASSET_EVENTS_MULTI_VM_SCAN_CAP),
+            (ASSET_DOSSIER_SCAN_CAP, ASSET_DOSSIER_MULTI_VM_SCAN_CAP),
+            (ASSET_ARTIFACTS_SCAN_CAP, ASSET_ARTIFACTS_MULTI_VM_SCAN_CAP),
+        ] {
+            let cap = interactive_view_scan_cap(base, mvm, true);
+            assert_eq!(cap, 10_000);
+            assert!(cap <= 10_000 && cap < GEAR1_MAX_TIME_TOPK_HEAD);
+        }
+
+        // 2. Helper predicates: placeholders, non-routable IPs, host family matching.
+        for ph in ["", "  ", "-", "unknown", "UNKNOWN", "n/a", "None", "NULL"] {
+            assert!(is_placeholder_asset_value(ph), "expected placeholder: {ph:?}");
+            assert!(is_non_routable_asset_ip(ph), "expected non-routable: {ph:?}");
+        }
+        for bad_ip in ["0.0.0.0", "::", "127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1", "::ffff:0.0.0.0"] {
+            assert!(is_non_routable_asset_ip(bad_ip), "expected non-routable IP: {bad_ip}");
+        }
+        assert!(!is_non_routable_asset_ip("10.10.1.20"));
+        assert!(!is_non_routable_asset_ip("2001:db8::1"));
+
+        assert!(host_matches_family("web01", "web01"));
+        assert!(host_matches_family("WEB01.corp.local", "web01"));
+        assert!(host_matches_family("web01", "web01.corp.local"));
+        assert!(!host_matches_family("web010.corp.local", "web01"));
+        assert!(!host_matches_family("ws06", "web01"));
+        assert!(!host_matches_family("web01.dmz.local", "web01.corp.local"));
+
+        // 3. `build_identities_from_events` on `web01`:
+        //    - Inbound row reported by `ws06` talking to `dst_endpoint.hostname="web01"` is skipped.
+        //    - Inbound HTTP/auth row reported by `web01` WITHOUT `device.ip` does NOT adopt remote `src_endpoint.ip`.
+        //    - Inbound row reported by `web01` WITH `device.ip="10.10.1.20"` records `10.10.1.20`, not `10.10.2.15`.
+        //    - `0.0.0.0`, `127.0.0.1`, and `"unknown"` / `"-"` placeholders are never recorded.
+        let events = vec![
+            // Foreign reporting host (`ws06`) hitting `web01`
+            json!({
+                "device.hostname": "ws06.corp.local",
+                "device.ip": "10.10.2.15",
+                "src_endpoint.ip": "10.10.2.15",
+                "dst_endpoint.hostname": "web01.corp.local",
+                "dst_endpoint.ip": "10.10.1.20",
+                "actor.user.name": "adm.r.cruz",
+                "timestamp": "2026-12-05T01:00:00Z",
+            }),
+            // Inbound traffic logged by `web01` with NO `device.ip`: remote client IP must NOT bind to `web01`!
+            json!({
+                "device.hostname": "web01.corp.local",
+                "src_endpoint.ip": "37.27.52.19",
+                "dst_endpoint.ip": "10.10.1.20",
+                "actor.user.name": "unknown",
+                "timestamp": "2026-12-05T01:01:00Z",
+            }),
+            // Inbound auth (3002) logged by `web01` with NO `device.ip` AND NO `dst_endpoint.*`:
+            // remote client IP must NOT bind to `web01`! (P1 #3)
+            json!({
+                "class_uid": 3002,
+                "category_uid": 3,
+                "device.hostname": "web01.corp.local",
+                "src_endpoint.ip": "198.51.100.77",
+                "user.name": "adm.r.cruz",
+                "timestamp": "2026-12-05T01:01:30Z",
+            }),
+            // Inbound traffic logged by `web01` WITH `device.ip`: prefers `device.ip` over remote `src_endpoint.ip`.
+            json!({
+                "class_uid": 4001,
+                "category_uid": 4,
+                "device.hostname": "web01.corp.local",
+                "device.ip": "10.10.1.20",
+                "src_endpoint.ip": "10.10.2.15",
+                "dst_endpoint.ip": "10.10.1.20",
+                "user.name": "SYSTEM",
+                "timestamp": "2026-12-05T01:02:00Z",
+            }),
+            // Noise row with non-routable IP and placeholder user
+            json!({
+                "class_uid": 1007,
+                "category_uid": 1,
+                "device.hostname": "web01",
+                "device.ip": "0.0.0.0",
+                "src_endpoint.ip": "127.0.0.1",
+                "actor.user.name": "-",
+                "timestamp": "2026-12-05T01:03:00Z",
+            }),
+        ];
+        let ids = build_identities_from_events(&events, "device.hostname", "web01");
+        assert!(!ids.is_empty());
+        for id in &ids {
+            assert_ne!(id["hostname"], json!("ws06.corp.local"));
+            assert_ne!(id["ip"], json!("10.10.2.15"));
+            assert_ne!(id["ip"], json!("37.27.52.19"));
+            assert_ne!(id["ip"], json!("198.51.100.77"), "inbound auth src_endpoint.ip must not bind to web01");
+            assert_ne!(id["ip"], json!("0.0.0.0"));
+            assert_ne!(id["ip"], json!("127.0.0.1"));
+            assert_ne!(id["user"], json!("unknown"));
+            assert_ne!(id["user"], json!("-"));
+        }
+        assert!(ids.iter().any(|id| id["ip"] == json!("10.10.1.20")));
+
+        // 3b. User query (`adm.r.cruz`) on a Windows event where `actor.user.name="SYSTEM"`
+        //     and `user.name="adm.r.cruz"` must extract `adm.r.cruz`, NEVER `SYSTEM`! (P1 #1)
+        let user_events = vec![
+            json!({
+                "class_uid": 3002,
+                "category_uid": 3,
+                "device.hostname": "dc01.corp.local",
+                "device.ip": "10.10.0.10",
+                "actor.user.name": "SYSTEM",
+                "user.name": "CORP\\adm.r.cruz",
+                "timestamp": "2026-12-05T01:05:00Z",
+            }),
+            json!({
+                "class_uid": 1007,
+                "category_uid": 1,
+                "device.hostname": "ws06.corp.local",
+                "actor.user.name": "SYSTEM",
+                "user.name": "bob",
+                "timestamp": "2026-12-05T01:06:00Z",
+            }),
+        ];
+        let user_ids = build_identities_from_events(&user_events, "user.name", "adm.r.cruz");
+        assert_eq!(user_ids.len(), 1);
+        assert_eq!(user_ids[0]["user"], json!("CORP\\adm.r.cruz"));
+
+        // 3c. External IP query (`37.27.52.19`) on rows logged by `web01` (`device.ip="10.10.1.20"`)
+        //     must emit `37.27.52.19` with NO `web01` / `10.10.1.20` bleed! (P1 #2)
+        let ext_ip_events = vec![
+            json!({
+                "class_uid": 4002,
+                "category_uid": 4,
+                "device.hostname": "web01.corp.local",
+                "device.ip": "10.10.1.20",
+                "src_endpoint.ip": "37.27.52.19",
+                "dst_endpoint.ip": "10.10.1.20",
+                "timestamp": "2026-12-05T01:07:00Z",
+            }),
+        ];
+        let ext_ids = build_identities_from_events(&ext_ip_events, "src_endpoint.ip", "37.27.52.19");
+        assert_eq!(ext_ids.len(), 1);
+        assert_eq!(ext_ids[0]["ip"], json!("37.27.52.19"));
+        assert_eq!(ext_ids[0]["hostname"], Value::Null, "external IP must not adopt reporting device.hostname");
+
+        // 4. `collect_asset_identifiers` on `web01` rejects foreign hosts, unattributed IP tuples,
+        //    reassigned/network_observed/non-routable IPs, and ALL users!
+        let noisy_identities = vec![
+            json!({"hostname": "web01.corp.local", "ip": "10.10.1.20", "user": "SYSTEM"}),
+            json!({"hostname": "web01.corp.local", "ip": "10.10.1.21", "user": "adm.r.cruz", "reassignment_suspected": true}),
+            json!({"hostname": "web01.corp.local", "ip": "10.10.1.22", "identity_source": "network_observed"}),
+            json!({"ip": "10.10.1.23"}),
+            json!({"hostname": "web01.corp.local", "ip": "0.0.0.0", "user": "unknown"}),
+            json!({"hostname": "web01.corp.local", "ip": "127.0.0.1"}),
+            json!({"hostname": "ws06.corp.local", "ip": "10.10.2.15", "user": "alice"}),
+            json!({"hostname": "dc01.corp.local", "ip": "10.10.0.10", "user": "NETWORK SERVICE"}),
+        ];
+        let (ips, hosts, users) =
+            collect_asset_identifiers(&noisy_identities, "device.hostname", "web01");
+        assert_eq!(hosts, vec!["web01".to_string(), "web01.corp.local".to_string()]);
+        assert_eq!(ips, vec!["10.10.1.20".to_string()]);
+        assert!(users.is_empty(), "host query must never expand via users: {users:?}");
+
+        // 5. `collect_asset_identifiers` on an IP query keeps only matching IP + non-reassigned,
+        //    non-network_observed host explicitly bound to that IP, never users; 0.0.0.0 never expands.
+        let ip_identities = vec![
+            json!({"ip": "10.10.1.20", "hostname": "web01.corp.local", "user": "SYSTEM"}),
+            json!({"ip": "10.10.1.20", "hostname": "stale-host", "reassignment_suspected": true}),
+            json!({"ip": "10.10.1.20", "hostname": "net-host", "identity_source": "network_observed"}),
+            json!({"hostname": "ip-less-host"}),
+            json!({"ip": "10.10.2.15", "hostname": "ws06.corp.local"}),
+            json!({"ip": "0.0.0.0", "hostname": "bogus-host"}),
+        ];
+        let (ips, hosts, users) =
+            collect_asset_identifiers(&ip_identities, "src_endpoint.ip", "10.10.1.20");
+        assert_eq!(ips, vec!["10.10.1.20".to_string()]);
+        assert_eq!(hosts, vec!["web01.corp.local".to_string()]);
+        assert!(users.is_empty());
+
+        let (ips, hosts, users) =
+            collect_asset_identifiers(&ip_identities, "src_endpoint.ip", "0.0.0.0");
+        assert_eq!(ips, vec!["0.0.0.0".to_string()]);
+        assert!(hosts.is_empty());
+        assert!(users.is_empty());
+
+        // 6. `build_asset_dossier_from_rows` prefers self-host rows + `device.ip` over newer inbound `ws06` row!
+        let now = Utc::now();
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now);
+        let mut ws06_newer = BTreeMap::new();
+        ws06_newer.insert("event_time_ms".to_string(), json!(now.timestamp_millis() - 1_000));
+        ws06_newer.insert("class_uid".to_string(), json!(4001));
+        ws06_newer.insert("device.hostname".to_string(), json!("ws06.corp.local"));
+        ws06_newer.insert("device.ip".to_string(), json!("10.10.2.15"));
+        ws06_newer.insert("device.mac".to_string(), json!("aa:bb:cc:dd:ee:06"));
+        ws06_newer.insert("src_endpoint.ip".to_string(), json!("10.10.2.15"));
+        ws06_newer.insert("dst_endpoint.hostname".to_string(), json!("web01.corp.local"));
+        ws06_newer.insert("dst_endpoint.ip".to_string(), json!("10.10.1.20"));
+        ws06_newer.insert("actor.user.name".to_string(), json!("bob"));
+
+        let mut web01_inbound_auth = BTreeMap::new();
+        web01_inbound_auth.insert("event_time_ms".to_string(), json!(now.timestamp_millis() - 1_500));
+        web01_inbound_auth.insert("class_uid".to_string(), json!(3002));
+        web01_inbound_auth.insert("category_uid".to_string(), json!(3));
+        web01_inbound_auth.insert("device.hostname".to_string(), json!("web01.corp.local"));
+        web01_inbound_auth.insert("src_endpoint.ip".to_string(), json!("198.51.100.77"));
+        web01_inbound_auth.insert("actor.user.name".to_string(), json!("unknown"));
+
+        let mut web01_inbound = BTreeMap::new();
+        web01_inbound.insert("event_time_ms".to_string(), json!(now.timestamp_millis() - 2_000));
+        web01_inbound.insert("class_uid".to_string(), json!(4002));
+        web01_inbound.insert("device.hostname".to_string(), json!("web01.corp.local"));
+        web01_inbound.insert("src_endpoint.ip".to_string(), json!("37.27.52.19"));
+        web01_inbound.insert("dst_endpoint.ip".to_string(), json!("10.10.1.20"));
+        web01_inbound.insert("actor.user.name".to_string(), json!("unknown"));
+        web01_inbound.insert("metadata.product.name".to_string(), json!("-"));
+
+        let mut web01_local = BTreeMap::new();
+        web01_local.insert("event_time_ms".to_string(), json!(now.timestamp_millis() - 3_000));
+        web01_local.insert("class_uid".to_string(), json!(1007));
+        web01_local.insert("device.hostname".to_string(), json!("web01.corp.local"));
+        web01_local.insert("device.ip".to_string(), json!("10.10.1.20"));
+        web01_local.insert("actor.user.name".to_string(), json!("www-data"));
+        web01_local.insert("metadata.product.name".to_string(), json!("Linux Auditd"));
+
+        let dossier = build_asset_dossier_from_rows(
+            &[ws06_newer, web01_inbound_auth, web01_inbound.clone(), web01_local],
+            &tr,
+            &["web01".to_string()],
+            &["10.10.1.20".to_string()],
+            10.0,
+            None,
+            "default",
+        );
+        assert_eq!(dossier.identity.hostname.as_deref(), Some("web01.corp.local"));
+        assert_eq!(dossier.identity.ip.as_deref(), Some("10.10.1.20"));
+        assert_eq!(dossier.identity.mac, None, "must not borrow ws06 MAC when web01 rows exist");
+        assert_eq!(dossier.identity.user.as_deref(), Some("www-data"));
+        assert_eq!(dossier.identity.vendor_product.as_deref(), Some("Linux Auditd"));
+        assert!(
+            dossier.network.top_dsts.iter().all(|d| !host_matches_family(&d.host, "web01")),
+            "self host FQDN must not appear as top destination"
+        );
+
+        // 7. External IP dossier (`self_hosts = []`, `self_ips = ["37.27.52.19"]`) must NOT
+        //    mislabel `37.27.52.19` as `web01.corp.local` / `10.10.1.20`! (P1 #2)
+        let mut web01_ext_hit = web01_inbound;
+        web01_ext_hit.insert("device.ip".to_string(), json!("10.10.1.20"));
+        web01_ext_hit.insert("metadata.product.name".to_string(), json!("Nginx"));
+        let ext_dossier = build_asset_dossier_from_rows(
+            &[web01_ext_hit],
+            &tr,
+            &[],
+            &["37.27.52.19".to_string()],
+            10.0,
+            None,
+            "default",
+        );
+        assert_eq!(ext_dossier.identity.ip.as_deref(), Some("37.27.52.19"));
+        assert_eq!(
+            ext_dossier.identity.hostname, None,
+            "external IP must not adopt reporting host's device.hostname"
+        );
+        assert_eq!(ext_dossier.identity.vendor_product, None);
+    }
+
+    #[test]
+    fn asset_ocsf_event_kind_maps_common_classes_out_of_generic_event() {
+        let row = |class_uid: u32, category_uid: u32, dst_ip: Option<&str>| {
+            let mut m = BTreeMap::new();
+            m.insert("class_uid".to_string(), json!(class_uid));
+            m.insert("category_uid".to_string(), json!(category_uid));
+            if let Some(ip) = dst_ip {
+                m.insert("dst_endpoint.ip".to_string(), json!(ip));
+            }
+            m
+        };
+        assert_eq!(classify_ocsf_event_kind(&row(1008, 1, None)), "EVENT_LOG");
+        assert_eq!(classify_ocsf_event_kind(&row(1008, 1, Some("10.10.1.20"))), "EVENT_LOG");
+        assert_eq!(classify_ocsf_event_kind(&row(1006, 1, None)), "SCHEDULED_JOB");
+        assert_eq!(classify_ocsf_event_kind(&row(1009, 1, None)), "SCRIPT");
+        assert_eq!(classify_ocsf_event_kind(&row(6003, 6, None)), "API");
+        assert_eq!(classify_ocsf_event_kind(&row(6001, 6, None)), "API");
+        assert_eq!(classify_ocsf_event_kind(&row(1003, 1, None)), "SYSTEM");
+        assert_eq!(classify_ocsf_event_kind(&row(1003, 1, Some("10.10.1.20"))), "NETWORK");
+        assert_eq!(classify_ocsf_event_kind(&row(5001, 5, None)), "EVENT");
     }
 
     #[tokio::test]
@@ -24439,6 +26934,7 @@ mod nan6140_cutover_tests {
             &[row],
             &tr,
             &["wks-v261-01".to_string()],
+            &[],
             100.0,
             Some(&prev_snap),
             "default",
@@ -25942,18 +28438,43 @@ mod nan6140_cutover_tests {
             "all user identity clauses must use CmpOp::Eq for BinaryFuse16 pruning: {branches:?}"
         );
         let compiled_user = CompiledFilter::compile(&user_filter).unwrap();
-        assert!(
-            !compiled_user.may_match_stripe_full(|_| false, |_| false, |_| false),
-            "asset user filter must prune empty/non-matching stripes via BinaryFuse"
-        );
-        assert!(
-            compiled_user.may_match_stripe_full(
-                |tok| tok == "alice" || tok == "secops",
-                |val| val == "alice.secops",
-                |_| false,
-            ),
-            "asset user filter must retain stripes containing the user tokens/value"
-        );
+        // Ask real stripes, through the schema-aware check that queries use.
+        let may_match = |compiled: &CompiledFilter, user: &str| {
+            use nano_spool::storage::{MemoryByteReader, SegmentReader, SegmentWriter, WriterConfig};
+            let now_ms = 1_770_000_000_000i64;
+            let record = nano_spool::types::OcsfRecord {
+                id: nano_spool::types::mint_uuidv8(now_ms, 3002, 1, 1),
+                event_time_ms: now_ms,
+                ingest_time_ms: now_ms,
+                class_uid: 3002,
+                ocsf_version: nano_spool::types::OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "okta".to_string(),
+                payload: serde_json::json!({ "class_uid": 3002, "user": { "name": user } }),
+                wire_bytes: 64,
+                matched_rule_ids: Vec::new(),
+            };
+            let (bytes, _) = SegmentWriter::write_to_vec(vec![record], WriterConfig::default()).unwrap();
+            let seg = SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap();
+            compiled.may_match_stripe_with_schema_for_segment(
+                &seg.footer().stripes[0],
+                &seg.read_stripe_filters(0).unwrap(),
+                seg.trigram_index_version(),
+                seg.may_have_spilled_root_columns(),
+            )
+        };
+        for branch in branches {
+            let FilterExpr::Compare { field, .. } = branch else { unreachable!() };
+            let compiled = CompiledFilter::compile(branch).unwrap();
+            // `target.user.*` is not an OCSF path, so it may be a vendor field in
+            // `unmapped` and is never pruned. That keeps the whole OR from pruning.
+            assert_eq!(
+                may_match(&compiled, "bob.finance"),
+                field.starts_with("target."),
+                "{field} must prune stripes without the user via BinaryFuse"
+            );
+        }
+        assert!(may_match(&compiled_user, "alice.secops"), "asset user filter must retain stripes containing the user");
 
         // 2. `build_lateral_hop_filter` emits `CmpOp::Eq` for seed_user, shared-Arc `InSet`
         //    across ALL THREE columns (`src_endpoint.ip`, `device.hostname`, `src_endpoint.hostname`)
@@ -26430,7 +28951,7 @@ mod nan6140_cutover_tests {
         let backend = Arc::new(
             NanoOcsfBackend::open_with_multi_vm(
                 &dir,
-                catalog,
+                Arc::clone(&catalog),
                 store.clone(),
                 ColdTierConfig::default(),
             )
@@ -26570,6 +29091,116 @@ mod nan6140_cutover_tests {
         assert_eq!(facets5.source_type, facets200.source_type);
         assert_eq!(facets5.event_kind, facets200.event_kind);
         assert_eq!(facets5.user, facets200.user);
+
+        // (5b) Multi-VM filtered `asset_events_paginated` stays 100% Gear-1 Pure Rust via
+        //      narrow scan (`asset_cap=10_000`) + `_id` InSet-pinned bounded page fetch (`<= 1_000`),
+        //      returning 100% of matching rows even when > 1,000 non-matching rows sit between them!
+        let mvm_filter = AssetEventFilters {
+            source_types: Some(vec!["windows_security".to_string()]),
+            event_kinds: Some(vec!["AUTH_SUCCESS".to_string()]),
+            ..Default::default()
+        };
+        let (filtered_page, filtered_total, _) = backend
+            .asset_events_paginated("user", "alice.secops", &[], &tr, 0, 5, Some(&mvm_filter), &scope)
+            .await
+            .unwrap();
+        assert!(
+            filtered_total >= 1 && !filtered_page.is_empty(),
+            "filtered multi-VM asset_events_paginated must return matching auth events: total={filtered_total}"
+        );
+        assert!(
+            filtered_page.iter().all(|e| e["event_kind"] == "AUTH_SUCCESS"),
+            "every filtered multi-VM row must match AUTH_SUCCESS: {filtered_page:?}"
+        );
+
+        // (5c) Regression guard (Fable R2 P1): 1,200 intervening EVENT_LOG (1008) rows on
+        //      `web-sparse-01` between an older and a newer PROCESS (1007) row MUST NOT cause
+        //      Step 2 (`Head(<= 1_000)`) to drop the older PROCESS match!
+        let sparse_older_ts = now_ms - 180_000;
+        let sparse_newer_ts = now_ms - 10_000;
+        register_seg(
+            "seg_1007_sparse_proc",
+            1007,
+            "windows_sysmon",
+            vec![
+                mk_rec(
+                    sparse_older_ts,
+                    1007,
+                    "windows_sysmon",
+                    json!({
+                        "class_uid": 1007,
+                        "category_uid": 1,
+                        "time": sparse_older_ts,
+                        "device": { "hostname": "web-sparse-01" },
+                        "process": { "name": "older_proc.exe" }
+                    }),
+                    8001,
+                ),
+                mk_rec(
+                    sparse_newer_ts,
+                    1007,
+                    "windows_sysmon",
+                    json!({
+                        "class_uid": 1007,
+                        "category_uid": 1,
+                        "time": sparse_newer_ts,
+                        "device": { "hostname": "web-sparse-01" },
+                        "process": { "name": "newer_proc.exe" }
+                    }),
+                    8002,
+                ),
+            ],
+        )
+        .await;
+        let filler_recs: Vec<OcsfRecord> = (0..1_200i64)
+            .map(|i| {
+                let ts = sparse_older_ts + 1_000 + i * 100;
+                mk_rec(
+                    ts,
+                    1008,
+                    "windows_security",
+                    json!({
+                        "class_uid": 1008,
+                        "category_uid": 1,
+                        "time": ts,
+                        "device": { "hostname": "web-sparse-01" },
+                        "message": "WinSec 5156 filler event"
+                    }),
+                    9000 + i as u64,
+                )
+            })
+            .collect();
+        register_seg("seg_1008_sparse_filler", 1008, "windows_security", filler_recs).await;
+        let _ = backend.refresh_metadata_snapshot();
+
+        let proc_only_filter = AssetEventFilters {
+            event_kinds: Some(vec!["PROCESS".to_string()]),
+            ..Default::default()
+        };
+        let (sparse_page, sparse_total, _) = backend
+            .asset_events_paginated(
+                "device.hostname",
+                "web-sparse-01",
+                &[],
+                &tr,
+                0,
+                10,
+                Some(&proc_only_filter),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sparse_total, 2, "must count both PROCESS matches across 1,200 intervening EVENT_LOG rows");
+        assert_eq!(
+            sparse_page.len(),
+            2,
+            "Step 2 `_id` InSet must return BOTH PROCESS rows without dropping the older one: {sparse_page:?}"
+        );
+        let proc_names: Vec<&str> = sparse_page
+            .iter()
+            .filter_map(|e| e.get("process.name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(proc_names, vec!["newer_proc.exe", "older_proc.exe"]);
 
         // (6) `asset_true_time_range` two-probe exact `[first_seen, last_seen]` + 0-match exit,
         //     lazy `asset_dossier` & `asset_artifacts`, and `interactive_view_scan_cap` bounds.
@@ -28053,6 +30684,277 @@ mod nan6140_cutover_tests {
             post_counts.get("ops_platform_audit"),
             Some(&(6, 0)),
             "post-publish counts must reflect ONLY post-publish class_uid=6003 events (6 typed, 0 unclassified)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloud_overview_error_rate_parity_and_http_200_success_not_failed() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use serde_json::json;
+
+        // Direct row helper checks: HTTP 200 / status_id=1 / status="Success" with status_detail="200"
+        // MUST NOT be marked failed or assigned an error_code.
+        let mut ok_200 = BTreeMap::new();
+        ok_200.insert("status_id".to_string(), json!(1));
+        ok_200.insert("status".to_string(), json!("Success"));
+        ok_200.insert("status_detail".to_string(), json!("200"));
+        ok_200.insert("http_response.code".to_string(), json!(200));
+        assert!(!cloud_row_is_failed(&ok_200));
+        assert_eq!(cloud_row_error_code(&ok_200), None);
+
+        let mut ok_204_status_code = BTreeMap::new();
+        ok_204_status_code.insert("status_id".to_string(), json!(1));
+        ok_204_status_code.insert("status".to_string(), json!("Success"));
+        ok_204_status_code.insert("status_code".to_string(), json!("204"));
+        assert!(!cloud_row_is_failed(&ok_204_status_code));
+        assert_eq!(cloud_row_error_code(&ok_204_status_code), None);
+
+        let mut err_403 = BTreeMap::new();
+        err_403.insert("status_id".to_string(), json!(2));
+        err_403.insert("status".to_string(), json!("Failure"));
+        err_403.insert("api.response.error".to_string(), json!("AccessDenied"));
+        err_403.insert("http_response.code".to_string(), json!(403));
+        assert!(cloud_row_is_failed(&err_403));
+        assert_eq!(
+            cloud_row_error_code(&err_403),
+            Some("AccessDenied".to_string())
+        );
+
+        let mut err_200_detail_fallback = BTreeMap::new();
+        err_200_detail_fallback.insert("status_id".to_string(), json!(2));
+        err_200_detail_fallback.insert("status_detail".to_string(), json!("200"));
+        err_200_detail_fallback.insert("http_response.code".to_string(), json!(500));
+        assert!(cloud_row_is_failed(&err_200_detail_fallback));
+        assert_eq!(
+            cloud_row_error_code(&err_200_detail_fallback),
+            Some("HTTP_500".to_string())
+        );
+
+        // GraphQL / RPC error inside HTTP 200 with status_id=1 must keep cloud_row_is_failed
+        // and cloud_row_error_code strictly consistent.
+        let mut rpc_err_in_200 = BTreeMap::new();
+        rpc_err_in_200.insert("status_id".to_string(), json!(1));
+        rpc_err_in_200.insert("http_response.code".to_string(), json!(200));
+        rpc_err_in_200.insert("api.response.error".to_string(), json!("AccessDenied"));
+        assert!(cloud_row_is_failed(&rpc_err_in_200));
+        assert_eq!(
+            cloud_row_error_code(&rpc_err_in_200),
+            Some("AccessDenied".to_string())
+        );
+
+        // Non-empty `status: "Other"` must NOT shadow error `status_code` values (403 / AADSTS / Throttling).
+        let mut shadowed_403 = BTreeMap::new();
+        shadowed_403.insert("status_id".to_string(), json!(99));
+        shadowed_403.insert("status".to_string(), json!("Other"));
+        shadowed_403.insert("status_code".to_string(), json!(" 403 "));
+        assert!(cloud_row_is_failed(&shadowed_403));
+        assert_eq!(cloud_row_error_code(&shadowed_403), Some("403".to_string()));
+
+        let mut shadowed_aadsts = BTreeMap::new();
+        shadowed_aadsts.insert("status".to_string(), json!("Other"));
+        shadowed_aadsts.insert("status_code".to_string(), json!("AADSTS50053"));
+        assert!(cloud_row_is_failed(&shadowed_aadsts));
+        assert_eq!(
+            cloud_row_error_code(&shadowed_aadsts),
+            Some("AADSTS50053".to_string())
+        );
+
+        let mut shadowed_throttle = BTreeMap::new();
+        shadowed_throttle.insert("status".to_string(), json!("Other"));
+        shadowed_throttle.insert("status_code".to_string(), json!("ThrottlingException"));
+        assert!(cloud_row_is_failed(&shadowed_throttle));
+        assert_eq!(
+            cloud_row_error_code(&shadowed_throttle),
+            Some("ThrottlingException".to_string())
+        );
+
+        // End-to-end NanoStore segment test for `cloud_overview` & `cloud_dossier`.
+        let dir = std::env::temp_dir().join(format!(
+            "nano_cloud_err_rate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_ms = 1_770_000_000_000i64;
+        let mut records: Vec<OcsfRecord> = Vec::new();
+        let mut seq = 1u64;
+
+        let mut push_cloud = |svc: &str, status_id: i64, status: &str, detail: &str, err: Option<&str>, http: i64| {
+            let ts = base_ms + (seq as i64) * 1_000;
+            let mut payload = json!({
+                "class_uid": 6003,
+                "activity_id": 3,
+                "status_id": status_id,
+                "status": status,
+                "status_detail": detail,
+                "http_response": { "code": http },
+                "cloud": {
+                    "provider": "azure",
+                    "region": "eastus",
+                    "account": { "uid": "sub-1" }
+                },
+                "api": {
+                    "service": { "name": svc },
+                    "operation": "UpdateRoleAssignment"
+                },
+                "actor": {
+                    "user": { "name": "principal-1" }
+                }
+            });
+            if let Some(e) = err {
+                payload["api"]["response"] = json!({ "error": e });
+            }
+            records.push(OcsfRecord {
+                id: mint_uuidv8(ts, 6003, 10, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 10,
+                source_type: "azure_audit".to_string(),
+                wire_bytes: 512,
+                payload,
+                matched_rule_ids: Vec::new(),
+            });
+            seq += 1;
+        };
+
+        // svc_graph: 7 events -> 1 failure, 6 successes with status_detail="200" (error_rate = 1/7 ≈ 0.142857, status = "bad")
+        push_cloud("microsoft.graph", 2, "Failure", "403", Some("AccessDenied"), 403);
+        for _ in 0..6 {
+            push_cloud("microsoft.graph", 1, "Success", "200", None, 200);
+        }
+        // svc_keyvault: 20 events -> 1 failure, 19 successes (error_rate = 0.05, status = "bad")
+        push_cloud("microsoft.keyvault", 2, "Failure", "403", Some("Forbidden"), 403);
+        for _ in 0..19 {
+            push_cloud("microsoft.keyvault", 1, "Success", "200", None, 200);
+        }
+        // svc_warn: 50 events -> 1 failure, 49 successes (error_rate = 0.02, status = "warn")
+        push_cloud("microsoft.compute", 2, "Failure", "429", Some("ThrottlingException"), 429);
+        for _ in 0..49 {
+            push_cloud("microsoft.compute", 1, "Success", "200", None, 200);
+        }
+        // svc_all_fail: 1 event -> 1 failure (error_rate = 1.0, NEVER 100.0, status = "bad")
+        push_cloud("microsoft.billing", 2, "Failure", "500", Some("InternalError"), 500);
+        // svc_ok: 4 events -> 0 failures, all HTTP 200 with status_detail="200" (error_rate = 0.0, status = "ok")
+        for _ in 0..4 {
+            push_cloud("microsoft.storage", 1, "Success", "200", None, 200);
+        }
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_cloud_err_rate.seg"),
+            records,
+            WriterConfig {
+                segment_id: "seg_cloud_err_rate".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_cloud_err_rate.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(base_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(base_ms + 300_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        let overview = backend
+            .cloud_overview_section_for_tenant(None, None, None, &tr, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(overview.header.events_total, 82);
+        assert_eq!(overview.header.events_failed, 4);
+
+        let by_id: HashMap<&str, &CloudOverviewServiceHealth> = overview
+            .service_health
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        for s in &overview.service_health {
+            assert!(
+                (0.0..=1.0).contains(&s.error_rate),
+                "service {} error_rate must be a 0..1 fraction (ClickHouse parity), got {}",
+                s.id,
+                s.error_rate
+            );
+        }
+        let graph = by_id["microsoft.graph"];
+        assert!((graph.error_rate - (1.0 / 7.0)).abs() < 1e-9);
+        assert_eq!(graph.status, "bad");
+        assert_eq!(graph.top_error.as_deref(), Some("AccessDenied"));
+
+        let kv = by_id["microsoft.keyvault"];
+        assert!((kv.error_rate - 0.05).abs() < 1e-9);
+        assert_eq!(kv.status, "bad");
+
+        let compute = by_id["microsoft.compute"];
+        assert!((compute.error_rate - 0.02).abs() < 1e-9);
+        assert_eq!(compute.status, "warn");
+
+        let billing = by_id["microsoft.billing"];
+        assert!((billing.error_rate - 1.0).abs() < 1e-9);
+        assert_eq!(billing.status, "bad");
+
+        let storage = by_id["microsoft.storage"];
+        assert_eq!(storage.errors, 0);
+        assert!((storage.error_rate - 0.0).abs() < 1e-9);
+        assert_eq!(storage.status, "ok");
+        assert_eq!(storage.top_error, None);
+
+        // Cloud dossier stream + top_errors: HTTP 200 success rows MUST have error_code == None,
+        // and top_errors[].pct MUST be a 0..1 fraction (matching ClickHouse).
+        let dossier = backend
+            .cloud_dossier_for_tenant(
+                "principal-1",
+                None,
+                None,
+                &CloudDossierFacetFilters::default(),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dossier.error_rate.events_total, 82);
+        assert_eq!(dossier.error_rate.events_failed, 4);
+        assert_eq!(dossier.error_rate.events_allowed, 78);
+        assert!(
+            dossier.error_rate.top_errors.iter().all(|e| e.code != "200" && (0.0..=1.0).contains(&e.pct)),
+            "top_errors must exclude 200 and use 0..1 pct fraction: {:?}",
+            dossier.error_rate.top_errors
+        );
+        let stream_with_err: Vec<_> = dossier
+            .stream
+            .iter()
+            .filter(|ev| ev.error_code.is_some())
+            .collect();
+        assert_eq!(
+            stream_with_err.len(),
+            4,
+            "only the 4 failed events should carry error_code; HTTP 200 successes must have error_code=None"
+        );
+        assert!(
+            stream_with_err
+                .iter()
+                .all(|ev| ev.error_code.as_deref() != Some("200")),
+            "HTTP 200 must never appear as stream error_code"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

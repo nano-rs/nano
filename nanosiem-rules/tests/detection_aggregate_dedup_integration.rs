@@ -110,7 +110,9 @@ async fn trigger(svc: &DetectionService, rule: &DetectionRule) {
     let end = Utc::now();
     let lookback = rule.lookback_minutes.map(|m| m as i64).unwrap_or(15);
     let range = TimeRangeInput::new(end - Duration::minutes(lookback), end);
-    svc.execute_rule(rule, Some(range))
+    // Boxed: the tests await this many times, and in a debug build each copy
+    // inside their own future overflowed the 2 MiB stack of a test thread.
+    Box::pin(svc.execute_rule(rule, Some(range)))
         .await
         .expect("execute_rule");
 }

@@ -148,11 +148,11 @@ fn spath_input_ext_targets_ocsf_event_tail() {
         "nanosiem",
     );
     assert!(
-        sql.contains("JSONExtractString(unmapped, 'request.method')"),
+        sql.contains("JSONExtractString(toString(unmapped), 'request', 'method')"),
         "spath must extract from the OCSF tail column `unmapped` (NAN-1343/1443); SQL:\n{sql}"
     );
     assert!(
-        !sql.contains("JSONExtractString(ext,"),
+        !sql.contains("JSONExtractString(ext,") && !sql.contains("toString(ext)"),
         "spath must not reference the nonexistent OCSF `ext` column (NAN-1343); SQL:\n{sql}"
     );
 }

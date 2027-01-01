@@ -767,6 +767,10 @@ pub trait LookupTableProvider: Send + Sync {
     ) -> Option<Result<(Vec<Value>, Vec<String>), String>> {
         None
     }
+
+    /// Evict any cached snapshots for `table_name` across all tenants so
+    /// time-bounded allowlist row expirations take effect immediately (NAN-6447).
+    fn invalidate_table(&self, _table_name: &str) {}
 }
 
 /// Thread-safe in-memory [`LookupTableProvider`] suitable for static enrichment tables,
@@ -1058,6 +1062,15 @@ impl CoreLookupServiceProvider {
             .retain_keys(|(t, _)| t != &norm_tenant);
     }
 
+    /// Explicitly invalidate all cached entries for `table_name` across all tenants (NAN-6447).
+    pub fn invalidate_table_all_tenants(&self, table_name: &str) {
+        let norm_table = normalize_lookup_table_key(table_name);
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_keys(|(_, tbl)| tbl != &norm_table);
+    }
+
     fn resolve_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         self.runtime_handle
             .clone()
@@ -1212,6 +1225,10 @@ impl LookupTableProvider for CoreLookupServiceProvider {
             }
             Err(_) => Vec::new(),
         }
+    }
+
+    fn invalidate_table(&self, table_name: &str) {
+        self.invalidate_table_all_tenants(table_name);
     }
 
     fn execute_inputlookup(
@@ -13866,6 +13883,27 @@ mod tests {
         let second = ttl_provider.get_indexed_table("default", "ephemeral").unwrap();
         assert_eq!(second.rows()[0]["v"], json!(2));
         assert_eq!(short_loads.load(AtomicOrdering::SeqCst), 2);
+
+        // 8. NAN-6447: invalidate_table evicts only the expired allowlist table across all tenants.
+        let allow_provider = CoreLookupServiceProvider::new(None, None).with_custom_loader(
+            Arc::new(|tenant, name| {
+                Some((
+                    vec![json!({"k": format!("{tenant}:{name}")})],
+                    vec!["k".into()],
+                    None,
+                ))
+            }),
+        );
+        let _ = allow_provider.get_indexed_table("tenant-a", "allowlist_ips");
+        let _ = allow_provider.get_indexed_table("tenant-b", "allowlist_ips");
+        let _ = allow_provider.get_indexed_table("tenant-a", "other_table");
+        assert!(allow_provider.is_cached("tenant-a", "allowlist_ips"));
+        assert!(allow_provider.is_cached("tenant-b", "allowlist_ips"));
+        assert!(allow_provider.is_cached("tenant-a", "other_table"));
+        LookupTableProvider::invalidate_table(&allow_provider, "allowlist_ips");
+        assert!(!allow_provider.is_cached("tenant-a", "allowlist_ips"));
+        assert!(!allow_provider.is_cached("tenant-b", "allowlist_ips"));
+        assert!(allow_provider.is_cached("tenant-a", "other_table"));
     }
 
     #[test]

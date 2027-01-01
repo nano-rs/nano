@@ -42,8 +42,30 @@ interface UseMutationResult<TData, TVariables> {
   error: ApiClientError | null;
 }
 
+function toApiClientError(err: unknown): ApiClientError {
+  if (err instanceof ApiClientError) {
+    return err;
+  }
+  if (err instanceof Error) {
+    const structured = err as Error & {
+      code?: unknown;
+      details?: unknown;
+      status?: unknown;
+      retryAfter?: unknown;
+    };
+    return new ApiClientError(
+      err.message,
+      typeof structured.code === 'string' && structured.code ? structured.code : 'UNKNOWN_ERROR',
+      structured.details,
+      typeof structured.status === 'number' ? structured.status : undefined,
+      typeof structured.retryAfter === 'number' ? structured.retryAfter : undefined,
+    );
+  }
+  return new ApiClientError(String(err), 'UNKNOWN_ERROR');
+}
+
 // Generic hook for queries
-function useQuery<T>(
+export function useQuery<T>(
   queryFn: () => Promise<T>,
   deps: unknown[] = [],
   options?: UseQueryOptions
@@ -73,7 +95,7 @@ function useQuery<T>(
       setData(result);
     } catch (err) {
       if (seq !== requestSeq.current) return; // superseded by a newer fetch
-      setError(err instanceof ApiClientError ? err : new ApiClientError(String(err), 'UNKNOWN_ERROR'));
+      setError(toApiClientError(err));
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
@@ -122,7 +144,7 @@ function useSharedQuery<T>(
     // this must not see it.
     data: skip ? null : data ?? null,
     loading: isLoading,
-    error: error && !skip ? (error instanceof ApiClientError ? error : new ApiClientError(String(error), 'UNKNOWN_ERROR')) : null,
+    error: error && !skip ? toApiClientError(error) : null,
     refetch: refetchUnlessSkipped,
   };
 }
@@ -134,7 +156,7 @@ export const SHELL_STALE_MS = 60_000;
 export const SIEM_HEALTH_LATEST_KEY = ['siem-health', 'latest'] as const;
 
 // Generic hook for mutations
-function useMutation<TData, TVariables>(
+export function useMutation<TData, TVariables>(
   mutationFn: (variables: TVariables) => Promise<TData>
 ): UseMutationResult<TData, TVariables> {
   const [loading, setLoading] = useState(false);
@@ -147,7 +169,7 @@ function useMutation<TData, TVariables>(
       const result = await mutationFn(variables);
       return result;
     } catch (err) {
-      const apiError = err instanceof ApiClientError ? err : new ApiClientError(String(err), 'UNKNOWN_ERROR');
+      const apiError = toApiClientError(err);
       setError(apiError);
       throw apiError;
     } finally {
@@ -330,8 +352,32 @@ export function useDetectionMatches(
 
 export function useTestDetection() {
   return useMutation(
-    ({ id, days, timeRange }: { id: string; days?: number; timeRange?: TimeRange }) =>
-      api.testDetection(id, { days, timeRange })
+    ({
+      id,
+      days,
+      timeRange,
+      canaryEvents,
+    }: {
+      id: string;
+      days?: number;
+      timeRange?: TimeRange;
+      canaryEvents?: import('@/lib/api/types').CanaryEventFixture[];
+    }) => api.testDetection(id, { days, timeRange, canaryEvents })
+  );
+}
+
+/** NAN-6444 — replay canary attack fixtures deterministically against a rule or candidate query. */
+export function useTestRuleCanaries() {
+  return useMutation(
+    ({
+      id,
+      query,
+      canaryEvents,
+    }: {
+      id: string;
+      query?: string;
+      canaryEvents?: import('@/lib/api/types').CanaryEventFixture[];
+    }) => api.testRuleCanaries(id, { query, canaryEvents }),
   );
 }
 
@@ -385,6 +431,8 @@ export function useTestQuery() {
       dataset,
       scheduleCron,
       lookbackMinutes,
+      ruleId,
+      canaryEvents,
     }: {
       query: string;
       days?: number;
@@ -392,12 +440,16 @@ export function useTestQuery() {
       dataset?: string;
       scheduleCron?: string;
       lookbackMinutes?: number;
+      ruleId?: string;
+      canaryEvents?: import('@/lib/api/types').CanaryEventFixture[];
     }) =>
       api.testQuery(query, {
         ...(timeRange ? { timeRange } : { days }),
         dataset,
         scheduleCron,
         lookbackMinutes,
+        ruleId,
+        canaryEvents,
       })
   );
 }
@@ -1566,7 +1618,7 @@ export function useTuningProposal(id: string | undefined) {
 }
 
 export function useApproveTuningProposal() {
-  return useMutation(({ id, opts }: { id: string; opts?: { comment?: string; modified_query?: string } }) =>
+  return useMutation(({ id, opts }: { id: string; opts?: import('@/enterprise/api/tuning').ApproveProposalOptions }) =>
     api.approveTuningProposal(id, opts)
   );
 }

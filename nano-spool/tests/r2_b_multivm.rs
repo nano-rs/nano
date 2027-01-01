@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Round 2 lane B: multi-VM catalog seams (R1 A2.1, A2.2). In-memory catalog + object store, or
-//! real Postgres when `R2B_PG_URL` is set (same assertions).
+//! real Postgres when `R2B_PG_TEST_URL` is set (same assertions).
 //!
 //! `r2_bug_*` tests assert the CORRECT behavior and print what was observed.
 
@@ -95,14 +95,14 @@ async fn active_rows(cat: &dyn SegmentCatalog) -> (usize, u64) {
     (a.len(), a.iter().map(|s| s.row_count).sum())
 }
 
-/// Fresh catalog: in-memory by default, or a Postgres database when `R2B_PG_URL` is set
+/// Fresh catalog: in-memory by default, or a Postgres database when `R2B_PG_TEST_URL` is set
 /// (the URL must point at an EMPTY throwaway database; `{n}` in the URL is replaced per call).
 async fn new_catalog(n: usize) -> (Arc<dyn SegmentCatalog>, &'static str) {
-    match std::env::var("R2B_PG_URL") {
-        Ok(url) if !url.is_empty() => {
+    match nanosiem_test_db::dedicated_url(nanosiem_test_db::Db::Postgres, "R2B_PG_TEST_URL") {
+        Ok(url) => {
             let url = url.replace("{n}", &n.to_string());
             let c: Arc<dyn SegmentCatalog> =
-                Arc::new(PgSegmentCatalog::connect(&url).await.expect("connect R2B_PG_URL"));
+                Arc::new(PgSegmentCatalog::connect(&url).await.expect("connect test Postgres"));
             (c, "postgres")
         }
         _ => {
@@ -632,21 +632,23 @@ async fn r2_multivm_stale_leader_mid_compaction_causes_no_loss_or_duplicates() {
     assert_eq!(rows, 20, "loss or duplication after stale-leader handoff");
 }
 
-/// Same attack against real Postgres (only when `R2B_PG_URL` is set, database `r2b_20`): every
+/// Same attack against real Postgres (only when a test Postgres is configured): every
 /// backend of compactor A (pool + pinned advisory-lock session) is terminated while A is between
 /// its L2 upload and its catalog commit; B then takes the lease and compacts the same group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_multivm_pg_stale_leader_session_killed_mid_compaction() {
-    let Ok(url_t) = std::env::var("R2B_PG_URL") else {
-        println!("R2B pg fencing: skipped (R2B_PG_URL not set)");
+    let Ok(test_db) = nanosiem_test_db::PgDatabase::create("multivm").await else {
+        println!("R2B pg fencing: skipped (NANOSIEM_TEST_DATABASE_URL not set)");
         return;
     };
+    let url = test_db.url.clone();
     watchdog(240);
-    let url = url_t.replace("{n}", "20");
     let scratch = tempfile::tempdir().unwrap();
     let inner = Arc::new(InMemoryObjectStore::new());
     let store = Arc::new(HookStore { inner: inner.clone(), armed: AtomicBool::new(false), hook: Mutex::new(None), deletes: Mutex::new(Vec::new()) });
-    let cat_a: Arc<dyn SegmentCatalog> = Arc::new(PgSegmentCatalog::connect(&url).await.expect("connect pg A"));
+    let pg_a = PgSegmentCatalog::connect(&url).await.expect("connect pg A");
+    pg_a.ensure_schema().await.expect("create catalog schema");
+    let cat_a: Arc<dyn SegmentCatalog> = Arc::new(pg_a);
     let now = chrono::Utc::now().timestamp_millis();
     let ts = now - 3_600_000;
     for s in 0..4u64 {
@@ -662,34 +664,39 @@ async fn r2_multivm_pg_stale_leader_session_killed_mid_compaction() {
     let mut cfg_b = cfg_a.clone();
     cfg_b.holder_id = "compactor-b".to_string();
     let comp_a = DistributedCompactorGc::new(cfg_a, Arc::clone(&cat_a), store.clone());
-    let b_report = Arc::new(Mutex::new(String::new()));
+    let b_report = Arc::new(Mutex::new(None));
     {
         let (url, store_b, b_report) = (url.clone(), store.clone(), b_report.clone());
         *store.hook.lock().unwrap() = Some(Box::new(move || {
-            let out = std::process::Command::new("docker")
-                .args(["exec", "r2-b-pg", "psql", "-U", "postgres", "-Atc", "select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = 'r2b_20' and pid <> pg_backend_pid()"])
-                .output();
-            let killed = match out {
-                Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-                Err(e) => format!("psql failed: {e}"),
-            };
             let t = std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 rt.block_on(async move {
+                    let admin = sqlx::PgPool::connect(&url).await.map_err(|e| e.to_string())?;
+                    let killed: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                    )
+                    .fetch_one(&admin)
+                    .await
+                    .map_err(|e| e.to_string())?;
                     let c = PgSegmentCatalog::connect(&url).await.map_err(|e| e.to_string())?;
                     let cat_b: Arc<dyn SegmentCatalog> = Arc::new(c);
                     let comp_b = DistributedCompactorGc::new(cfg_b, cat_b, store_b);
                     let r = comp_b.run_cycle(now + 1).await.map_err(|e| e.to_string())?;
-                    Ok::<_, String>((r.acquired_leadership, r.fencing_epoch, r.compaction_groups_merged, r.l2_segments_written))
+                    Ok::<_, String>((killed, r.acquired_leadership, r.fencing_epoch, r.compaction_groups_merged, r.l2_segments_written))
                 })
             });
-            *b_report.lock().unwrap() = format!("A backends terminated={killed}; B (leader, epoch, groups, l2_written)={:?}", t.join().unwrap());
+            let b = t.join().unwrap();
+            println!("R2B pg fencing: B (A backends terminated, leader, epoch, groups, l2_written)={b:?}");
+            *b_report.lock().unwrap() = Some(b);
         }));
         store.armed.store(true, Ordering::SeqCst);
     }
     let a_res = comp_a.run_cycle(now).await;
     println!("R2B pg fencing: A cycle result={:?}", a_res.as_ref().map(|r| (r.fencing_epoch, r.compaction_groups_merged, r.l2_segments_written)).map_err(|e| e.to_string()));
-    println!("R2B pg fencing: {}", b_report.lock().unwrap());
+    let (killed, b_leader, ..) = b_report.lock().unwrap().take().expect("hook ran").expect("compactor B cycle");
+    assert!(killed > 0, "the test must really end compactor A's sessions");
+    assert!(b_leader, "B takes the lease once A's session is gone");
     let a2 = comp_a.run_cycle(now + 5).await;
     println!("R2B pg fencing: A next cycle={:?}", a2.as_ref().map(|r| (r.acquired_leadership, r.fencing_epoch, r.compaction_groups_merged, r.orphans_swept)).map_err(|e| e.to_string()));
     let cat_v = PgSegmentCatalog::connect(&url).await.expect("connect pg verify");
@@ -752,15 +759,16 @@ mod nodelocal {
     /// per-second quota to each replica.
     ///
     /// Round 3 #4 fix: both replicas use one shared admission state, a real Postgres when
-    /// `R2B_PG_URL` is set (the production backend), else the in-process shared backend.
+    /// a test Postgres is configured (the production backend), else the in-process shared backend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn r2_bug_two_ingest_replicas_share_idempotency_and_quota() {
         use nano_spool::ingest::shared_state::{
             InMemorySharedIngestState, PgSharedIngestState, SharedIngestState,
         };
         super::watchdog(180);
-        let shared: Arc<dyn SharedIngestState> = match std::env::var("R2B_PG_URL") {
-            Ok(url) => Arc::new(PgSharedIngestState::connect(&url).expect("connect R2B_PG_URL")),
+        let test_db = nanosiem_test_db::PgDatabase::create("multivm").await;
+        let shared: Arc<dyn SharedIngestState> = match &test_db {
+            Ok(db) => Arc::new(PgSharedIngestState::connect(&db.url).expect("connect test Postgres")),
             Err(_) => Arc::new(InMemorySharedIngestState::new()),
         };
         println!("R2B nodelocal: shared admission backend = {}", shared.backend());

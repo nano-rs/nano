@@ -190,7 +190,7 @@ pub(crate) fn ensure_deviations_supported(supports: bool) -> Result<(), Baseline
 }
 
 fn state_supports_deviations(state: &AppState) -> bool {
-    state.nano_ocsf.is_some() || state.search_service.supports_deviations_dataset()
+    state.nano_ocsf.is_some() || state.event_search_service().supports_deviations_dataset()
 }
 
 /// Fail-closed RBAC visibility check for an episode's `origin_source_types`.
@@ -2169,7 +2169,7 @@ pub async fn get_baseline_episode(
         denied,
     );
     let hydrated_exemplars = hydrate_exemplars_under_scope(
-        &state.search_service,
+        state.event_search_service(),
         &visible_exemplar_uids,
         row.first_seen,
         row.last_seen,
@@ -2875,6 +2875,20 @@ pub async fn promote_baseline_episode(
 
         prepared.after_commit(&created).await;
 
+        // NAN-6445: Authoritative human promotion of a baseline episode to a Case
+        // overturns any blind-sampled Tier-1 Decision AI suppression (never demo users).
+        if !auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+            nanosiem_core::decision_ai::resolve_blind_audit_sample_by_human(
+                &state.pool,
+                nanosiem_core::decision_ai::BlindAuditSurface::Baseline,
+                row.id,
+                auth.user_id(),
+                nanosiem_core::decision_ai::BlindAuditOutcome::OverturnedTp,
+                Some("human:promoted_to_case"),
+            )
+            .await;
+        }
+
         Ok(Json(PromoteBaselineEpisodeResponse {
             case_id: case_tid,
             episode_id: row.id.to_string(),
@@ -3076,6 +3090,7 @@ pub async fn draft_baseline_rule(
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: Some(60),
+        canary_events: None,
     };
 
     let created = state
@@ -3534,6 +3549,23 @@ pub async fn record_baseline_ruling(
             outbox_id,
         )
         .await;
+    }
+
+    // NAN-6445: Authoritative human baseline ruling updates any blind-audit sample (never demo users).
+    if !auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        if let Some((audit_outcome, audit_reason)) =
+            nanosiem_core::decision_ai::classify_human_disposition(&verdict)
+        {
+            nanosiem_core::decision_ai::resolve_blind_audit_sample_by_human(
+                &state.pool,
+                nanosiem_core::decision_ai::BlindAuditSurface::Baseline,
+                row.id,
+                auth.user_id(),
+                audit_outcome,
+                audit_reason,
+            )
+            .await;
+        }
     }
 
     Ok(Json(RecordBaselineRulingResponse {

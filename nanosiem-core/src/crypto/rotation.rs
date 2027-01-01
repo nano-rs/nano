@@ -243,6 +243,21 @@ pub const TARGETS: &[Target] = &[
         "decision_ai_credentials_encrypted",
         "Decision AI provider API credential",
     ),
+    // NAN-6442: unified customer Git/GitHub SIEM integration credentials & webhook secret.
+    json(
+        "git_integrations.encrypted_credentials",
+        "git_integrations",
+        "id",
+        "encrypted_credentials",
+        "customer Git integration credentials",
+    ),
+    json(
+        "git_integrations.encrypted_webhook_secret",
+        "git_integrations",
+        "id",
+        "encrypted_webhook_secret",
+        "customer Git integration webhook secret",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

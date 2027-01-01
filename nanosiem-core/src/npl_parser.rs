@@ -9,6 +9,8 @@ use regex::Regex;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::models::detection_rule::CanaryEventFixture;
+
 /// Errors from nPL parsing
 #[derive(Debug, Error)]
 pub enum NplParseError {
@@ -37,8 +39,14 @@ pub struct NplRule {
     pub mitre_techniques: Vec<String>,
     pub tags: Vec<String>,
     pub ai_triage_hints: Option<AiTriageHints>,
+    /// Synthetic OCSF 1.10 canary attack fixtures declared in YAML frontmatter (NAN-6444).
+    /// `None` when the frontmatter omits `canary_events` (preserving existing DB fixtures on re-import);
+    /// `Some(vec![])` when `canary_events: []` is explicitly declared (clearing DB fixtures).
+    pub canary_events: Option<Vec<CanaryEventFixture>>,
     /// Target folder for the rule (Network, Identity, Endpoint, Cloud, Uncategorized)
     pub folder: Option<String>,
+    /// Optional RFC3339 expiration timestamp for a time-bounded rule exception (NAN-6447)
+    pub exception_expires_at: Option<String>,
     /// The nPL query (everything after the frontmatter)
     pub query: String,
     /// Source types extracted from the query
@@ -77,8 +85,13 @@ struct RawNplFrontmatter {
     tags: Vec<String>,
     #[serde(default)]
     ai_triage_hints: Option<AiTriageHints>,
+    #[serde(default)]
+    canary_events: Option<Vec<CanaryEventFixture>>,
     /// Target folder for the rule (Network, Identity, Endpoint, Cloud, Uncategorized)
     folder: Option<String>,
+    /// Optional RFC3339 expiration timestamp for a time-bounded rule exception (NAN-6447)
+    #[serde(default)]
+    exception_expires_at: Option<String>,
 }
 
 /// Parse an nPL rule from YAML frontmatter + query content
@@ -122,7 +135,9 @@ pub fn parse_npl(content: &str) -> Result<NplRule, NplParseError> {
         mitre_techniques: frontmatter.mitre_techniques,
         tags: frontmatter.tags,
         ai_triage_hints: frontmatter.ai_triage_hints,
+        canary_events: frontmatter.canary_events,
         folder: frontmatter.folder,
+        exception_expires_at: frontmatter.exception_expires_at,
         query,
         source_types,
         required_fields,
@@ -656,6 +671,56 @@ class_uid=3002\n";
         let validation = validate_source_types(&required, &available);
         assert!(!validation.is_valid);
         assert_eq!(validation.missing, vec!["okta"]);
+    }
+
+    #[test]
+    fn test_parse_npl_rule_canary_events_omitted_vs_empty_vs_populated() {
+        let omitted = r#"---
+title: no_canaries_key
+severity: high
+---
+class_uid=1007 process.name="powershell.exe"
+"#;
+        let parsed_omitted = parse_npl(omitted).expect("parse omitted canary_events");
+        assert!(
+            parsed_omitted.canary_events.is_none(),
+            "omitted canary_events key must parse as None to preserve existing DB canaries"
+        );
+
+        let cleared = r#"---
+title: explicit_empty_canaries
+severity: high
+canary_events: []
+---
+class_uid=1007 process.name="powershell.exe"
+"#;
+        let parsed_cleared = parse_npl(cleared).expect("parse explicit empty canary_events");
+        assert_eq!(
+            parsed_cleared.canary_events,
+            Some(Vec::new()),
+            "explicit canary_events: [] must parse as Some([]) to clear DB canaries"
+        );
+
+        let populated = r#"---
+title: with_canaries
+severity: high
+canary_events:
+  - id: ps-1
+    name: Encoded PowerShell
+    event:
+      class_uid: 1007
+      process:
+        name: powershell.exe
+---
+class_uid=1007 process.name="powershell.exe"
+"#;
+        let parsed_populated = parse_npl(populated).expect("parse populated canary_events");
+        let fixtures = parsed_populated
+            .canary_events
+            .expect("populated canary_events must be Some");
+        assert_eq!(fixtures.len(), 1);
+        assert_eq!(fixtures[0].id.as_deref(), Some("ps-1"));
+        assert_eq!(fixtures[0].name, "Encoded PowerShell");
     }
 }
 

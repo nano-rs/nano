@@ -59,6 +59,29 @@ pub struct TestRuleRequest {
     /// `/api/rules/{id}/test`, which uses the saved rule's dataset.
     #[serde(default)]
     pub dataset: Option<String>,
+    /// Optional rule ID for ad-hoc `/api/rules/test` calls so the backend can
+    /// also replay the saved rule's canary fixtures when `canary_events` is omitted (NAN-6444).
+    #[serde(default, with = "nanosiem_core::typeid::rule::opt")]
+    #[schema(value_type = Option<String>)]
+    pub rule_id: Option<Uuid>,
+    /// Optional candidate canary fixtures to replay alongside the historical
+    /// rule test (NAN-6444). Overrides the saved rule's `canary_events` when provided.
+    #[serde(default)]
+    pub canary_events: Option<Vec<nanosiem_core::CanaryEventFixture>>,
+}
+
+/// Request body for `POST /api/rules/{id}/canaries/test` (NAN-6444).
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct TestCanariesRequest {
+    /// Optional candidate nPL query to evaluate instead of the saved rule query.
+    /// When omitted (`None`), replays against the saved rule's query. When provided
+    /// (including an empty string), replays against the supplied query (fail-closed).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Optional candidate canary fixtures to replay instead of the saved rule's
+    /// stored `canary_events`.
+    #[serde(default)]
+    pub canary_events: Option<Vec<nanosiem_core::CanaryEventFixture>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

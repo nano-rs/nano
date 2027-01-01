@@ -29,8 +29,6 @@ interface HeaderProps {
   rulesLinkSlot?: ReactNode;
   /** Air-gap mode (NAN-1226): offline bundle-sync affordance. */
   airgapSlot?: ReactNode;
-  /** Detection-as-Code push-target control (NAN-1745). */
-  pushTargetsSlot?: ReactNode;
   /** Optional description override for offline / empty states. */
   description?: ReactNode;
 }
@@ -38,7 +36,6 @@ interface HeaderProps {
 export function ReposHeader({
   rulesLinkSlot,
   airgapSlot,
-  pushTargetsSlot,
   description,
 }: HeaderProps) {
   return (
@@ -56,10 +53,9 @@ export function ReposHeader({
           )}
         </p>
       </div>
-      {(rulesLinkSlot || pushTargetsSlot || airgapSlot) && (
+      {(rulesLinkSlot || airgapSlot) && (
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {rulesLinkSlot}
-          {pushTargetsSlot}
           {airgapSlot}
         </div>
       )}

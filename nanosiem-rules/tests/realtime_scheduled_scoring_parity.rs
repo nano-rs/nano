@@ -77,6 +77,7 @@ fn rule_with_modifier() -> DetectionRule {
         failing_since: None,
         last_error: None,
         last_error_at: None,
+        canary_events: sqlx::types::Json(vec![]),
     }
 }
 

@@ -25,6 +25,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, Package, Plus, Users } from 'lucide-react';
 import { api } from '@/lib/api';
+import { marketplaceApi } from '@/lib/api/marketplace';
 import { useAirGap } from '@/hooks/use-air-gap';
 import { useAuth } from '@/contexts/AuthContext';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
@@ -86,7 +87,7 @@ export function Marketplace() {
   const syncPollStarted = useRef<number | null>(null);
   const catalog = useQuery({
     queryKey: catalogKey,
-    queryFn: () => api.marketplace.listCatalog(),
+    queryFn: () => marketplaceApi.listCatalog(),
     // NAN-1108: while an entry is mid-sync, poll so its card settles without a
     // reload, capped at two minutes per sync episode (a stuck run stops costing
     // requests; a manual refresh still works).
@@ -95,7 +96,7 @@ export function Marketplace() {
   const reposKey = [...MARKETPLACE_REPOSITORIES_KEY, user?.id];
   // A failed repository read is surfaced, and catalog items then read as
   // unknown provenance (never as first-party).
-  const reposQuery = useQuery({ queryKey: reposKey, queryFn: () => api.marketplace.listRepos(), retry: false });
+  const reposQuery = useQuery({ queryKey: reposKey, queryFn: () => marketplaceApi.listRepos(), retry: false });
   const repos = useMemo(() => reposQuery.data ?? [], [reposQuery.data]);
   // Custom providers are an enterprise capability; the open build never asks.
   const canListCustom = capabilities.customEnrichment && hasPermission('enrichments:view');
@@ -144,9 +145,9 @@ export function Marketplace() {
 
   const coverageKey = ['marketplace', 'coverage', user?.id] as const;
   const canViewCoverage = hasAllPermissions(['enrichments:view', 'search:execute']);
-  const coverageQuery = useQuery({ queryKey: coverageKey, queryFn: () => api.marketplace.getCoverage(), enabled: canViewCoverage, staleTime: SIX_HOURS_MS, gcTime: SIX_HOURS_MS, retry: false, refetchOnWindowFocus: false });
+  const coverageQuery = useQuery({ queryKey: coverageKey, queryFn: () => marketplaceApi.getCoverage(), enabled: canViewCoverage, staleTime: SIX_HOURS_MS, gcTime: SIX_HOURS_MS, retry: false, refetchOnWindowFocus: false });
   const coverageRefresh = useMutation({
-    mutationFn: () => api.marketplace.refreshCoverage(),
+    mutationFn: () => marketplaceApi.refreshCoverage(),
     onSuccess: fresh => { client.setQueryData(coverageKey, fresh); },
     onError: () => { toast({ title: 'Refresh failed', description: 'Coverage couldn’t be recomputed. Try again in a moment.', variant: 'destructive' }); },
   });
@@ -187,7 +188,7 @@ export function Marketplace() {
   // ── Mutations ───────────────────────────────────────────────────────
   const install = async (slug: string, request?: InstallRequest) => {
     try {
-      await api.marketplace.installEnrichment(slug, request);
+      await marketplaceApi.installEnrichment(slug, request);
       toast({ title: 'Installed', description: 'Integration installed and enabled' });
       refreshInventory();
     } catch (error) {
@@ -210,8 +211,8 @@ export function Marketplace() {
   const mutation = useMutation({
     mutationFn: async ({ item, action }: { item: InventoryItem; action: 'toggle' | 'uninstall' }) => {
       if (item.source === 'catalog') {
-        if (action === 'uninstall') await api.marketplace.uninstallEnrichment(item.connector);
-        else await api.marketplace.configureEnrichment(item.connector, { enabled: !item.enabled });
+        if (action === 'uninstall') await marketplaceApi.uninstallEnrichment(item.connector);
+        else await marketplaceApi.configureEnrichment(item.connector, { enabled: !item.enabled });
       } else {
         const id = item.id.slice('custom:'.length);
         if (item.enabled) await api.disableCustomEnrichment(id); else await api.deployCustomEnrichment(id);
@@ -223,12 +224,12 @@ export function Marketplace() {
   const handleSyncRepo = async (id: string) => {
     setSyncingRepo(id);
     try {
-      await api.marketplace.syncRepo(id);
+      await marketplaceApi.syncRepo(id);
       toast({ title: 'Sync started', description: 'Repository sync running in the background' });
       for (const ms of [2000, 4000, 8000]) {
         await new Promise(resolve => setTimeout(resolve, ms));
         if (!mountedRef.current) return;
-        const list = await client.fetchQuery({ queryKey: reposKey, queryFn: () => api.marketplace.listRepos(), staleTime: 0 });
+        const list = await client.fetchQuery({ queryKey: reposKey, queryFn: () => marketplaceApi.listRepos(), staleTime: 0 });
         const repo = list.find(r => r.id === id);
         if (!repo || (repo.last_sync_status !== 'syncing' && repo.last_sync_status !== 'pending')) break;
       }

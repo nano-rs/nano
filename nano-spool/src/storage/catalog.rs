@@ -26856,7 +26856,7 @@ mod tests {
             .iter()
             .any(|s| s.contains("CREATE TABLE IF NOT EXISTS nanostore_compactor_leases")
                 && s.contains("fencing_epoch")));
-        let lazy = PgSegmentCatalog::connect_lazy("postgres://nano:secret@127.0.0.1:5432/nanostore")
+        let lazy = PgSegmentCatalog::connect_lazy("postgres://nano:secret@127.0.0.1:1/nanostore")
             .expect("valid postgres URL parses lazily without live DB");
         let dbg = format!("{lazy:?}");
         assert!(!dbg.contains("secret"), "PgSegmentCatalog Debug must never leak password");
@@ -34362,12 +34362,13 @@ mod tests {
     /// (`rc.17` 11,000-row pagination), `P1-12` (legacy writer trigger serialization), `NEW-P0-02`
     /// (`rc.17` rollback safety for `0 = forever`), `P0-04` (pre-upgrade + L1 tombstone enrollment),
     /// `P1-04` (WAL receipt conflict), and `P0-01` (transactional GDPR generation fence).
-    /// Runs when `NANO_TEST_PG_URL` is set (e.g. against disposable Docker `postgres:16`).
+    /// Runs in its own throwaway database when a test Postgres is configured.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn astra_r2_live_pg_migration_425_pool_starvation_n1_rollback_and_gdpr() {
-        let Ok(pg_url) = std::env::var("NANO_TEST_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("catalog").await else {
             return;
         };
+        let pg_url = test_db.url.clone();
 
         // 1. Test 1-slot, 2-slot, and 3-slot PgPools (`NEW-P1-12`):
         //    ZERO deadlock / starvation when holder B contests lock, cancels, or when holder A
@@ -34708,22 +34709,10 @@ mod tests {
             assert!(mig_450.contains("nanostore_committed_flushes"));
         }
 
-        let url = std::env::var("TEST_POSTGRES_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("NANO_TEST_PG_URL")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .or_else(|| {
-                std::env::var("NANO_TEST_POSTGRES_URL")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            });
-        let Some(url) = url else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("catalog").await else {
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(&url)
@@ -34808,15 +34797,13 @@ mod tests {
             );
         }
 
-        // 2. Live PostgreSQL verification when `TEST_POSTGRES_URL` is configured:
+        // 2. Live PostgreSQL verification when a test Postgres is configured:
         //    owner/migrator creates schema -> non-owner runtime role with DML-only grants calls
         //    `ensure_schema()` -> MUST succeed cleanly without failing on `42501 must be owner`!
-        let Ok(admin_url) = std::env::var("TEST_POSTGRES_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("catalog").await else {
             return;
         };
-        if admin_url.trim().is_empty() {
-            return;
-        }
+        let admin_url = test_db.url.clone();
         let owner_cat = PgSegmentCatalog::connect(&admin_url).await.unwrap();
         owner_cat.ensure_schema().await.unwrap();
 
@@ -41791,14 +41778,13 @@ mod tests {
     /// same-holder non-reentrancy, pinned session retention while a `0x53` shard lock is held,
     /// and clean pool return once `lease.is_empty()`!
     ///
-    /// Runs when `NANOSTORE_TEST_PG_URL` (or `NANO_TEST_PG_URL`) is set.
+    /// Runs in its own throwaway database when a test Postgres is configured.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nan_6275_live_pg_compaction_segment_claims_and_pinned_session() {
-        let Ok(pg_url) = std::env::var("NANOSTORE_TEST_PG_URL")
-            .or_else(|_| std::env::var("NANO_TEST_PG_URL"))
-        else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("catalog").await else {
             return;
         };
+        let pg_url = test_db.url.clone();
 
         // Separate `PgSegmentCatalog` instances simulate two independent compactor pods (Pod A on
         // a 1-slot pool to prove pinned-session multiplexing + clean return when `lease.is_empty()`,

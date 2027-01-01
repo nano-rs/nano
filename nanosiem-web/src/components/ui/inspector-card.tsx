@@ -44,7 +44,15 @@ function isEditableOrInteractiveTarget(target: EventTarget | null): boolean {
 
 function hasOpenModalOverlay(): boolean {
   if (typeof document === 'undefined') return false;
-  return Boolean(document.querySelector('[aria-modal="true"], [data-detail-sheet]'));
+  if (document.querySelector('[aria-modal="true"], [data-detail-sheet]')) {
+    return true;
+  }
+  const dialogs = document.querySelectorAll(
+    '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+  );
+  return Array.from(dialogs).some(
+    (el) => !el.closest('[data-radix-popper-content-wrapper]'),
+  );
 }
 
 function isVerticallyScrollable(el: HTMLElement | null): boolean {
@@ -54,12 +62,24 @@ function isVerticallyScrollable(el: HTMLElement | null): boolean {
   return overflowY === 'auto' || overflowY === 'scroll';
 }
 
-function isInsideScrollableInspector(target: EventTarget | null): boolean {
+function isInsideScrollableRegion(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  return (
+  if (
     isVerticallyScrollable(target.closest<HTMLElement>('[data-inspector-body]')) ||
-    isVerticallyScrollable(target.closest<HTMLElement>('[data-inspector-card]'))
-  );
+    isVerticallyScrollable(target.closest<HTMLElement>('[data-inspector-card]')) ||
+    isVerticallyScrollable(target.closest<HTMLElement>('[data-inspector-scroll-region]'))
+  ) {
+    return true;
+  }
+  const drawer = target.closest<HTMLElement>('[data-master-detail-drawer]');
+  if (!drawer) return false;
+  let cur: HTMLElement | null = target;
+  while (cur) {
+    if (isVerticallyScrollable(cur)) return true;
+    if (cur === drawer) break;
+    cur = cur.parentElement;
+  }
+  return false;
 }
 
 /**
@@ -103,7 +123,7 @@ export function useInspectorKeyboard({
       }
 
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      if (isInsideScrollableInspector(event.target)) return;
+      if (isInsideScrollableRegion(event.target)) return;
       if (itemIds.length === 0) return;
 
       const currentIdx = itemIds.indexOf(selectedId);

@@ -209,7 +209,7 @@ impl EvalStringBudget {
 /// Estimate the retained string/array heap bytes of a JSON value installed on a row,
 /// matching the byte accounting used by [`EvalStringBudget::charge`] and
 /// [`EvalStringBudget::charge_incremental`].
-pub(super) fn retained_json_value_bytes(val: &serde_json::Value) -> usize {
+pub(crate) fn retained_json_value_bytes(val: &serde_json::Value) -> usize {
     fn walk(val: &serde_json::Value, depth: usize) -> usize {
         if depth >= 16 {
             return 0;
@@ -408,7 +408,7 @@ pub(super) fn sql_truth(value: Option<&serde_json::Value>) -> Option<bool> {
 /// NAN-4902: SQL three-valued AND / OR (`None` = UNKNOWN): `false AND x` is
 /// false and `true OR x` is true even when `x` is NULL; otherwise any UNKNOWN
 /// operand makes the result UNKNOWN.
-pub(super) fn sql_logic(op: &BinaryOperator, left: Option<bool>, right: Option<bool>) -> Option<bool> {
+pub(crate) fn sql_logic(op: &BinaryOperator, left: Option<bool>, right: Option<bool>) -> Option<bool> {
     match op {
         BinaryOperator::And => match (left, right) {
             (Some(false), _) | (_, Some(false)) => Some(false),
@@ -425,7 +425,7 @@ pub(super) fn sql_logic(op: &BinaryOperator, left: Option<bool>, right: Option<b
 }
 
 /// NAN-4902: SQL NOT — NOT UNKNOWN is UNKNOWN.
-pub(super) fn sql_not(value: Option<bool>) -> Option<bool> {
+pub(crate) fn sql_not(value: Option<bool>) -> Option<bool> {
     value.map(|b| !b)
 }
 
@@ -896,7 +896,7 @@ pub(super) fn lookup_function(name: &str) -> Option<&'static FunctionSpec> {
 /// nPL numeric literals evaluate to f64, and serde renders `443.0` as "443.0";
 /// ClickHouse's `toString(443.0)` is "443", so an integral float is rendered
 /// without the fraction (otherwise `has(dst_ports, 443)` never matches 443).
-pub(super) fn json_scalar_string(v: &serde_json::Value) -> Option<String> {
+pub(crate) fn json_scalar_string(v: &serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(match n.as_f64() {
@@ -1101,7 +1101,7 @@ pub(super) fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> Option<bool> {
 }
 
 /// Validate a literal CIDR argument up front (ClickHouse rejects a bad prefix).
-pub(super) fn is_valid_cidr(cidr: &str) -> bool {
+pub(crate) fn is_valid_cidr(cidr: &str) -> bool {
     parse_cidr(cidr).is_some()
 }
 

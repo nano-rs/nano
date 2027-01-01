@@ -1192,12 +1192,14 @@ mod tests {
 
     #[tokio::test]
     async fn astra_r2_new_p2_02_midnight_rollover_delayed_cycle_never_erases_today_charges() {
-        let Ok(pg_url) = std::env::var("ASTRA_R2_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("etch").await else {
             return;
         };
+        let pg_url = test_db.url.clone();
         let pool = sqlx::PgPool::connect(&pg_url)
             .await
-            .expect("connect ASTRA_R2_PG_URL");
+            .expect("connect test Postgres");
+        nanosiem_core::db::run_postgres_migrations(&pool).await.expect("apply open migrations");
         // Ensure clean repeatable starting state regardless of prior test runs.
         sqlx::query(
             "UPDATE system_settings \

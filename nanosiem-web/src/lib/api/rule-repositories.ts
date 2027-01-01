@@ -9,6 +9,7 @@
 // Types
 // =============================================================================
 
+import { api } from './index';
 import { pathSegment } from './path-segment';
 export interface RuleRepository {
   id: string;
@@ -436,3 +437,8 @@ export class RuleRepositoriesApi {
     });
   }
 }
+
+/** Lazy-only singleton (kept out of eager `src/lib/api/index.ts` for bundle budget). */
+export const ruleRepositoriesApi = new RuleRepositoriesApi((endpoint, options) =>
+  api.callJson(endpoint, options),
+);

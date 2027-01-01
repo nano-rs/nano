@@ -3,7 +3,7 @@
 import { useMemo } from 'react';
 import { cn } from '@/lib/utils';
 import type { CloudOverviewTimeline } from '@/lib/api/types';
-import { CloudCard, cloudSevTone } from './shared';
+import { CloudCard, cloudSevTone, computeRulerTickBuckets } from './shared';
 
 interface CrossAccountTimelineProps {
   timeline: CloudOverviewTimeline;
@@ -40,14 +40,7 @@ export function CrossAccountTimeline({ timeline }: CrossAccountTimelineProps) {
     return Math.max(1, max);
   }, [byLaneBucket]);
 
-  const rulerTicks = useMemo(() => {
-    // 8 evenly spaced ticks + the last one, matching the mockup spacing
-    const every = Math.max(1, Math.floor(buckets / 8));
-    const ticks: number[] = [];
-    for (let i = 0; i < buckets; i += every) ticks.push(i);
-    if (ticks[ticks.length - 1] !== buckets - 1) ticks.push(buckets - 1);
-    return ticks;
-  }, [buckets]);
+  const rulerTicks = useMemo(() => computeRulerTickBuckets(buckets, 7), [buckets]);
 
   return (
     <CloudCard title="Cross-account timeline" subtitle={label} accent="oklch(68% 0.14 240)">
@@ -55,18 +48,27 @@ export function CrossAccountTimeline({ timeline }: CrossAccountTimelineProps) {
         <div className="grid grid-cols-[100px_1fr] gap-2">
           <div />
           <div className="relative h-4 font-mono text-[9.5px] text-muted-foreground/70">
-            {rulerTicks.map((b) => (
-              <span
-                key={b}
-                className="absolute tabular-nums"
-                style={{
-                  left: `${(b / Math.max(1, buckets - 1)) * 100}%`,
-                  transform: 'translateX(-50%)',
-                }}
-              >
-                {bucketLabel(b, buckets)}
-              </span>
-            ))}
+            {rulerTicks.map((b, idx) => {
+              const isFirst = idx === 0;
+              const isLast = idx === rulerTicks.length - 1 && rulerTicks.length > 1;
+              const transform = isFirst
+                ? 'translateX(0)'
+                : isLast
+                ? 'translateX(-100%)'
+                : 'translateX(-50%)';
+              return (
+                <span
+                  key={b}
+                  className="absolute tabular-nums whitespace-nowrap"
+                  style={{
+                    left: `${(b / Math.max(1, buckets - 1)) * 100}%`,
+                    transform,
+                  }}
+                >
+                  {bucketLabel(b, buckets)}
+                </span>
+              );
+            })}
           </div>
 
           {lanes.map((lane, laneIdx) => (

@@ -6,15 +6,18 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 
+vi.mock('@/lib/api/rule-repositories', () => ({
+  ruleRepositoriesApi: {
+    getUpstreamDiff: vi.fn(async () => ({
+      file_path: 'rules/windows/lsass_access.yml',
+      current_query: 'a\nb\nc\n',
+      upstream_query: 'a\nB\nc\n',
+    })),
+  },
+}));
+
 vi.mock('@/lib/api', () => ({
   api: {
-    ruleRepositories: {
-      getUpstreamDiff: vi.fn(async () => ({
-        file_path: 'rules/windows/lsass_access.yml',
-        current_query: 'a\nb\nc\n',
-        upstream_query: 'a\nB\nc\n',
-      })),
-    },
     listGroups: vi.fn(async () => ({ groups: [] })),
     dashboards: { shareDashboard: vi.fn() },
   },

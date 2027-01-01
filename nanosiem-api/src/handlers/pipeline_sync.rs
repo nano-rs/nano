@@ -2888,7 +2888,7 @@ pub(crate) async fn reconcile_pg_nanostore_pipelines_to_ingest(
 /// forged parser promotion so stale `.pipelines/` entries are removed from PostgreSQL
 /// `nanostore_control_state.pipelines` too, logging warnings explicitly instead of swallowing
 /// reconciliation errors (`NAN-6222`).
-pub(crate) async fn reconcile_pg_nanostore_pipelines_best_effort(
+pub async fn reconcile_pg_nanostore_pipelines_best_effort(
     pool: &sqlx::PgPool,
     service: &LogSourceService,
     context: &str,

@@ -244,7 +244,7 @@ export function CloudOverviewView({
 
               {sections.identities === 'ready' && (
                 <>
-                  <div className="grid grid-cols-[1.1fr_1fr] gap-3">
+                  <div className="grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] gap-3">
                     <AccountsGrid accounts={overview.accounts} onPickAccount={handlePickAccount} />
                     <RiskyPrincipals
                       principals={overview.risky_principals}
@@ -256,7 +256,7 @@ export function CloudOverviewView({
                 </>
               )}
 
-              <div className="grid grid-cols-[1fr_1.1fr] gap-3">
+              <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] gap-3">
                 {sections.changes === 'ready' ? (
                   <AnomalyFeed
                     anomalies={overview.anomalies}

@@ -252,6 +252,7 @@ ROLE_ARG=""
 INVENTORY_ARG=""
 TOPOLOGY_MIGRATION_SHA=""
 RECORD_PG_HA_IDENTITY_ONLY=0
+ENABLE_UI_UPGRADES=0
 ENV_TEMP_FILE=""
 # NAN-5237: 0600 files holding the setup-token header / initialize response.
 SETUP_HEADER_FILE=""
@@ -390,6 +391,8 @@ while [[ $# -gt 0 ]]; do
             export NANO_DECOMMISSION_REMOVE_VOLUMES=0
             DECOMMISSION_REMOVE_VOLUMES_FLAG=0
             shift ;;
+        --enable-ui-upgrades)
+            ENABLE_UI_UPGRADES=1; shift ;;
         -h|--help)
             cat <<'EOF'
 Usage: install.sh [--non-interactive | --yes]
@@ -403,6 +406,7 @@ Usage: install.sh [--non-interactive | --yes]
                    [--tiering-azure-account-url URL --tiering-azure-container C
                     --tiering-azure-account-name A]]
                   [--replicas yes|no]
+                  [--enable-ui-upgrades]
        install.sh --cutover-preflight
        install.sh --cutover-to-nanostore [--skip-cutover-preflight | --force-cutover] [--no-backfill]
        install.sh --rollback-to-clickhouse
@@ -458,6 +462,10 @@ NANO_REPLICA_INGEST_HOSTNAME), writes inventory.yaml for the 3-server layout
 and prints the steps to install it. Given values are never asked on a terminal;
 a run that already sets NANO_ADMIN_EMAIL and NANO_BASE_URL is not asked (no).
 See docs/administration/event-safety.md.
+
+--enable-ui-upgrades (enterprise, single host) installs the opt-in non-root
+host systemd updater daemon (deploy/compose/updater/nano-updater-host) and
+root docker-compose.updater.yml overlay for Settings > Updates self-upgrades.
 
 --record-pg-ha-identity (first postgres host of a PostgreSQL HA cluster, after
 the other postgres hosts are installed) only records the cluster's identity
@@ -530,6 +538,10 @@ if [[ -n "$TOPOLOGY_MIGRATION_SHA" && -z "$INVENTORY_ARG" ]]; then
 fi
 if [[ "${REPLICAS_FLAG:-0}" == 1 && -n "$INVENTORY_ARG" ]]; then
     printf '%s\n' "--replicas is for a single-host install; with --role/--inventory the inventory already sets the servers" >&2
+    exit 2
+fi
+if [[ "$ENABLE_UI_UPGRADES" == "1" && ( -n "$ROLE_ARG" || -n "$INVENTORY_ARG" ) ]]; then
+    printf '%s\n' "--enable-ui-upgrades is only supported on single-host Compose installs" >&2
     exit 2
 fi
 if [[ -n "$TOPOLOGY_MIGRATION_SHA" && ! "$TOPOLOGY_MIGRATION_SHA" =~ ^[0-9a-f]{64}$ ]]; then
@@ -1371,6 +1383,395 @@ ensure_nanostore_secrets() {
             || fail "Could not record nanostore tokens in $target."
     fi
     chmod 600 "$target" 2>/dev/null || true
+}
+
+# Strip leading spaces/tabs and trailing spaces/tabs/CR only. Internal
+# whitespace and embedded newlines are preserved so multi-token or multi-line
+# values (e.g. "524 288" or "524288\n10") fail strict integer validation
+# instead of silently concatenating digits.
+trim_nofile_horizontal() {
+    local s="${1:-}"
+    s="${s#"${s%%[! $'\t']*}"}"
+    s="${s%"${s##*[! $'\t'$'\r']}"}"
+    printf '%s' "$s"
+}
+
+# Normalize a raw RLIMIT_NOFILE reading ("unlimited", "infinity", or a positive
+# integer). Values >= 1,000,000,000 (e.g. Linux nr_open=1073741816 or 64-bit
+# RLIM_INFINITY=18446744073709551615) normalize to "unlimited" so bash
+# arithmetic never overflows on 32- or 64-bit hosts. Prints nothing on invalid,
+# multi-token, multi-line, or zero input.
+normalize_nofile_reading() {
+    local raw
+    raw=$(trim_nofile_horizontal "${1:-}")
+    raw=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')
+    case "$raw" in
+        "") return 0 ;;
+        unlimited|infinity)
+            printf 'unlimited\n'
+            return 0 ;;
+    esac
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 0
+    raw="${raw#"${raw%%[!0]*}"}"
+    [[ -n "$raw" ]] || return 0
+    if (( ${#raw} > 9 )); then
+        printf 'unlimited\n'
+        return 0
+    fi
+    printf '%s\n' "$raw"
+}
+
+# Run a short command with a portable timeout: prefer nano_run_with_timeout
+# (works on macOS without coreutils timeout), else coreutils timeout.
+nanostore_run_with_timeout() {
+    local secs="$1"; shift
+    if declare -F nano_run_with_timeout >/dev/null 2>&1; then
+        nano_run_with_timeout "$secs" "$@"
+    elif command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Pick an already-local lightweight stack image with /bin/sh so we can probe
+# Docker's real runtime hard RLIMIT_NOFILE without triggering any network pull.
+# Resolves both the full compose ref and its tag-stripped digest ref
+# (`repo@sha256:...`), printing whichever ref exists in the local store.
+nanostore_nofile_probe_image() {
+    command -v docker >/dev/null 2>&1 || return 1
+    local -a candidates=()
+    local line img pat compose_path repo digest_ref
+    if [[ -n "${ACTIVE_IMAGES:-}" ]]; then
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && candidates+=("$line")
+        done <<< "$ACTIVE_IMAGES"
+    else
+        compose_path="${COMPOSE_FILE:-deploy/compose/docker-compose.nanostore.yml}"
+        if [[ -r "$compose_path" ]]; then
+            while IFS= read -r line; do
+                [[ -n "$line" && "$line" != *'$'* ]] && candidates+=("$line")
+            done < <(awk '$1 == "image:" { gsub(/^["'\'']|["'\'']$/, "", $2); print $2 }' "$compose_path" 2>/dev/null || true)
+        fi
+    fi
+    (( ${#candidates[@]} > 0 )) || return 1
+    for pat in '*nginx*alpine*' '*redis*alpine*' '*alpine*' '*nginx*' '*redis*' '*postgres*'; do
+        for img in "${candidates[@]}"; do
+            # shellcheck disable=SC2053
+            [[ "$img" == $pat ]] || continue
+            if docker image inspect "$img" </dev/null >/dev/null 2>&1; then
+                printf '%s\n' "$img"
+                return 0
+            fi
+            if [[ "$img" == *"@sha256:"* ]]; then
+                repo="${img%@*}"
+                [[ "${repo##*/}" == *":"* ]] && repo="${repo%:*}"
+                digest_ref="${repo}@${img##*@}"
+                if [[ "$digest_ref" != "$img" ]] && docker image inspect "$digest_ref" </dev/null >/dev/null 2>&1; then
+                    printf '%s\n' "$digest_ref"
+                    return 0
+                fi
+            fi
+        done
+    done
+    return 1
+}
+
+# Dynamically detect the effective container hard RLIMIT_NOFILE cap (NAN-6455):
+#   1. NANO_HOST_NOFILE_HARD (explicit / deterministic test override)
+#   2. Live two-stage Docker container probe using an already-local lightweight
+#      image (--pull=never, zero network pull):
+#      2a. Active target probe with `--ulimit nofile=1048576:1048576` (succeeds
+#          on bare-metal Linux even under Docker 25+ DefaultLimitNOFILE=524288
+#          or low daemon default-ulimits, and on macOS Docker Desktop)
+#      2b. Inherited ceiling probe without `--ulimit` when 2a gets EPERM
+#          (e.g. Proxmox unprivileged LXC 524288 or rootless Docker 65536)
+#   3. Fallback when no local probe image / Docker daemon is available:
+#      - Linux: min(ulimit -Hn, /proc/sys/fs/nr_open, readable daemon limits)
+#      - Non-Linux (e.g. macOS --prepare-only): empty (unknown ceiling; default
+#        auto value falls back to 262144 without falsely clamping explicit pins)
+detect_host_nofile_hard_limit() {
+    local val probe_img probe uname_s cap="" saw_unlimited=0
+    local nr_path="/proc/sys/fs/nr_open" nr_raw nr_val
+
+    if [[ -n "${NANO_HOST_NOFILE_HARD+set}" && -n "${NANO_HOST_NOFILE_HARD}" ]]; then
+        normalize_nofile_reading "$NANO_HOST_NOFILE_HARD"
+        return 0
+    fi
+
+    if [[ "${NANO_SKIP_DOCKER_NOFILE_PROBE:-0}" != "1" ]] \
+        && probe_img=$(nanostore_nofile_probe_image); then
+        probe=$(nanostore_run_with_timeout 15 docker run --rm --network none --pull=never \
+            --ulimit nofile=1048576:1048576 --entrypoint sh "$probe_img" -c 'ulimit -Hn' </dev/null 2>/dev/null || true)
+        val=$(normalize_nofile_reading "$probe")
+        if [[ -z "$val" ]]; then
+            probe=$(nanostore_run_with_timeout 15 docker run --rm --network none --pull=never \
+                --entrypoint sh "$probe_img" -c 'ulimit -Hn' </dev/null 2>/dev/null || true)
+            val=$(normalize_nofile_reading "$probe")
+        fi
+        if [[ -n "$val" ]]; then
+            if [[ "$val" == "unlimited" ]]; then
+                if [[ "${NANO_INSTALLER_TEST_MODE:-0}" == "1" && -n "${NANO_TEST_NOFILE_NR_OPEN+set}" ]]; then
+                    nr_path="$NANO_TEST_NOFILE_NR_OPEN"
+                fi
+                if [[ -n "$nr_path" && -r "$nr_path" ]]; then
+                    nr_val=$(normalize_nofile_reading "$(cat "$nr_path" 2>/dev/null || true)")
+                    if [[ "$nr_val" =~ ^[1-9][0-9]*$ ]]; then
+                        printf '%s\n' "$nr_val"
+                        return 0
+                    fi
+                fi
+            fi
+            printf '%s\n' "$val"
+            return 0
+        fi
+    fi
+
+    if [[ "${NANO_INSTALLER_TEST_MODE:-0}" == "1" && -n "${NANO_TEST_UNAME_S:-}" ]]; then
+        uname_s="$NANO_TEST_UNAME_S"
+    else
+        uname_s=$(uname -s 2>/dev/null || true)
+    fi
+
+    if [[ "$uname_s" == "Linux" ]]; then
+        local ulim_raw ulim pid_file pid lim_file dlim_raw dlim
+        local -a limits_files=()
+        if [[ "${NANO_INSTALLER_TEST_MODE:-0}" == "1" && -n "${NANO_TEST_NOFILE_ULIMIT_HN+set}" ]]; then
+            ulim_raw="$NANO_TEST_NOFILE_ULIMIT_HN"
+        else
+            ulim_raw=$(ulimit -Hn 2>/dev/null || true)
+        fi
+        ulim=$(normalize_nofile_reading "$ulim_raw")
+        if [[ "$ulim" == "unlimited" ]]; then
+            saw_unlimited=1
+        elif [[ "$ulim" =~ ^[1-9][0-9]*$ ]]; then
+            cap="$ulim"
+        fi
+
+        if [[ "${NANO_INSTALLER_TEST_MODE:-0}" == "1" && -n "${NANO_TEST_NOFILE_NR_OPEN+set}" ]]; then
+            nr_path="$NANO_TEST_NOFILE_NR_OPEN"
+        fi
+        if [[ -n "$nr_path" && -r "$nr_path" ]]; then
+            nr_raw=$(cat "$nr_path" 2>/dev/null || true)
+            nr_val=$(normalize_nofile_reading "$nr_raw")
+            if [[ "$nr_val" == "unlimited" ]]; then
+                saw_unlimited=1
+            elif [[ "$nr_val" =~ ^[1-9][0-9]*$ ]]; then
+                if [[ -z "$cap" ]] || (( nr_val < cap )); then
+                    cap="$nr_val"
+                fi
+            fi
+        fi
+
+        if [[ "${NANO_INSTALLER_TEST_MODE:-0}" == "1" && -n "${NANO_TEST_NOFILE_DAEMON_LIMITS+set}" ]]; then
+            if [[ -n "$NANO_TEST_NOFILE_DAEMON_LIMITS" ]]; then
+                IFS=':' read -r -a limits_files <<< "$NANO_TEST_NOFILE_DAEMON_LIMITS"
+            fi
+        else
+            for pid_file in /run/docker.pid /var/run/docker.pid /run/containerd/containerd.pid /run/docker/containerd/containerd.pid; do
+                [[ -r "$pid_file" ]] || continue
+                pid=$(trim_nofile_horizontal "$(cat "$pid_file" 2>/dev/null || true)")
+                [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/${pid}/limits" ]] && limits_files+=("/proc/${pid}/limits")
+            done
+        fi
+        for lim_file in ${limits_files[@]+"${limits_files[@]}"}; do
+            [[ -r "$lim_file" ]] || continue
+            dlim_raw=$(awk '/^Max open files[ \t]/ { print $5; exit }' "$lim_file" 2>/dev/null || true)
+            dlim=$(normalize_nofile_reading "$dlim_raw")
+            if [[ "$dlim" == "unlimited" ]]; then
+                saw_unlimited=1
+            elif [[ "$dlim" =~ ^[1-9][0-9]*$ ]]; then
+                if [[ -z "$cap" ]] || (( dlim < cap )); then
+                    cap="$dlim"
+                fi
+            fi
+        done
+
+        if [[ -n "$cap" ]]; then
+            printf '%s\n' "$cap"
+        elif (( saw_unlimited )); then
+            printf 'unlimited\n'
+        fi
+        return 0
+    fi
+
+    # Non-Linux without a reachable Docker container probe (e.g. macOS --prepare-only):
+    # return empty (unknown ceiling) so auto defaults safely to 262144 while explicit
+    # numeric overrides up to 1048576 are not falsely clamped.
+    return 0
+}
+
+# Compute the default safe RLIMIT_NOFILE for nano/spool containers:
+# min(1048576, detected_hard_cap), falling back to 262144 when unknown.
+detect_safe_nofile_limit() {
+    local desired=1048576 fallback=262144 detected
+    if (( $# >= 1 )); then
+        detected=$(normalize_nofile_reading "$1")
+    else
+        detected=$(detect_host_nofile_hard_limit)
+    fi
+    if [[ "$detected" == "unlimited" ]]; then
+        printf '%s\n' "$desired"
+    elif [[ "$detected" =~ ^[1-9][0-9]*$ ]]; then
+        if (( detected < desired )); then
+            printf '%s\n' "$detected"
+        else
+            printf '%s\n' "$desired"
+        fi
+    else
+        printf '%s\n' "$fallback"
+    fi
+}
+
+# Read a single KEY=value assignment from an arbitrary env file path (quotes and
+# trailing CR stripped); empty when absent.
+nofile_env_file_value() {
+    local file="$1" key="$2"
+    [[ -f "$file" ]] || return 0
+    awk -v k="$key" '
+        index($0, k "=") == 1 {
+            sub(/^[^=]*=/, "")
+            gsub(/[\r"'"'"']/, "")
+            value = $0
+        }
+        END { print value }
+    ' "$file"
+}
+
+# Dynamically compute, clamp, and persist NANO_NOFILE_LIMIT in .env for
+# nano/spool deployments (NAN-6455).
+#
+# Re-evaluated on every install.sh run:
+#   - Auto-managed values (tracked via NANO_NOFILE_LIMIT_AUTO) track host cap
+#     changes dynamically up to 1048576.
+#   - Explicit user-provided NANO_NOFILE_LIMIT (in shell env or manually edited
+#     in .env) is honored when valid and <= detected cap; if it exceeds cap,
+#     warns and clamps down so runc never fails with EPERM (rlimit type 7).
+#   - Pass NANO_NOFILE_LIMIT=auto in env to clear a previous manual pin.
+ensure_nanostore_nofile_limit() {
+    local target="${1:-.env}"
+    local desired=1048576 warn_floor=65536
+    local detected auto_limit host_cap=""
+    local env_req="" recorded last_auto
+    local raw_req="" req_source="" req_norm="" req_label=""
+    local chosen="" chosen_source="" is_auto=0 want_auto=""
+    local -a updates=()
+
+    detected=$(detect_host_nofile_hard_limit)
+    auto_limit=$(detect_safe_nofile_limit "$detected")
+    if [[ "$detected" =~ ^[1-9][0-9]*$ ]]; then
+        host_cap="$detected"
+    fi
+
+    if [[ "${NANO_NOFILE_LIMIT_ENV_SET:-}" == "1" ]]; then
+        env_req="${NANO_NOFILE_LIMIT_ENV:-}"
+    elif [[ "${NANO_NOFILE_LIMIT_ENV_SET:-}" == "0" ]]; then
+        env_req=""
+    else
+        env_req="${NANO_NOFILE_LIMIT:-}"
+    fi
+    recorded=$(nofile_env_file_value "$target" NANO_NOFILE_LIMIT)
+    last_auto=$(nofile_env_file_value "$target" NANO_NOFILE_LIMIT_AUTO)
+
+    if [[ -n "$env_req" ]]; then
+        req_norm=$(trim_nofile_horizontal "$env_req")
+        req_norm=$(printf '%s' "$req_norm" | tr '[:upper:]' '[:lower:]')
+        if [[ "$req_norm" == "auto" ]]; then
+            chosen="$auto_limit"
+            is_auto=1
+        else
+            raw_req="$env_req"
+            req_source="env"
+        fi
+    elif [[ -n "$recorded" && "$recorded" != "$last_auto" ]]; then
+        raw_req="$recorded"
+        req_source="pinned"
+    else
+        chosen="$auto_limit"
+        is_auto=1
+    fi
+
+    if [[ -n "$raw_req" ]]; then
+        req_norm=$(trim_nofile_horizontal "$raw_req")
+        if [[ "$req_source" == "env" ]]; then
+            req_label="Requested NANO_NOFILE_LIMIT"
+        else
+            req_label="Recorded NANO_NOFILE_LIMIT"
+        fi
+        if [[ "$req_norm" =~ ^[0-9]+$ ]]; then
+            req_norm="${req_norm#"${req_norm%%[!0]*}"}"
+            if [[ -z "$req_norm" ]]; then
+                warn "Invalid NANO_NOFILE_LIMIT='$raw_req' (must be a positive integer); using dynamically detected limit $auto_limit."
+                chosen="$auto_limit"
+                is_auto=1
+            elif [[ -n "$host_cap" ]] && { (( ${#req_norm} > 9 )) || (( req_norm > host_cap )); }; then
+                if [[ "$req_source" == "pinned" ]]; then
+                    warn "$req_label=$req_norm in $target exceeds detected container hard RLIMIT_NOFILE cap ($host_cap); clamping to $host_cap so containers can start."
+                else
+                    warn "$req_label=$req_norm exceeds detected container hard RLIMIT_NOFILE cap ($host_cap); clamping to $host_cap so containers can start."
+                fi
+                chosen="$host_cap"
+                is_auto=1
+            elif (( ${#req_norm} > 9 )); then
+                warn "$req_label=$req_norm is out of range; clamping to $desired."
+                chosen="$desired"
+                is_auto=1
+            else
+                chosen="$req_norm"
+                chosen_source="$req_source"
+                is_auto=0
+            fi
+        else
+            if [[ "$req_source" == "pinned" ]]; then
+                warn "Invalid NANO_NOFILE_LIMIT='$raw_req' in $target; replacing with dynamically detected limit $auto_limit."
+            else
+                warn "Invalid NANO_NOFILE_LIMIT='$raw_req' (must be a positive integer or 'auto'); using dynamically detected limit $auto_limit."
+            fi
+            chosen="$auto_limit"
+            is_auto=1
+        fi
+    fi
+
+    if (( is_auto )); then
+        want_auto="$chosen"
+    fi
+    if [[ "$recorded" != "$chosen" ]]; then
+        updates+=("NANO_NOFILE_LIMIT=$chosen")
+    fi
+    if [[ "$last_auto" != "$want_auto" ]]; then
+        updates+=("NANO_NOFILE_LIMIT_AUTO=$want_auto")
+    fi
+    if (( ${#updates[@]} > 0 )); then
+        nano_env_set_keys "$target" "${updates[@]}" \
+            || fail "Could not record NANO_NOFILE_LIMIT in $target."
+        chmod 600 "$target" 2>/dev/null || true
+    fi
+
+    # Align shell env with the persisted value: if the caller exported
+    # NANO_NOFILE_LIMIT, update it to the (possibly clamped) chosen value so
+    # docker compose cannot see a stale over-cap value; if we only exported a
+    # temporary placeholder for early compose config, unset it now that .env
+    # has been healed.
+    if [[ "${NANO_NOFILE_LIMIT_ENV_SET:-}" == "1" ]]; then
+        export NANO_NOFILE_LIMIT="$chosen"
+    elif [[ "${NANO_NOFILE_LIMIT_TEMP_PLACEHOLDER:-0}" == "1" ]]; then
+        unset NANO_NOFILE_LIMIT
+    elif [[ -z "${NANO_NOFILE_LIMIT_ENV_SET+set}" && -n "${NANO_NOFILE_LIMIT+set}" ]]; then
+        export NANO_NOFILE_LIMIT="$chosen"
+    fi
+    NANO_NOFILE_LIMIT_TEMP_PLACEHOLDER=0
+
+    if (( chosen < warn_floor )); then
+        warn "Container RLIMIT_NOFILE is low (NANO_NOFILE_LIMIT=$chosen < $warn_floor); nano/spool may hit open-file exhaustion under heavy ingest or search load. Raise the host/container nofile hard limit when possible."
+    fi
+
+    if [[ "$chosen_source" == "env" || "$chosen_source" == "pinned" ]]; then
+        log "Container RLIMIT_NOFILE: NANO_NOFILE_LIMIT=$chosen (explicit override; detected cap: ${detected:-unknown})"
+    elif [[ -n "$host_cap" ]] && (( chosen < desired )); then
+        log "Container RLIMIT_NOFILE: NANO_NOFILE_LIMIT=$chosen (clamped to detected host/runtime cap ${host_cap}; default target is ${desired})"
+    else
+        log "Container RLIMIT_NOFILE: NANO_NOFILE_LIMIT=$chosen (detected cap: ${detected:-unknown})"
+    fi
 }
 
 # Pure-nanostore backup scheduling via scripts/nano-ocsf-backup.py (NAN-6099).
@@ -5743,6 +6144,29 @@ if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
     HOST_PORT="${NANO_WEB_PORT:-${NANO_HOST_PORT:-8080}}"
     API_BASE="http://${EDGE_PROBE_HOST}:${HOST_PORT}"
     export NANO_STORAGE_ENGINE="nanostore"
+    # NAN-6455: record caller intent for NANO_NOFILE_LIMIT before any early
+    # `docker compose config` runs. If the effective value Compose would see
+    # (caller env when set, otherwise .env) is non-numeric (e.g. "auto" or
+    # malformed), temporarily export 262144 so early Compose config/image calls
+    # succeed until ensure_nanostore_nofile_limit() heals .env and restores or
+    # unsets the shell env.
+    NANO_NOFILE_LIMIT_ENV_SET=0
+    NANO_NOFILE_LIMIT_ENV=""
+    NANO_NOFILE_LIMIT_TEMP_PLACEHOLDER=0
+    if [[ -n "${NANO_NOFILE_LIMIT+set}" ]]; then
+        NANO_NOFILE_LIMIT_ENV_SET=1
+        NANO_NOFILE_LIMIT_ENV="$NANO_NOFILE_LIMIT"
+        if [[ -n "$NANO_NOFILE_LIMIT" ]] && [[ ! "$NANO_NOFILE_LIMIT" =~ ^[1-9][0-9]*$ || ${#NANO_NOFILE_LIMIT} -gt 9 ]]; then
+            export NANO_NOFILE_LIMIT=262144
+            NANO_NOFILE_LIMIT_TEMP_PLACEHOLDER=1
+        fi
+    else
+        ns_recorded_nofile=$(env_value NANO_NOFILE_LIMIT)
+        if [[ -n "$ns_recorded_nofile" ]] && [[ ! "$ns_recorded_nofile" =~ ^[1-9][0-9]*$ || ${#ns_recorded_nofile} -gt 9 ]]; then
+            export NANO_NOFILE_LIMIT=262144
+            NANO_NOFILE_LIMIT_TEMP_PLACEHOLDER=1
+        fi
+    fi
     ok "Storage engine: nanostore (pure OCSF 1.10.0 via $COMPOSE_FILE — zero ClickHouse, zero Vector)"
 fi
 
@@ -5886,6 +6310,10 @@ if [[ -n "${NANO_BASE_URL:-}" ]]; then
     # trimmed first, the same as a typed answer.
     normalize_base_url "$(trim_space "$NANO_BASE_URL")" >/dev/null \
         || fail "NANO_BASE_URL must be http(s)://host[:port][/path] (got '$NANO_BASE_URL')."
+fi
+
+if [[ "$ENABLE_UI_UPGRADES" == "1" && "$NANO_EDITION" != "enterprise" ]]; then
+    fail "--enable-ui-upgrades is an enterprise feature and this install is the $NANO_EDITION edition. Remove --enable-ui-upgrades, or use the enterprise bundle."
 fi
 
 if [[ "${NANO_CHECK_ONLY:-0}" == "1" ]]; then
@@ -7690,6 +8118,9 @@ if [[ "$STORAGE_ENGINE" != "nanostore" ]]; then
 fi
 
 if [[ "${NANO_PREPARE_ONLY:-0}" == "1" ]]; then
+    if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+        ensure_nanostore_nofile_limit .env
+    fi
     ok "Prepared .env and role configuration without pulling the application stack or starting services (the pinned Vector image may be cached/pulled for the storage-capacity probe)"
     if [[ "$MULTI_NODE" == "1" ]]; then
         printf 'Securely copy %s/.env and %s to every inventory host, then install the data roles before the app role.\n' \
@@ -8308,6 +8739,7 @@ spool_container_crashed() {
     esac
 }
 if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+    ensure_nanostore_nofile_limit .env
     spool_cid=$(docker compose "${COMPOSE_ARGS[@]}" ps -aq nano-spool </dev/null 2>/dev/null | awk 'NR == 1') || spool_cid=""
     # UTC, as Docker prints it, so the two compare as text. Within 20 minutes
     # after a host boot every start is recent, so none counts as a crash.
@@ -9092,6 +9524,30 @@ if [[ -n "${AGENTLANE_NOTICES:-}" ]]; then
     done <<<"$AGENTLANE_NOTICES"
 fi
 if [[ -n "${ALLOWLIST_NOTICE:-}" ]]; then warn "$ALLOWLIST_NOTICE"; fi
+# NAN-6457 (enterprise, opt-in): host-side non-root UI self-upgrade daemon.
+if [[ "$ENABLE_UI_UPGRADES" == "1" ]]; then
+    updater_helper="$NANO_INSTALL_DIR/deploy/compose/updater/nano-updater-host"
+    if [[ ! -f "$updater_helper" ]]; then
+        warn "UI self-upgrade helper not found ($updater_helper); extract the full enterprise bundle to enable UI self-upgrades."
+    elif [[ "$(id -u)" == "0" ]]; then
+        if bash "$updater_helper" install "$NANO_INSTALL_DIR"; then
+            ok "Installed nano-updater.service; recreate the API service to mount /run/nano-updater: cd $NANO_INSTALL_DIR && scripts/nano restart"
+        else
+            warn "Could not install nano-updater.service automatically; run manually: sudo bash $updater_helper install $NANO_INSTALL_DIR"
+        fi
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        if sudo bash "$updater_helper" install "$NANO_INSTALL_DIR"; then
+            ok "Installed nano-updater.service; recreate the API service to mount /run/nano-updater: cd $NANO_INSTALL_DIR && scripts/nano restart"
+        else
+            warn "Could not install nano-updater.service automatically; run manually: sudo bash $updater_helper install $NANO_INSTALL_DIR"
+        fi
+    else
+        echo
+        printf "  %bEnable UI self-upgrades (host systemd daemon):%b\n" "$c_bold" "$c_reset"
+        printf "    sudo bash %q install %q\n" "$updater_helper" "$NANO_INSTALL_DIR"
+        printf "    cd %q && scripts/nano restart\n" "$NANO_INSTALL_DIR"
+    fi
+fi
 # NAN-6135: the backup recovery key must not stay on this server. Said last,
 # on every run while it is here, so it is the final thing the operator reads.
 # Never deleted for them: it may be their only copy.

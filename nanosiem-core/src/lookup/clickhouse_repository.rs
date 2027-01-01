@@ -687,6 +687,10 @@ impl LookupStore for ClickHouseLookupRepository {
         self.drop_dynamic_table(table_name).await
     }
 
+    async fn clear_table_row_ttls(&self, table_id: Uuid) -> Result<u64, LookupRepositoryError> {
+        self.registry.clear_table_row_ttls(table_id).await
+    }
+
     #[instrument(skip(self, columns))]
     async fn swap_staged_table(
         &self,

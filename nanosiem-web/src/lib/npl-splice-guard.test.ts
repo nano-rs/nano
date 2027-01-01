@@ -13,17 +13,29 @@ import { describe, expect, it } from 'vitest';
  */
 const ROOTS = [join(__dirname, '..'), join(__dirname, '../../../nano-desktop/src')];
 
-/** Not a query: the alt text of the logo in the HTML report, escaped for HTML by `escapeHtml`. */
-const HTML_ALT_TEXT = {
-  file: 'escalation-export.ts',
-  text: `alt="\${escapeHtml(orgName || 'Organization logo')}"`,
-};
+/** Not queries: exact HTML attributes in the standalone HTML report, escaped for HTML by `escapeHtml`. */
+const ALLOWED_HTML_ATTRS = [
+  {
+    file: 'escalation-export.ts',
+    text: `alt="\${escapeHtml(orgName || 'Organization logo')}"`,
+  },
+  {
+    file: 'escalation-export.ts',
+    text: `aria-label="\${escapeHtml(\`\${formatPct1(detW)} deterministic, \${formatPct1(t1W)} Tier-1, \${formatPct1(t2W)} Tier-2\`)}"`,
+  },
+] as const;
 
 const ESCAPED_VALUE_IN_LITERAL = /="\$\{(?:escape\w*\(|\w+(?:\.\w+)*\.replace\(\/\[?["\\])/;
 
-/** Whether `text` puts a backslash-escaped value in a literal, apart from {@link HTML_ALT_TEXT}. */
+/** Whether `text` puts a backslash-escaped value in a literal, apart from {@link ALLOWED_HTML_ATTRS}. */
 function splicesEscapedValue(path: string, text: string): boolean {
-  const checked = basename(path) === HTML_ALT_TEXT.file ? text.replace(HTML_ALT_TEXT.text, '') : text;
+  const name = basename(path);
+  let checked = text;
+  for (const allowed of ALLOWED_HTML_ATTRS) {
+    if (name === allowed.file) {
+      checked = checked.replace(allowed.text, '');
+    }
+  }
   return ESCAPED_VALUE_IN_LITERAL.test(checked);
 }
 
@@ -50,12 +62,13 @@ describe('nPL built from log data', () => {
     expect(offenders.map((f) => f.path)).toEqual([]);
   });
 
-  it('allows the one HTML attribute only, once and in its own file', () => {
-    const { file, text } = HTML_ALT_TEXT;
+  it('allows the allowlisted HTML attributes only, once each and in their own file', () => {
     const query = 'user.name="${escapeHtml(user)}"';
-    expect(splicesEscapedValue(file, text)).toBe(false);
-    expect(splicesEscapedValue(file, `${text} ${text}`)).toBe(true);
-    expect(splicesEscapedValue(file, `${text} ${query}`)).toBe(true);
-    expect(splicesEscapedValue('other.ts', text)).toBe(true);
+    for (const { file, text } of ALLOWED_HTML_ATTRS) {
+      expect(splicesEscapedValue(file, text)).toBe(false);
+      expect(splicesEscapedValue(file, `${text} ${text}`)).toBe(true);
+      expect(splicesEscapedValue(file, `${text} ${query}`)).toBe(true);
+      expect(splicesEscapedValue('other.ts', text)).toBe(true);
+    }
   });
 });

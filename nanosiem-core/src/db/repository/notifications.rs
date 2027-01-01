@@ -28,17 +28,18 @@ pub fn readable_sql(rules: &RuleReadScope) -> String {
     if !rules.is_limited() {
         return "TRUE".into();
     }
-    // The open edition has no tuning tables.
-    let tuning = if cfg!(feature = "enterprise") {
-        format!(
-            "(notification_type LIKE 'tuning\\_%' AND EXISTS ( \
-                 SELECT 1 FROM tuning_proposals p JOIN detection_rules r ON r.id = p.rule_id \
-                  WHERE notifications.link = '/rules/tuning/' || p.id::text AND {}))",
-            rules.allows_sql("r.tags")
-        )
-    } else {
-        "FALSE".into()
-    };
+    // The open edition has no tuning tables. Use compile-time #[cfg] (not runtime
+    // `if cfg!(...)`) so the enterprise SQL referencing `tuning_proposals` is never
+    // compiled into open builds or seen by `open_core_relation_inventory`.
+    #[cfg(feature = "enterprise")]
+    let tuning = format!(
+        "(notification_type LIKE 'tuning\\_%' AND EXISTS ( \
+             SELECT 1 FROM tuning_proposals p JOIN detection_rules r ON r.id = p.rule_id \
+              WHERE notifications.link = '/rules/tuning/' || p.id::text AND {}))",
+        rules.allows_sql("r.tags")
+    );
+    #[cfg(not(feature = "enterprise"))]
+    let tuning = "FALSE".to_string();
     format!(
         "(notification_type IN ('case_mention', 'case_assigned', 'case_status_change', \
               'case_escalated', 'case_shared', 'case_access_removed', 'alert_assigned', \

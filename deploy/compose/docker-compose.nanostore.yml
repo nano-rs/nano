@@ -45,10 +45,13 @@ x-logging: &default-logging
     max-size: "50m"
     max-file: "3"
 
+# NAN-6455: default 262144 matches docker-compose.opensource.yml so unprivileged
+# LXCs and hosts with RLIMIT_NOFILE < 1048576 boot cleanly; install.sh writes a
+# dynamically detected NANO_NOFILE_LIMIT (clamped up to 1048576) into .env.
 x-nofile-ulimits: &nofile-ulimits
   nofile:
-    soft: 1048576
-    hard: 1048576
+    soft: ${NANO_NOFILE_LIMIT:-262144}
+    hard: ${NANO_NOFILE_LIMIT:-262144}
 
 x-internal-admin-env: &internal-admin-env
   # Wave 6B (R3-a3-10): admin-scope token for nanostore's GDPR erase route. Only the nanostore

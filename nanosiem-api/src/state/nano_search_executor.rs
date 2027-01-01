@@ -561,6 +561,17 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
             None,
         ))
     }
+
+    fn max_concurrent_queries(&self) -> Option<usize> {
+        let global =
+            nano_spool::query::gear2_duckdb::global_duckdb_concurrency_gate().max_concurrent();
+        let lane = self
+            .default_lane
+            .default_search_lane()
+            .duckdb_gate()
+            .max_concurrent();
+        Some(global.min(lane).max(1))
+    }
 }
 
 #[derive(Default)]
@@ -1245,6 +1256,49 @@ mod tests {
         assert_eq!(sql_resp.results.len(), 1);
         assert_eq!(sql_resp.results[0]["u"], "alice@corp.local");
         assert_eq!(sql_resp.results[0]["cnt"], 1);
+
+        // 5. End-to-end NAN-6470 regression: hunt discover source-inventory probe
+        //    (`COUNT(*) FILTER (WHERE ...)` + `LIST(DISTINCT class_uid ORDER BY class_uid) FILTER (...)`
+        //    + derived `LEFT JOIN`) through `SearchService::search_sql` -> `validate_duckdb_sql_query`
+        //    -> `NanoOcsfCoreSearchExecutor` -> `AgentLaneExecutor` -> real DuckDB execution.
+        let dual = nanosiem_core::db::DualPool::new_lazy_standalone("postgres://127.0.0.1:1/unused")
+            .expect("lazy dual pool");
+        let search_service = nanosiem_core::search::SearchService::with_dual_pool_and_profile(
+            &dual,
+            Arc::new(nanosiem_core::schema::OcsfProfile::new()),
+        )
+        .with_external_executor(Arc::clone(&executor) as Arc<dyn ExternalSearchExecutor>);
+        let start_lit = range
+            .start
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let end_lit = range
+            .end
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let discover_sql = format!(
+            r#"SELECT w.source_type AS source_type, w.events AS events, w.first_seen AS first_seen, w.last_seen AS last_seen, w.recent_events AS recent_events, w.class_uids AS class_uids, COALESCE(p."pop_user", 0) AS "pop_user", COALESCE(p."pop_src_ip", 0) AS "pop_src_ip", COALESCE(p."pop_dest_ip", 0) AS "pop_dest_ip", COALESCE(p."pop_src_host", 0) AS "pop_src_host", COALESCE(p."pop_process_name", 0) AS "pop_process_name", COALESCE(p."pop_command_line", 0) AS "pop_command_line", COALESCE(p."pop_file_path", 0) AS "pop_file_path", COALESCE(p."pop_url", 0) AS "pop_url", COALESCE(p."pop_query", 0) AS "pop_query", COALESCE(p."pop_auth_result", 0) AS "pop_auth_result", COALESCE(p."req_process.cmd_line", 0) AS "req_process.cmd_line" FROM (SELECT LOWER(source_type) AS source_type, COUNT(*) AS events, CAST(MIN(timestamp) AS VARCHAR) AS first_seen, CAST(MAX(timestamp) AS VARCHAR) AS last_seen, COUNT(*) FILTER (WHERE timestamp >= '{start_lit}') AS recent_events, LIST(DISTINCT class_uid ORDER BY class_uid) FILTER (WHERE class_uid IS NOT NULL AND class_uid > 0) AS class_uids FROM ocsf_events WHERE timestamp >= '{start_lit}' AND timestamp <= '{end_lit}' GROUP BY LOWER(source_type)) AS w LEFT JOIN (SELECT LOWER(source_type) AS source_type, COUNT(*) FILTER (WHERE COALESCE("actor.user.name", '') != '' OR COALESCE("user.name", '') != '') AS "pop_user", COUNT(*) FILTER (WHERE COALESCE("src_endpoint.ip", '') != '') AS "pop_src_ip", COUNT(*) FILTER (WHERE COALESCE("dst_endpoint.ip", '') != '') AS "pop_dest_ip", COUNT(*) FILTER (WHERE COALESCE("device.hostname", '') != '' OR COALESCE("src_endpoint.hostname", '') != '') AS "pop_src_host", COUNT(*) FILTER (WHERE COALESCE("process.name", '') != '' OR COALESCE("actor.process.name", '') != '') AS "pop_process_name", COUNT(*) FILTER (WHERE COALESCE("process.cmd_line", '') != '' OR COALESCE("actor.process.cmd_line", '') != '') AS "pop_command_line", COUNT(*) FILTER (WHERE COALESCE("file.path", '') != '' OR COALESCE("process.file.path", '') != '') AS "pop_file_path", COUNT(*) FILTER (WHERE COALESCE("http_request.url.url_string", '') != '') AS "pop_url", COUNT(*) FILTER (WHERE COALESCE("query.hostname", '') != '') AS "pop_query", COUNT(*) FILTER (WHERE status_id IS NOT NULL AND status_id > 0) AS "pop_auth_result", COUNT(*) FILTER (WHERE COALESCE(CAST("process.cmd_line" AS VARCHAR), '') != '') AS "req_process.cmd_line" FROM ocsf_events WHERE timestamp >= '{start_lit}' AND timestamp <= '{end_lit}' GROUP BY LOWER(source_type)) AS p ON w.source_type = p.source_type ORDER BY w.events DESC, w.source_type ASC LIMIT 101"#
+        );
+        let discover_resp = search_service
+            .search_sql(
+                RawSqlRequest {
+                    sql: discover_sql,
+                    time_range: range.clone(),
+                    limit: Some(101),
+                    offset: Some(0),
+                },
+                &scope,
+                RawSqlAuditAccess::Hidden,
+            )
+            .await
+            .expect("hunt discover source-inventory probe must execute cleanly on real DuckDB");
+        assert_eq!(discover_resp.results.len(), 1);
+        assert_eq!(discover_resp.results[0]["source_type"], "okta");
+        assert_eq!(discover_resp.results[0]["events"], 2);
+        assert_eq!(discover_resp.results[0]["recent_events"], 2);
+        assert_eq!(discover_resp.results[0]["class_uids"], serde_json::json!([3002]));
+        assert_eq!(discover_resp.results[0]["pop_user"], 2);
+        assert_eq!(discover_resp.results[0]["pop_src_ip"], 2);
+        assert_eq!(discover_resp.results[0]["pop_auth_result"], 2);
+        assert_eq!(discover_resp.results[0]["req_process.cmd_line"], 0);
     }
 
     #[tokio::test]

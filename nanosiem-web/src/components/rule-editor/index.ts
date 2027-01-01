@@ -8,6 +8,7 @@ export { FormLens } from './FormLens';
 export { FlowLens } from './FlowLens';
 export { BottomTray, type RuleVersionSummary } from './BottomTray';
 export { InspectorDrawer } from './InspectorDrawer';
+export { InspectorCanariesTab } from './InspectorCanariesTab';
 export {
   RuleVersionDiffPane,
   type CompareTarget,

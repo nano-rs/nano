@@ -76,6 +76,7 @@ fn wrap_in_nested_single_elem_arrays(raw: &str, depth: usize) -> String {
 
 #[test]
 fn prop_nested_single_element_array_no_path_explosion_and_mi_preserved() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     // 1) Metamorphic array-nesting invariance on real corpus feeds (d = 1, 2, 3)
     for (fixture, hint) in [
         ("102_panther_wiz_audit.json", "wiz_wrapped"),
@@ -167,6 +168,7 @@ fn prop_nested_single_element_array_no_path_explosion_and_mi_preserved() {
 
 #[test]
 fn prop_long_spaceless_discriminators_not_misclassified_as_prose() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     for target_len in [24usize, 37, 45, 52] {
         let pad = |prefix: &str| {
             let mut s = prefix.to_string();
@@ -217,6 +219,7 @@ fn prop_long_spaceless_discriminators_not_misclassified_as_prose() {
 
 #[test]
 fn prop_non_gcp_saas_distractor_injection_across_real_corpus_feeds() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     for (fixture, hint) in [
         ("102_panther_wiz_audit.json", "wiz_audit"),
         ("103_panther_openai_audit.json", "openai_audit"),
@@ -318,6 +321,7 @@ fn prop_non_gcp_saas_distractor_injection_across_real_corpus_feeds() {
 
 #[test]
 fn prop_api_crud_operations_produce_mapped_activities_without_sem004() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let suites: Vec<(&str, Vec<(&str, u64)>)> = vec![
         (
             "dotted_snake",
@@ -412,6 +416,7 @@ fn prop_api_crud_operations_produce_mapped_activities_without_sem004() {
 
 #[test]
 fn prop_alphabetical_entity_subfields_never_beat_top_level_event_keys() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let api_samples = vec![
         json!({
             "a_actor": {"id": "usr_a1", "type": "bot", "name": "deploy-bot", "email": "bot@example.com"},
@@ -489,6 +494,7 @@ fn prop_alphabetical_entity_subfields_never_beat_top_level_event_keys() {
 
 #[tokio::test]
 async fn prop_polymorphic_8_cluster_feed_triggers_bounded_sharding_and_passes_cleanly() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let cfg = ForgeConfig::default();
     assert_eq!(
         cfg.shard_subcluster_threshold, 4,
@@ -555,6 +561,7 @@ async fn prop_polymorphic_8_cluster_feed_triggers_bounded_sharding_and_passes_cl
 /// operation key's name and of sample order, and leaves no `SEM004` behind.
 #[test]
 fn prop_llm_constant_api_activity_upgrade_is_key_and_order_invariant() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let ops = [
         ("config.secrets.update", 3u64),
         ("security.secret_read", 2),

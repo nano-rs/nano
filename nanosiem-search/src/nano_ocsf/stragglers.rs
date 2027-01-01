@@ -1843,7 +1843,7 @@ impl NanoOcsfBackend {
         }
         let ref_ms = reference_time.timestamp_millis();
         let lookback_ms = (reference_time - Duration::days(IDENTITY_LOOKBACK_DAYS)).timestamp_millis();
-        let snap = self.straggler_snapshot();
+        let snap = self.ensure_single_vm_entity_directory_if_cold(self.straggler_snapshot());
         let rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_id);
         let eff_tenant = self.effective_entity_dir_tenant(tenant_id);
 
@@ -2069,9 +2069,11 @@ impl NanoOcsfBackend {
             return (None, None, None, None);
         }
         let this = self.clone();
-        let snap = tokio::task::spawn_blocking(move || this.straggler_snapshot())
-            .await
-            .unwrap_or_else(|_| self.store().snapshot());
+        let snap = tokio::task::spawn_blocking(move || {
+            this.ensure_single_vm_entity_directory_if_cold(this.straggler_snapshot())
+        })
+        .await
+        .unwrap_or_else(|_| self.store().snapshot());
         let ed = snap.entity_directory.as_deref();
         let eff_tenant = self.effective_entity_dir_tenant(tenant_id);
         if let Some(ed) = ed {
@@ -2247,7 +2249,7 @@ impl NanoOcsfBackend {
             None
         };
         let ref_ms = event_time_ms;
-        let snap = self.straggler_snapshot();
+        let snap = self.ensure_single_vm_entity_directory_if_cold(self.straggler_snapshot());
         let rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_id);
         let eff_tenant = self.effective_entity_dir_tenant(tenant_id);
 
@@ -2584,7 +2586,7 @@ impl NanoOcsfBackend {
         } else {
             None
         };
-        let snap = self.straggler_snapshot();
+        let snap = self.ensure_single_vm_entity_directory_if_cold(self.straggler_snapshot());
         let rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_id);
         let eff_tenant = self.effective_entity_dir_tenant(tenant_id);
         let ed_opt = snap.entity_directory.as_deref();

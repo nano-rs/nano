@@ -9,6 +9,7 @@
 //! `nanosiem_rules::detection`.
 
 pub use nanosiem_query::detections_source;
+pub mod canary;
 pub mod error;
 pub mod event_envelope;
 pub mod health;
@@ -17,6 +18,10 @@ pub mod query_enrichment;
 pub mod risk;
 pub mod scheduler_config;
 
+pub use canary::{
+    digest_canary_events, evaluate_canary_events, CanaryReplayItem, CanaryReplaySummary,
+    CANARY_SAFETY_CHECK_NAME,
+};
 pub use error::DetectionError;
 pub use event_envelope::{
     normalize_match_event, normalize_match_events_for_query, normalize_match_events_with_entity_field,

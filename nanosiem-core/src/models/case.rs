@@ -1369,6 +1369,14 @@ pub struct CaseAlertDetail {
     /// (e.g. `["TA0006", "TA0001"]`). Empty when the rule has no tactics tagged.
     #[serde(default)]
     pub mitre_tactics: Vec<String>,
+    /// Alert-spine discriminator (`detection`, `hunt_finding`, `risk_notable`, …).
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Producer identifier (e.g. `lead_…` TypeID for `hunt_finding` alerts).
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
 }
 
 /// Stats for a single case

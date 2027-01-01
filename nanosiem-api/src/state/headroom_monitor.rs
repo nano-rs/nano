@@ -153,11 +153,16 @@ fn effective_background_stuck_slot_secs() -> u64 {
 /// sampled alongside [`nanosiem_search::LaneHeadroomSnapshot`].
 ///
 /// On small 2–4 GiB containers where whole-process auto-sizing legitimately sizes
-/// `max_concurrent_duckdb = 1` (`limit == 1.0`), utilization is binary (`0%` or `100%`).
-/// This telemetry lets `headroom_monitor` distinguish healthy single-query execution
-/// (`1/1`, `waiting == 0`, slot age below deadline) from genuine queueing contention
-/// (`waiting > 0`) or a wedged/leaked slot (`oldest_inflight_secs >= stuck_slot_threshold_secs`)
-/// (`NAN-6203`).
+/// `max_concurrent_duckdb = 1` or `2` (`limit <= 2.0`), utilization jumps straight to `100%`
+/// whenever slots are occupied. This telemetry lets `headroom_monitor`:
+/// - Filter healthy `1/1` single-query execution (`waiting == 0`, `NAN-6203`) and transient
+///   sub-5s bounded overlaps (`oldest_inflight_secs < 5s`, `waiting <= limit`, `NAN-6276`).
+/// - Cap polite queueing on small (`limit <= 2.0`) gates (`waiting < SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`,
+///   `oldest_inflight_secs < stuck_slot_threshold_secs`) at `Alert` (`WARN`, no Sentry `CRITICAL`
+///   page) (`NAN-6468`).
+/// - Escalate to `Critical` (`ERROR` -> Sentry page) immediately when a slot wedges
+///   (`oldest_inflight_secs >= stuck_slot_threshold_secs`) or when callers sustain an extreme
+///   queue pileup (`waiting >= SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DuckDbGatePressure {
     /// Callers currently waiting for a slot on this DuckDB concurrency gate.
@@ -183,6 +188,20 @@ pub(crate) const DUCKDB_INTERACTIVE_STUCK_SLOT_SECS: u64 = 180;
 /// genuine queueing contention (`>= 5s`), admission rejections, and wedged slots
 /// (`>= stuck_slot_threshold_secs`) (`NAN-6276`).
 pub(crate) const SMALL_DUCKDB_GATE_MIN_QUEUE_WAIT_SECS: u64 = 5;
+
+/// Sustained queue depth (`waiting >= 8`) on a small (`limit <= 2.0`) DuckDB execution gate
+/// that escalates from `Alert` (`WARN`) to `Critical` (`ERROR` -> Sentry page) even before any
+/// single active slot reaches `stuck_slot_threshold_secs`.
+///
+/// Unlike [`Priority0LanePressure`] (which exposes `rejected_total` from the upstream priority
+/// admission lane), [`nano_spool::query::DuckDbConcurrencyGate`] tracks only active slots,
+/// waiting callers, and oldest active slot age (no rejection counter). On 2–4 GiB hosted
+/// containers (`limit = 1` or `2`), normal interactive Hunts, dashboard panels, or minute-aligned
+/// scheduled detections can politely queue `1..=7` callers while slots turn over cleanly in
+/// `5..179s`; those stay capped at `Alert` (`WARN`). An extreme sustained pileup (`waiting >= 8`,
+/// i.e. 4–8x gate capacity across consecutive ticks) or any wedged slot
+/// (`oldest_inflight_secs >= stuck_slot_threshold_secs`) escalates to `Critical` (`NAN-6468`).
+pub(crate) const SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH: usize = 8;
 
 /// Live queue, rejection, and permit-age telemetry for `QueryLane::Priority0`
 /// (`query_lane_priority0`) sampled alongside [`nanosiem_search::LaneHeadroomSnapshot`].
@@ -325,8 +344,10 @@ impl LocalLanePressures {
 /// - Small gate (`limit <= 2.0`) experiencing a fast sub-5s overlap
 ///   (`oldest_inflight_secs < SMALL_DUCKDB_GATE_MIN_QUEUE_WAIT_SECS`) with bounded small-burst
 ///   waiters (`waiting <= limit.max(1.0) as usize`), such as two fast minute-aligned Priority-0
-///   rules overlapping briefly (`NAN-6276`, `NANO-SERVER-3D`). Deep queues (`waiting > limit`)
-///   still alert even when slots are turning over in `< 5s`.
+///   rules overlapping briefly (`NAN-6276`, `NANO-SERVER-3D`). Deeper queues (`waiting > limit`)
+///   are not suppressed: moderate queues (`waiting < SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`)
+///   surface as `Alert` (`WARN`), while extreme pileups (`>= SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`)
+///   escalate to `Critical` (`NAN-6468`).
 pub(crate) fn is_small_duckdb_gate_benign_occupancy(
     limit: f64,
     pressure: DuckDbGatePressure,
@@ -611,11 +632,15 @@ impl HeadroomAlertTracker {
     ///   zero new rejections, caps sustained zero-rejection full occupancy at `Alert` (`WARN`, no
     ///   Sentry `CRITICAL` noise), and immediately escalates to `Critical` on new admission
     ///   rejections or wedged slots (`NAN-6276`).
-    /// - Small DuckDB execution gates (`query_lane_duckdb_priority0`,
+    /// - Small (`limit <= 2.0`) DuckDB execution gates (`query_lane_duckdb_priority0`,
     ///   `query_lane_duckdb_interactive`, `query_lane_duckdb_heavy`): suppresses healthy `1/1`
-    ///   single-query execution (`waiting == 0`, `NAN-6203`) and transient sub-5s overlaps on
-    ///   `limit <= 2.0` (`oldest_inflight_secs < 5s`, `NAN-6276`), while preserving alerts for
-    ///   sustained `>= 5s` queueing contention and wedged slots (`>= stuck_slot_threshold_secs`).
+    ///   single-query execution (`waiting == 0`, `NAN-6203`) and transient sub-5s bounded overlaps
+    ///   (`oldest_inflight_secs < 5s`, `waiting <= limit`, `NAN-6276`), caps polite queueing
+    ///   (`waiting < SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`, `< stuck_slot_threshold_secs`) at
+    ///   `Alert` (`WARN`, no Sentry `CRITICAL` page, `NAN-6468`), and escalates to `Critical` on
+    ///   extreme sustained queue pileup (`waiting >= SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`) or
+    ///   immediately on tick 1 when a slot wedges (`oldest_inflight_secs >= stuck_slot_threshold_secs`).
+    ///   Larger multi-slot gates (`limit > 2.0`) preserve standard 2-tick `Critical` saturation alerting.
     pub fn evaluate_with_lane_pressure(
         &mut self,
         item: &HeadroomItem,
@@ -708,23 +733,39 @@ impl HeadroomAlertTracker {
                     pressure.stuck_slot_threshold_secs,
                 );
                 if pressure.oldest_inflight_secs >= stuck_threshold {
-                    // Stuck/wedged DuckDB slot defense (`NAN-6203`): preserve `Critical` at
-                    // >=95% (e.g. 1/1 or 2/2) or elevate partial occupancy (e.g. 1/2) to `Alert`.
+                    // Stuck/wedged DuckDB slot defense (`NAN-6203`, `NAN-6468`): preserve
+                    // `Critical` at >=95% (e.g. 1/1 or 2/2) or elevate partial occupancy
+                    // (e.g. 1/2) to `Alert`, and bypass the multi-tick pending wait because
+                    // the slot has already exceeded its timeout.
                     effective_status = if item.status == HeadroomStatus::Critical {
                         HeadroomStatus::Critical
                     } else {
                         HeadroomStatus::Alert
                     };
-                } else if matches!(
-                    item.status,
-                    HeadroomStatus::Warn | HeadroomStatus::Alert | HeadroomStatus::Critical
-                ) && is_small_duckdb_gate_benign_occupancy(item.limit, pressure)
+                    bypass_consecutive_ticks = true;
+                } else if item.limit <= 2.0
+                    && matches!(
+                        item.status,
+                        HeadroomStatus::Warn | HeadroomStatus::Alert | HeadroomStatus::Critical
+                    )
                 {
-                    // Single-slot (`limit <= 1`) gate running 1 healthy query with zero waiters
-                    // (`NAN-6203`), or small (`limit <= 2`) gate experiencing a fast sub-5s
-                    // overlap (`oldest_inflight_secs < 5s`, `NAN-6276`): clear any pending
-                    // streak and resolve cleanly if previously active.
-                    return self.clear_or_resolve(&item.resource, hold_resolution);
+                    if is_small_duckdb_gate_benign_occupancy(item.limit, pressure) {
+                        // Single-slot (`limit <= 1`) gate running 1 healthy query with zero
+                        // waiters (`NAN-6203`), or small (`limit <= 2`) gate experiencing a
+                        // fast sub-5s bounded overlap (`oldest_inflight_secs < 5s`,
+                        // `waiting <= limit`, `NAN-6276`): clear any pending streak and
+                        // resolve cleanly if previously active.
+                        return self.clear_or_resolve(&item.resource, hold_resolution);
+                    }
+                    // Polite queueing on a small (`limit <= 2`) DuckDB gate with healthy slot
+                    // progress (`oldest_inflight_secs < stuck_threshold`): cap at `Alert`
+                    // (`WARN`, no Sentry `CRITICAL` page) unless callers pile up past
+                    // `SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH` (`NAN-6468`).
+                    if effective_status == HeadroomStatus::Critical
+                        && pressure.waiting < SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH
+                    {
+                        effective_status = HeadroomStatus::Alert;
+                    }
                 }
             }
         }
@@ -4303,8 +4344,9 @@ mod tests {
             );
         }
 
-        // 2. Contended 1/1 `query_lane_duckdb_interactive` with `waiting == 2` across
-        //    2 consecutive ticks MUST trigger Critical, and resolves cleanly once waiters drain.
+        // 2. Contended 1/1 `query_lane_duckdb_interactive` with polite queueing (`waiting == 2`,
+        //    `oldest_inflight_secs == 15s < 180s`) across 2 consecutive ticks triggers `Alert`
+        //    (`WARN`, no Sentry `CRITICAL` page, `NAN-6468`), and resolves cleanly once waiters drain.
         let contended = DuckDbGatePressure {
             waiting: 2,
             oldest_inflight_secs: 15,
@@ -4331,7 +4373,7 @@ mod tests {
             ),
             HeadroomAlertAction::None
         );
-        // Sustained 2 consecutive contended ticks trigger Critical!
+        // Sustained 2 consecutive contended ticks trigger Alert (WARN, not Critical)!
         assert_eq!(
             tracker.evaluate_with_pressure(
                 &inter_1_of_1,
@@ -4351,18 +4393,20 @@ mod tests {
                 Some(contended),
             ),
             HeadroomAlertAction::Trigger {
-                severity: HeadroomStatus::Critical
+                severity: HeadroomStatus::Alert
             }
         );
-        // Event carries waiting & oldest_inflight_secs in both summary and diagnostic_context.
+        // Event carries High (Alert) severity plus waiting & oldest_inflight_secs in both
+        // summary and diagnostic_context.
         let contended_ev = build_headroom_health_event(
             &inter_1_of_1,
-            HeadroomStatus::Critical,
+            HeadroomStatus::Alert,
             LanePressureContext {
                 duckdb: Some(contended),
                 ..LanePressureContext::default()
             },
         );
+        assert_eq!(contended_ev.severity, HealthSeverity::High);
         assert!(contended_ev.summary.contains("waiting=2"));
         assert!(contended_ev.summary.contains("oldest_inflight=15s"));
         assert_eq!(contended_ev.diagnostic_context["waiting"], 2);
@@ -4396,7 +4440,8 @@ mod tests {
         );
         assert_eq!(tracker.active_count(), 0);
 
-        // Single-slot `query_lane_duckdb_heavy` requires 3 consecutive contended ticks.
+        // Single-slot `query_lane_duckdb_heavy` requires 3 consecutive contended ticks and caps
+        // healthy queueing (`waiting == 1`, `oldest == 45s < 300s`) at `Alert` (`WARN`).
         let heavy_contended = DuckDbGatePressure {
             waiting: 1,
             oldest_inflight_secs: 45,
@@ -4431,12 +4476,13 @@ mod tests {
                 Some(heavy_contended),
             ),
             HeadroomAlertAction::Trigger {
-                severity: HeadroomStatus::Critical
+                severity: HeadroomStatus::Alert
             }
         );
 
         // 3. Stuck 1/1 `query_lane_duckdb_interactive` (`waiting == 0`, `oldest_inflight_secs >= 180s`)
-        //    MUST trigger Critical (catches leaked/wedged permits!) and honors operator-raised ceilings.
+        //    MUST trigger Critical immediately on tick 1 (catches leaked/wedged permits!) and
+        //    honors operator-raised ceilings.
         let mut stuck_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
         let stuck_1 = DuckDbGatePressure {
             waiting: 0,
@@ -4445,26 +4491,16 @@ mod tests {
         };
         assert_eq!(
             stuck_tracker.evaluate_with_pressure(&inter_1_of_1, t0, false, None, Some(stuck_1)),
-            HeadroomAlertAction::None
-        );
-        assert_eq!(
-            stuck_tracker.evaluate_with_pressure(
-                &inter_1_of_1,
-                t0 + chrono::Duration::minutes(1),
-                false,
-                None,
-                Some(stuck_1),
-            ),
             HeadroomAlertAction::Trigger {
                 severity: HeadroomStatus::Critical
             },
-            "wedged 1/1 DuckDB slot past stuck threshold must trigger Critical even with 0 waiters"
+            "wedged 1/1 DuckDB slot past stuck threshold must trigger Critical immediately on tick 1 even with 0 waiters"
         );
         // Once the wedged slot unwinds (fresh healthy query), alert resolves cleanly.
         assert_eq!(
             stuck_tracker.evaluate_with_pressure(
                 &inter_1_of_1,
-                t0 + chrono::Duration::minutes(2),
+                t0 + chrono::Duration::minutes(1),
                 false,
                 None,
                 Some(healthy_1),
@@ -4502,18 +4538,45 @@ mod tests {
             );
         }
 
-        // 4. Multi-slot (`limit >= 2.0`) `query_lane_duckdb_interactive` (2/2) preserves existing
-        //    sustained-saturation alerting even when `waiting == 0`!
+        // 4. Small 2-slot (`limit == 2.0`) `query_lane_duckdb_interactive` (2/2) with healthy
+        //    slot turnover (`oldest == 5s < 180s`, `waiting == 0`) caps at 2-tick `Alert` (`WARN`),
+        //    while larger multi-slot (`limit > 2.0`, e.g. 4/4) preserves standard 2-tick `Critical`!
         let inter_2_of_2 =
             make_gate_item("query_lane_duckdb_interactive", "duckdb_interactive", 2.0, 2.0);
-        let mut multi_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        let mut small_2_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
         assert_eq!(
-            multi_tracker.evaluate_with_pressure(&inter_2_of_2, t0, false, None, Some(healthy_1)),
+            small_2_tracker.evaluate_with_pressure(&inter_2_of_2, t0, false, None, Some(healthy_1)),
             HeadroomAlertAction::None
         );
         assert_eq!(
-            multi_tracker.evaluate_with_pressure(
+            small_2_tracker.evaluate_with_pressure(
                 &inter_2_of_2,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(healthy_1),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Alert
+            },
+            "small 2/2 DuckDB gate with healthy progress must cap at Alert (WARN), not Critical"
+        );
+        let inter_4_of_4 =
+            make_gate_item("query_lane_duckdb_interactive", "duckdb_interactive", 4.0, 4.0);
+        let mut large_multi_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        assert_eq!(
+            large_multi_tracker.evaluate_with_pressure(
+                &inter_4_of_4,
+                t0,
+                false,
+                None,
+                Some(healthy_1),
+            ),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            large_multi_tracker.evaluate_with_pressure(
+                &inter_4_of_4,
                 t0 + chrono::Duration::minutes(1),
                 false,
                 None,
@@ -4522,9 +4585,10 @@ mod tests {
             HeadroomAlertAction::Trigger {
                 severity: HeadroomStatus::Critical
             },
-            "multi-slot 2/2 DuckDB gate must preserve existing 2-tick Critical alerting"
+            "larger multi-slot 4/4 (limit > 2.0) DuckDB gate must preserve standard 2-tick Critical alerting"
         );
-        // Partial-slot wedged permit on a multi-slot gate (`1/2 = 50% Ok` held >= 180s) elevates to Alert.
+        // Partial-slot wedged permit on a multi-slot gate (`1/2 = 50% Ok` held >= 180s) elevates
+        // immediately on tick 1 to Alert, and escalates to Critical if 2/2 remains wedged.
         let inter_1_of_2 =
             make_gate_item("query_lane_duckdb_interactive", "duckdb_interactive", 1.0, 2.0);
         assert_eq!(inter_1_of_2.status, HeadroomStatus::Ok);
@@ -4537,20 +4601,24 @@ mod tests {
                 None,
                 Some(stuck_1),
             ),
-            HeadroomAlertAction::None
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Alert
+            },
+            "leaked 1/2 DuckDB slot past stuck threshold must trigger Alert immediately on tick 1"
         );
         assert_eq!(
             partial_multi_tracker.evaluate_with_pressure(
-                &inter_1_of_2,
+                &inter_2_of_2,
                 t0 + chrono::Duration::minutes(1),
                 false,
                 None,
                 Some(stuck_1),
             ),
-            HeadroomAlertAction::Trigger {
-                severity: HeadroomStatus::Alert
+            HeadroomAlertAction::Escalate {
+                from: HeadroomStatus::Alert,
+                to: HeadroomStatus::Critical
             },
-            "leaked 1/2 DuckDB slot past stuck threshold must trigger Alert"
+            "wedged 2/2 DuckDB gate after 1/2 Alert must escalate immediately to Critical"
         );
     }
 
@@ -4639,8 +4707,9 @@ mod tests {
         assert_eq!(tracker.active_count(), 0);
 
         // 2. Sustained >=5s queueing (`waiting=1, oldest_inflight_secs=6`) on `1/1` `duckdb_priority0`
-        //    DOES trigger Critical cleanly across consecutive ticks, a transient 0s tick resets the
-        //    pending streak, and returning to 0s overlap resolves an active alert cleanly.
+        //    triggers `Alert` (`WARN`, no Sentry `CRITICAL` page, `NAN-6468`) across consecutive
+        //    ticks, a transient 0s tick resets the pending streak, and returning to 0s overlap
+        //    resolves an active alert cleanly.
         let sustained_6s = DuckDbGatePressure {
             waiting: 1,
             oldest_inflight_secs: 6,
@@ -4672,7 +4741,7 @@ mod tests {
             ),
             HeadroomAlertAction::None
         );
-        // Two consecutive >=5s ticks (5s boundary then 6s) trigger Critical!
+        // Two consecutive >=5s ticks (5s boundary then 6s) trigger Alert (WARN, not Critical)!
         assert_eq!(
             tracker.evaluate_with_pressure(
                 &p0_1_of_1,
@@ -4692,9 +4761,9 @@ mod tests {
                 Some(sustained_6s),
             ),
             HeadroomAlertAction::Trigger {
-                severity: HeadroomStatus::Critical
+                severity: HeadroomStatus::Alert
             },
-            "sustained >=5s queueing on 1/1 duckdb_priority0 must trigger Critical"
+            "sustained >=5s polite queueing on 1/1 duckdb_priority0 must cap at Alert (WARN)"
         );
         // Active alert honors hold_resolution, then resolves cleanly once queries turn over (<5s).
         assert_eq!(
@@ -4720,7 +4789,7 @@ mod tests {
         assert_eq!(tracker.active_count(), 0);
 
         // 3. Wedged slot (`oldest_inflight_secs >= stuck_threshold`, even with `waiting == 0`)
-        //    bypasses all small-gate suppression and triggers Critical (and Alert for partial 1/2).
+        //    bypasses all small-gate suppression and triggers Critical immediately on tick 1.
         let wedged = DuckDbGatePressure {
             waiting: 0,
             oldest_inflight_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
@@ -4729,24 +4798,16 @@ mod tests {
         let mut stuck_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
         assert_eq!(
             stuck_tracker.evaluate_with_pressure(&p0_1_of_1, t0, false, None, Some(wedged)),
-            HeadroomAlertAction::None
-        );
-        assert_eq!(
-            stuck_tracker.evaluate_with_pressure(
-                &p0_1_of_1,
-                t0 + chrono::Duration::minutes(1),
-                false,
-                None,
-                Some(wedged),
-            ),
             HeadroomAlertAction::Trigger {
                 severity: HeadroomStatus::Critical
             },
-            "wedged 1/1 duckdb_priority0 slot past stuck threshold must trigger Critical"
+            "wedged 1/1 duckdb_priority0 slot past stuck threshold must trigger Critical immediately on tick 1"
         );
 
-        // 4. Deep queue backlog (`waiting > limit`, e.g. `waiting=4, oldest_inflight_secs=2`)
-        //    MUST NOT be suppressed as a transient overlap — alerts cleanly across 2 ticks!
+        // 4. Queue backlog above benign burst (`waiting > limit`, e.g. `waiting=4, oldest=2s`)
+        //    MUST NOT be suppressed as a transient overlap — triggers `Alert` (`WARN`) across 2
+        //    ticks, while an extreme pileup (`waiting >= SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH`)
+        //    escalates to `Critical`!
         assert!(is_small_duckdb_gate_benign_occupancy(
             1.0,
             DuckDbGatePressure {
@@ -4779,7 +4840,7 @@ mod tests {
                 stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
             },
         ));
-        let deep_queue_2s = DuckDbGatePressure {
+        let moderate_queue_2s = DuckDbGatePressure {
             waiting: 4,
             oldest_inflight_secs: 2,
             stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
@@ -4791,7 +4852,7 @@ mod tests {
                 t0,
                 false,
                 None,
-                Some(deep_queue_2s),
+                Some(moderate_queue_2s),
             ),
             HeadroomAlertAction::None
         );
@@ -4801,12 +4862,31 @@ mod tests {
                 t0 + chrono::Duration::minutes(1),
                 false,
                 None,
-                Some(deep_queue_2s),
+                Some(moderate_queue_2s),
             ),
             HeadroomAlertAction::Trigger {
-                severity: HeadroomStatus::Critical
+                severity: HeadroomStatus::Alert
             },
-            "deep queue (waiting=4, oldest=2s) on 1/1 duckdb_priority0 must still trigger Critical"
+            "moderate queue (waiting=4, oldest=2s) on 1/1 duckdb_priority0 must alert at Alert (WARN), not suppress or fire Critical"
+        );
+        let extreme_pileup_2s = DuckDbGatePressure {
+            waiting: SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH,
+            oldest_inflight_secs: 2,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        assert_eq!(
+            deep_queue_tracker.evaluate_with_pressure(
+                &p0_1_of_1,
+                t0 + chrono::Duration::minutes(2),
+                false,
+                None,
+                Some(extreme_pileup_2s),
+            ),
+            HeadroomAlertAction::Escalate {
+                from: HeadroomStatus::Alert,
+                to: HeadroomStatus::Critical
+            },
+            "extreme pileup (waiting>=8) on 1/1 duckdb_priority0 must escalate immediately to Critical"
         );
 
         // 5. Larger DuckDB gates (`limit > 2.0`, e.g. 4/4) preserve standard 2-tick Critical alerting
@@ -4828,6 +4908,355 @@ mod tests {
                 severity: HeadroomStatus::Critical
             },
             "large 4/4 duckdb_priority0 gate must preserve standard 2-tick Critical alerting"
+        );
+    }
+
+    #[test]
+    fn small_duckdb_gates_cap_healthy_queueing_at_alert_and_escalate_on_wedged_or_pileup() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 31, 14, 0, 0).unwrap();
+        let make_gate_item = |resource: &str, lane_label: &str, current: f64, limit: f64| {
+            HeadroomItem::from_values(
+                resource,
+                HeadroomCategory::QueryLanes,
+                current,
+                limit,
+                "slots",
+                format!(
+                    "Query lane '{lane_label}' has {}/{} concurrent slots in flight",
+                    current as usize, limit as usize
+                ),
+                "Inspect slow queries or scale DuckDB concurrency",
+            )
+            .unwrap()
+        };
+
+        let inter_1_of_1 =
+            make_gate_item("query_lane_duckdb_interactive", "duckdb_interactive", 1.0, 1.0);
+        let p0_1_of_1 =
+            make_gate_item("query_lane_duckdb_priority0", "duckdb_priority0", 1.0, 1.0);
+        let heavy_1_of_1 = make_gate_item("query_lane_duckdb_heavy", "duckdb_heavy", 1.0, 1.0);
+        let inter_3_of_3 =
+            make_gate_item("query_lane_duckdb_interactive", "duckdb_interactive", 3.0, 3.0);
+
+        // 1. Sentry NANO-SERVER-3W repro: `1/1`, `waiting=1`, `oldest_inflight=17s` on
+        //    `query_lane_duckdb_interactive` caps at `Alert` (`WARN`, no Sentry `CRITICAL` page),
+        //    stays `Alert` on cooldown reminders, and escalates immediately if the slot wedges.
+        let mut inter_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        let polite_17s = DuckDbGatePressure {
+            waiting: 1,
+            oldest_inflight_secs: 17,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        assert_eq!(
+            inter_tracker.evaluate_with_pressure(&inter_1_of_1, t0, false, None, Some(polite_17s)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            inter_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(polite_17s),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Alert
+            },
+            "1/1 duckdb_interactive waiting=1 oldest_inflight=17s must cap at Alert (WARN), not Critical"
+        );
+        let warn_ev = build_headroom_health_event(
+            &inter_1_of_1,
+            HeadroomStatus::Alert,
+            LanePressureContext {
+                duckdb: Some(polite_17s),
+                ..LanePressureContext::default()
+            },
+        );
+        assert_eq!(warn_ev.severity, HealthSeverity::High);
+        assert_eq!(warn_ev.diagnostic_context["status"], "alert");
+        assert!(warn_ev.summary.contains("waiting=1"));
+        assert!(warn_ev.summary.contains("oldest_inflight=17s"));
+        // Reminder after 30m cooldown remains `Alert` (WARN, never escalates to Critical).
+        assert_eq!(
+            inter_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(31),
+                false,
+                None,
+                Some(polite_17s),
+            ),
+            HeadroomAlertAction::Remind {
+                severity: HeadroomStatus::Alert
+            }
+        );
+        // Slot wedges at 180s inside cooldown -> immediate Escalate to Critical!
+        let wedged_with_waiter = DuckDbGatePressure {
+            waiting: 1,
+            oldest_inflight_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        assert_eq!(
+            inter_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(32),
+                false,
+                None,
+                Some(wedged_with_waiter),
+            ),
+            HeadroomAlertAction::Escalate {
+                from: HeadroomStatus::Alert,
+                to: HeadroomStatus::Critical
+            },
+            "wedged 1/1 duckdb_interactive slot (180s) must immediately escalate to Critical"
+        );
+
+        // 2. Sentry NANO-SERVER-3T repro: `1/1`, `waiting=3`, `oldest_inflight=10s` on
+        //    `query_lane_duckdb_priority0` caps at `Alert` (`WARN`, NOT `Critical`).
+        let mut p0_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        let p0_polite_queue = DuckDbGatePressure {
+            waiting: 3,
+            oldest_inflight_secs: 10,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        assert_eq!(
+            p0_tracker.evaluate_with_pressure(&p0_1_of_1, t0, false, None, Some(p0_polite_queue)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            p0_tracker.evaluate_with_pressure(
+                &p0_1_of_1,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(p0_polite_queue),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Alert
+            },
+            "1/1 duckdb_priority0 waiting=3 oldest_inflight=10s must cap at Alert (WARN), not Critical"
+        );
+
+        // 3. Cold-start wedged slot (`oldest_inflight=180s`) on `1/1` with `waiting=0` OR `waiting=1`
+        //    immediately triggers `Critical` on tick 1.
+        let mut wedged_0_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        assert_eq!(
+            wedged_0_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0,
+                false,
+                None,
+                Some(DuckDbGatePressure {
+                    waiting: 0,
+                    oldest_inflight_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+                    stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+                }),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Critical
+            },
+            "1/1 waiting=0 oldest_inflight=180s must trigger Critical immediately on tick 1"
+        );
+        let mut wedged_1_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        assert_eq!(
+            wedged_1_tracker.evaluate_with_pressure(
+                &p0_1_of_1,
+                t0,
+                false,
+                None,
+                Some(wedged_with_waiter),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Critical
+            },
+            "1/1 waiting=1 oldest_inflight=180s must trigger Critical immediately on tick 1"
+        );
+
+        // 4. Sub-5s burst (`1/1`, `waiting=1`, `oldest_inflight=2s`) stays filtered (Ok/None)
+        //    and cleanly resolves any active Alert once contention drops below 5s.
+        let burst_2s = DuckDbGatePressure {
+            waiting: 1,
+            oldest_inflight_secs: 2,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        let mut burst_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        for tick in 0..5 {
+            assert_eq!(
+                burst_tracker.evaluate_with_pressure(
+                    &inter_1_of_1,
+                    t0 + chrono::Duration::minutes(tick),
+                    false,
+                    None,
+                    Some(burst_2s),
+                ),
+                HeadroomAlertAction::None,
+                "sub-5s burst (waiting=1, oldest=2s) on 1/1 duckdb_interactive must stay filtered"
+            );
+        }
+        assert_eq!(
+            p0_tracker.evaluate_with_pressure(
+                &p0_1_of_1,
+                t0 + chrono::Duration::minutes(2),
+                false,
+                None,
+                Some(burst_2s),
+            ),
+            HeadroomAlertAction::Resolved,
+            "returning to sub-5s burst (waiting=1, oldest=2s) must resolve active Alert"
+        );
+
+        // 5. `query_lane_duckdb_heavy` (`1/1`) caps polite queueing at `Alert` (3 ticks) and
+        //    escalates immediately to `Critical` when wedged at `>= 300s`.
+        let mut heavy_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        let heavy_queue = DuckDbGatePressure {
+            waiting: 2,
+            oldest_inflight_secs: 60,
+            stuck_slot_threshold_secs: BACKGROUND_STUCK_SLOT_SECS,
+        };
+        assert_eq!(
+            heavy_tracker.evaluate_with_pressure(&heavy_1_of_1, t0, false, None, Some(heavy_queue)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            heavy_tracker.evaluate_with_pressure(
+                &heavy_1_of_1,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(heavy_queue),
+            ),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            heavy_tracker.evaluate_with_pressure(
+                &heavy_1_of_1,
+                t0 + chrono::Duration::minutes(2),
+                false,
+                None,
+                Some(heavy_queue),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Alert
+            }
+        );
+        assert_eq!(
+            heavy_tracker.evaluate_with_pressure(
+                &heavy_1_of_1,
+                t0 + chrono::Duration::minutes(3),
+                false,
+                None,
+                Some(DuckDbGatePressure {
+                    waiting: 0,
+                    oldest_inflight_secs: BACKGROUND_STUCK_SLOT_SECS,
+                    stuck_slot_threshold_secs: BACKGROUND_STUCK_SLOT_SECS,
+                }),
+            ),
+            HeadroomAlertAction::Escalate {
+                from: HeadroomStatus::Alert,
+                to: HeadroomStatus::Critical
+            }
+        );
+
+        // 6. Extreme queue pileup boundary (`SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH - 1` -> `Alert`,
+        //    `SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH` -> `Critical` after 2 ticks on cold start).
+        let mut boundary_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        let below_pileup = DuckDbGatePressure {
+            waiting: SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH - 1,
+            oldest_inflight_secs: 15,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        let at_pileup = DuckDbGatePressure {
+            waiting: SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH,
+            oldest_inflight_secs: 15,
+            stuck_slot_threshold_secs: DUCKDB_INTERACTIVE_STUCK_SLOT_SECS,
+        };
+        assert_eq!(
+            boundary_tracker.evaluate_with_pressure(&inter_1_of_1, t0, false, None, Some(below_pileup)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            boundary_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(below_pileup),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Alert
+            }
+        );
+        // Crossing `SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH` inside cooldown escalates immediately.
+        assert_eq!(
+            boundary_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(2),
+                false,
+                None,
+                Some(at_pileup),
+            ),
+            HeadroomAlertAction::Escalate {
+                from: HeadroomStatus::Alert,
+                to: HeadroomStatus::Critical
+            }
+        );
+        let mut cold_pileup_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        assert_eq!(
+            cold_pileup_tracker.evaluate_with_pressure(&inter_1_of_1, t0, false, None, Some(at_pileup)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            cold_pileup_tracker.evaluate_with_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(at_pileup),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Critical
+            },
+            "sustained extreme pileup (waiting >= SMALL_DUCKDB_GATE_CRITICAL_QUEUE_DEPTH) must trigger Critical"
+        );
+
+        // 7. Larger multi-slot gate (`3/3`, `limit > 2.0`) and missing live telemetry (`duckdb: None`)
+        //    both preserve standard 2-tick `Critical` alerting with no capping.
+        let mut large_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        assert_eq!(
+            large_tracker.evaluate_with_pressure(&inter_3_of_3, t0, false, None, Some(polite_17s)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            large_tracker.evaluate_with_pressure(
+                &inter_3_of_3,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                None,
+                Some(polite_17s),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Critical
+            }
+        );
+        let mut no_telemetry_tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+        assert_eq!(
+            no_telemetry_tracker.evaluate_with_lane_pressure(
+                &inter_1_of_1,
+                t0,
+                false,
+                LanePressureContext::default(),
+            ),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            no_telemetry_tracker.evaluate_with_lane_pressure(
+                &inter_1_of_1,
+                t0 + chrono::Duration::minutes(1),
+                false,
+                LanePressureContext::default(),
+            ),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Critical
+            }
         );
     }
 

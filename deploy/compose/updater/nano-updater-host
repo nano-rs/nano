@@ -1,0 +1,743 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# nano Enterprise Host UI Self-Upgrade Daemon installer (NAN-6457).
+#
+# Installs, verifies, checks status of, or removes the opt-in non-root host
+# systemd service (`nano-updater.service`) and flat root-level Compose overlay
+# (`docker-compose.updater.yml`) that bridges `nano-api` / `nanosiem-api` to
+# `scripts/nano-updater.py` over `/run/nano-updater/updater.sock` — with ZERO
+# `/var/run/docker.sock` mount inside any container.
+#
+# Usage:
+#   sudo deploy/compose/updater/nano-updater-host install   [--install-dir] <install-dir>
+#        deploy/compose/updater/nano-updater-host status    [--install-dir] <install-dir>
+#        deploy/compose/updater/nano-updater-host verify    [--install-dir] <install-dir>
+#   sudo deploy/compose/updater/nano-updater-host uninstall [--install-dir] <install-dir>
+#
+# Mirrors deploy/compose/agentlane/nano-agentlane-host.
+set -euo pipefail
+umask 022
+
+UNIT_NAME=nano-updater.service
+OVERLAY_NAME=docker-compose.updater.yml
+UNIT_DIR=${NANO_UPDATER_UNIT_DIR:-/etc/systemd/system}
+STATE_DIR=${NANO_UPDATER_STATE_DIR:-/var/lib/nano-updater}
+RUN_DIR=${NANO_UPDATER_RUN_DIR:-/run/nano-updater}
+SOCKET_PATH="$RUN_DIR/updater.sock"
+TOKEN_FILE="$STATE_DIR/token"
+SOCKET_GROUP=${NANO_UPDATER_SOCKET_GROUP:-nano-updater}
+# TEST ONLY: allow running install/verify/uninstall without systemd or root in unit tests.
+TEST_NO_SYSTEMD=${NANO_UPDATER_TEST_NO_SYSTEMD:-0}
+
+die() { printf 'nano-updater-host: %s\n' "$*" >&2; exit 1; }
+log() { printf 'nano-updater-host: %s\n' "$*"; }
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  sudo deploy/compose/updater/nano-updater-host install   [--install-dir] <install-dir>
+       deploy/compose/updater/nano-updater-host status    [--install-dir] <install-dir>
+       deploy/compose/updater/nano-updater-host verify    [--install-dir] <install-dir>
+  sudo deploy/compose/updater/nano-updater-host uninstall [--install-dir] <install-dir>
+EOF
+    exit 2
+}
+
+require_root() {
+    if [[ "$TEST_NO_SYSTEMD" == "1" ]]; then
+        return 0
+    fi
+    [[ "$(id -u)" == "0" ]] || die "$1 requires root: sudo $0 $1 ${2:-}"
+}
+
+have_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+# Reject whitespace, newlines, control chars, quotes, or '..' segments before
+# interpolating any path into a systemd unit file or Compose YAML.
+validate_safe_path() { # validate_safe_path <value> <label>
+    local val="$1" label="$2"
+    python3 -I - "$val" "$label" <<'PY' || die "unsafe $label (must be an absolute path without whitespace, quotes, control characters, or '..')"
+import sys
+val, _label = sys.argv[1], sys.argv[2]
+if not val or not val.startswith("/") or val == "/":
+    raise SystemExit(1)
+if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "\"'`\\;$|" for c in val):
+    raise SystemExit(1)
+if ".." in val.split("/"):
+    raise SystemExit(1)
+PY
+}
+
+validate_safe_ident() { # validate_safe_ident <value> <label>
+    local val="$1" label="$2"
+    [[ "$val" =~ ^[A-Za-z0-9._-]+$ ]] || die "unsafe $label: must match [A-Za-z0-9._-]+"
+}
+
+parse_install_dir_arg() {
+    local found=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --install-dir)
+                [[ $# -ge 2 && -n "$2" && -z "$found" ]] || usage
+                found="$2"
+                shift 2
+                ;;
+            --install-dir=*)
+                [[ -z "$found" ]] || usage
+                found="${1#--install-dir=}"
+                [[ -n "$found" ]] || usage
+                shift
+                ;;
+            -h|--help)
+                usage
+                ;;
+            -*)
+                die "unknown option: $1"
+                ;;
+            *)
+                [[ -z "$found" ]] || usage
+                found="$1"
+                shift
+                ;;
+        esac
+    done
+    [[ -n "$found" ]] || usage
+    printf '%s' "$found"
+}
+
+file_uid_gid_mode() {
+    local target="$1"
+    if stat -c '%u %g %a' "$target" 2>/dev/null; then
+        return 0
+    fi
+    stat -f '%u %g %Lp' "$target" 2>/dev/null
+}
+
+uid_to_user() {
+    python3 -I - "$1" <<'PY'
+import pwd, sys
+uid = int(sys.argv[1])
+print(pwd.getpwuid(uid).pw_name)
+PY
+}
+
+gid_to_group() {
+    python3 -I - "$1" <<'PY'
+import grp, sys
+gid = int(sys.argv[1])
+print(grp.getgrgid(gid).gr_name)
+PY
+}
+
+group_to_gid() {
+    python3 -I - "$1" <<'PY'
+import grp, sys
+try:
+    print(grp.getgrnam(sys.argv[1]).gr_gid)
+except KeyError:
+    raise SystemExit(1)
+PY
+}
+
+env_value() { # env_value <env-file> <key>
+    python3 -I - "$1" "$2" <<'PY'
+import re, sys
+env_file, wanted = sys.argv[1], sys.argv[2]
+try:
+    lines = open(env_file, encoding="utf-8").read().splitlines()
+except OSError:
+    raise SystemExit(0)
+found = None
+for raw in lines:
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export ") and len(line) > 7:
+        line = line[7:].lstrip()
+    if "=" not in line:
+        continue
+    key, val = line.split("=", 1)
+    if key.strip() != wanted:
+        continue
+    val = val.rstrip("\r").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1]
+    else:
+        m = re.search(r"\s+#", val)
+        if m is not None:
+            val = val[:m.start()].rstrip()
+    found = val
+if found is not None:
+    sys.stdout.write(found)
+PY
+}
+
+# Atomically update KEY=VALUE in .env while preserving existing uid, gid, mode 0600, and line order.
+set_env_kv() { # set_env_kv <env-file> <key> <value> <uid> <gid>
+    local target_env="$1" target_key="$2" target_val="$3" owner_uid="$4" owner_gid="$5"
+    local install_dir
+    install_dir="$(dirname "$target_env")"
+    if [[ -f "$install_dir/scripts/lib/generated-secrets.sh" ]]; then
+        (
+            # shellcheck source=scripts/lib/generated-secrets.sh
+            source "$install_dir/scripts/lib/generated-secrets.sh"
+            nano_env_set_keys "$target_env" "${target_key}=${target_val}"
+        ) || return 1
+    else
+        python3 -I - "$target_env" "$target_key" "$target_val" <<'PY'
+import os, pathlib, sys, tempfile
+env_path, key, value = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+st = env_path.lstat()
+lines = env_path.read_text(encoding="utf-8").splitlines()
+out = []
+written = False
+for line in lines:
+    bare = line.lstrip()
+    if bare.startswith("export "):
+        bare = bare[7:].lstrip()
+    if bare.startswith(key + "="):
+        if not written:
+            out.append(f"{key}={value}")
+            written = True
+    else:
+        out.append(line)
+if not written:
+    out.append(f"{key}={value}")
+fd, tmp = tempfile.mkstemp(prefix=".env.updater.", dir=str(env_path.parent))
+try:
+    os.fchmod(fd, st.st_mode & 0o777)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, env_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+    fi
+    if [[ "$(id -u)" == "0" ]]; then
+        chown "$owner_uid:$owner_gid" "$target_env"
+    fi
+    chmod 0600 "$target_env"
+}
+
+# Atomically remove KEY lines from .env while preserving uid, gid, mode 0600.
+remove_env_key() { # remove_env_key <env-file> <key> <uid> <gid>
+    local target_env="$1" target_key="$2" owner_uid="$3" owner_gid="$4"
+    python3 -I - "$target_env" "$target_key" <<'PY'
+import os, pathlib, sys, tempfile
+env_path, key = pathlib.Path(sys.argv[1]), sys.argv[2]
+st = env_path.lstat()
+lines = env_path.read_text(encoding="utf-8").splitlines()
+out = []
+changed = False
+for line in lines:
+    bare = line.lstrip()
+    if bare.startswith("export "):
+        bare = bare[7:].lstrip()
+    if bare.startswith(key + "="):
+        changed = True
+        continue
+    out.append(line)
+if not changed:
+    raise SystemExit(0)
+fd, tmp = tempfile.mkstemp(prefix=".env.updater.", dir=str(env_path.parent))
+try:
+    os.fchmod(fd, st.st_mode & 0o777)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out) + ("\n" if out else ""))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, env_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+    if [[ "$(id -u)" == "0" ]]; then
+        chown "$owner_uid:$owner_gid" "$target_env"
+    fi
+    chmod 0600 "$target_env"
+}
+
+overlay_name_valid() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$ ]]
+}
+
+record_updater_overlay() { # record_updater_overlay <env-file> add|remove <uid> <gid>
+    local env_file="$1" action="$2" owner_uid="$3" owner_gid="$4"
+    local current updated="" item
+    current="$(env_value "$env_file" NANO_COMPOSE_OVERLAYS)"
+    for item in $current; do
+        [[ "$item" == "$OVERLAY_NAME" ]] || updated="${updated:+$updated }$item"
+    done
+    if [[ "$action" == "add" ]]; then
+        updated="${updated:+$updated }$OVERLAY_NAME"
+    fi
+    if [[ "$updated" != "$current" ]]; then
+        set_env_kv "$env_file" NANO_COMPOSE_OVERLAYS "$updated" "$owner_uid" "$owner_gid" \
+            || die "could not update NANO_COMPOSE_OVERLAYS in $env_file"
+    fi
+}
+
+detect_edition() {
+    local install_dir="$1" ed
+    ed="$(env_value "$install_dir/.env" NANO_EDITION | tr '[:upper:]' '[:lower:]')"
+    if [[ -z "$ed" && -f "$install_dir/.nano-edition" && ! -L "$install_dir/.nano-edition" ]]; then
+        ed="$(tr -d ' \t\r\n' < "$install_dir/.nano-edition" | tr '[:upper:]' '[:lower:]')"
+    fi
+    printf '%s' "${ed:-open}"
+}
+
+detect_topology() {
+    local install_dir="$1" topo
+    if [[ -e "$install_dir/.nano-role.env" || -e "$install_dir/inventory.yaml" ]]; then
+        printf 'role_split_compose'
+        return 0
+    fi
+    topo="$(env_value "$install_dir/.env" NANO_NANOSTORE_TOPOLOGY | tr '[:upper:]' '[:lower:]')"
+    case "$topo" in
+        multivm|multi-vm) printf 'role_split_compose' ;;
+        *) printf 'single_compose' ;;
+    esac
+}
+
+detect_api_service() {
+    local install_dir="$1" raw inplace overlays
+    raw="$(env_value "$install_dir/.env" NANO_STORAGE_ENGINE | tr '[:upper:]' '[:lower:]')"
+    inplace="$(env_value "$install_dir/.env" NANO_STORAGE_INPLACE)"
+    overlays="$(env_value "$install_dir/.env" NANO_COMPOSE_OVERLAYS)"
+    if [[ "$inplace" == "1" || " $overlays " == *" docker-compose.inplace-nanostore.yml "* ]]; then
+        printf 'nano-api'
+        return 0
+    fi
+    case "$raw" in
+        nanostore|spool|nano/spool|nano-spool|ocsf|nano-ocsf)
+            if [[ -f "$install_dir/deploy/compose/docker-compose.nanostore.yml" || -f "$install_dir/docker-compose.nanostore.yml" ]]; then
+                printf 'nanosiem-api'
+                return 0
+            fi
+            ;;
+    esac
+    if [[ ! -f "$install_dir/docker-compose.opensource.yml" ]] && [[ -f "$install_dir/deploy/compose/docker-compose.nanostore.yml" || -f "$install_dir/docker-compose.nanostore.yml" ]]; then
+        printf 'nanosiem-api'
+    else
+        printf 'nano-api'
+    fi
+}
+
+generate_token() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 32
+    else
+        python3 -I -c 'import secrets; print(secrets.token_hex(32))'
+    fi
+}
+
+write_atomic_file() { # write_atomic_file <dest> <mode> <uid> <gid> (reads stdin)
+    local dest="$1" mode="$2" uid="$3" gid="$4" tmp
+    mkdir -p "$(dirname "$dest")"
+    tmp="$(mktemp "$(dirname "$dest")/.$(basename "$dest").XXXXXX")"
+    cat > "$tmp"
+    chmod "$mode" "$tmp"
+    if [[ "$(id -u)" == "0" ]]; then
+        chown "$uid:$gid" "$tmp"
+    fi
+    mv -f "$tmp" "$dest"
+}
+
+resolve_install_dir() {
+    local raw="${1:-}" resolved
+    [[ -n "$raw" ]] || usage
+    [[ -d "$raw" && ! -L "$raw" ]] || die "install directory must be an existing non-symlink directory: $raw"
+    resolved="$(cd "$raw" && pwd -P)"
+    validate_safe_path "$resolved" "install_dir"
+    printf '%s' "$resolved"
+}
+
+validate_host_paths() {
+    validate_safe_path "$UNIT_DIR" "UNIT_DIR"
+    validate_safe_path "$STATE_DIR" "STATE_DIR"
+    validate_safe_path "$RUN_DIR" "RUN_DIR"
+    validate_safe_ident "$SOCKET_GROUP" "SOCKET_GROUP"
+}
+
+cmd_install() {
+    local raw_dir install_dir
+    raw_dir="$(parse_install_dir_arg "$@")"
+    install_dir="$(resolve_install_dir "$raw_dir")"
+    validate_host_paths
+    require_root install "$install_dir"
+    command -v python3 >/dev/null 2>&1 || die "python3 is required"
+
+    [[ -f "$install_dir/.env" && ! -L "$install_dir/.env" ]] \
+        || die "$install_dir/.env is missing (run install.sh first)"
+    [[ -f "$install_dir/scripts/nano-updater.py" && ! -L "$install_dir/scripts/nano-updater.py" ]] \
+        || die "$install_dir/scripts/nano-updater.py is missing"
+
+    local edition topology
+    edition="$(detect_edition "$install_dir")"
+    [[ "$edition" == "enterprise" ]] \
+        || die "UI self-upgrades require nano Enterprise edition (found: $edition)"
+    topology="$(detect_topology "$install_dir")"
+    [[ "$topology" == "single_compose" ]] \
+        || die "Role-split / multi-VM Compose is not supported by nano-updater in Phase 1B; use 'scripts/nano upgrade --inventory inventory.yaml' from the CLI"
+
+    if ! have_systemd && [[ "$TEST_NO_SYSTEMD" != "1" ]]; then
+        die "systemd is required to install $UNIT_NAME (no /run/systemd/system found)"
+    fi
+
+    # Determine non-root install owner UID/GID from install_dir (never root!).
+    local meta owner_uid owner_gid _owner_mode owner_user owner_group
+    meta="$(file_uid_gid_mode "$install_dir")" || die "cannot inspect ownership of $install_dir"
+    read -r owner_uid owner_gid _owner_mode <<< "$meta"
+    if [[ "$owner_uid" == "0" ]]; then
+        die "refusing to install $UNIT_NAME for root-owned install directory ($install_dir). nano-updater must run as a non-root install owner."
+    fi
+    owner_user="$(uid_to_user "$owner_uid")" || die "cannot resolve username for uid $owner_uid"
+    owner_group="$(gid_to_group "$owner_gid")" || die "cannot resolve group for gid $owner_gid"
+    validate_safe_ident "$owner_user" "owner_user"
+    validate_safe_ident "$owner_group" "owner_group"
+
+    # Dedicated socket group so nano-api (USER 999) can connect to 0660 updater.sock
+    # via Compose group_add without joining the docker group or making the socket world-writable.
+    local sock_group_name sock_gid
+    if [[ "$TEST_NO_SYSTEMD" == "1" ]]; then
+        sock_group_name="$owner_group"
+        sock_gid="$owner_gid"
+    else
+        if ! group_to_gid "$SOCKET_GROUP" >/dev/null 2>&1; then
+            command -v groupadd >/dev/null 2>&1 || die "groupadd is required to create system group $SOCKET_GROUP"
+            groupadd --system "$SOCKET_GROUP"
+        fi
+        sock_group_name="$SOCKET_GROUP"
+        sock_gid="$(group_to_gid "$SOCKET_GROUP")" || die "cannot resolve gid for group $SOCKET_GROUP"
+        if command -v usermod >/dev/null 2>&1; then
+            usermod -aG "$SOCKET_GROUP" "$owner_user" >/dev/null 2>&1 || true
+        fi
+    fi
+    validate_safe_ident "$sock_group_name" "socket_group"
+
+    # Prepare state and runtime directories with strict ownership/modes.
+    mkdir -p "$STATE_DIR" "$RUN_DIR" "$UNIT_DIR"
+    chmod 0700 "$STATE_DIR"
+    chmod 0750 "$RUN_DIR"
+    if [[ "$(id -u)" == "0" ]]; then
+        chown "$owner_uid:$owner_gid" "$STATE_DIR"
+        chown "$owner_uid:$sock_gid" "$RUN_DIR"
+    fi
+
+    # Generate or preserve 256-bit NANO_UPDATER_TOKEN in .env (0600) and $STATE_DIR/token (0600).
+    local token
+    token="$(env_value "$install_dir/.env" NANO_UPDATER_TOKEN)"
+    if [[ ${#token} -lt 32 || ! "$token" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        token="$(generate_token)"
+    fi
+    set_env_kv "$install_dir/.env" NANO_UPDATER_TOKEN "$token" "$owner_uid" "$owner_gid" \
+        || die "could not persist NANO_UPDATER_TOKEN in $install_dir/.env"
+    printf '%s\n' "$token" | write_atomic_file "$TOKEN_FILE" 0600 "$owner_uid" "$owner_gid"
+
+    # Generate flat root-level docker-compose.updater.yml targeting the exact API service.
+    overlay_name_valid "$OVERLAY_NAME" || die "internal error: invalid overlay name $OVERLAY_NAME"
+    local api_service overlay_path
+    api_service="$(detect_api_service "$install_dir")"
+    overlay_path="$install_dir/$OVERLAY_NAME"
+    write_atomic_file "$overlay_path" 0644 "$owner_uid" "$owner_gid" <<EOF
+# Managed by deploy/compose/updater/nano-updater-host (NAN-6457).
+# Opt-in host UI self-upgrade socket overlay. Do not hand-edit.
+# NEVER mounts the Docker daemon socket: communicates strictly over the
+# authenticated fixed-verb Unix socket served by nano-updater.service.
+services:
+  ${api_service}:
+    group_add:
+      - "${sock_gid}"
+    volumes:
+      - type: bind
+        source: ${RUN_DIR}
+        target: ${RUN_DIR}
+    environment:
+      NANO_UPDATER_SOCKET: ${SOCKET_PATH}
+      NANO_UPDATER_TOKEN: \${NANO_UPDATER_TOKEN:?NANO_UPDATER_TOKEN is required when ${OVERLAY_NAME} is active}
+EOF
+    record_updater_overlay "$install_dir/.env" add "$owner_uid" "$owner_gid"
+
+    # Build SupplementaryGroups (docker if present + socket group if distinct from primary group).
+    local supp_groups=()
+    if group_to_gid docker >/dev/null 2>&1 && [[ "$owner_group" != "docker" ]]; then
+        supp_groups+=("docker")
+    fi
+    if [[ "$sock_group_name" != "$owner_group" ]]; then
+        supp_groups+=("$sock_group_name")
+    fi
+    local supp_line=""
+    if (( ${#supp_groups[@]} > 0 )); then
+        supp_line="SupplementaryGroups=${supp_groups[*]}"
+    fi
+
+    local python_bin
+    python_bin="$(command -v python3)"
+    validate_safe_path "$python_bin" "python3"
+    local unit_path="$UNIT_DIR/$UNIT_NAME"
+    {
+        cat <<EOF
+[Unit]
+Description=nano Enterprise Host UI Self-Upgrade Daemon (NAN-6457)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${owner_user}
+Group=${owner_group}
+EOF
+        if [[ -n "$supp_line" ]]; then
+            printf '%s\n' "$supp_line"
+        fi
+        cat <<EOF
+WorkingDirectory=${install_dir}
+ExecStart=${python_bin} -I ${install_dir}/scripts/nano-updater.py --install-dir ${install_dir} --socket ${SOCKET_PATH} --state-dir ${STATE_DIR} --token-file ${TOKEN_FILE} --socket-mode 0660 --socket-group ${sock_group_name}
+Restart=on-failure
+RestartSec=5s
+UMask=0007
+RuntimeDirectory=nano-updater
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=${install_dir} ${STATE_DIR} ${RUN_DIR} -/run/docker.sock -/var/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    } | write_atomic_file "$unit_path" 0644 0 0
+
+    if have_systemd && [[ "$TEST_NO_SYSTEMD" != "1" ]]; then
+        systemctl daemon-reload
+        systemctl enable --now "$UNIT_NAME" >/dev/null 2>&1 \
+            || die "failed to enable/start $UNIT_NAME (check: journalctl -u $UNIT_NAME -n 50)"
+        log "enabled and started $UNIT_NAME as user $owner_user (uid=$owner_uid)"
+    else
+        log "wrote $unit_path for user $owner_user (uid=$owner_uid; systemd skipped in test mode)"
+    fi
+
+    log "wrote $overlay_path targeting service $api_service and recorded $OVERLAY_NAME in NANO_COMPOSE_OVERLAYS"
+    log "token written to $TOKEN_FILE (0600) and $install_dir/.env (0600)"
+    log "next: recreate ${api_service} so it mounts ${RUN_DIR}: cd ${install_dir} && scripts/nano restart"
+}
+
+cmd_status() {
+    local raw_dir install_dir
+    raw_dir="$(parse_install_dir_arg "$@")"
+    install_dir="$(resolve_install_dir "$raw_dir")"
+    validate_host_paths
+    local unit_path="$UNIT_DIR/$UNIT_NAME"
+    local overlay_path="$install_dir/$OVERLAY_NAME"
+    local overlays registered=no unit_installed=no overlay_present=no token_present=no socket_present=no service_state=inactive
+
+    [[ -f "$unit_path" ]] && unit_installed=yes
+    [[ -f "$overlay_path" && ! -L "$overlay_path" ]] && overlay_present=yes
+    overlays="$(env_value "$install_dir/.env" NANO_COMPOSE_OVERLAYS)"
+    [[ " $overlays " == *" $OVERLAY_NAME "* ]] && registered=yes
+    [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] && token_present=yes
+    [[ -S "$SOCKET_PATH" ]] && socket_present=yes
+    if have_systemd && [[ "$TEST_NO_SYSTEMD" != "1" ]]; then
+        service_state="$(systemctl is-active "$UNIT_NAME" 2>/dev/null || true)"
+        [[ -n "$service_state" ]] || service_state=inactive
+    elif [[ "$TEST_NO_SYSTEMD" == "1" ]]; then
+        service_state=test-no-systemd
+    fi
+
+    printf 'unit_installed=%s\n' "$unit_installed"
+    printf 'service_state=%s\n' "$service_state"
+    printf 'overlay_present=%s\n' "$overlay_present"
+    printf 'overlay_registered=%s\n' "$registered"
+    printf 'token_present=%s\n' "$token_present"
+    printf 'socket_present=%s\n' "$socket_present"
+
+    if [[ "$unit_installed" != yes || "$overlay_present" != yes || "$registered" != yes || "$token_present" != yes ]]; then
+        exit 3
+    fi
+    if [[ "$TEST_NO_SYSTEMD" != "1" && "$service_state" != "active" ]]; then
+        exit 3
+    fi
+}
+
+cmd_verify() {
+    local raw_dir install_dir
+    raw_dir="$(parse_install_dir_arg "$@")"
+    install_dir="$(resolve_install_dir "$raw_dir")"
+    validate_host_paths
+    local unit_path="$UNIT_DIR/$UNIT_NAME"
+    local overlay_path="$install_dir/$OVERLAY_NAME"
+    local failures=0
+    check_ok() { printf '  PASS  %s\n' "$*"; }
+    check_fail() { printf '  FAIL  %s\n' "$*" >&2; failures=1; }
+
+    if overlay_name_valid "$OVERLAY_NAME"; then
+        check_ok "overlay filename $OVERLAY_NAME matches NANO_COMPOSE_OVERLAYS regex"
+    else
+        check_fail "overlay filename $OVERLAY_NAME does not match NANO_COMPOSE_OVERLAYS regex"
+    fi
+
+    if [[ -f "$overlay_path" && ! -L "$overlay_path" ]]; then
+        check_ok "overlay file exists at install root: $overlay_path"
+        if grep -v '^[[:space:]]*#' "$overlay_path" | grep -q 'docker\.sock'; then
+            check_fail "overlay file must never mount docker.sock"
+        else
+            check_ok "overlay file does not mount docker.sock"
+        fi
+        if grep -q 'group_add:' "$overlay_path"; then
+            check_ok "overlay file configures group_add for non-root socket access"
+        else
+            check_fail "overlay file is missing group_add"
+        fi
+        if grep -q 'NANO_UPDATER_SOCKET:' "$overlay_path" && grep -q 'NANO_UPDATER_TOKEN:' "$overlay_path"; then
+            check_ok "overlay file configures NANO_UPDATER_SOCKET and NANO_UPDATER_TOKEN"
+        else
+            check_fail "overlay file is missing NANO_UPDATER_SOCKET or NANO_UPDATER_TOKEN"
+        fi
+    else
+        check_fail "overlay file missing or symlink: $overlay_path"
+    fi
+
+    local overlays
+    overlays="$(env_value "$install_dir/.env" NANO_COMPOSE_OVERLAYS)"
+    if [[ " $overlays " == *" $OVERLAY_NAME "* ]]; then
+        check_ok "$OVERLAY_NAME is registered in NANO_COMPOSE_OVERLAYS"
+    else
+        check_fail "$OVERLAY_NAME is not listed in NANO_COMPOSE_OVERLAYS in $install_dir/.env"
+    fi
+
+    if [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]]; then
+        local tmeta _tuid _tgid tmode env_tok file_tok
+        tmeta="$(file_uid_gid_mode "$TOKEN_FILE")" || tmeta="0 0 777"
+        read -r _tuid _tgid tmode <<< "$tmeta"
+        if [[ "$tmode" == "600" ]]; then
+            check_ok "token file $TOKEN_FILE has mode 0600"
+        else
+            check_fail "token file $TOKEN_FILE has mode $tmode (expected 600)"
+        fi
+        env_tok="$(env_value "$install_dir/.env" NANO_UPDATER_TOKEN)"
+        file_tok="$(tr -d '\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
+        if [[ ${#file_tok} -ge 32 && "$file_tok" == "$env_tok" ]]; then
+            check_ok "NANO_UPDATER_TOKEN is >= 32 chars and matches .env"
+        else
+            check_fail "NANO_UPDATER_TOKEN is missing, too short, or mismatches $TOKEN_FILE"
+        fi
+    else
+        check_fail "token file missing or symlink: $TOKEN_FILE"
+    fi
+
+    if [[ -f "$unit_path" && ! -L "$unit_path" ]]; then
+        local unit_user
+        unit_user="$(awk -F= '/^User=/{print $2; exit}' "$unit_path")"
+        if [[ -n "$unit_user" && "$unit_user" != "root" && "$unit_user" != "0" ]]; then
+            check_ok "$UNIT_NAME runs as non-root user: $unit_user"
+        else
+            check_fail "$UNIT_NAME User= must be a non-root user (found: ${unit_user:-unset})"
+        fi
+        local directive
+        for directive in "RuntimeDirectoryPreserve=yes" "NoNewPrivileges=true" "ProtectSystem=strict" "PrivateTmp=true" "ReadWritePaths=" " -I "; do
+            if grep -qF "$directive" "$unit_path"; then
+                check_ok "$UNIT_NAME contains hardening directive: $directive"
+            else
+                check_fail "$UNIT_NAME is missing hardening directive: $directive"
+            fi
+        done
+    else
+        check_fail "systemd unit missing: $unit_path"
+    fi
+
+    # Live UDS probe if socket is present and token is readable.
+    if [[ -S "$SOCKET_PATH" && -r "$TOKEN_FILE" ]]; then
+        if python3 -I - "$SOCKET_PATH" "$TOKEN_FILE" <<'PY'
+import json, pathlib, socket, sys
+sock_path, tok_path = sys.argv[1], sys.argv[2]
+token = pathlib.Path(tok_path).read_text(encoding="utf-8").strip()
+req = (
+    "GET /v1/status HTTP/1.1\r\n"
+    "Host: localhost\r\n"
+    f"Authorization: Bearer {token}\r\n"
+    "Connection: close\r\n\r\n"
+).encode("utf-8")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+try:
+    s.connect(sock_path)
+    s.sendall(req)
+    chunks = []
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+finally:
+    s.close()
+raw = b"".join(chunks).decode("utf-8", errors="replace")
+head, _, body = raw.partition("\r\n\r\n")
+if " 200 " not in head.splitlines()[0]:
+    raise SystemExit(1)
+data = json.loads(body)
+if data.get("healthy") is not True or not (data.get("version") or data.get("daemon_version")):
+    raise SystemExit(1)
+PY
+        then
+            check_ok "live GET /v1/status over $SOCKET_PATH succeeded"
+        else
+            check_fail "live GET /v1/status over $SOCKET_PATH failed"
+        fi
+    fi
+
+    (( failures == 0 ))
+}
+
+cmd_uninstall() {
+    local raw_dir install_dir
+    raw_dir="$(parse_install_dir_arg "$@")"
+    install_dir="$(resolve_install_dir "$raw_dir")"
+    validate_host_paths
+    require_root uninstall "$install_dir"
+
+    if have_systemd && [[ "$TEST_NO_SYSTEMD" != "1" ]]; then
+        systemctl disable --now "$UNIT_NAME" >/dev/null 2>&1 || true
+    fi
+    rm -f "$UNIT_DIR/$UNIT_NAME"
+    if have_systemd && [[ "$TEST_NO_SYSTEMD" != "1" ]]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+
+    if [[ -f "$install_dir/.env" && ! -L "$install_dir/.env" ]]; then
+        local meta owner_uid owner_gid _mode
+        meta="$(file_uid_gid_mode "$install_dir/.env")" || die "cannot inspect $install_dir/.env"
+        read -r owner_uid owner_gid _mode <<< "$meta"
+        record_updater_overlay "$install_dir/.env" remove "$owner_uid" "$owner_gid"
+        remove_env_key "$install_dir/.env" NANO_UPDATER_TOKEN "$owner_uid" "$owner_gid"
+    fi
+    rm -f "$install_dir/$OVERLAY_NAME"
+    rm -f "$TOKEN_FILE"
+    rm -f "$SOCKET_PATH"
+    rmdir "$RUN_DIR" 2>/dev/null || true
+    log "uninstalled $UNIT_NAME, removed $OVERLAY_NAME and NANO_UPDATER_TOKEN from .env, and cleaned $RUN_DIR"
+}
+
+case "${1:-}" in
+    install) shift; cmd_install "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    verify) shift; cmd_verify "$@" ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
+    -h|--help|"") usage ;;
+    *) die "unknown subcommand: $1" ;;
+esac

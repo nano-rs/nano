@@ -7,9 +7,12 @@
 import { useMemo, type CSSProperties } from 'react';
 import { tokenizeQuery, type Token } from '@/lib/syntax-highlight';
 import { cn } from '@/lib/utils';
+import { CopyTextActionButton } from './CopyInlineButton';
 
 interface RuleLogicBlockProps {
   code: string;
+  /** Show a copy button for the raw nPL query (default: true). */
+  copyable?: boolean;
   className?: string;
 }
 
@@ -103,7 +106,7 @@ function formatDisplayLines(raw: string): string[] {
   return lines;
 }
 
-export function RuleLogicBlock({ code, className }: RuleLogicBlockProps) {
+export function RuleLogicBlock({ code, copyable = true, className }: RuleLogicBlockProps) {
   const tokenizedLines = useMemo(() => {
     const lines = formatDisplayLines(code);
     return lines.map((line) => tokenizeQuery(line));
@@ -118,8 +121,24 @@ export function RuleLogicBlock({ code, className }: RuleLogicBlockProps) {
   return (
     <div
       data-testid="rule-logic-block"
-      className={cn('font-mono text-[12px] leading-[22px] text-foreground', className)}
+      className={cn(
+        'group/logic relative rounded-md border border-border bg-card/40 px-3 py-2.5 font-mono text-[12px] leading-[22px] text-foreground',
+        copyable && 'pr-32',
+        className,
+      )}
     >
+      {copyable && (
+        <div className="absolute right-2 top-2 z-10">
+          <CopyTextActionButton
+            value={code.trim()}
+            label="Copy query"
+            copiedLabel="Copied"
+            variant="outline"
+            size="xs"
+            data-testid="copy-rule-query"
+          />
+        </div>
+      )}
       {tokenizedLines.map((tokens, idx) => (
         <div key={idx} className="flex items-start gap-4">
           <span

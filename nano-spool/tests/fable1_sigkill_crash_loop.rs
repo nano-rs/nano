@@ -461,15 +461,27 @@ async fn fable1_sigkill_crash_loop_zero_loss_zero_dupes_manifest_intact() {
     );
     // 4. Strays (segments written but never committed before a SIGKILL) are swept by the
     // orphan sweeper once older than `--orphan-min-age-secs` (default 3600 s; the sweep runs at
-    // boot and on the maintenance tick). Restart with a 2 s age once the strays are older.
+    // boot and on the maintenance tick). A live server never sweeps a file younger than 60 s,
+    // whatever the flag says, because it may still be in flight: age the strays by two minutes
+    // and leave a new file next to them, which must stay.
     drop(srv);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let strays = verify_store(&data_dir).strays;
+    let aged = std::time::SystemTime::now() - Duration::from_secs(120);
+    for name in &strays {
+        fs::File::options().write(true).open(data_dir.join(name)).unwrap().set_modified(aged).unwrap();
+    }
+    let old_stray = "live_c1007_d1_1_9998.seg".to_string();
+    let young_stray = "live_c1007_d1_1_9999.seg".to_string();
+    fs::write(data_dir.join(&old_stray), b"never committed").unwrap();
+    fs::File::options().write(true).open(data_dir.join(&old_stray)).unwrap().set_modified(aged).unwrap();
+    fs::write(data_dir.join(&young_stray), b"in flight").unwrap();
     let srv = Server::spawn(&data_dir, &parsers_dir, &["--orphan-min-age-secs", "2"]);
     wait_ready(&c, &srv.base).await;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let strays = verify_store(&data_dir).strays;
-        if strays.is_empty() {
+        assert!(strays.contains(&young_stray), "the sweeper removed a file younger than 60 s");
+        if strays.len() == 1 {
             break;
         }
         assert!(Instant::now() < deadline, "orphan sweeper never removed stray segments: {strays:?}");

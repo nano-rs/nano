@@ -1909,7 +1909,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires NANOSIEM_TEST_DATABASE_URL (a throwaway migrated Postgres)"]
     async fn f126_matches_with_a_stored_alert_do_not_use_up_the_limit() {
-        let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+        let url = nanosiem_test_db::require_pg_url();
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let id = uuid::Uuid::now_v7();
         sqlx::query(

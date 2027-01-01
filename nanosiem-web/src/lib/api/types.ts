@@ -1176,6 +1176,31 @@ export interface AiTriageHints {
   context?: string;  // Additional context for the AI about this detection
 }
 
+/** Synthetic positive OCSF 1.10 attack fixture attached to a detection rule (NAN-6444). */
+export interface CanaryEventFixture {
+  id?: string;
+  name: string;
+  description?: string;
+  event: Record<string, unknown>;
+}
+
+/** Single fixture outcome from deterministic in-memory canary replay (NAN-6444). */
+export interface CanaryReplayItem {
+  id?: string;
+  name: string;
+  fired: boolean;
+  reason?: string;
+}
+
+/** Summary from `POST /api/rules/{id}/canaries/test` or rule test replay (NAN-6444). */
+export interface CanaryReplaySummary {
+  total: number;
+  passed: number;
+  failed: number;
+  all_passed: boolean;
+  results: CanaryReplayItem[];
+}
+
 export interface DetectionRule {
   id: string;
   name: string;
@@ -1225,6 +1250,8 @@ export interface DetectionRule {
   // NAN-1791: rule kind. 'standard' (default nPL detection) or 'retro_hunt'
   // (auto retro-hunt of newly-landed threat-intel indicators).
   kind?: 'standard' | 'retro_hunt';
+  /** Bounded synthetic OCSF 1.10 positive attack fixtures (NAN-6444). */
+  canary_events?: CanaryEventFixture[];
 }
 
 // Response type for create/update operations that may include warnings
@@ -1336,6 +1363,8 @@ export interface CreateDetectionRequest {
   // Server enforces: mode='specific' requires playbook_id; other modes must leave it null.
   playbook_selector_mode?: 'none' | 'specific' | 'adaptive';
   playbook_id?: string | null;
+  /** Bounded synthetic OCSF 1.10 positive attack fixtures (NAN-6444). */
+  canary_events?: CanaryEventFixture[];
 }
 
 export type UpdateDetectionRequest = Partial<CreateDetectionRequest>;
@@ -1365,6 +1394,8 @@ export interface Alert {
   closed_at?: string;
   triage_status?: 'pending' | 'running' | 'in_progress' | 'completed' | 'failed';
   triage_verdict?: 'true_positive' | 'false_positive' | 'likely_true_positive' | 'likely_false_positive' | 'needs_investigation' | 'benign';
+  /** Latest triage confidence score (0..1). */
+  triage_confidence?: number;
   /** Reference to the case this alert belongs to (when linked in enterprise Cases). */
   case_id?: string;
   /** Optional human case number when supplied alongside `case_id`. */
@@ -1376,6 +1407,8 @@ export interface Alert {
   // NAN-1541 producer id as text — the detection rule UUID for `detection`
   // alerts, or the monitor/check typeid for observability (monitor) alerts.
   source_id?: string;
+  /** NAN-1800: distinct normalized `source_type` values stamped on the alert. */
+  source_types?: string[];
 }
 
 /**
@@ -1602,6 +1635,8 @@ export interface TestDetectionResult {
   error_sample?: string | null;
   /** Optional non-fatal caveat warning for the backtest (e.g. `| prevalence` semantics). */
   warning?: string | null;
+  /** Deterministic in-memory canary replay summary when fixtures exist (NAN-6444). */
+  canary_results?: CanaryReplaySummary | null;
 }
 
 export interface ValidateDetectionResult {
@@ -2236,6 +2271,8 @@ export interface DecisionAiProvenance {
   latency_ms: number;
   handed_off_to_main_ai: boolean;
   guardrail_override?: string | null;
+  blind_audit_sample?: boolean;
+  original_tier1_verdict?: DecisionAiVerdict | null;
   decided_at: string;
 }
 
@@ -2289,6 +2326,55 @@ export interface TestDecisionAiResponse {
   latency_ms?: number | null;
   model?: string | null;
   provider?: string | null;
+}
+
+export type BlindAuditSurface = 'case' | 'hunt_lead' | 'baseline';
+export type BlindAuditReviewerKind = 'tier2_ai' | 'human';
+
+export interface BlindAuditSurfacePrecision {
+  total_sampled: number;
+  verified_count: number;
+  agreed_count: number;
+  overturned_count: number;
+  pending_count: number;
+  inconclusive_count: number;
+  precision_pct?: number | null;
+}
+
+export interface BlindAuditBySurface {
+  cases: BlindAuditSurfacePrecision;
+  hunts: BlindAuditSurfacePrecision;
+  baselines: BlindAuditSurfacePrecision;
+}
+
+export interface BlindAuditOverturnSummary {
+  surface: BlindAuditSurface;
+  entity_id: string;
+  rule_id?: string | null;
+  rule_name?: string | null;
+  tier1_verdict: string;
+  tier1_confidence?: number | null;
+  tier1_model?: string | null;
+  reviewed_by_kind?: BlindAuditReviewerKind | null;
+  overturn_reason?: string | null;
+  sampled_at: string;
+  resolved_at?: string | null;
+}
+
+export interface DecisionAiAuditPrecision {
+  window_days: number;
+  sample_rate_pct: number;
+  total_sampled: number;
+  verified_count: number;
+  agreed_count: number;
+  overturned_count: number;
+  pending_count: number;
+  inconclusive_count: number;
+  precision_pct?: number | null;
+  drift_warning: boolean;
+  drift_message?: string | null;
+  by_surface: BlindAuditBySurface;
+  recent_overturns: BlindAuditOverturnSummary[];
 }
 
 export interface ProviderCredentials {
@@ -2784,6 +2870,10 @@ export interface EntityAlertSummary {
    * Empty array when the rule has no tactics tagged.
    */
   mitre_tactics?: string[];
+  /** Alert-spine discriminator (`detection`, `hunt_finding`, `risk_notable`, …). */
+  kind?: AlertKind;
+  /** Producer identifier (e.g. `lead_…` TypeID for `hunt_finding` alerts). */
+  source_id?: string;
 }
 
 export interface EntityCaseSummary {
@@ -5316,6 +5406,10 @@ export interface CaseAlertDetail {
    * Empty array when the rule has no tactics tagged.
    */
   mitre_tactics?: string[];
+  /** Alert-spine discriminator (`detection`, `hunt_finding`, `risk_notable`, …). */
+  kind?: AlertKind;
+  /** Producer identifier (e.g. `lead_…` TypeID for `hunt_finding` alerts). */
+  source_id?: string;
 }
 
 export interface CaseStats {

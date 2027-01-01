@@ -824,6 +824,17 @@ resolve_nanostore_compose_file() {
     return 1
 }
 
+COMPOSE_PROJECT_ARGS=()
+resolve_compose_project_args() {
+    local env_file="$1" project
+    COMPOSE_PROJECT_ARGS=()
+    project="$(env_value "$env_file" COMPOSE_PROJECT_NAME)"
+    [[ -n "$project" ]] || return 0
+    [[ "$project" =~ ^[a-z0-9][a-z0-9_-]{0,199}$ ]] \
+        || die "COMPOSE_PROJECT_NAME in $env_file must consist only of lowercase letters, digits, hyphens, and underscores, starting with a letter or digit"
+    COMPOSE_PROJECT_ARGS=(-p "$project")
+}
+
 # NAN-5387: a restore restarts the stack; recreate nano's pinned network on
 # NANO_COMPOSE_SUBNET first if it has gone missing.
 ensure_network_pin() {
@@ -948,7 +959,8 @@ PY
         && COMPOSE_FILE="$(resolve_nanostore_compose_file)"; then
         COMPOSE_PROJECT_DIR="$(cd "$(dirname "$COMPOSE_FILE")" && pwd -P)"
         ROLE_LIST="app,ingest,nanostore,postgres"
-        COMPOSE_ARGS=(--env-file "$INSTALL_DIR/.env" -f "$COMPOSE_FILE")
+        resolve_compose_project_args "$INSTALL_DIR/.env"
+        COMPOSE_ARGS=(--env-file "$INSTALL_DIR/.env" ${COMPOSE_PROJECT_ARGS[@]+"${COMPOSE_PROJECT_ARGS[@]}"} -f "$COMPOSE_FILE")
         local overlay_mode=""
         ((!RESTORE_DEFER_MISSING_OVERLAYS)) || overlay_mode=defer-missing
         nano_overlay_args "$INSTALL_DIR" "$overlay_mode" || die "$NANO_OVERLAY_ERROR"
@@ -963,7 +975,8 @@ PY
         [[ -f "$COMPOSE_FILE" && ! -L "$COMPOSE_FILE" ]] || die "docker-compose.opensource.yml is missing"
         [[ "$STORAGE_ENGINE" != nanostore ]] || ROLE_LIST="app,ingest,nanostore,postgres"
         COMPOSE_PROJECT_DIR="$(cd "$(dirname "$COMPOSE_FILE")" && pwd -P)"
-        COMPOSE_ARGS=(--env-file "$INSTALL_DIR/.env" -f "$COMPOSE_FILE")
+        resolve_compose_project_args "$INSTALL_DIR/.env"
+        COMPOSE_ARGS=(--env-file "$INSTALL_DIR/.env" ${COMPOSE_PROJECT_ARGS[@]+"${COMPOSE_PROJECT_ARGS[@]}"} -f "$COMPOSE_FILE")
         # NAN-5968: scripts/lib/compose-overlays.sh checks each listed overlay
         # (name, then a regular file that is not a link). NAN-5965: a restore
         # takes an overlay this host lost from the backup; it is resolved once
@@ -1240,7 +1253,8 @@ restored_compose_args() {
         done
         return 0
     fi
-    RESTORED_COMPOSE_ARGS=(--env-file "$env_file" -f "$COMPOSE_FILE")
+    resolve_compose_project_args "$env_file"
+    RESTORED_COMPOSE_ARGS=(--env-file "$env_file" ${COMPOSE_PROJECT_ARGS[@]+"${COMPOSE_PROJECT_ARGS[@]}"} -f "$COMPOSE_FILE")
     list="$(nano_overlay_value "$env_file")" \
         || die "cannot read NANO_COMPOSE_OVERLAYS from $env_file (nothing on this host was changed)"
     read -r -a overlays <<< "$list"
@@ -1301,7 +1315,8 @@ resolve_deferred_overlays() {
     fi
     rm -rf -- "$RESTORE_OVERLAY_DIR"
     mkdir -m 700 -- "$RESTORE_OVERLAY_DIR"
-    COMPOSE_ARGS=(--env-file "$INSTALL_DIR/.env" -f "$COMPOSE_FILE")
+    resolve_compose_project_args "$INSTALL_DIR/.env"
+    COMPOSE_ARGS=(--env-file "$INSTALL_DIR/.env" ${COMPOSE_PROJECT_ARGS[@]+"${COMPOSE_PROJECT_ARGS[@]}"} -f "$COMPOSE_FILE")
     list="$(nano_overlay_value "$INSTALL_DIR/.env")" \
         || die "cannot read NANO_COMPOSE_OVERLAYS from $INSTALL_DIR/.env. Nothing on this host was changed."
     read -r -a overlays <<< "$list"

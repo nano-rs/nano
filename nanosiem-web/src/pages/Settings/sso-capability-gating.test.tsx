@@ -32,13 +32,22 @@ vi.mock('@/contexts/AuthContext', () => ({
     user: { deployment_mode: 'standard' },
   }),
 }));
-vi.mock('@/hooks/use-tier', () => ({
-  useTierContext: () => ({
+vi.mock('@/hooks/use-tier', () => {
+  const getTier = () => ({
     hasSso: mock.hasSso,
     loading: mock.tierLoading,
     status: mock.tierLoaded ? { limits: { sso_enabled: mock.hasSso } } : null,
-  }),
-}));
+    entitlement: {
+      edition: mock.sso ? 'enterprise' : 'open',
+      operator: 'self-run',
+      capacity_gb_per_day: null,
+    },
+  });
+  return {
+    useTierContext: getTier,
+    useTierOptional: getTier,
+  };
+});
 // 6153fa397 (NAN-5204) added a React Query backed backup card to the landing
 // page; it is unrelated to SSO gating, so stub it rather than mount a client.
 vi.mock('@/components/settings/LastBackupCard', () => ({ LastBackupCard: () => null }));

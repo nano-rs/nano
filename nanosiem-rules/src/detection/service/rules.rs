@@ -738,6 +738,21 @@ impl DetectionService {
         }
     }
 
+    /// Defensive service-layer canary fixture bounds check (NAN-6444 / P1-3).
+    /// Ensures every create/update path (including `/api/rules/import` and direct
+    /// service callers) enforces fixture count, byte budgets, ID uniqueness, and
+    /// OCSF event object invariants before writing to PostgreSQL.
+    fn validate_canary_fixtures(
+        fixtures: Option<&[nanosiem_core::models::CanaryEventFixture]>,
+    ) -> Result<(), DetectionError> {
+        if let Some(fixtures) = fixtures {
+            nanosiem_core::models::validate_canary_events(fixtures).map_err(|e| {
+                DetectionError::InvalidQuery(format!("Invalid canary_events: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Create a new detection rule with query validation
     /// New rules default to Live mode for bake-in period
     #[instrument(skip(self, rule), fields(rule_name = %rule.name))]
@@ -747,6 +762,7 @@ impl DetectionService {
     ) -> Result<DetectionRule, DetectionError> {
         // Validate the query syntax and its fields (NAN-5348)
         self.validate_rule_query(&rule.query, rule.dataset.as_deref())?;
+        Self::validate_canary_fixtures(rule.canary_events.as_deref())?;
         Self::validate_deviations_rule_mode(
             rule.dataset.as_deref(),
             &rule.query,
@@ -938,6 +954,7 @@ impl DetectionService {
 
         // Validate the query syntax and its fields (NAN-5348)
         self.validate_rule_query(&rule.query, rule.dataset.as_deref())?;
+        Self::validate_canary_fixtures(rule.canary_events.as_deref())?;
         Self::validate_deviations_rule_mode(
             rule.dataset.as_deref(),
             &rule.query,
@@ -1240,6 +1257,7 @@ impl DetectionService {
         if let Some(ref cron) = update.schedule_cron {
             self.validate_cron(cron)?;
         }
+        Self::validate_canary_fixtures(update.canary_events.as_deref())?;
 
         // NAN-1805: feedback-loop guard on the EFFECTIVE (post-patch) rule —
         // a patch can introduce the risk dataset, a nonzero score, modifiers,
@@ -1322,6 +1340,7 @@ impl DetectionService {
         if let Some(ref cron) = update.schedule_cron {
             self.validate_cron(cron)?;
         }
+        Self::validate_canary_fixtures(update.canary_events.as_deref())?;
 
         // Validate the query (syntax + fields, NAN-5348) if query or dataset
         // changed, under the post-patch dataset.
@@ -1477,6 +1496,10 @@ impl DetectionService {
                 alert_cooldown_minutes: update
                     .alert_cooldown_minutes
                     .or(existing_rule.alert_cooldown_minutes),
+                canary_events: update
+                    .canary_events
+                    .clone()
+                    .or_else(|| Some(existing_rule.canary_events.0.clone())),
             };
             self.validate_realtime_rule(&validation_rule)?;
         }
@@ -2126,5 +2149,39 @@ mod deviations_rule_guard_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn service_layer_canary_validation_rejects_duplicate_ids_and_excess_count() {
+        use nanosiem_core::models::{CanaryEventFixture, MAX_CANARY_EVENTS_PER_RULE};
+
+        let valid = CanaryEventFixture {
+            id: Some("ps-1".to_string()),
+            name: "PowerShell cradle".to_string(),
+            description: None,
+            event: serde_json::json!({ "class_uid": 1007, "process": { "name": "powershell.exe" } }),
+        };
+        assert!(DetectionService::validate_canary_fixtures(None).is_ok());
+        assert!(DetectionService::validate_canary_fixtures(Some(&[valid.clone()])).is_ok());
+
+        let dup = vec![valid.clone(), valid.clone()];
+        let err = DetectionService::validate_canary_fixtures(Some(&dup)).unwrap_err();
+        assert!(
+            matches!(err, DetectionError::InvalidQuery(ref msg) if msg.contains("canary_events")),
+            "duplicate IDs must fail at DetectionService layer, got {err:?}"
+        );
+
+        let too_many: Vec<CanaryEventFixture> = (0..=MAX_CANARY_EVENTS_PER_RULE)
+            .map(|i| CanaryEventFixture {
+                id: Some(format!("f-{i}")),
+                name: format!("Fixture {i}"),
+                description: None,
+                event: serde_json::json!({ "class_uid": 1007 }),
+            })
+            .collect();
+        assert!(matches!(
+            DetectionService::validate_canary_fixtures(Some(&too_many)),
+            Err(DetectionError::InvalidQuery(_))
+        ));
     }
 }

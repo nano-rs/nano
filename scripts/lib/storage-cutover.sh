@@ -924,6 +924,9 @@ nano_storage_cutover() {
             return 0
         fi
         warn "The cutover is committed but nano-api/nano-search/nano-jobs are not running the nanostore configuration; moving them back to nanostore."
+        if declare -F ensure_nanostore_nofile_limit >/dev/null 2>&1; then
+            ensure_nanostore_nofile_limit .env
+        fi
         nano_cutover_dc nanostore up -d --no-deps nanostore-edge "${NANO_CUTOVER_APP_SERVICES[@]}" \
             || fail "Could not move the app back to nanostore. Retry: ./install.sh --cutover-to-nanostore"
         pending=$(nano_cutover_wait_services nanostore "${NANO_CUTOVER_APP_WAIT:-300}" nanostore-edge "${NANO_CUTOVER_APP_SERVICES[@]}") \
@@ -946,6 +949,9 @@ nano_storage_cutover() {
         nano_cutover_ensure_spool_image \
             || fail "Could not pull the nanostore image. ClickHouse still serves; nothing was changed. Retry: ./install.sh --cutover-to-nanostore"
         nano_cutover_ensure_tokens
+        if declare -F ensure_nanostore_nofile_limit >/dev/null 2>&1; then
+            ensure_nanostore_nofile_limit .env
+        fi
         log "Starting the nanostore engine on volume nanostore_data (ClickHouse and Vector keep serving)"
         nano_cutover_dc nanostore up -d --no-deps nano-spool \
             || fail "Could not start nanostore. ClickHouse still serves; nothing else was changed. Retry: ./install.sh --cutover-to-nanostore"

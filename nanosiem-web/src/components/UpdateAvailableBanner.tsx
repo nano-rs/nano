@@ -1,76 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * NAN-5114: "Update available" for admins of a Self-run deployment.
+ * NAN-5114 / NAN-6458: Thin eager gate for the self-hosted Enterprise
+ * "Update available" banner.
  *
- * Driven by the last online license check-in (`GET /api/license/update`),
- * which carries only public release facts. Enterprise-only: the open edition
- * has no license check-in, so it never polls and never renders. Air-gapped
- * installs make no check-in, so the endpoint reports nothing and the banner
- * stays hidden. Dismissal is per version: a newer release shows again.
+ * Returns `null` immediately (without fetching the lazy banner chunk or polling
+ * `/api/system/updates/status`) on Open Core, platform-managed (hosted /
+ * Cloudflare) deployments, MSSP customer enclaves, demo sessions, API-key /
+ * tenant-limited / MSSP-role / non-admin callers, and air-gapped installs.
  */
 
-import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { ArrowUpCircle, ShieldAlert, X } from 'lucide-react';
-import { api } from '../lib/api';
-import { useCapabilities } from '@/hooks/use-capabilities';
-import { useAuth } from '@/contexts/AuthContext';
-import { readDismissedUpdate, shouldShowUpdateBanner, writeDismissedUpdate } from '@/lib/update-banner';
+import { lazy, Suspense } from 'react';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { useSelfHostedFlags } from '@/lib/update-banner';
+
+const UpdateAvailableBannerContent = lazy(() =>
+  import('./UpdateAvailableBannerContent').then((m) => ({
+    default: m.UpdateAvailableBannerContent,
+  })),
+);
 
 export function UpdateAvailableBanner() {
-  const { edition } = useCapabilities();
-  const { hasPermission } = useAuth();
-  const enabled = edition === 'enterprise' && hasPermission('settings:system');
-  const [dismissed, setDismissed] = useState<string | null>(() => readDismissedUpdate());
-
-  const { data: status } = useQuery({
-    queryKey: ['license', 'update-status'],
-    queryFn: () => api.getUpdateStatus(),
-    enabled,
-    staleTime: 30 * 60_000,
-    refetchInterval: 60 * 60_000,
-    retry: false,
-  });
-
-  if (!enabled || !shouldShowUpdateBanner(status, dismissed) || !status) return null;
-  const version = status.latest_version!;
-  const security = status.security_release;
-  const Icon = security ? ShieldAlert : ArrowUpCircle;
-
+  const { canCheckUpdates } = useSelfHostedFlags(useDeploymentFlags());
+  if (!canCheckUpdates) return null;
   return (
-    <div
-      role="status"
-      className={`mx-2 sm:mx-6 mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md border px-3 py-2 text-[12px] ${security
-        ? 'border-warning/30 bg-warning/10'
-        : 'border-border bg-muted/40'}`}
-    >
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
-        <Icon className={`h-4 w-4 shrink-0 ${security ? 'text-warning' : 'text-primary'}`} strokeWidth={1.5} />
-        <span className="font-medium">
-          Update available: <span className="font-mono">v{version}</span>
-        </span>
-        <span className="truncate text-muted-foreground">
-          {security
-            ? 'Includes security fixes, upgrade recommended.'
-            : <>You run <span className="font-mono">v{status.current_version}</span>.</>}
-        </span>
-      </div>
-      <div className="flex shrink-0 items-center gap-3">
-        <a href={status.release_notes_url!} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
-          Release notes
-        </a>
-        <a href={status.upgrade_url!} target="_blank" rel="noopener noreferrer" className="font-medium text-primary hover:underline">
-          How to upgrade
-        </a>
-        <button
-          onClick={() => { writeDismissedUpdate(version); setDismissed(version); }}
-          className="rounded p-1 text-muted-foreground hover:bg-muted"
-          aria-label={`Dismiss update v${version}`}
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </div>
+    <Suspense fallback={null}>
+      <UpdateAvailableBannerContent />
+    </Suspense>
   );
 }

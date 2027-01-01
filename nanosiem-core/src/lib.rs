@@ -54,6 +54,7 @@ pub mod entity_extraction;
 pub mod extensions;
 pub mod feeds;
 pub mod gdpr;
+pub mod git_integration;
 pub mod github_client;
 pub mod health;
 pub mod http_body;
@@ -229,12 +230,21 @@ pub use db::{
     TableNames,
 };
 pub use decision_ai::{
-    DecisionAiProbabilities, DecisionAiProviderKind, DecisionAiProvenance, DecisionAiVerdict,
+    configured_blind_audit_sample_pct, is_blind_audit_sampled, is_blind_audit_sampled_with_pct,
+    mark_pending_blind_audit_sample_inconclusive, parse_blind_audit_sample_pct,
+    record_blind_audit_sample, resolve_blind_audit_sample_by_human,
+    resolve_blind_audit_sample_by_tier2, BlindAuditOutcome, BlindAuditReviewerKind,
+    BlindAuditSurface, DecisionAiProbabilities, DecisionAiProviderKind, DecisionAiProvenance,
+    DecisionAiVerdict, NewBlindAuditSample, BLIND_AUDIT_SAMPLE_PCT_ENV,
+    DEFAULT_BLIND_AUDIT_SAMPLE_PCT, MAX_BLIND_AUDIT_SAMPLE_PCT,
 };
 pub use entity_extraction::{EntityExtractor, ExtractedEntity};
 pub use node_identity::generate_node_id;
 pub use detection::scheduler_config::DistributedSchedulerConfig;
-pub use detection::{DetectionError, RiskError, RiskModifier};
+pub use detection::{
+    digest_canary_events, evaluate_canary_events, CanaryReplayItem, CanaryReplaySummary,
+    DetectionError, RiskError, RiskModifier, CANARY_SAFETY_CHECK_NAME,
+};
 pub use enrichment::{
     EnrichmentError, EnrichmentRepository, EnrichmentService, IpEnrichmentResult, LogEnrichment,
 };

@@ -343,21 +343,21 @@ impl PostgresLookupRepository {
             LookupRepositoryError::DatabaseError(sqlx::Error::Protocol(error.to_string()))
         })?;
         let mut tx = self.pool.begin().await?;
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT table_name FROM lookup_tables_registry WHERE name = $1 FOR UPDATE",
+        let current: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, table_name FROM lookup_tables_registry WHERE name = $1 FOR UPDATE",
         )
         .bind(name)
         .fetch_optional(&mut *tx)
         .await?;
-        match current {
+        let table_id = match current {
             None => return Err(LookupRepositoryError::TableNotFound(name.to_string())),
-            Some(current) if current != expected_physical => {
+            Some((_, current)) if current != expected_physical => {
                 return Err(LookupRepositoryError::ConcurrentModification(
                     name.to_string(),
                 ))
             }
-            Some(_) => {}
-        }
+            Some((id, _)) => id,
+        };
         sqlx::query(
             "UPDATE lookup_tables_registry SET table_name = $2, columns = $3, primary_key = $4, \
              row_count = $5, size_bytes = 0, updated_at = NOW() WHERE name = $1",
@@ -369,6 +369,19 @@ impl PostgresLookupRepository {
         .bind(row_count)
         .execute(&mut *tx)
         .await?;
+        // Clear stale per-row allowlist TTLs for the replaced table generation
+        // atomically in the same transaction (N-1 safe via `to_regclass`).
+        let has_row_ttls: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.lookup_allowlist_row_ttls') IS NOT NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_row_ttls {
+            sqlx::query("DELETE FROM lookup_allowlist_row_ttls WHERE lookup_table_id = $1")
+                .bind(table_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(
             r#"
             INSERT INTO lookup_generation_cleanup
@@ -395,6 +408,26 @@ impl PostgresLookupRepository {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Clear all per-row allowlist TTL metadata for `table_id` (N-1 safe via `to_regclass`).
+    pub async fn clear_table_row_ttls(
+        &self,
+        table_id: Uuid,
+    ) -> Result<u64, LookupRepositoryError> {
+        let has_row_ttls: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.lookup_allowlist_row_ttls') IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !has_row_ttls {
+            return Ok(0);
+        }
+        let res = sqlx::query("DELETE FROM lookup_allowlist_row_ttls WHERE lookup_table_id = $1")
+            .bind(table_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 
     /// Delete the registry entry for `table` only if no active detection rule
@@ -1637,6 +1670,10 @@ impl LookupStore for PostgresLookupRepository {
 
     async fn truncate_dynamic_table(&self, table_name: &str) -> Result<(), LookupRepositoryError> {
         PostgresLookupRepository::truncate_dynamic_table(self, table_name).await
+    }
+
+    async fn clear_table_row_ttls(&self, table_id: Uuid) -> Result<u64, LookupRepositoryError> {
+        PostgresLookupRepository::clear_table_row_ttls(self, table_id).await
     }
 
     async fn swap_staged_table(

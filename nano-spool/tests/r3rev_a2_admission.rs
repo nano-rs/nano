@@ -4,7 +4,7 @@
 //! admission path. `r3_bug_*` tests fail by design (they assert the correct behavior and show
 //! the bug); `r3_ok_*` tests are attacks the code withstood.
 //!
-//! Postgres tests need `R2FIX_PG_URL` (a throwaway Postgres); the pause test also needs
+//! Postgres tests need `NANOSIEM_TEST_DATABASE_URL`; the pause tests need `R3A2_PG_TEST_URL` and
 //! `R3A2_PG_CONTAINER` (the docker container name it may `docker pause`).
 
 use nano_spool::ingest::shared_state::{
@@ -86,8 +86,13 @@ async fn post_key(
     rb.body(body).send().await.map(|r| r.status().as_u16()).unwrap_or(0)
 }
 
-fn pg_url() -> Option<String> {
-    std::env::var("R2FIX_PG_URL").ok()
+fn throwaway_pg() -> Option<nanosiem_test_db::PgDatabase> {
+    nanosiem_test_db::PgDatabase::create_blocking("admission").ok()
+}
+
+/// The server these tests may `docker pause`, so it is never the shared one.
+fn pausable_pg_url() -> Result<String, nanosiem_test_db::Unset> {
+    nanosiem_test_db::dedicated_url(nanosiem_test_db::Db::Postgres, "R3A2_PG_TEST_URL")
 }
 
 fn uniq(tag: &str) -> String {
@@ -243,10 +248,11 @@ fn r3_bug_shared_quota_oversized_batch_no_debt_memory() {
 
 #[test]
 fn r3_bug_shared_quota_oversized_batch_no_debt_postgres() {
-    let Some(url) = pg_url() else {
-        eprintln!("skipped: set R2FIX_PG_URL");
+    let Some(test_db) = throwaway_pg() else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     shared_quota_bypass(Arc::new(PgSharedIngestState::connect(&url).unwrap()));
 }
 
@@ -313,10 +319,11 @@ fn pg_row(url: &str, tenant: &str, key: &str) -> Option<(String, i64)> {
 
 #[test]
 fn r3_bug_stale_takeover_loser_release_frees_winner_claim_postgres() {
-    let Some(url) = pg_url() else {
-        eprintln!("skipped: set R2FIX_PG_URL");
+    let Some(test_db) = throwaway_pg() else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let a = PgSharedIngestState::connect(&url).unwrap();
     let b = PgSharedIngestState::connect(&url).unwrap();
     let c = PgSharedIngestState::connect(&url).unwrap();
@@ -346,10 +353,11 @@ fn r3_bug_stale_takeover_loser_release_frees_winner_claim_postgres() {
 /// The takeover itself: A is slow, not dead; B's same-body retry after 120 s is written too.
 #[test]
 fn r3_bug_stale_takeover_of_slow_writer_double_stores_postgres() {
-    let Some(url) = pg_url() else {
-        eprintln!("skipped: set R2FIX_PG_URL");
+    let Some(test_db) = throwaway_pg() else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let a = PgSharedIngestState::connect(&url).unwrap();
     let b = PgSharedIngestState::connect(&url).unwrap();
     let ttl = Duration::from_secs(900);
@@ -384,8 +392,8 @@ fn docker(args: &[&str]) {
 
 #[test]
 fn r3_bug_pg_blackhole_late_claim_orphans_pending_row() {
-    let (Some(url), Ok(ctr)) = (pg_url(), std::env::var("R3A2_PG_CONTAINER")) else {
-        eprintln!("skipped: set R2FIX_PG_URL and R3A2_PG_CONTAINER");
+    let (Ok(url), Ok(ctr)) = (pausable_pg_url(), std::env::var("R3A2_PG_CONTAINER")) else {
+        eprintln!("skipped: set R3A2_PG_TEST_URL and R3A2_PG_CONTAINER");
         return;
     };
     let a = PgSharedIngestState::connect(&url).unwrap();
@@ -431,8 +439,8 @@ fn r3_bug_pg_blackhole_late_claim_orphans_pending_row() {
 /// HTTP latency of one request while Postgres is blackholed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_measure_pg_blackhole_request_latency() {
-    let (Some(url), Ok(ctr)) = (pg_url(), std::env::var("R3A2_PG_CONTAINER")) else {
-        eprintln!("skipped: set R2FIX_PG_URL and R3A2_PG_CONTAINER");
+    let (Ok(url), Ok(ctr)) = (pausable_pg_url(), std::env::var("R3A2_PG_CONTAINER")) else {
+        eprintln!("skipped: set R3A2_PG_TEST_URL and R3A2_PG_CONTAINER");
         return;
     };
     let shared: Arc<dyn SharedIngestState> = Arc::new(PgSharedIngestState::connect(&url).unwrap());
@@ -646,10 +654,11 @@ async fn r3_ok_gzip_and_identity_same_key_is_conflict_not_double_store() {
 /// Many concurrent racers for one key across two "replicas" on Postgres: exactly one Fresh.
 #[test]
 fn r3_ok_pg_concurrent_claim_single_winner() {
-    let Some(url) = pg_url() else {
-        eprintln!("skipped: set R2FIX_PG_URL");
+    let Some(test_db) = throwaway_pg() else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let reps: Vec<Arc<PgSharedIngestState>> =
         (0..2).map(|_| Arc::new(PgSharedIngestState::connect(&url).unwrap())).collect();
     let ttl = Duration::from_secs(900);
@@ -674,10 +683,11 @@ fn r3_ok_pg_concurrent_claim_single_winner() {
 /// (plus the weighted previous window) for single-event charges.
 #[test]
 fn r3_ok_pg_quota_race_two_replicas() {
-    let Some(url) = pg_url() else {
-        eprintln!("skipped: set R2FIX_PG_URL");
+    let Some(test_db) = throwaway_pg() else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let reps: Vec<Arc<PgSharedIngestState>> =
         (0..2).map(|_| Arc::new(PgSharedIngestState::connect(&url).unwrap())).collect();
     let l = QuotaLimits { max_eps: 50, max_bytes_per_sec: 0, burst_secs: 1 };

@@ -293,6 +293,7 @@ fn the_scan_sees_every_file_that_registers_routes() {
         ("nanosiem-enterprise/src/handlers/scim/mod.rs", 20),
         ("nanosiem-enterprise/src/handlers/soar.rs", 60),
         ("nanosiem-enterprise/src/handlers/soar_agent.rs", 4),
+        ("nanosiem-enterprise/src/handlers/system_updates.rs", 7),
         ("nanosiem-enterprise/src/handlers/threat_intel.rs", 5),
         ("nanosiem-search/src/lib.rs", 55),
     ];

@@ -233,7 +233,7 @@ async fn phase0_embedded_compactor_single_l1_publishes_truthful_prevalence_witho
 
     // Cycle 3: flush a 2nd Cloudflare L1 segment from the same IP hitting a 3rd site ("checkout.example.com").
     // Phase 1a promotes the new L1 -> L2 and folds its prevalence ONCE (host_count -> 3).
-    // Phase 1b merges the 2 small Cloudflare L2s into 1 L2 (`is_l1_pass = false`, zero double-counting!).
+    // Phase 1b runs before Phase 1a (NAN-6220), so it does not see the L2 written in this cycle.
     flusher
         .ingest_and_flush(vec![mk_record(
             base_ts + 100_000,
@@ -253,11 +253,18 @@ async fn phase0_embedded_compactor_single_l1_publishes_truthful_prevalence_witho
 
     let rep3 = compactor.run_cycle(base_ts + 120_000).await.unwrap();
     assert_eq!(rep3.l1_segments_compacted, 1);
+    assert_eq!(rep3.l2_segments_compacted, 0, "the new L2 is merged in the next cycle");
+    assert_eq!(rep3.prevalence_snapshots_uploaded, 1);
+
+    // Cycle 4: Phase 1b merges the 2 small Cloudflare L2s into 1 L2 (`is_l1_pass = false`, zero
+    // double-counting!).
+    let rep4 = compactor.run_cycle(base_ts + 160_000).await.unwrap();
+    assert_eq!(rep4.l1_segments_compacted, 0);
     assert_eq!(
-        rep3.l2_segments_compacted, 2,
+        rep4.l2_segments_compacted, 2,
         "2 small L2 segments in the same bucket should merge cleanly into 1 L2"
     );
-    assert_eq!(rep3.prevalence_snapshots_uploaded, 1);
+    assert_eq!(rep4.l2_segments_written, 1);
 
     let outcome3 = sync_loop
         .sync_once_into_builder(Arc::clone(&ingest_builder), Some(Arc::clone(&enricher)))
@@ -274,7 +281,7 @@ async fn phase0_embedded_compactor_single_l1_publishes_truthful_prevalence_witho
         "small-L2 merge must NOT double-count prevalence observations"
     );
 
-    // Verify only 1 active L2 segment remains for class 4002 and Cycle 4 does zero work!
+    // Verify only 1 active L2 segment remains for class 4002 and Cycle 5 does zero work!
     let active_4002 = catalog
         .list_active_segments(&CatalogFilter {
             tier: Some(CatalogTier::Hot),
@@ -286,10 +293,10 @@ async fn phase0_embedded_compactor_single_l1_publishes_truthful_prevalence_witho
     assert_eq!(active_4002.len(), 1);
     assert_eq!(active_4002[0].compaction_level, 2);
 
-    let rep4 = compactor.run_cycle(base_ts + 200_000).await.unwrap();
-    assert_eq!(rep4.l1_segments_compacted, 0);
-    assert_eq!(rep4.l2_segments_compacted, 0);
-    assert_eq!(rep4.l2_segments_written, 0);
+    let rep5 = compactor.run_cycle(base_ts + 200_000).await.unwrap();
+    assert_eq!(rep5.l1_segments_compacted, 0);
+    assert_eq!(rep5.l2_segments_compacted, 0);
+    assert_eq!(rep5.l2_segments_written, 0);
 
     // Verify `run_compactor_daemon` stops cleanly and releases leadership well within 5s SIGTERM budget.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);

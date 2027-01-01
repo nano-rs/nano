@@ -10,6 +10,17 @@ interface ServiceHealthProps {
   onPivotService?: (id: string) => void;
 }
 
+/**
+ * Format a service error rate for display. The backend contract is a `0..1`
+ * fraction (ClickHouse & NanoStore parity); defensively normalize legacy
+ * `> 1` percentage values so cached/stale payloads never display `10000.00%`.
+ */
+export function formatServiceErrorRate(errorRate: number): string {
+  if (!Number.isFinite(errorRate) || errorRate <= 0) return '0.00%';
+  const pct = errorRate > 1 ? Math.min(100, errorRate) : errorRate * 100;
+  return `${pct.toFixed(2)}%`;
+}
+
 export function ServiceHealth({ services, onPivotService }: ServiceHealthProps) {
   return (
     <CloudCard
@@ -57,8 +68,8 @@ export function ServiceHealth({ services, onPivotService }: ServiceHealthProps) 
               <span className="text-right font-mono text-[11px] text-muted-foreground/80 tabular-nums">
                 {fmtCount(s.events)}
               </span>
-              <span className={cn('text-right font-mono text-[11px] tabular-nums', statusTone)}>
-                {(s.error_rate * 100).toFixed(2)}%
+              <span className={cn('text-right font-mono text-[11px] tabular-nums whitespace-nowrap', statusTone)}>
+                {formatServiceErrorRate(s.error_rate)}
                 {s.delta !== 0 && (
                   <span
                     className={cn(

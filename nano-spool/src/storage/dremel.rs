@@ -1295,6 +1295,19 @@ pub fn normalize_array_path(path: &str) -> &str {
     path.strip_suffix("[]").unwrap_or(path)
 }
 
+/// The stored key of an array written without the `[]` of its parents: `attacks.tactics` is
+/// `attacks[].tactics`. `None` when no key is that array (or `norm` is itself the key).
+pub(crate) fn physical_array_key<'a>(
+    norm: &str,
+    mut keys: impl Iterator<Item = &'a String>,
+) -> Option<&'a str> {
+    if !norm.contains('.') {
+        return None;
+    }
+    keys.find(|k| k.contains("[]") && k.replace("[]", "") == norm)
+        .map(String::as_str)
+}
+
 pub(crate) fn insert_dotted_key(
     root: &mut Map<String, Value>,
     parent_dotted: &str,

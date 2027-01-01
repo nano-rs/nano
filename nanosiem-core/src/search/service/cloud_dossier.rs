@@ -2171,6 +2171,23 @@ fn build_auth_posture(rows: &[serde_json::Value], principal: &str) -> CloudDossi
     }
 }
 
+/// Return `true` when a cloud status / status_code / status_detail token
+/// represents a non-error outcome (empty, benign caption like `"Success"`/`"OK"`,
+/// `"0"`, or HTTP 1xx–3xx). Shared by ClickHouse and NanoStore cloud views.
+pub fn is_benign_cloud_status_value(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "success" | "succeeded" | "ok" | "allow" | "allowed" | "none" | "unknown" | "0"
+    ) {
+        return true;
+    }
+    t.parse::<u16>().is_ok_and(|code| (100..400).contains(&code))
+}
+
 fn build_error_rate(
     rate_rows: &[serde_json::Value],
     code_rows: &[serde_json::Value],
@@ -2194,7 +2211,7 @@ fn build_error_rate(
         .iter()
         .filter_map(|row| {
             let code = row.get("code")?.as_str()?.to_string();
-            if code.is_empty() || code == "success" {
+            if is_benign_cloud_status_value(&code) {
                 return None;
             }
             let count = row.get("cnt").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2288,13 +2305,12 @@ fn build_stream(rows: &[serde_json::Value]) -> Vec<CloudDossierStreamEvent> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let error_code = if status.is_empty()
-                || status == "success"
-                || (http_status > 0 && http_status < 400)
-            {
-                None
-            } else {
+            let error_code = if !is_benign_cloud_status_value(&status) {
                 Some(status.clone())
+            } else if http_status >= 400 {
+                Some(format!("HTTP_{http_status}"))
+            } else {
+                None
             };
             let ev_type = classify_event_type(&service, &event_name, &change_type);
             let interesting = ev_type == "AUTH"
@@ -2369,4 +2385,82 @@ fn build_stream(rows: &[serde_json::Value]) -> Vec<CloudDossierStreamEvent> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn build_stream_excludes_ocsf_success_and_http_2xx_error_codes() {
+        let rows = vec![
+            json!({
+                "id": "ev-1",
+                "ts": "2026-12-31 17:46:38.000000",
+                "event_name": "GetUser",
+                "service": "microsoft.graph",
+                "user": "alice",
+                "status": "Success",
+                "http_status_code": 0
+            }),
+            json!({
+                "id": "ev-2",
+                "ts": "2026-12-31 17:46:39.000000",
+                "event_name": "ListUsers",
+                "service": "microsoft.graph",
+                "user": "alice",
+                "status": "200",
+                "http_status_code": 0
+            }),
+            json!({
+                "id": "ev-3",
+                "ts": "2026-12-31 17:46:40.000000",
+                "event_name": "DeleteRole",
+                "service": "iam",
+                "user": "alice",
+                "status": "AccessDenied",
+                "http_status_code": 403
+            }),
+            json!({
+                "id": "ev-4",
+                "ts": "2026-12-31 17:46:41.000000",
+                "event_name": "UpdatePolicy",
+                "service": "iam",
+                "user": "alice",
+                "status": "Success",
+                "http_status_code": 500
+            }),
+            json!({
+                "id": "ev-5",
+                "ts": "2026-12-31 17:46:42.000000",
+                "event_name": "QueryGraph",
+                "service": "microsoft.graph",
+                "user": "alice",
+                "status": "AccessDenied",
+                "http_status_code": 200
+            }),
+        ];
+        let stream = build_stream(&rows);
+        assert_eq!(stream.len(), 5);
+        assert_eq!(stream[0].error_code, None);
+        assert_eq!(stream[1].error_code, None);
+        assert_eq!(stream[2].error_code.as_deref(), Some("AccessDenied"));
+        assert_eq!(stream[3].error_code.as_deref(), Some("HTTP_500"));
+        assert_eq!(stream[4].error_code.as_deref(), Some("AccessDenied"));
+    }
+
+    #[test]
+    fn build_error_rate_excludes_success_and_2xx_codes() {
+        let rate_rows = vec![json!({ "total": 10, "failed": 1, "denied": 1 })];
+        let code_rows = vec![
+            json!({ "code": "Success", "cnt": 8 }),
+            json!({ "code": "200", "cnt": 1 }),
+            json!({ "code": "AccessDenied", "cnt": 1 }),
+        ];
+        let rate = build_error_rate(&rate_rows, &code_rows);
+        assert_eq!(rate.top_errors.len(), 1);
+        assert_eq!(rate.top_errors[0].code, "AccessDenied");
+        assert!((rate.top_errors[0].pct - 0.1).abs() < 1e-9);
+    }
 }

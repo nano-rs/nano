@@ -105,7 +105,9 @@ fn quoted_command_line_literal_parses_and_keeps_its_quotes() {
 
 #[test]
 fn regex_operand_parses_with_quotes_and_escapes() {
-    let sql = ocsf(r#"process.cmd_line =~ '(?i)cmd\\.exe /c "[a-z]+"'"#);
+    // A `=~` operand reaches the regex engine as written, so one backslash
+    // escapes the dot; escape_string then doubles it for the SQL literal.
+    let sql = ocsf(r#"process.cmd_line =~ '(?i)cmd\.exe /c "[a-z]+"'"#);
     assert!(sql.contains(r#"(?i)cmd\\.exe /c "[a-z]+""#), "{sql}");
 }
 

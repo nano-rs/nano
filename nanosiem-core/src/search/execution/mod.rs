@@ -11,4 +11,4 @@ pub use clickhouse_executor::{
     escape_question_marks_in_strings, ClickHouseExecutor, ClickHouseLogReadRow,
 };
 pub use traits::SqlExecutor;
-pub use validation::validate_sql_query;
+pub use validation::{validate_duckdb_sql_query, validate_sql_query};

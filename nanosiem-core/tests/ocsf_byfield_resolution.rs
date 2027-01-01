@@ -132,7 +132,9 @@ fn ocsf_unmapped_field_degrades_to_json_extract() {
     let sql = ocsf("* | stats count by vendor_widget_id");
     assert!(
         sql.contains(
-            "multiIf(isNotNull(unmapped.\"vendor_widget_id\"), toString(unmapped.\"vendor_widget_id\"), \
+            "multiIf(isNotNull(unmapped.\"vendor_widget_id\"), \
+             if(startsWith(dynamicType(unmapped.\"vendor_widget_id\"), 'Array('), \
+             toJSONString(unmapped.\"vendor_widget_id\"), toString(unmapped.\"vendor_widget_id\")), \
              toJSONString(unmapped.^\"vendor_widget_id\") != '{}', toJSONString(unmapped.^\"vendor_widget_id\"), '')"
         ) && !sql.contains("JSONExtractString(unmapped"),
         "an unknown name must read the `unmapped` spill tail via subcolumn access (NAN-1443; graceful), not emit a bare 500.\nSQL:\n{sql}"

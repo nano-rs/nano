@@ -190,9 +190,9 @@ function formatIdle(seconds: number | null): string {
 
 function HeaderChip({ label, value }: { label: string; value: string }) {
   return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border text-[10px] normal-case tracking-normal font-semibold text-foreground">
+    <span className="inline-flex items-baseline gap-1.5 leading-none font-mono px-2 py-1 rounded-md border border-border text-[10px] normal-case tracking-normal font-semibold text-foreground">
       <span className="text-muted-foreground">{label}</span>
-      <span className="text-primary font-mono">{value}</span>
+      <span className="text-primary">{value}</span>
     </span>
   );
 }

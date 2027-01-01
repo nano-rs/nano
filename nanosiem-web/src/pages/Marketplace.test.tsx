@@ -61,9 +61,11 @@ const entries = [
   { id: '3', slug: 'acme-intel', name: 'Acme intel', category: 'data', tags: [], source_type: 'repository', repository_id: 'r2', manifest_version: 1, execution_backend: 'native', installed: false, requires_credential: 'none', credential_fields: [], has_credentials: false, allowed_domains: [], config: {}, enabled: false, record_count: 0, created_at: '', updated_at: '' },
 ];
 
-vi.mock('@/lib/api', () => ({
-  api: {
-    marketplace: {
+vi.mock('@/lib/api/marketplace', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    marketplaceApi: {
       listCatalog: async () => ({ entries, total: entries.length, stats: {} }),
       listRepos: async () => [
         { id: 'r1', name: 'nano Enrichments', slug: 'nano-enrichments', url: 'https://github.com/nano-rs/nano-enrichments', branch: 'main', enrichments_path: 'enrichments/', auto_sync_enabled: true, sync_interval_hours: 12, enrichment_count: 2, enabled: true, created_at: '', updated_at: '' },
@@ -72,6 +74,11 @@ vi.mock('@/lib/api', () => ({
       getCoverage: async () => ({ artifacts: [], computed_at: '' }),
       installEnrichment: vi.fn(),
     },
+  };
+});
+
+vi.mock('@/lib/api', () => ({
+  api: {
     listCustomEnrichments: () => listCustomEnrichments(),
     getDeploymentFlags: async () => ({ air_gap: false, managed: false }),
     getPlatformFeeds: async () => { if (!bundle.value) throw new Error('404'); return bundle.value; },

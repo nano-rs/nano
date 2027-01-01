@@ -25,6 +25,68 @@ use crate::{
 /// drawer opens cheaply — explicit longer ranges are an opt-in click.
 const DEFAULT_TEST_RANGE_HOURS: i64 = 1;
 
+/// Bounded concurrency cap for CPU-bound in-memory canary replays so
+/// concurrent `/canaries/test` or `/rules/test` requests cannot starve Tokio
+/// worker threads or saturate the blocking pool (NAN-6444 / P0-2).
+const MAX_CONCURRENT_CANARY_REPLAYS: usize = 8;
+
+fn canary_replay_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CANARY_REPLAYS))
+    })
+}
+
+async fn run_canary_replay_blocking(
+    query: String,
+    fixtures: Vec<nanosiem_core::CanaryEventFixture>,
+) -> Result<nanosiem_core::CanaryReplaySummary, ApiError> {
+    if fixtures.is_empty() {
+        return Ok(nanosiem_core::evaluate_canary_events(&query, &fixtures));
+    }
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        canary_replay_semaphore().clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::TooManyRequests("Canary replay capacity is busy; retry shortly.".to_string())
+    })?
+    .map_err(|_| ApiError::InternalError("Canary replay semaphore closed".to_string()))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        nanosiem_core::evaluate_canary_events(&query, &fixtures)
+    })
+    .await
+    .map_err(|e| ApiError::InternalError(format!("Canary replay task failed: {e}")))
+}
+
+/// NAN-6444 (P1-4): loading saved canary fixtures via `POST /api/rules/test`
+/// `rule_id` requires `detections:view` (in addition to `detections:create` +
+/// `search:execute`) so create-only callers cannot probe another rule's canaries.
+fn authorize_test_query_rule_lookup(auth: &AuthContext) -> Result<(), ApiError> {
+    ensure_permission(auth, permissions::DETECTIONS_VIEW)
+}
+
+/// Demo-user isolation: hide rules owned by other demo analysts (NAN-6444 / P2-4).
+async fn ensure_demo_rule_visible(
+    state: &AppState,
+    auth: &AuthContext,
+    rule_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    if auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        let exclude = state
+            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
+            .await;
+        if exclude.contains(&rule_id) {
+            return Err(ApiError::NotFound("Detection rule not found".to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// NAN-2047: compose the caller's EFFECTIVE per-source deny scope for the rule
 /// tester — the per-source RBAC deny set (NAN-1799) unioned with the `audit`
 /// source unless the caller holds `audit:view`. Identical composition to the
@@ -133,11 +195,34 @@ pub async fn test_detection(
 
     let time_range = resolve_test_range(&request);
     let clean_query = strip_comments(&request.query);
+    if let Some(ref fixtures) = request.canary_events {
+        nanosiem_core::validate_canary_events(fixtures)
+            .map_err(|e| ApiError::ValidationError(e.to_string()))?;
+    }
 
     // Look up the saved rule so we can step at its actual schedule + lookback.
     // A deleted (archived) rule is a 404 (NAN-5672).
     super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
+    ensure_demo_rule_visible(&state, &auth, *id).await?;
     let rule = state.detection_service.get_active_rule(*id).await?;
+
+    let effective_query = if clean_query.is_empty() {
+        rule.query.as_str()
+    } else {
+        clean_query.as_str()
+    };
+    let canary_fixtures = request
+        .canary_events
+        .as_deref()
+        .unwrap_or(&rule.canary_events.0);
+    let canary_results = if canary_fixtures.is_empty() {
+        None
+    } else {
+        Some(
+            run_canary_replay_blocking(effective_query.to_string(), canary_fixtures.to_vec())
+                .await?,
+        )
+    };
 
     // NAN-2047: run the tester's searches under the caller's effective scope so
     // a source-restricted principal can't read denied sources through it.
@@ -147,12 +232,7 @@ pub async fn test_detection(
         .as_ref()
         .map(|n| n.for_tenant(auth.explicit_tenant_id()))
     {
-        let effective_query = if clean_query.is_empty() {
-            rule.query.as_str()
-        } else {
-            clean_query.as_str()
-        };
-        let result = live_test_nano_ocsf(
+        let mut result = live_test_nano_ocsf(
             &nano,
             rule.id,
             rule.name.clone(),
@@ -164,11 +244,12 @@ pub async fn test_detection(
             &scope,
         )
         .await?;
+        result.canary_results = canary_results;
         return Ok(Json(result));
     }
 
     let tester = user_detection_service(&state);
-    let result = if clean_query.is_empty() {
+    let mut result = if clean_query.is_empty() {
         // Standard case: testing the saved rule as-is.
         tester
             .analyze_rule_stepped(&rule, time_range, &scope)
@@ -187,7 +268,57 @@ pub async fn test_detection(
             )
             .await?
     };
+    result.canary_results = canary_results;
     Ok(Json(result))
+}
+
+/// Replay a detection rule's synthetic OCSF 1.10 canary attack fixtures in memory (NAN-6444).
+///
+/// Supports optional override `query` and/or `canary_events` so the Rule Editor and
+/// Tuning UI can verify candidate query or fixture edits before saving. Fails closed
+/// on parse errors or unsupported pipeline stages.
+#[utoipa::path(
+    post,
+    path = "/api/rules/{id}/canaries/test",
+    tag = "detections",
+    params(
+        ("id" = String, Path, description = "Detection rule ID")
+    ),
+    request_body = TestCanariesRequest,
+    responses(
+        (status = 200, description = "Deterministic canary replay summary", body = nanosiem_core::CanaryReplaySummary),
+        (status = 403, description = "Missing permission: detections:view", body = ErrorResponse),
+        (status = 404, description = "Rule not found", body = ErrorResponse),
+        (status = 422, description = "Invalid canary fixture payload", body = ErrorResponse),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn test_rule_canaries(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<TypeIdParam>,
+    Json(request): Json<TestCanariesRequest>,
+) -> Result<Json<nanosiem_core::CanaryReplaySummary>, ApiError> {
+    ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
+    super::crud::ensure_rule_visible(&state.pool, &auth, *id).await?;
+    ensure_demo_rule_visible(&state, &auth, *id).await?;
+    let rule = state.detection_service.get_active_rule(*id).await?;
+
+    if let Some(ref fixtures) = request.canary_events {
+        nanosiem_core::validate_canary_events(fixtures)
+            .map_err(|e| ApiError::ValidationError(e.to_string()))?;
+    }
+
+    let effective_query = match request.query.as_deref() {
+        Some(candidate) => strip_comments(candidate),
+        None => rule.query.clone(),
+    };
+    let fixtures = request
+        .canary_events
+        .unwrap_or(rule.canary_events.0);
+
+    let summary = run_canary_replay_blocking(effective_query, fixtures).await?;
+    Ok(Json(summary))
 }
 
 /// Test a query without creating a rule (NAN-741).
@@ -237,6 +368,31 @@ pub async fn test_query(
     let time_range = resolve_test_range(&request);
     let clean_query = strip_comments(&request.query);
 
+    if let Some(ref fixtures) = request.canary_events {
+        nanosiem_core::validate_canary_events(fixtures)
+            .map_err(|e| ApiError::ValidationError(e.to_string()))?;
+    }
+
+    let canary_fixtures: Vec<nanosiem_core::CanaryEventFixture> =
+        if let Some(fixtures) = request.canary_events.clone() {
+            fixtures
+        } else if let Some(rule_id) = request.rule_id {
+            // NAN-6444 (P1-4 & P2-4): loading saved canary fixtures from an
+            // existing rule requires detections:view plus tenant + demo scope.
+            authorize_test_query_rule_lookup(&auth)?;
+            super::crud::ensure_rule_visible(&state.pool, &auth, rule_id).await?;
+            ensure_demo_rule_visible(&state, &auth, rule_id).await?;
+            let rule = state.detection_service.get_active_rule(rule_id).await?;
+            rule.canary_events.0
+        } else {
+            Vec::new()
+        };
+    let canary_results = if canary_fixtures.is_empty() {
+        None
+    } else {
+        Some(run_canary_replay_blocking(clean_query.clone(), canary_fixtures).await?)
+    };
+
     // NAN-1561: validate the dataset selector up front. `Dataset::from_selector`
     // maps any unknown string to `Logs`, so a typo (`sapns`) would otherwise
     // silently preview the rule against logs and report wrong/zero matches —
@@ -255,7 +411,7 @@ pub async fn test_query(
         .as_ref()
         .map(|n| n.for_tenant(auth.explicit_tenant_id()))
     {
-        let result = live_test_nano_ocsf(
+        let mut result = live_test_nano_ocsf(
             &nano,
             uuid::Uuid::nil(),
             "Ad-hoc Query".to_string(),
@@ -267,10 +423,11 @@ pub async fn test_query(
             &scope,
         )
         .await?;
+        result.canary_results = canary_results;
         return Ok(Json(result));
     }
 
-    let result = user_detection_service(&state)
+    let mut result = user_detection_service(&state)
         .analyze_query_stepped(
             &clean_query,
             time_range,
@@ -280,6 +437,7 @@ pub async fn test_query(
             &scope,
         )
         .await?;
+    result.canary_results = canary_results;
     Ok(Json(result))
 }
 
@@ -1414,5 +1572,62 @@ mod dataset_validation_tests {
             assert!(msg.contains(ds), "{msg} missing {ds}");
         }
         assert!(msg.contains("risk"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn run_canary_replay_blocking_evaluates_on_blocking_pool() {
+        let fixtures = vec![nanosiem_core::CanaryEventFixture {
+            id: Some("ps-1".to_string()),
+            name: "Encoded PowerShell".to_string(),
+            description: None,
+            event: serde_json::json!({
+                "class_uid": 1007,
+                "process": { "name": "powershell.exe" }
+            }),
+        }];
+        let summary = super::run_canary_replay_blocking(
+            r#"class_uid=1007 process.name="powershell.exe""#.to_string(),
+            fixtures,
+        )
+        .await
+        .expect("blocking replay must succeed");
+        assert!(summary.all_passed);
+        assert_eq!(summary.passed, 1);
+    }
+
+    #[test]
+    fn test_query_rule_lookup_requires_detections_view_permission() {
+        use nanosiem_core::auth::permissions;
+        use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+        use nanosiem_core::auth::TokenClaims;
+        use crate::middleware::AuthContext;
+
+        let make_auth = |perms: &[&str]| {
+            AuthContext::from_jwt(TokenClaims {
+                sid: None,
+                iss: DEFAULT_TOKEN_ISSUER.to_string(),
+                aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+                sub: uuid::Uuid::now_v7(),
+                roles: vec!["analyst".to_string()],
+                permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+                exp: i64::MAX,
+                iat: 0,
+                jti: uuid::Uuid::now_v7(),
+                purpose: "access".to_string(),
+            })
+        };
+
+        let create_only = make_auth(&[permissions::DETECTIONS_CREATE, permissions::SEARCH_EXECUTE]);
+        assert!(matches!(
+            super::authorize_test_query_rule_lookup(&create_only),
+            Err(crate::error::ApiError::Forbidden(_))
+        ));
+
+        let with_view = make_auth(&[
+            permissions::DETECTIONS_CREATE,
+            permissions::DETECTIONS_VIEW,
+            permissions::SEARCH_EXECUTE,
+        ]);
+        assert!(super::authorize_test_query_rule_lookup(&with_view).is_ok());
     }
 }

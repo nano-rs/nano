@@ -34,6 +34,11 @@ const TYPE_COLORS: Record<string, { fg: string; bg: string }> = {
   REGISTRY: { fg: 'oklch(68% 0.05 260)', bg: 'oklch(68% 0.05 260 / 0.12)' },
   DNS: { fg: 'oklch(72% 0.12 180)', bg: 'oklch(72% 0.12 180 / 0.12)' },
   IMAGE_LOAD: { fg: 'oklch(68% 0.14 295)', bg: 'oklch(68% 0.14 295 / 0.12)' },
+  EVENT_LOG: { fg: 'oklch(70% 0.08 230)', bg: 'oklch(70% 0.08 230 / 0.12)' },
+  SCHEDULED_JOB: { fg: 'oklch(72% 0.11 85)', bg: 'oklch(72% 0.11 85 / 0.12)' },
+  SCRIPT: { fg: 'oklch(72% 0.14 330)', bg: 'oklch(72% 0.14 330 / 0.12)' },
+  API: { fg: 'oklch(72% 0.13 200)', bg: 'oklch(72% 0.13 200 / 0.12)' },
+  SYSTEM: { fg: 'oklch(70% 0.06 250)', bg: 'oklch(70% 0.06 250 / 0.12)' },
   EVENT: { fg: 'var(--muted-foreground)', bg: 'oklch(70% 0.01 260 / 0.12)' },
 };
 
@@ -75,6 +80,7 @@ export function AssetStream({
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [pageError, setPageError] = useState<string | null>(null);
   const reqRef = useRef(0);
+  const prevEntityRef = useRef<string | null>(null);
   // NAN-3077: one controller owns the current investigation's page requests;
   // a new entity / window (or unmount) aborts the superseded ones.
   const pageAbort = useRef<AbortController | null>(null);
@@ -102,10 +108,26 @@ export function AssetStream({
   // Initial fetch. Deps are intentionally granular: keying on the full
   // `timeRange` object would re-fire on every parent render that allocates a
   // new {start, end} reference (see NAN-1054 — Search.tsx had this exact bug),
-  // wiping the event list each pass. We also leave `events`/`data` in place
-  // while a new request is in flight so the panel doesn't blink between
-  // identifier switches — the reqRef guard discards stale responses.
+  // wiping the event list each pass. When the entity itself changes
+  // (`identifierField`/`identifierValue`), clear prior events/facets immediately
+  // so swapping hostnames in place never displays the previous host's stream.
   useEffect(() => {
+    const entityKey = `${identifierField}\u0000${identifierValue}`;
+    const entityChanged = prevEntityRef.current !== null && prevEntityRef.current !== entityKey;
+    prevEntityRef.current = entityKey;
+    if (entityChanged) {
+      setData(null);
+      setEvents([]);
+      setActiveTypes(new Set());
+      setActiveSources(new Set());
+      setActiveUsers(new Set());
+      setFilter('');
+      setPageError(null);
+      if (!timeRange) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    }
     if (!timeRange) return;
     pageAbort.current?.abort();
     const controller = new AbortController();
@@ -782,14 +804,19 @@ function summarize(e: StreamEvent): string {
   // UDM — byte-identical) and stays consistent with the native-keyed detail. It also
   // treats `"-"` as empty, so a Sysmon `dst_endpoint.hostname = "-"` falls through to
   // the IP instead of rendering `dest_host=-`. NAN-4903: concepts resolve through
-  // the profile-aware field map. `event_kind`/`message` are operational columns
-  // present verbatim in both schemas.
+  // the profile-aware field map. Do not fall back to `event_kind` (already shown in
+  // the row's kind pill); check `api.operation`, `message`, then `log_name` instead.
   const d = e.details;
   const concepts: SemanticField[] = ['destHost', 'destIp', 'processName', 'commandLine', 'filePath', 'dnsQuery'];
-  for (const k of [...concepts, 'event_kind', 'message'] as const) {
-    if (k === 'event_kind' || k === 'message') {
+  for (const k of [...concepts, 'api.operation', 'message', 'log_name'] as const) {
+    if (k === 'api.operation' || k === 'message' || k === 'log_name') {
       const v = d[k];
-      if (v !== null && v !== undefined && v !== '') {
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (trimmed !== '' && trimmed !== '-') {
+          return `${k}=${trimmed.slice(0, 120)}`;
+        }
+      } else if (v !== null && v !== undefined) {
         return `${k}=${String(v).slice(0, 120)}`;
       }
       continue;

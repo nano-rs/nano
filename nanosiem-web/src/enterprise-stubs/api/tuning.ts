@@ -51,6 +51,12 @@ export interface TuningLogEntry {
   status: string;
 }
 
+export interface ApproveProposalOptions {
+  comment?: string;
+  modified_query?: string;
+  ttl_days?: number;
+}
+
 export interface ApprovalResponse {
   success: boolean;
   message: string;
@@ -61,6 +67,8 @@ export interface ApprovalResponse {
   effective_query: string | null;
   runtime_sync_pending: boolean;
   runtime_sync_error: string | null;
+  exception_lease_id?: string | null;
+  exception_expires_at?: string | null;
 }
 
 export interface RejectionResponse {
@@ -74,6 +82,40 @@ export interface ListProposalsParams {
   status?: string;
 }
 
+export type AvgTier2TokensSource = 'measured' | 'default';
+
+export type CrystallizationClassKind = 'rule' | 'baseline';
+
+export interface CrystallizationClassRow {
+  rule_id?: string | null;
+  class_name: string;
+  kind: CrystallizationClassKind;
+  total_volume: number;
+  eliminated_upstream: number;
+  deflected_tier1: number;
+  investigated_tier2: number;
+  pct_deterministic: number;
+  has_approved_tuning: boolean;
+  pending_proposal_id?: string | null;
+}
+
+export interface CrystallizationScorecard {
+  window_days: number;
+  generated_at: string;
+  total_volume: number;
+  eliminated_upstream_total: number;
+  deflected_tier1_total: number;
+  investigated_tier2_total: number;
+  pct_deterministic: number;
+  pct_tier1_deflected: number;
+  pct_tier2_agentic: number;
+  estimated_tier2_tokens_saved: number;
+  avg_tier2_tokens_per_investigation: number;
+  avg_tier2_tokens_source: AvgTier2TokensSource;
+  upstream_estimate_note: string;
+  top_classes: CrystallizationClassRow[];
+}
+
 export class TuningAPI {
   listProposals(_params?: ListProposalsParams): Promise<TuningProposal[]> {
     return ENTERPRISE_ONLY();
@@ -83,7 +125,7 @@ export class TuningAPI {
   }
   approveProposal(
     _id: string,
-    _opts?: { comment?: string; modified_query?: string },
+    _opts?: ApproveProposalOptions,
   ): Promise<ApprovalResponse> {
     return ENTERPRISE_ONLY();
   }
@@ -100,6 +142,10 @@ export class TuningAPI {
     _ruleId: string,
     _settings: TuningSettings,
   ): Promise<TuningSettings> {
+    return ENTERPRISE_ONLY();
+  }
+  getScorecard(_windowDays?: 30 | 90): Promise<CrystallizationScorecard> {
+    void _windowDays;
     return ENTERPRISE_ONLY();
   }
 }

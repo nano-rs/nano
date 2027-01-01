@@ -47,8 +47,9 @@ export function RiskyPrincipals({ principals, onPick }: RiskyPrincipalsProps) {
         </div>
       }
     >
-      <div className="divide-y divide-border">
-        <div className="grid grid-cols-[1fr_80px_60px_80px_100px_72px] gap-2 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">
+      <div className="overflow-x-auto">
+        <div className="min-w-[474px] divide-y divide-border">
+        <div className="grid grid-cols-[minmax(140px,1.8fr)_44px_32px_52px_minmax(90px,1fr)_52px] gap-2 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">
           <span>Principal</span>
           <span className="text-right">Risk</span>
           <span className="text-right">Δ</span>
@@ -77,7 +78,8 @@ export function RiskyPrincipals({ principals, onPick }: RiskyPrincipalsProps) {
             <button
               key={p.id}
               onClick={() => onPick?.(p)}
-              className="w-full grid grid-cols-[1fr_80px_60px_80px_100px_72px] gap-2 px-3 py-2 items-center hover:bg-foreground/[0.03] text-left"
+              title={p.account ? `${p.id} · ${p.account}` : p.id}
+              className="w-full grid grid-cols-[minmax(140px,1.8fr)_44px_32px_52px_minmax(90px,1fr)_52px] gap-2 px-3 py-2 items-center hover:bg-foreground/[0.03] text-left"
             >
               <div className="min-w-0 flex items-center gap-2">
                 <span className={cn('w-1.5 h-1.5 rounded-full shrink-0', tone.dot)} />
@@ -86,9 +88,8 @@ export function RiskyPrincipals({ principals, onPick }: RiskyPrincipalsProps) {
                 ) : (
                   <User className="w-3 h-3 text-muted-foreground/70 shrink-0" />
                 )}
-                <span className="font-mono text-[12px] text-foreground truncate">{p.id}</span>
-                <span className="text-[10px] font-mono text-muted-foreground/70 truncate">
-                  · {p.account}
+                <span className="font-mono text-[12px] text-foreground truncate min-w-0 flex-1">
+                  {p.id}
                 </span>
               </div>
               <span
@@ -134,7 +135,7 @@ export function RiskyPrincipals({ principals, onPick }: RiskyPrincipalsProps) {
                   </span>
                 )}
               </span>
-              <svg viewBox="0 0 48 16" className="w-[72px] h-[16px] ml-auto" preserveAspectRatio="none">
+              <svg viewBox="0 0 48 16" className="w-[52px] h-[16px] ml-auto shrink-0" preserveAspectRatio="none">
                 {points && (
                   <polyline fill="none" stroke={strokeColor} strokeWidth="1.2" points={points} />
                 )}
@@ -147,6 +148,7 @@ export function RiskyPrincipals({ principals, onPick }: RiskyPrincipalsProps) {
             No risky principals in this window
           </div>
         )}
+        </div>
       </div>
     </CloudCard>
   );

@@ -348,6 +348,8 @@ pub async fn activate_version(
         effective_query: None,
         runtime_sync_pending: false,
         runtime_sync_error: None,
+        exception_lease_id: None,
+        exception_expires_at: None,
     }))
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import type { TimeRange } from '@/lib/api/types';
 import {
@@ -38,8 +38,19 @@ export function AssetPrevalenceCard({
   // NAN-6140: a failed lookup is said, never shown as "no prevalence data".
   const [error, setError] = useState<string | null>(null);
   const [maxHostCount, setMaxHostCount] = useState(DEFAULT_MAX_HOSTS);
+  const prevEntityRef = useRef<string | null>(null);
 
   useEffect(() => {
+    const entityKey = `${identifierField}\u0000${identifierValue}`;
+    const entityChanged = prevEntityRef.current !== null && prevEntityRef.current !== entityKey;
+    prevEntityRef.current = entityKey;
+    if (entityChanged) {
+      setData(null);
+      setError(null);
+      if (!timeRange) {
+        setLoading(false);
+      }
+    }
     if (!timeRange) return;
     let cancelled = false;
     // NAN-3077: a superseded entity / window (or unmount) aborts the request.

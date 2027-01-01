@@ -8272,6 +8272,15 @@ async fn check_tenured_peer_rollout(
 mod tests {
     use super::*;
 
+    /// A migrated throwaway database and a pool on it, or `None` when no test
+    /// Postgres is configured. Keep the database alive for the whole test.
+    async fn migrated_test_db(max: u32) -> Option<(nanosiem_test_db::PgDatabase, PgPool)> {
+        let db = nanosiem_test_db::PgDatabase::create("correlator").await.ok()?;
+        let pool = db.pool(max).await;
+        nanosiem_core::db::run_postgres_migrations(&pool).await.expect("apply open migrations");
+        Some((db, pool))
+    }
+
     #[test]
     fn active_watermark_selection_ignores_dead_sources_while_preserving_live_lag() {
         let now = Utc::now();
@@ -9126,10 +9135,9 @@ mod tests {
 
     #[tokio::test]
     async fn blocker2_and_blocker6_live_pg_upsert_if_configured() {
-        let Ok(url) = std::env::var("NANOSIEM_TEST_DATABASE_URL") else {
+        let Some((_test_db, pool)) = migrated_test_db(10).await else {
             return;
         };
-        let pool = PgPool::connect(&url).await.expect("connect test pg");
         let tenant = format!("t_fable_r2_{}", Uuid::now_v7().simple());
         let fp = format!("fp_{}", Uuid::now_v7().simple());
         let ep_id = Uuid::now_v7();
@@ -9365,10 +9373,9 @@ mod tests {
     /// (4) stale-CAS / divergent writer rejection (`cross_source_evidence_json -> NULL`)!
     #[tokio::test]
     async fn fable_r6_p1_13_live_pg_tied_strength_and_sensitive_eviction_if_configured() {
-        let Ok(url) = std::env::var("NANOSIEM_TEST_DATABASE_URL") else {
+        let Some((_test_db, pool)) = migrated_test_db(10).await else {
             return;
         };
-        let pool = PgPool::connect(&url).await.expect("connect test pg");
         let tenant = format!("t_fable_r6_{}", Uuid::now_v7().simple());
         let fp = format!("fp_r6_{}", Uuid::now_v7().simple());
         let t0 = Utc::now() - Duration::hours(2);
@@ -13260,10 +13267,9 @@ mod tests {
     #[tokio::test]
     async fn fable_post_rebase_p1_1_and_p1_2_fallback_dispatch_and_rare_op_eviction_if_configured()
     {
-        let Ok(url) = std::env::var("NANOSIEM_TEST_DATABASE_URL") else {
+        let Some((test_db, pool)) = migrated_test_db(10).await else {
             return;
         };
-        let pool = PgPool::connect(&url).await.expect("connect test pg");
         let base_ts = Utc::now() - Duration::hours(1);
 
         // --- Part A (P1-1): Production 3-tier fallback dispatch (`current`, `pre-444`, `legacy`) ---
@@ -13271,7 +13277,7 @@ mod tests {
         let legacy_schema = format!("fable_pr_legacy_{}", Uuid::now_v7().simple());
 
         let setup_schema = |schema_name: String, migrations: Vec<&'static str>| {
-            let url = url.clone();
+            let url = test_db.url.clone();
             async move {
                 let s_pool = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(1)
@@ -13771,14 +13777,9 @@ mod tests {
     /// 3. 8-way concurrent idempotent no-op replay (`rows_affected == 0`, zero revision drift).
     #[tokio::test]
     async fn nan_6184_concurrent_8_way_upsert_race_and_merge_if_configured() {
-        let Ok(url) = std::env::var("NANOSIEM_TEST_DATABASE_URL") else {
+        let Some((_test_db, pool)) = migrated_test_db(16).await else {
             return;
         };
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(16)
-            .connect(&url)
-            .await
-            .expect("connect test pg pool");
         let tenant = format!("t_nan6184_conc_{}", Uuid::now_v7().simple());
         let fp = format!("fp_nan6184_conc_{}", Uuid::now_v7().simple());
         let t0 = Utc::now() - Duration::hours(1);
@@ -14299,10 +14300,9 @@ mod tests {
     /// preserved with `episodeRevision == 1`.
     #[tokio::test]
     async fn fable_r1_float_roundtrip_live_pg_noop_if_configured() {
-        let Ok(url) = std::env::var("NANOSIEM_TEST_DATABASE_URL") else {
+        let Some((_test_db, pool)) = migrated_test_db(10).await else {
             return;
         };
-        let pool = PgPool::connect(&url).await.expect("connect test pg");
         let tenant = format!("t_fable_r1_flt_{}", Uuid::now_v7().simple());
         let fp = format!("fp_fable_r1_flt_{}", Uuid::now_v7().simple());
         let ep_id = Uuid::now_v7();

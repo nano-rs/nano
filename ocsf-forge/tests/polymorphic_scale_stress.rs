@@ -188,6 +188,7 @@ fn make_gcp_dns_query(scope_prefix: &str, idx: usize) -> String {
 
 #[tokio::test]
 async fn gcp_cloud_logging_1000_multi_project_variations_and_fallback_parity() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let t0 = Instant::now();
     let long_project = "projects/enterprise-prod-us-central1-analytics-platform-001";
     assert!(
@@ -850,6 +851,7 @@ fn make_crowdstrike_event(branch_idx: usize, var_idx: usize) -> String {
 
 #[test]
 fn crowdstrike_100_branch_polymorphic_scale_1000_variations() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let t0 = Instant::now();
     let contract = OcsfContract::global();
 
@@ -1168,6 +1170,7 @@ fn simple_api_branch(
 
 #[test]
 fn discriminator_normalize_rust_vs_vrl_parity_1000_variations_and_ends_with() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let t0 = Instant::now();
 
     // 0. Static validation rejects empty/oversized normalizer delimiters and empty EndsWith suffix.
@@ -1612,6 +1615,7 @@ fn discriminator_normalize_rust_vs_vrl_parity_1000_variations_and_ends_with() {
 
 #[test]
 fn fable_r1_regressions_after_delimiter_last_segment_spoof_golden_and_vrl_guard() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let contract = OcsfContract::global();
 
     // P1-1: Non-idempotent AfterDelimiter{"/"} on "tenant-a/auth/login" with branch literal "auth/login"

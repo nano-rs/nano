@@ -56,6 +56,8 @@ export function AssetBaselineCard({ identifierValue, focus = false }: AssetBasel
     }
     let cancelled = false;
     const controller = new AbortController();
+    setData(null);
+    setEpisodes([]);
     setLoading(true);
     setError(null);
 

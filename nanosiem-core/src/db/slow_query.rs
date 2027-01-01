@@ -928,10 +928,10 @@ mod tests {
     #[test]
     fn pg_connect_options_from_url_applies_slow_query_logging() {
         let opts =
-            pg_connect_options_from_url("postgres://nano_user:secret@127.0.0.1:5432/nanosiem")
+            pg_connect_options_from_url("postgres://nano_user:secret@127.0.0.1:6543/nanosiem")
                 .expect("valid PG url must parse");
         assert_eq!(opts.get_host(), "127.0.0.1");
-        assert_eq!(opts.get_port(), 5432);
+        assert_eq!(opts.get_port(), 6543);
         assert_eq!(opts.get_database(), Some("nanosiem"));
 
         // Explicit disable & custom threshold both compose cleanly.

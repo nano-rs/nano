@@ -12,6 +12,7 @@ import datetime as dt
 import decimal
 import errno
 import fcntl
+import fnmatch
 import hashlib
 import importlib.util
 import io
@@ -21,6 +22,10 @@ import os
 import pathlib
 import platform
 import re
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    resource = None  # type: ignore[assignment]
 import secrets
 import selectors
 import shlex
@@ -44,6 +49,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_INSTALL_DIR = SCRIPT_DIR.parent
 SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+COMPOSE_PROJECT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,199}$")
 SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 ROLES = {"keeper", "clickhouse", "postgres", "ingest", "app", "monitoring"}
 # NAN-5250: RAM the optional monitoring role (Prometheus, Grafana, exporters)
@@ -658,6 +664,21 @@ class DiskPlan:
             + self.safety_ratio_denominator - 1
         ) // self.safety_ratio_denominator
         return max(self.safety_min_bytes, ratio_bytes)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "backup_archives": [dataclasses.asdict(item) for item in self.backup_archives],
+            "backup_payload_bytes": self.backup_payload_bytes,
+            "backup_tmp_peak_bytes": self.backup_tmp_peak_bytes,
+            "backup_output_bytes": self.backup_output_bytes,
+            "bundle_working_bytes": self.bundle_working_bytes,
+            "image_load_bytes": self.image_load_bytes,
+            "migration_headroom_bytes": self.migration_headroom_bytes,
+            "migrations": [dataclasses.asdict(item) for item in self.migrations],
+            "safety_min_bytes": self.safety_min_bytes,
+            "safety_ratio_numerator": self.safety_ratio_numerator,
+            "safety_ratio_denominator": self.safety_ratio_denominator,
+        }
 
     def detail(self) -> str:
         archives = ",".join(
@@ -1369,6 +1390,290 @@ def backfill_workload_identity_passwords(env_file: "EnvFile") -> list[str]:
     return list(generated)
 
 
+NANO_NOFILE_DESIRED = 1048576
+NANO_NOFILE_FALLBACK = 262144
+NANO_NOFILE_WARN_FLOOR = 65536
+_NOFILE_PROBE_PATTERNS = (
+    "*nginx*alpine*", "*redis*alpine*", "*alpine*", "*nginx*", "*redis*", "*postgres*",
+)
+
+
+def _trim_nofile_horizontal(raw: str) -> str:
+    """Strip trailing line endings and leading/trailing spaces/tabs only.
+
+    Internal whitespace and embedded newlines stay intact so multi-token or
+    multi-line values (e.g. '524 288' or '524288\\n10') fail strict integer
+    checks instead of concatenating digits.
+    """
+    return raw.rstrip("\r\n").lstrip(" \t").rstrip(" \t\r")
+
+
+def normalize_nofile_reading(raw: str) -> str:
+    """Normalize a raw RLIMIT_NOFILE reading to 'unlimited', a 1-9 digit
+    positive integer string, or '' when invalid/zero."""
+    token = _trim_nofile_horizontal(raw).lower()
+    if not token:
+        return ""
+    if token in {"unlimited", "infinity"}:
+        return "unlimited"
+    if not token.isascii() or not token.isdigit():
+        return ""
+    token = token.lstrip("0")
+    if not token:
+        return ""
+    if len(token) > 9:
+        return "unlimited"
+    return token
+
+
+def detect_safe_nofile_limit(detected: str) -> int:
+    """Compute min(1048576, detected_hard_cap), falling back to 262144."""
+    norm = normalize_nofile_reading(detected)
+    if norm == "unlimited":
+        return NANO_NOFILE_DESIRED
+    if norm.isdigit():
+        return min(NANO_NOFILE_DESIRED, int(norm))
+    return NANO_NOFILE_FALLBACK
+
+
+def _image_digest_only_ref(ref: str) -> str | None:
+    """Turn 'repo:tag@sha256:...' into 'repo@sha256:...' (port-safe)."""
+    if "@sha256:" not in ref:
+        return None
+    before_at, digest = ref.split("@", 1)
+    last_slash = before_at.rfind("/")
+    last_colon = before_at.rfind(":")
+    repo = before_at[:last_colon] if last_colon > last_slash else before_at
+    digest_ref = f"{repo}@{digest}"
+    return digest_ref if digest_ref != ref else None
+
+
+def _nanostore_nofile_probe_image(ops: "LocalOps") -> str | None:
+    """Find an already-local lightweight stack image with /bin/sh (zero pull)."""
+    runner = getattr(ops, "runner", None)
+    if runner is None:
+        return None
+    compose_files: list[pathlib.Path] = []
+    compose_args = list(getattr(ops, "compose_args", ()) or ())
+    idx = 0
+    while idx < len(compose_args):
+        if compose_args[idx] == "-f" and idx + 1 < len(compose_args):
+            compose_files.append(pathlib.Path(compose_args[idx + 1]))
+            idx += 2
+        else:
+            idx += 1
+    if not compose_files and hasattr(ops, "_nanostore_compose_file"):
+        candidate_cf = ops._nanostore_compose_file()
+        if candidate_cf is not None:
+            compose_files.append(candidate_cf)
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for cf in compose_files:
+        try:
+            text = cf.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = re.match(r"^\s*image:\s*([^\s#]+)", line)
+            if not match:
+                continue
+            ref = match.group(1).strip("\"'")
+            if not ref or "$" in ref or ref in seen:
+                continue
+            seen.add(ref)
+            candidates.append(ref)
+    if not candidates:
+        return None
+    for pat in _NOFILE_PROBE_PATTERNS:
+        for img in candidates:
+            if not fnmatch.fnmatchcase(img, pat):
+                continue
+            refs_to_try = [img]
+            digest_ref = _image_digest_only_ref(img)
+            if digest_ref:
+                refs_to_try.append(digest_ref)
+            for ref in refs_to_try:
+                try:
+                    res = runner.run(["docker", "image", "inspect", ref], timeout=15, check=False)
+                except (OSError, subprocess.SubprocessError, UpgradeError):
+                    continue
+                if res.returncode == 0:
+                    return ref
+    return None
+
+
+def detect_host_nofile_hard_limit(ops: "LocalOps") -> str:
+    """Dynamically detect the container runtime's effective hard RLIMIT_NOFILE
+    ceiling (NAN-6455), mirroring install.sh's detection order."""
+    override = os.environ.get("NANO_HOST_NOFILE_HARD", "")
+    if override:
+        return normalize_nofile_reading(override)
+
+    runner = getattr(ops, "runner", None)
+    if runner is not None and os.environ.get("NANO_SKIP_DOCKER_NOFILE_PROBE") != "1":
+        probe_img = _nanostore_nofile_probe_image(ops)
+        if probe_img:
+            val = ""
+            for extra in (
+                ["--ulimit", f"nofile={NANO_NOFILE_DESIRED}:{NANO_NOFILE_DESIRED}"],
+                [],
+            ):
+                try:
+                    res = runner.run(
+                        [
+                            "docker", "run", "--rm", "--network", "none", "--pull=never",
+                            *extra, "--entrypoint", "sh", probe_img, "-c", "ulimit -Hn",
+                        ],
+                        timeout=15, check=False,
+                    )
+                except (OSError, subprocess.SubprocessError, UpgradeError):
+                    res = None
+                if res is not None and res.returncode == 0:
+                    val = normalize_nofile_reading(res.stdout or "")
+                    if val:
+                        break
+            if val:
+                if val == "unlimited":
+                    try:
+                        nr_val = normalize_nofile_reading(
+                            pathlib.Path("/proc/sys/fs/nr_open").read_text(encoding="utf-8")
+                        )
+                    except OSError:
+                        nr_val = ""
+                    if nr_val.isdigit():
+                        return nr_val
+                return val
+
+    if platform.system() == "Linux":
+        cap: int | None = None
+        saw_unlimited = False
+
+        def _absorb(reading: str) -> None:
+            nonlocal cap, saw_unlimited
+            norm = normalize_nofile_reading(reading)
+            if norm == "unlimited":
+                saw_unlimited = True
+            elif norm.isdigit():
+                num = int(norm)
+                if cap is None or num < cap:
+                    cap = num
+
+        if resource is not None:
+            try:
+                _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                if hard == getattr(resource, "RLIM_INFINITY", -1) or hard < 0:
+                    saw_unlimited = True
+                else:
+                    _absorb(str(hard))
+            except (OSError, ValueError):
+                pass
+
+        try:
+            _absorb(pathlib.Path("/proc/sys/fs/nr_open").read_text(encoding="utf-8"))
+        except OSError:
+            pass
+
+        for pid_path in (
+            "/run/docker.pid", "/var/run/docker.pid",
+            "/run/containerd/containerd.pid", "/run/docker/containerd/containerd.pid",
+        ):
+            try:
+                pid_str = _trim_nofile_horizontal(pathlib.Path(pid_path).read_text(encoding="utf-8"))
+                if not pid_str.isascii() or not pid_str.isdigit() or int(pid_str) <= 0:
+                    continue
+                limits_text = pathlib.Path(f"/proc/{pid_str}/limits").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for line in limits_text.splitlines():
+                if line.startswith("Max open files") and len(line) > 14 and line[14] in " \t":
+                    parts = line.split()
+                    if len(parts) >= 5:
+                        _absorb(parts[4])
+                    break
+
+        if cap is not None:
+            return str(cap)
+        if saw_unlimited:
+            return "unlimited"
+        return ""
+
+    return ""
+
+
+def ensure_nanostore_nofile_limit(ops: "LocalOps") -> dict[str, Any]:
+    """NAN-6455: dynamically compute, clamp, and persist NANO_NOFILE_LIMIT in
+    .env for nano/spool upgrades so existing bare-metal installs keep 1048576
+    and LXC/constrained hosts clamp cleanly to their runtime ceiling."""
+    if getattr(ops, "storage_engine", "clickhouse") != "nanostore":
+        return {"action": "skipped (not nanostore)", "updated_keys": []}
+    values = ops.env_file.values()
+    recorded = values.get("NANO_NOFILE_LIMIT", "")
+    last_auto = values.get("NANO_NOFILE_LIMIT_AUTO", "")
+    detected = detect_host_nofile_hard_limit(ops)
+    auto_limit = detect_safe_nofile_limit(detected)
+    host_cap = int(detected) if detected.isdigit() else None
+
+    is_auto = True
+    chosen = auto_limit
+    if recorded and recorded != last_auto:
+        rec_norm = _trim_nofile_horizontal(recorded)
+        if rec_norm.isascii() and rec_norm.isdigit():
+            rec_stripped = rec_norm.lstrip("0")
+            if not rec_stripped:
+                eprint(
+                    f"warning: invalid NANO_NOFILE_LIMIT={recorded!r} in .env; "
+                    f"replacing with dynamically detected limit {auto_limit}."
+                )
+            elif host_cap is not None and (len(rec_stripped) > 9 or int(rec_stripped) > host_cap):
+                eprint(
+                    f"warning: recorded NANO_NOFILE_LIMIT={rec_stripped} in .env exceeds "
+                    f"detected container hard RLIMIT_NOFILE cap ({host_cap}); "
+                    f"clamping to {host_cap} so containers can start."
+                )
+                chosen = host_cap
+            elif len(rec_stripped) > 9:
+                eprint(
+                    f"warning: recorded NANO_NOFILE_LIMIT={rec_stripped} in .env is out of range; "
+                    f"clamping to {NANO_NOFILE_DESIRED}."
+                )
+                chosen = NANO_NOFILE_DESIRED
+            else:
+                chosen = int(rec_stripped)
+                is_auto = False
+        else:
+            eprint(
+                f"warning: invalid NANO_NOFILE_LIMIT={recorded!r} in .env; "
+                f"replacing with dynamically detected limit {auto_limit}."
+            )
+
+    if chosen < NANO_NOFILE_WARN_FLOOR:
+        eprint(
+            f"warning: container RLIMIT_NOFILE is low (NANO_NOFILE_LIMIT={chosen} < {NANO_NOFILE_WARN_FLOOR}); "
+            "nano/spool may hit open-file exhaustion under heavy ingest or search load."
+        )
+
+    want_auto = str(chosen) if is_auto else ""
+    updates: dict[str, str] = {}
+    if recorded != str(chosen):
+        updates["NANO_NOFILE_LIMIT"] = str(chosen)
+    if last_auto != want_auto:
+        updates["NANO_NOFILE_LIMIT_AUTO"] = want_auto
+
+    if updates and not getattr(ops, "dry_run", False):
+        ops.env_file.replace_many(updates)
+        ops.env = ops.env_file.values()
+        eprint(
+            f"note: recorded NANO_NOFILE_LIMIT={chosen} in .env "
+            f"(detected container RLIMIT_NOFILE cap: {detected or 'unknown'})."
+        )
+    return {
+        "action": "would update" if (updates and getattr(ops, "dry_run", False)) else ("updated" if updates else "unchanged"),
+        "limit": chosen,
+        "detected": detected or "unknown",
+        "updated_keys": list(updates),
+    }
+
+
 def backfill_single_node_env(args: argparse.Namespace, ops: "LocalOps") -> list[str]:
     """NAN-5470: the first change a single-node `nano upgrade` makes, right
     after the bundle signature is verified and before preflight, the
@@ -1379,8 +1684,10 @@ def backfill_single_node_env(args: argparse.Namespace, ops: "LocalOps") -> list[
     failed preflight, an abandoned run or a rollback keeps working. Role-split
     hosts are never written here (preflight refuses them without the shared
     values). Returns the generated key names (never values), for the journal."""
-    if args.inventory or ops.role_env or getattr(ops, "storage_engine", "clickhouse") == "nanostore":
+    if args.inventory or ops.role_env:
         return []
+    if getattr(ops, "storage_engine", "clickhouse") == "nanostore":
+        return list(ensure_nanostore_nofile_limit(ops).get("updated_keys", []))
     added = backfill_workload_identity_passwords(ops.env_file)
     if added:
         ops.env = ops.env_file.values()
@@ -1481,6 +1788,15 @@ def json_object(value: Any, label: str) -> dict[str, Any]:
 def safe_name(value: Any, label: str) -> str:
     if not isinstance(value, str) or not SAFE_NAME_RE.fullmatch(value):
         raise UpgradeError(f"{label} contains unsupported characters")
+    return value
+
+
+def safe_compose_project_name(value: Any) -> str:
+    if not isinstance(value, str) or not COMPOSE_PROJECT_NAME_RE.fullmatch(value):
+        raise UpgradeError(
+            "COMPOSE_PROJECT_NAME in .env must consist only of lowercase letters, digits, "
+            "hyphens, and underscores, starting with a letter or digit"
+        )
     return value
 
 
@@ -3830,16 +4146,21 @@ class Journal:
             for event in events
         )
 
+    @staticmethod
+    def _journal_paths(directory: pathlib.Path) -> list[pathlib.Path]:
+        """Return upgrade run journal files newest first, ignoring audit.jsonl."""
+        candidates = [
+            item for item in directory.glob("*.jsonl")
+            if item.stem != "audit"
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", item.stem)
+        ]
+        return sorted(candidates, key=lambda item: item.stat().st_mtime, reverse=True)
+
     def find_latest_incomplete(self) -> RunState | None:
         if not self.directory.exists():
             return None
         self.ensure_directory()
-        candidates = sorted(
-            self.directory.glob("upgrade-*.jsonl"),
-            key=lambda item: item.stat().st_mtime,
-            reverse=True,
-        )
-        for path in candidates:
+        for path in self._journal_paths(self.directory):
             events = self._events(path)
             if events and not self._terminal(events):
                 return RunState(path.stem, path, events)
@@ -3851,13 +4172,8 @@ class Journal:
         if not self.directory.exists():
             return []
         self.ensure_directory()
-        candidates = sorted(
-            self.directory.glob("upgrade-*.jsonl"),
-            key=lambda item: item.stat().st_mtime,
-            reverse=True,
-        )
         unfinished: list[RunState] = []
-        for path in candidates:
+        for path in self._journal_paths(self.directory):
             events = self._events(path)
             if events and not self._terminal(events):
                 unfinished.append(RunState(path.stem, path, events))
@@ -3873,12 +4189,7 @@ class Journal:
         if not self.directory.exists():
             raise UpgradeError("no completed upgrade journal exists")
         self.ensure_directory()
-        candidates = sorted(
-            self.directory.glob("upgrade-*.jsonl"),
-            key=lambda item: item.stat().st_mtime,
-            reverse=True,
-        )
-        for path in candidates:
+        for path in self._journal_paths(self.directory):
             events = self._events(path)
             if any(event.get("event") == "run_completed" for event in events) and not any(
                 event.get("event") == "rollback_completed" for event in events
@@ -4396,10 +4707,19 @@ class LocalOps:
                 compose = self.install_dir / "docker-compose.opensource.yml"
             if not compose.is_file():
                 raise UpgradeError("single-node compose file is missing")
-            arguments = self._with_preserved_compose_overlays([
+            compose_base = [
                 "docker", "compose", "--project-directory", str(compose.parent),
-                "--env-file", str(self.install_dir / ".env"), "-f", str(compose),
-            ])
+                "--env-file", str(self.install_dir / ".env"),
+            ]
+            project_name = self.env.get("COMPOSE_PROJECT_NAME", "").strip()
+            if project_name:
+                # Docker Compose v2 gives top-level `name:` (such as
+                # `name: nanosiem-nanostore` in deploy/compose/docker-compose.nanostore.yml)
+                # precedence over `COMPOSE_PROJECT_NAME` inside `--env-file` unless `-p`
+                # is passed explicitly on the CLI.
+                compose_base.extend(("-p", safe_compose_project_name(project_name)))
+            compose_base.extend(("-f", str(compose)))
+            arguments = self._with_preserved_compose_overlays(compose_base)
 
         # Kept separate from layout selection so the legacy-layout lane can
         # compose its production overlays without replacing this N-1 seam.
@@ -5400,6 +5720,7 @@ class LocalOps:
                 "NANO_VERSION", "NANO_IMAGE_PREFIX", "NANO_EDITION",
                 "NANO_STORAGE_ENGINE", "NANO_STORAGE_INPLACE", "NANO_OCSF_DATA_DIR",
                 "NANO_NANOSTORE_TOPOLOGY", "NANO_COMPOSE_OVERLAYS",
+                "NANO_NOFILE_LIMIT", "NANO_NOFILE_LIMIT_AUTO",
                 "NANO_SCHEMA_PROFILE", "NANO_TIERING", "NANO_COMPOSE_SUBNET",
                 "NANO_NGINX_CONF", "IMAGE_TAG",
             }
@@ -6196,6 +6517,8 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             )
 
         details: list[str] = []
+        fs_summary: list[dict[str, Any]] = []
+        first_shortfall: str | None = None
         for filesystem in filesystems.values():
             label = "+".join(str(item) for item in filesystem["labels"])
             available = int(filesystem["available"])
@@ -6204,15 +6527,27 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             safety = plan.safety_margin(sum(int(value) for value in mutation_sources.values())) \
                 if mutation_sources else 0
             required = needed + safety
-            if available < required:
+            sufficient = available >= required
+            fs_summary.append({
+                "label": label,
+                "available_bytes": available,
+                "needed_bytes": needed,
+                "safety_bytes": safety,
+                "required_bytes": required,
+                "sufficient": sufficient,
+            })
+            if not sufficient and first_shortfall is None:
                 missing = required - available
-                raise UpgradeError(
+                first_shortfall = (
                     f"{label} requires {_format_bytes(required)}, has {_format_bytes(available)}; "
                     f"missing {_format_bytes(missing)}; computed {plan.detail()}"
                 )
             details.append(
                 f"{label}={available}/{required}(working={needed},safety={safety})"
             )
+        self.last_disk_plan = {**plan.as_dict(), "filesystems": fs_summary}
+        if first_shortfall is not None:
+            raise UpgradeError(first_shortfall)
         return "; ".join(details) + f"; computed {plan.detail()}"
 
     def _ram_capacity_bytes(self) -> tuple[int, str]:
@@ -7362,9 +7697,14 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             )
         checks.extend(self._backup_key_checks())
         if manifest.get("source") == "registry":
+            control_tree_root = (
+                self.nano_cli.parent.parent
+                if getattr(self, "staged_control_tree", False)
+                else self.install_dir
+            )
             check(
                 "control-tree",
-                lambda: check_registry_control_tree(self.install_dir, str(manifest.get("version", ""))),
+                lambda: check_registry_control_tree(control_tree_root, str(manifest.get("version", ""))),
             )
             if not prepared:
                 login: list[str] = []
@@ -7470,7 +7810,10 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
                 "enrichment-control-tree",
                 lambda: check_enrichment_control_tree(
                     self.nano_cli.parent.parent
-                    if getattr(self, "legacy_layout", None) is not None
+                    if (
+                        getattr(self, "legacy_layout", None) is not None
+                        or getattr(self, "staged_control_tree", False)
+                    )
                     else self.install_dir
                 ),
             )
@@ -8460,6 +8803,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         filled_sizing_keys: list[str] = []
         bumped_api_mem_limit: dict[str, str] | None = None
         inplace_nanostore_overlay: dict[str, Any] | None = None
+        nanostore_nofile_limit: dict[str, Any] | None = None
         agentlane_gate: dict[str, Any] | None = None
         if getattr(self, "role_env", None):
             pinned_delivery_mode = pin_compatible_delivery_mode(self.env_file)
@@ -8486,6 +8830,14 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             # Refresh the copied in-place nano/spool overlay from the newly extracted bundle
             # before compose rollout so updated service limits and env reach already-cut-over hosts.
             inplace_nanostore_overlay = self._refresh_inplace_nanostore_overlay()
+            # NAN-6455: dynamically detect/clamp NANO_NOFILE_LIMIT for nano/spool
+            # after bundle images are loaded so bare-metal hosts keep 1048576 and
+            # unprivileged LXCs/low-cap hosts clamp cleanly before rollout.
+            nanostore_nofile_limit = (
+                ensure_nanostore_nofile_limit(self)
+                if getattr(self, "storage_engine", "clickhouse") == "nanostore"
+                else None
+            )
             # NAN-5880: before the ClickHouse rollout, which recreates
             # ClickHouse into the clickhouse-netns anchor and starts the gate.
             agentlane_gate = self._prepare_agentlane_gate()
@@ -8533,6 +8885,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             "filled_sizing_keys": filled_sizing_keys,
             "bumped_api_mem_limit": bumped_api_mem_limit,
             "inplace_nanostore_overlay": inplace_nanostore_overlay,
+            "nanostore_nofile_limit": nanostore_nofile_limit,
             "agentlane_gate": agentlane_gate,
         }
 
@@ -14172,6 +14525,7 @@ def upgrade_command(args: argparse.Namespace) -> int:
     ops = LocalOps(install_dir, nano_cli, runner)
     # NAN-5521: preflight's overlay check reports, never writes, on a dry run.
     ops.dry_run = bool(getattr(args, "dry_run", False))
+    ops.staged_control_tree = bool(getattr(args, "staged_control_tree", False))
     if args.test_license_rehearsal:
         if ops.edition != "enterprise":
             raise UpgradeError("--test-license-rehearsal is enterprise-only")
@@ -14564,8 +14918,17 @@ def upgrade_command(args: argparse.Namespace) -> int:
             )
             if isinstance(recorded_baseline, dict):
                 siem_health_before = recorded_baseline
+                siem_health_ok = True
+                siem_health_error = ""
             else:
-                siem_health_before = executors[postgres_nodes[0].name].siem_health()
+                try:
+                    siem_health_before = executors[postgres_nodes[0].name].siem_health()
+                    siem_health_ok = True
+                    siem_health_error = ""
+                except (UpgradeError, OSError, ValueError, json.JSONDecodeError) as error:
+                    siem_health_before = {"status": "unavailable"}
+                    siem_health_ok = False
+                    siem_health_error = str(error) or type(error).__name__
             # NAN-5528: what ClickHouse's error counters showed before the
             # upgrade touched anything, so the final gate can tell an error
             # burst the rollout caused from one that was already happening.
@@ -14576,11 +14939,18 @@ def upgrade_command(args: argparse.Namespace) -> int:
                     executors[node.name].clickhouse_error_counters
                     for node in node_sort(nodes, "clickhouse")
                 )
-            checks.append(Check(
-                "siem-health-baseline", True,
-                f"recorded pre-upgrade status {siem_health_before.get('status', 'unknown')}",
-                postgres_nodes[0].name,
-            ))
+            if siem_health_ok:
+                checks.append(Check(
+                    "siem-health-baseline", True,
+                    f"recorded pre-upgrade status {siem_health_before.get('status', 'unknown')}",
+                    postgres_nodes[0].name,
+                ))
+            else:
+                checks.append(Check(
+                    "siem-health-baseline", False,
+                    siem_health_error,
+                    postgres_nodes[0].name,
+                ))
             # NAN-5279 F1: preview each host's re-rendered configuration
             # (the upgrade publishes exactly this render after `prepare`).
             inventory_text = (
@@ -14619,15 +14989,37 @@ def upgrade_command(args: argparse.Namespace) -> int:
                         "To upgrade anyway and lose that text: --ack-event-text-loss (NANO_ACK_EVENT_TEXT_LOSS=1)",
                         postgres_nodes[0].name, warning=accept_text_loss,
                     ))
-            print_checks(checks)
-            for host, diff in render_diffs:
-                print(f"\n--- rendered configuration diff for {host} (applied by the upgrade) ---")
-                print(diff)
-            # Before anything changes, and again at the end.
+            json_output = bool(getattr(args, "json", False)) and bool(args.dry_run)
             allowlist_warnings = ip_allowlist_warnings(nodes, executors, runner)
             first_warnings = allowlist_warnings
             if report:
                 report, first_warnings = say_allowlist_line_once(report, allowlist_warnings)
+            if json_output:
+                passed = all(check.passed for check in checks)
+                payload: dict[str, Any] = {
+                    "passed": passed,
+                    "from_version": source_version,
+                    "target_version": target,
+                    "edition": ops.edition,
+                    "topology": "role_split_compose" if role_split else "single_compose",
+                    "storage_engine": getattr(ops, "storage_engine", "clickhouse"),
+                    "bundle_sha256": bundle_digest,
+                    "checks": [check.as_dict() for check in checks],
+                    "disk_plan": getattr(ops, "last_disk_plan", None),
+                    "config_diff": [
+                        {"host": host, "diff": diff} for host, diff in render_diffs
+                    ],
+                    "warnings": list(first_warnings),
+                }
+                if report:
+                    payload["pre_upgrade_report"] = report
+                print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+                return 0 if passed else 1
+            print_checks(checks)
+            for host, diff in render_diffs:
+                print(f"\n--- rendered configuration diff for {host} (applied by the upgrade) ---")
+                print(diff)
+            if report:
                 print()
                 print(report)
             for warning in first_warnings:
@@ -14645,7 +15037,11 @@ def upgrade_command(args: argparse.Namespace) -> int:
                 stuck_run = None
 
             if state is None:
-                run_id = f"upgrade-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+                requested_run_id = getattr(args, "run_id", None) or ""
+                if requested_run_id:
+                    run_id = requested_run_id
+                else:
+                    run_id = f"upgrade-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
                 state = journal.create(run_id, {
                     "bundle": str(bundle), "bundle_sha256": bundle_digest,
                     "installed_version": ops.version, "target_version": target, "edition": ops.edition,
@@ -14672,6 +15068,11 @@ def upgrade_command(args: argparse.Namespace) -> int:
                 started = state.latest("run_started") or {}
                 if started.get("target_version") != target or started.get("edition") != ops.edition:
                     raise UpgradeError("resume target does not match the journal")
+                requested_run_id = getattr(args, "run_id", None) or ""
+                if requested_run_id and requested_run_id != state.run_id:
+                    raise UpgradeError(
+                        f"--run-id {requested_run_id} does not match incomplete journal {state.run_id}"
+                    )
                 run_id = state.run_id
 
             # NAN-6046 review r2 P2-2: the upgrade's start on PostgreSQL's
@@ -15444,6 +15845,18 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--bundle")
     source.add_argument("--version")
     upgrade.add_argument("--dry-run", action="store_true")
+    upgrade.add_argument(
+        "--json", action="store_true",
+        help="with --dry-run, emit machine-readable JSON on stdout with no prose",
+    )
+    upgrade.add_argument(
+        "--staged-control-tree", action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    upgrade.add_argument(
+        "--run-id", default="",
+        help="explicit upgrade run identifier (8-128 chars: leading alphanumeric, then [A-Za-z0-9_-])",
+    )
     upgrade.add_argument("--skip-backup-I-understand", dest="skip_backup_I_understand", action="store_true")
     upgrade.add_argument("--resume", action="store_true")
     upgrade.add_argument("--abandon-incomplete", metavar="RUN_ID")
@@ -15565,27 +15978,47 @@ def main() -> int:
             raise UpgradeError("--timeout must be positive")
         return backup_set_command(args)
     if args.command == "upgrade":
-        if args.abandon_incomplete:
-            if args.bundle or args.version or args.resume or args.dry_run:
-                raise UpgradeError("--abandon-incomplete cannot be combined with an upgrade source, resume, or dry-run")
-            return abandon_command(args)
-        if args.abandon_reason:
-            raise UpgradeError("--abandon-reason requires --abandon-incomplete")
-        if not (args.bundle or args.version or args.resume):
-            raise UpgradeError("upgrade requires --bundle, --version, or --resume")
-        if args.version and not bundle_url_template():
-            # NAN-5812: refuse before any journal, lock or host work.
-            raise missing_bundle_source_error(args.version)
-        if args.timeout < 1:
-            raise UpgradeError("--timeout must be positive")
-        if args.allow_siem_health_regression is not None:
-            reason = args.allow_siem_health_regression.strip()
-            if not reason or len(reason) > 500 or any(ord(char) < 32 for char in reason):
-                raise UpgradeError(
-                    "--allow-siem-health-regression requires a 1-500 character audit reason"
-                )
-            args.allow_siem_health_regression = reason
-        return upgrade_command(args)
+        json_dry_run = bool(args.dry_run and getattr(args, "json", False))
+        try:
+            if getattr(args, "json", False) and not args.dry_run:
+                raise UpgradeError("--json is only supported with --dry-run")
+            if getattr(args, "staged_control_tree", False) and not args.dry_run:
+                raise UpgradeError("--staged-control-tree is only supported with --dry-run")
+            if getattr(args, "run_id", ""):
+                if (
+                    args.run_id.lower() == "audit"
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,127}", args.run_id)
+                ):
+                    raise UpgradeError(
+                        "--run-id must be 8-128 characters starting with an alphanumeric "
+                        "and matching [A-Za-z0-9][A-Za-z0-9_-]{7,127}"
+                    )
+            if args.abandon_incomplete:
+                if args.bundle or args.version or args.resume or args.dry_run:
+                    raise UpgradeError("--abandon-incomplete cannot be combined with an upgrade source, resume, or dry-run")
+                return abandon_command(args)
+            if args.abandon_reason:
+                raise UpgradeError("--abandon-reason requires --abandon-incomplete")
+            if not (args.bundle or args.version or args.resume):
+                raise UpgradeError("upgrade requires --bundle, --version, or --resume")
+            if args.version and not bundle_url_template():
+                # NAN-5812: refuse before any journal, lock or host work.
+                raise missing_bundle_source_error(args.version)
+            if args.timeout < 1:
+                raise UpgradeError("--timeout must be positive")
+            if args.allow_siem_health_regression is not None:
+                reason = args.allow_siem_health_regression.strip()
+                if not reason or len(reason) > 500 or any(ord(char) < 32 for char in reason):
+                    raise UpgradeError(
+                        "--allow-siem-health-regression requires a 1-500 character audit reason"
+                    )
+                args.allow_siem_health_regression = reason
+            return upgrade_command(args)
+        except Exception as error:
+            if json_dry_run:
+                print(json.dumps({"passed": False, "error": str(error), "checks": []}, sort_keys=True, separators=(",", ":")))
+                return 1
+            raise
     if args.command == "rollback":
         return rollback_command(args)
     return worker_command(args)

@@ -24,19 +24,26 @@ pub(crate) async fn lock_sign_in_changes(conn: &mut PgConnection) -> Result<(), 
 /// accepts, or through a linked, enabled SSO provider. Run it after the change,
 /// inside its transaction.
 pub(crate) async fn an_admin_can_sign_in(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
-    // The open edition has no SSO, and so no provider table.
-    let has_sso: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.oidc_providers') IS NOT NULL")
-            .fetch_one(&mut *conn)
-            .await?;
-    let (by_sso, unlinked) = if has_sso {
-        (
-            "EXISTS (SELECT 1 FROM oidc_providers p WHERE p.id = u.oidc_provider_id AND p.enabled)",
-            "NOT EXISTS (SELECT 1 FROM oidc_providers p WHERE p.id = u.oidc_provider_id)",
-        )
-    } else {
-        ("FALSE", "TRUE")
+    // The open edition has no SSO, and so no provider table. Gate the SQL
+    // referencing `oidc_providers` at compile time so open builds (and
+    // `open_core_relation_inventory`) never reference an enterprise-only table.
+    #[cfg(feature = "enterprise")]
+    let (by_sso, unlinked) = {
+        let has_sso: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.oidc_providers') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+        if has_sso {
+            (
+                "EXISTS (SELECT 1 FROM oidc_providers p WHERE p.id = u.oidc_provider_id AND p.enabled)",
+                "NOT EXISTS (SELECT 1 FROM oidc_providers p WHERE p.id = u.oidc_provider_id)",
+            )
+        } else {
+            ("FALSE", "TRUE")
+        }
     };
+    #[cfg(not(feature = "enterprise"))]
+    let (by_sso, unlinked) = ("FALSE", "TRUE");
     // Assembled only from the literals above.
     let sql = format!(
         r#"

@@ -10,6 +10,56 @@ import {
 } from '@/components/ui/markdown-transform-context';
 import { copyText } from '@/lib/clipboard';
 
+/**
+ * Disable GFM bare-URL / email autolink literals (`https://…`, `www.…`, `a@b`)
+ * while keeping GFM tables, strikethrough, task lists, and explicit Markdown
+ * links (`[label](url)`).
+ *
+ * `mdast-util-gfm-autolink-literal` runs `findAndReplace` AFTER CommonMark
+ * backslash unescaping, which would otherwise re-link attacker-controlled URLs
+ * that server producers (`case_content.rs::escape_line`) explicitly escaped
+ * (e.g. `https\:\/\/c2\.evil`). Keeping bare URLs inert prevents accidental
+ * clicks on C2/phishing IOCs inside SIEM narratives.
+ */
+function remarkDisableGfmAutolinks(this: { data: () => object }) {
+  const data = this.data() as {
+    fromMarkdownExtensions?: unknown[];
+    micromarkExtensions?: unknown[];
+  };
+  const fromExts = data.fromMarkdownExtensions;
+  if (Array.isArray(fromExts)) {
+    for (let i = 0; i < fromExts.length; i++) {
+      const ext = fromExts[i];
+      if (Array.isArray(ext)) {
+        fromExts[i] = ext.filter(
+          (e) =>
+            !(
+              e &&
+              typeof e === 'object' &&
+              'enter' in e &&
+              (e as { enter?: Record<string, unknown> }).enter?.literalAutolink
+            ),
+        );
+      } else if (
+        ext &&
+        typeof ext === 'object' &&
+        'enter' in ext &&
+        (ext as { enter?: Record<string, unknown> }).enter?.literalAutolink
+      ) {
+        fromExts[i] = {};
+      }
+    }
+  }
+  const mmExts = data.micromarkExtensions;
+  if (Array.isArray(mmExts)) {
+    mmExts.push({
+      disable: { null: ['wwwAutolink', 'protocolAutolink', 'emailAutolink'] },
+    });
+  }
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkDisableGfmAutolinks];
+
 interface MarkdownProps {
   children: string;
   className?: string;
@@ -47,7 +97,7 @@ export function Markdown({ children, className, onRunQuery, transformChildren }:
   return (
     <div className={className}>
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={REMARK_PLUGINS}
       components={{
         h1: ({ children }) => <h2 className="text-base font-bold text-foreground mt-4 mb-1.5">{wrap(children)}</h2>,
         h2: ({ children }) => <><hr className="my-2 border-border/30" /><h3 className="text-sm font-bold text-foreground mb-1">{wrap(children)}</h3></>,
@@ -55,6 +105,12 @@ export function Markdown({ children, className, onRunQuery, transformChildren }:
         h4: ({ children }) => <h4 className="text-xs font-semibold text-foreground mt-2 mb-0.5">{wrap(children)}</h4>,
         p: ({ children }) => <p className="my-1 leading-relaxed">{wrap(children)}</p>,
         strong: ({ children }) => <strong className="font-semibold text-foreground">{wrap(children)}</strong>,
+        em: ({ children }) => <em className="italic">{wrap(children)}</em>,
+        blockquote: ({ children }) => (
+          <blockquote className="my-1.5 border-l-2 border-border pl-3 text-muted-foreground">
+            {children}
+          </blockquote>
+        ),
         a: ({ href, children }) => {
           // Only allow same-origin paths and https. Skip entity tokenization
           // inside the anchor body — EntityChip renders its own <a>, and
@@ -83,7 +139,7 @@ export function Markdown({ children, className, onRunQuery, transformChildren }:
         li: ({ children }) => (
           <li className="flex gap-1.5 list-none text-foreground text-xs leading-normal">
             <span className="shrink-0">•</span>
-            <span>{wrap(children)}</span>
+            <span className="min-w-0">{wrap(children)}</span>
           </li>
         ),
         hr: () => <hr className="my-2 border-border" />,
@@ -106,15 +162,17 @@ export function Markdown({ children, className, onRunQuery, transformChildren }:
 }
 
 /**
- * NAN-5691: which links render as links. `internal` = a same-origin path
- * (`/x`, never the protocol-relative `//host`, nor `/\host` which browsers
- * also treat as one); `external` = https only. Anything else (http:, mailto:,
+ * NAN-5691 / NAN-6463: which links render as links. `internal` = a same-origin
+ * path (`/x`, never protocol-relative `//host`, nor `/\host` / `/%5Chost`
+ * since `mdast-util-to-hast` percent-encodes `\` to `%5C` and browsers treat
+ * leading `/\` as protocol-relative); `external` = https only (also rejecting
+ * leading `/`, `\`, or `%5C` after `https://`). Anything else (http:, mailto:,
  * javascript:, data:, relative `x/y`) renders as plain text.
  */
 function linkKind(href: string | undefined): 'internal' | 'external' | null {
   if (!href) return null;
-  if (href.startsWith('/') && !href.startsWith('//') && !href.startsWith('/\\')) return 'internal';
-  if (/^https:\/\/[^/\\]/i.test(href)) return 'external';
+  if (href.startsWith('/') && !/^\/(?:\/|\\|%5c)/i.test(href)) return 'internal';
+  if (/^https:\/\/(?![/\\]|%5c)/i.test(href)) return 'external';
   return null;
 }
 
@@ -158,6 +216,7 @@ function CodeBlock({
           </span>
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={handleCopy}
               className="text-[10px] text-muted-foreground hover:text-foreground transition-colors"
             >
@@ -165,6 +224,7 @@ function CodeBlock({
             </button>
             {showRun && (
               <button
+                type="button"
                 onClick={handleRun}
                 className="text-[10px] text-primary hover:text-primary/80 font-medium transition-colors"
               >

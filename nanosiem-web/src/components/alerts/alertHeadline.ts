@@ -28,19 +28,146 @@ export type HeadlineAlertInput = Pick<
 > & {
   id?: string;
   source_id?: string;
+  source_types?: string[];
   severity?: Alert['severity'];
   status?: Alert['status'];
   created_at?: string;
   headline?: string;
   summary?: string;
   title?: string;
+  /** Optional enriched hunt title (from `GET /api/hunts/leads/:id`) for hunt findings. */
+  hunt_title?: string;
+  /** Optional entity value (e.g. from hunt lead or alert payload). */
+  entity_value?: string;
 };
+
+export type AlertFactEntityType =
+  | 'user'
+  | 'role'
+  | 'email'
+  | 'host'
+  | 'ip'
+  | 'process'
+  | 'domain'
+  | 'file'
+  | 'hash'
+  | 'url'
+  | 'cloud_account';
 
 export interface AlertFact {
   label: string;
   value: string;
   multiline?: boolean;
   field?: string;
+  entityType?: AlertFactEntityType;
+}
+
+const SAFE_HUNT_LEAD_ID_RE = /^lead_[0-9a-zA-Z_-]{1,64}$/;
+const UUID_VALUE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+const IPV6_HEXTET_RE = /^[0-9a-f]{1,4}$/i;
+
+/**
+ * Strict RFC 4291 IPv6 literal validation (including IPv4-mapped forms like
+ * `::ffff:10.10.1.20`). Rejects wall-clock times (`12:34:56`), MAC addresses
+ * (`aa:bb:cc:dd:ee:ff`), `:::`, and multiple `::` compressions (`1::2::3`).
+ */
+export function isExactIpv6Literal(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || !s.includes(':') || s.includes(':::')) return false;
+  if (!/^[0-9a-f:.]+$/i.test(s)) return false;
+
+  const halves = s.split('::');
+  if (halves.length > 2) return false;
+
+  const isCompressed = halves.length === 2;
+  const parseSide = (part: string, allowIpv4Tail: boolean): number | null => {
+    if (part === '') return 0;
+    const segments = part.split(':');
+    let groupCount = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg) return null;
+      if (seg.includes('.')) {
+        if (!allowIpv4Tail || i !== segments.length - 1 || !IPV4_EXACT_RE.test(seg)) {
+          return null;
+        }
+        groupCount += 2;
+      } else if (IPV6_HEXTET_RE.test(seg)) {
+        groupCount += 1;
+      } else {
+        return null;
+      }
+    }
+    return groupCount;
+  };
+
+  if (isCompressed) {
+    const left = parseSide(halves[0], false);
+    const right = parseSide(halves[1], true);
+    if (left === null || right === null) return false;
+    // `::` must elide at least one 16-bit group, so explicit groups must be <= 7.
+    return left + right <= 7;
+  }
+
+  const total = parseSide(halves[0], true);
+  return total === 8;
+}
+
+/**
+ * True for internal engine/hunt/match bookkeeping keys (`_hunt_*`, `_match_*`,
+ * `_nano_*`, any leading-underscore segment, or `origin_source_types*`) that
+ * must stay out of analyst facts, tables, and field lists (while remaining in Raw JSON).
+ */
+export function isHiddenInternalKey(rawKey: string): boolean {
+  if (!rawKey) return true;
+  if (isInternalBookkeepingField(rawKey)) return true;
+  if (rawKey.startsWith('_')) return true;
+  for (const segment of rawKey.split('.')) {
+    if (segment.startsWith('_')) return true;
+  }
+  return false;
+}
+
+/** True when an alert originated from the Hunts escalation pipeline. */
+export function isHuntFindingAlert(
+  alert: Pick<HeadlineAlertInput, 'kind' | 'source_id'> | null | undefined,
+): boolean {
+  if (!alert) return false;
+  if (alert.kind === 'hunt_finding') return true;
+  const sid = typeof alert.source_id === 'string' ? alert.source_id.trim() : '';
+  return SAFE_HUNT_LEAD_ID_RE.test(sid);
+}
+
+/**
+ * Resolve and validate the originating hunt lead TypeID (`lead_...`) for a hunt
+ * finding alert. Rejects unsafe path characters so callers can safely link to
+ * `/hunts/leads/${encodeURIComponent(leadId)}`.
+ */
+export function resolveHuntLeadId(
+  alert: Partial<Pick<HeadlineAlertInput, 'kind' | 'source_id' | 'matched_events'>> | null | undefined,
+): string | null {
+  if (!alert) return null;
+  const sid = typeof alert.source_id === 'string' ? alert.source_id.trim() : '';
+  if (SAFE_HUNT_LEAD_ID_RE.test(sid)) return sid;
+  if (alert.kind === 'hunt_finding' && Array.isArray(alert.matched_events)) {
+    for (const ev of alert.matched_events) {
+      if (!ev || typeof ev !== 'object') continue;
+      for (const key of ['lead_id', '_hunt_lead_id'] as const) {
+        const candidate = (ev as Record<string, unknown>)[key];
+        if (typeof candidate === 'string' && SAFE_HUNT_LEAD_ID_RE.test(candidate.trim())) {
+          return candidate.trim();
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** True when a trimmed value is solely an IPv4 or IPv6 literal. */
+export function isExactIpLiteral(raw: string): boolean {
+  const s = raw.trim();
+  return IPV4_EXACT_RE.test(s) || isExactIpv6Literal(s);
 }
 
 export interface AlertOwnerDisplay {
@@ -259,7 +386,25 @@ const ERROR_PATHS = [
   'status_detail',
 ] as const;
 
+const SOURCE_PATHS = [
+  'metadata.log_source',
+  'source_type',
+  'metadata.product.name',
+] as const;
+
 const SKIP_AGGREGATE_FACT_KEYS = new Set([
+  'id',
+  'event_id',
+  'event_uid',
+  'uuid',
+  'canonical_event_id',
+  'metadata.uid',
+  'alert_id',
+  'rule_id',
+  'source_id',
+  'case_id',
+  'tenant_id',
+  'org_id',
   'time',
   'timestamp',
   'time_dt',
@@ -428,6 +573,49 @@ function extractExplicitHeadline(alert: HeadlineAlertInput): string | undefined 
   return undefined;
 }
 
+function clipHeadlineSnippet(raw: string, maxLen = 88): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  const slice = collapsed.slice(0, maxLen - 1).trimEnd();
+  return `${slice}…`;
+}
+
+function extractFirstSourceLabel(
+  alert: HeadlineAlertInput,
+  events: readonly Record<string, unknown>[],
+): string | undefined {
+  const fromEvents = firstStringAcross(events, SOURCE_PATHS)?.value;
+  if (fromEvents) return fromEvents;
+  if (Array.isArray(alert.source_types)) {
+    for (const s of alert.source_types) {
+      if (typeof s === 'string' && s.trim() && !s.startsWith('_')) {
+        return s.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Pick the most descriptive `message` across matched events for headline fallback
+ * when structured OCSF fields and `rule_name` are absent. Prefers a descriptive
+ * multi-token message (e.g. a command summary) over a bare IP/token when both exist.
+ */
+function extractMessageHeadlineSnippet(events: readonly Record<string, unknown>[]): string | undefined {
+  let fallback: string | undefined;
+  for (const ev of events) {
+    const msg = readCleanString(ev, 'message');
+    if (!msg || msg.startsWith('{') || msg.startsWith('[')) continue;
+    const collapsed = msg.replace(/\s+/g, ' ').trim();
+    if (!collapsed || UUID_VALUE_RE.test(collapsed)) continue;
+    if (!fallback) fallback = collapsed;
+    if (!isExactIpLiteral(collapsed) && collapsed.includes(' ')) {
+      return clipHeadlineSnippet(collapsed);
+    }
+  }
+  return fallback ? clipHeadlineSnippet(fallback) : undefined;
+}
+
 /**
  * Derive a concise, event-first headline stating what happened, using only real
  * data present in the alert and its matched events. Never fabricates fields and
@@ -439,6 +627,7 @@ export function deriveAlertHeadline(alert: HeadlineAlertInput): string {
     : [];
   const first = events[0];
   const eventCount = alert.matched_event_count ?? events.length;
+  const isHunt = isHuntFindingAlert(alert);
 
   // 1. Observability monitor alerts have their own parsed monitor title.
   if (alert.kind === 'metric_monitor' || alert.kind === 'slo' || alert.kind === 'synthetic') {
@@ -465,8 +654,21 @@ export function deriveAlertHeadline(alert: HeadlineAlertInput): string {
   const user = rawUser ? shortenArn(rawUser) : undefined;
   const host = firstStringAcross(events, HOST_PATHS)?.value;
   const srcIp = firstStringAcross(events, SRC_IP_PATHS)?.value;
-  const entity = first ? readCleanString(first, 'entity') : undefined;
+  const entity =
+    (typeof alert.entity_value === 'string' && alert.entity_value.trim()
+      ? alert.entity_value.trim()
+      : undefined) ||
+    (first ? readCleanString(first, 'entity') : undefined);
   const subject = user || entity || host || srcIp;
+
+  // 3b. Hunt finding with an enriched hunt title always leads with that title.
+  const huntTitle = typeof alert.hunt_title === 'string' ? alert.hunt_title.trim() : '';
+  if (isHunt && huntTitle) {
+    if (subject && !huntTitle.toLowerCase().includes(subject.toLowerCase())) {
+      return `${huntTitle} (${subject})`;
+    }
+    return huntTitle;
+  }
 
   const apiOp = firstStringAcross(events, ['api.operation', 'api_operation', 'eventName'])?.value;
   const processName = firstStringAcross(events, PROCESS_PATHS)?.value;
@@ -525,13 +727,32 @@ export function deriveAlertHeadline(alert: HeadlineAlertInput): string {
     return `${humanized} on ${shortFile}`;
   }
 
-  // 10. Aggregate / generic rule fallback paired with primary entity.
+  // 10. Hunt finding, rule name, message, and source fallbacks.
   const humanizedRule = alert.rule_name ? humanizeRuleName(alert.rule_name) : undefined;
+  const sourceLabel = extractFirstSourceLabel(alert, events);
+  const messageSnippet = extractMessageHeadlineSnippet(events);
+
+  if (isHunt) {
+    if (humanizedRule && humanizedRule.toLowerCase() !== 'hunt finding') {
+      return subject ? `${subject} triggered ${humanizedRule}` : humanizedRule;
+    }
+    if (subject) return `Hunt finding for ${subject}`;
+    if (messageSnippet) {
+      return isExactIpLiteral(messageSnippet)
+        ? `Hunt finding on ${messageSnippet}`
+        : `Hunt finding: ${messageSnippet}`;
+    }
+    if (sourceLabel) return `Hunt finding in ${sourceLabel}`;
+    return 'Hunt finding';
+  }
+
   if (subject && humanizedRule) {
     return `${subject} triggered ${humanizedRule}`;
   }
   if (humanizedRule) return humanizedRule;
   if (subject) return `Detection alert for ${subject}`;
+  if (messageSnippet) return messageSnippet;
+  if (sourceLabel) return `Alert in ${sourceLabel}`;
   return 'Detection alert';
 }
 
@@ -552,11 +773,21 @@ export function extractAlertFacts(
   const usedValues = new Set<string>();
   const usedFields = new Set<string>();
 
-  const pushFact = (label: string, value: string, opts?: { multiline?: boolean; field?: string }) => {
+  const pushFact = (
+    label: string,
+    value: string,
+    opts?: { multiline?: boolean; field?: string; entityType?: AlertFactEntityType },
+  ) => {
     if (facts.length >= maxFacts) return;
     const trimmed = value.trim();
     if (!trimmed) return;
-    facts.push({ label, value: trimmed, multiline: opts?.multiline, field: opts?.field });
+    facts.push({
+      label,
+      value: trimmed,
+      multiline: opts?.multiline,
+      field: opts?.field,
+      entityType: opts?.entityType,
+    });
     usedValues.add(trimmed.toLowerCase());
     if (opts?.field) usedFields.add(opts.field);
   };
@@ -565,37 +796,45 @@ export function extractAlertFacts(
   const userHit = firstStringAcross(validEvents, USER_PATHS);
   const rawArn = userHit?.value.startsWith('arn:') ? userHit.value : undefined;
   if (userHit) {
-    pushFact('Account', shortenArn(userHit.value), { field: userHit.field });
+    pushFact('Account', shortenArn(userHit.value), { field: userHit.field, entityType: 'user' });
   }
 
   // Role (explicit or extracted from STS assumed-role ARN)
   const roleHit = firstStringAcross(validEvents, ROLE_PATHS);
   const derivedRole = roleHit?.value || (rawArn ? extractRoleFromArn(rawArn) : undefined);
   if (derivedRole && derivedRole.toLowerCase() !== userHit?.value.toLowerCase()) {
-    pushFact('Role', derivedRole, { field: roleHit?.field });
+    pushFact('Role', derivedRole, { field: roleHit?.field, entityType: 'role' });
   }
 
   // Host (if distinct from account)
   const hostHit = firstStringAcross(validEvents, HOST_PATHS);
   if (hostHit && !usedValues.has(hostHit.value.toLowerCase())) {
-    pushFact('Host', hostHit.value, { field: hostHit.field });
+    pushFact('Host', hostHit.value, { field: hostHit.field, entityType: 'host' });
   }
 
   // Source IP
   const srcIpHit = firstStringAcross(validEvents, SRC_IP_PATHS);
   if (srcIpHit && !usedValues.has(srcIpHit.value.toLowerCase())) {
-    pushFact('From', srcIpHit.value, { field: srcIpHit.field });
+    pushFact('From', srcIpHit.value, { field: srcIpHit.field, entityType: 'ip' });
   }
 
-  // Destination (hostname or IP + optional port)
+  // Destination (hostname or IP + optional port; bracket IPv6 literals per RFC 3986)
   const dstHostHit = firstStringAcross(validEvents, DST_HOST_PATHS);
   const dstIpHit = firstStringAcross(validEvents, DST_IP_PATHS);
   const dstBase = dstHostHit?.value || dstIpHit?.value;
   if (dstBase && !usedValues.has(dstBase.toLowerCase())) {
     const port = readCleanNumber(validEvents[0], 'dst_endpoint.port')
       ?? readCleanNumber(validEvents[0], 'dest_port');
-    const formattedDst = port != null && port > 0 ? `${dstBase}:${port}` : dstBase;
-    pushFact('Target', formattedDst, { field: dstHostHit?.field || dstIpHit?.field });
+    const formattedDst =
+      port != null && port > 0
+        ? isExactIpv6Literal(dstBase)
+          ? `[${dstBase}]:${port}`
+          : `${dstBase}:${port}`
+        : dstBase;
+    pushFact('Target', formattedDst, {
+      field: dstHostHit?.field || dstIpHit?.field,
+      entityType: dstHostHit ? 'host' : 'ip',
+    });
   }
 
   // Action / Operation
@@ -607,7 +846,7 @@ export function extractAlertFacts(
   // Process & Command
   const procHit = firstStringAcross(validEvents, PROCESS_PATHS);
   if (procHit && !usedValues.has(procHit.value.toLowerCase())) {
-    pushFact('Process', procHit.value, { field: procHit.field });
+    pushFact('Process', procHit.value, { field: procHit.field, entityType: 'process' });
   }
   const cmdHit = firstStringAcross(validEvents, CMD_PATHS);
   if (cmdHit && !usedValues.has(cmdHit.value.toLowerCase())) {
@@ -641,13 +880,18 @@ export function extractAlertFacts(
 
   const fileHit = firstStringAcross(validEvents, FILE_PATHS);
   if (fileHit && !usedValues.has(fileHit.value.toLowerCase())) {
-    pushFact('File', fileHit.value, { field: fileHit.field });
+    pushFact('File', fileHit.value, { field: fileHit.field, entityType: 'file' });
   }
 
   const urlHit = firstStringAcross(validEvents, URL_PATHS);
   if (urlHit && !usedValues.has(urlHit.value.toLowerCase())) {
-    const label = urlHit.field === 'query.hostname' ? 'Domain' : 'URL';
-    pushFact(label, urlHit.value, { field: urlHit.field });
+    const isDomainField =
+      urlHit.field === 'query.hostname' || urlHit.field === 'http_request.url.hostname';
+    const label = isDomainField ? 'Domain' : 'URL';
+    pushFact(label, urlHit.value, {
+      field: urlHit.field,
+      entityType: isDomainField ? 'domain' : 'url',
+    });
   }
 
   // Error / Status
@@ -668,17 +912,21 @@ export function extractAlertFacts(
     for (const [key, raw] of Object.entries(validEvents[0])) {
       if (facts.length >= targetMin) break;
       if (
-        key.startsWith('_') ||
         usedFields.has(key) ||
         SKIP_AGGREGATE_FACT_KEYS.has(key) ||
-        isInternalBookkeepingField(key)
+        isHiddenInternalKey(key)
       ) {
         continue;
       }
       let formatted: string | undefined;
       if (typeof raw === 'string') {
         const trimmed = raw.trim();
-        if (trimmed && trimmed !== '-' && !isEmptyJsonContainerString(trimmed)) {
+        if (
+          trimmed &&
+          trimmed !== '-' &&
+          !isEmptyJsonContainerString(trimmed) &&
+          !(UUID_VALUE_RE.test(trimmed) && /(?:^|[._])(?:id|uid|uuid)$/i.test(key))
+        ) {
           formatted = trimmed;
         }
       } else if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -703,6 +951,21 @@ export function extractAlertFacts(
         .map((w, idx) => (idx === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w))
         .join(' ');
       pushFact(label, formatted, { field: key });
+    }
+  }
+
+  // Log source fallback when slots remain (surfaces `source_type` / `metadata.log_source`
+  // on sparse evidence rows without ever falling back to bare event UUIDs).
+  if (facts.length < maxFacts) {
+    const sources = collectStringsAcross(validEvents, SOURCE_PATHS, 4);
+    if (sources.values.length > 0) {
+      const value =
+        sources.totalUnique > sources.values.length
+          ? `${sources.values.join(', ')} (+${sources.totalUnique - sources.values.length} more)`
+          : sources.values.join(', ');
+      if (!usedValues.has(value.toLowerCase())) {
+        pushFact('Source', value, { field: sources.field });
+      }
     }
   }
 
@@ -793,6 +1056,8 @@ export function extractEventSummary(
     firstStringAcross([event], ACTION_PATHS)?.value ||
     firstStringAcross([event], PROCESS_PATHS)?.value ||
     firstStringAcross([event], ['query.hostname', 'http_request.url.path', 'class_name'])?.value ||
+    extractMessageHeadlineSnippet([event]) ||
+    firstStringAcross([event], SOURCE_PATHS)?.value ||
     'Matched event';
 
   const rawUser = firstStringAcross([event], USER_PATHS)?.value;
@@ -809,18 +1074,22 @@ export function extractEventSummary(
   return { time, action, context };
 }
 
-/** Flatten non-internal event fields into sorted key/value pairs for expanded sample inspection. */
+/** Flatten non-internal event fields into deduplicated sorted key/value pairs for expanded sample inspection. */
 export function flattenEventFields(
   event: Record<string, unknown>,
 ): Array<[string, string]> {
-  const out: Array<[string, string]> = [];
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return [];
+  const entries = new Map<string, string>();
+  const recordEntry = (key: string, val: string) => {
+    if (!entries.has(key)) entries.set(key, val);
+  };
   const walk = (obj: Record<string, unknown>, prefix: string, depth: number) => {
     for (const [k, v] of Object.entries(obj)) {
       const fullKey = prefix ? `${prefix}.${k}` : k;
-      if (k.startsWith('_') || isInternalBookkeepingField(fullKey)) continue;
+      if (isHiddenInternalKey(k) || isHiddenInternalKey(fullKey)) continue;
       if (v === null || v === undefined) continue;
       if (isPlainObject(v)) {
-        if (depth < 3 && Object.keys(v).length > 0) {
+        if (depth < 6 && Object.keys(v).length > 0) {
           walk(v, fullKey, depth + 1);
         }
         continue;
@@ -828,18 +1097,27 @@ export function flattenEventFields(
       if (Array.isArray(v)) {
         if (v.length === 0) continue;
         const formatted = v
-          .map((item) => (typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)))
+          .map((item) => {
+            if (typeof item === 'object' && item !== null) {
+              try {
+                return JSON.stringify(item);
+              } catch {
+                return String(item);
+              }
+            }
+            return String(item);
+          })
           .join(', ');
-        if (formatted.trim()) out.push([fullKey, formatted]);
+        if (formatted.trim()) recordEntry(fullKey, formatted);
         continue;
       }
       const str = String(v).trim();
       if (!str || isEmptyJsonContainerString(str)) continue;
-      out.push([fullKey, str]);
+      recordEntry(fullKey, str);
     }
   };
   walk(event, '', 0);
-  return out.sort((a, b) => a[0].localeCompare(b[0]));
+  return [...entries.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
 function alertCreatedMs(iso: string): number {

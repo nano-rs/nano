@@ -13444,6 +13444,7 @@ pub(crate) mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let spec_default = detection_rule_to_nano_spec(&rule, 15, "default");
@@ -13737,6 +13738,7 @@ pub(crate) mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let rep1 = processor
@@ -13906,6 +13908,7 @@ pub(crate) mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let alerts = crate::handlers::evaluate_nano_dataset_rule(
@@ -15074,6 +15077,7 @@ pub(crate) mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         }
     }
 
@@ -15232,10 +15236,11 @@ pub(crate) mod tests {
     async fn r3_7_nanostore_gdpr_jobs_retry_until_every_node_is_clean_and_carry_no_plaintext() {
         use axum::{extract::State, routing::post, Json, Router};
         use std::sync::{Arc, Mutex};
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-            eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("sched").await else {
+            eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
         let _ = sqlx::query("DROP TABLE IF EXISTS nanostore_gdpr_erase_jobs").execute(&pool).await;
         let _ = sqlx::query("DROP TABLE IF EXISTS gdpr_erasure_tombstones").execute(&pool).await;
@@ -16807,6 +16812,7 @@ mod r3_13_source_timezone_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let plan = super::plan_nano_rule_window(&rule, now, 15, 720);
@@ -17336,6 +17342,7 @@ mod r3_13_source_timezone_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         // P1 #11: `tenant=` / `tenant:` tag honored symmetrically with Tier-0; untagged falls back.
@@ -17575,9 +17582,10 @@ mod r3_13_source_timezone_tests {
 
     #[tokio::test]
     async fn astra_p0_09_gdpr_job_scrubs_pg_tier0_signals_and_findings_outbox_before_done() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("sched").await else {
             return;
         };
+        let url = test_db.url.clone();
         use axum::{routing::post, Json, Router};
         use nanosiem_core::gdpr::nanostore_jobs;
 
@@ -17871,9 +17879,10 @@ mod r3_13_source_timezone_tests {
             tier0_rule.delete_sql
         );
 
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("sched").await else {
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(&url)

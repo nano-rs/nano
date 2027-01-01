@@ -57,17 +57,79 @@ describe('profileEntityFilter (Investigate)', () => {
 });
 
 describe('withAssetIdentity', () => {
-  it('includes the primary FQDN even when identities only carry the short name', () => {
+  it('includes the primary FQDN even when identities only carry the short name, and never ORs users on host drilldowns', () => {
     const out = withAssetIdentity(
       {},
-      [{ hostname: 'ir-wks-01', user: 'mallory' }],
+      [
+        { hostname: 'ir-wks-01', ip: '10.10.1.20', user: 'SYSTEM' },
+        { hostname: 'ir-wks-01', ip: '10.10.1.21', reassignment_suspected: true },
+        { hostname: 'ir-wks-01', ip: '10.10.1.22', identity_source: 'network_observed' },
+        { hostname: 'ir-wks-01', ip: '0.0.0.0', user: 'unknown' },
+        { ip: '10.10.1.23' },
+        { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'mallory' },
+      ],
       { field: 'src_host', value: 'ir-wks-01.corp.local' },
       'ocsf',
     );
     const clause = String(out._identityClause);
     expect(clause).toContain('device.hostname="ir-wks-01.corp.local"');
     expect(clause).toContain('device.hostname="ir-wks-01"');
+    expect(clause).toContain('device.ip="10.10.1.20"');
     expect(clause).not.toContain('src_host=');
+    expect(clause).not.toContain('SYSTEM');
+    expect(clause).not.toContain('mallory');
+    expect(clause).not.toContain('ws06');
+    expect(clause).not.toContain('10.10.1.21');
+    expect(clause).not.toContain('10.10.1.22');
+    expect(clause).not.toContain('10.10.1.23');
+    expect(clause).not.toContain('10.10.2.15');
+    expect(clause).not.toContain('0.0.0.0');
+  });
+
+  it('scopes user drilldowns to matching principal aliases only (no SYSTEM, hosts, or IPs)', () => {
+    const out = withAssetIdentity(
+      {},
+      [
+        { hostname: 'web01.corp.local', ip: '10.10.1.20', user: 'SYSTEM' },
+        { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'CORP\\adm.r.cruz' },
+        { hostname: 'ws06.corp.local', ip: '10.10.2.15', user: 'alice' },
+      ],
+      { field: 'user.name', value: 'adm.r.cruz' },
+      'ocsf',
+    );
+    const clause = String(out._identityClause);
+    expect(clause).toContain('user.name="adm.r.cruz"');
+    expect(clause).toContain('CORP\\\\adm.r.cruz');
+    expect(clause).not.toContain('SYSTEM');
+    expect(clause).not.toContain('alice');
+    expect(clause).not.toContain('web01');
+    expect(clause).not.toContain('10.10.1.20');
+  });
+
+  it('scopes IP drilldowns to matching routable IP + verified host only, and refuses 0.0.0.0 expansion', () => {
+    const identities = [
+      { ip: '10.10.1.20', hostname: 'web01.corp.local', user: 'SYSTEM' },
+      { ip: '10.10.1.20', hostname: 'net-host', identity_source: 'network_observed' },
+      { ip: '10.10.1.20', hostname: 'stale-host', reassignment_suspected: true },
+      { hostname: 'ip-less-host' },
+      { ip: '10.10.2.15', hostname: 'ws06.corp.local' },
+    ];
+    const ok = String(
+      withAssetIdentity({}, identities, { field: 'device.ip', value: '10.10.1.20' }, 'ocsf')._identityClause,
+    );
+    expect(ok).toContain('device.ip="10.10.1.20"');
+    expect(ok).toContain('device.hostname="web01.corp.local"');
+    expect(ok).not.toContain('SYSTEM');
+    expect(ok).not.toContain('net-host');
+    expect(ok).not.toContain('stale-host');
+    expect(ok).not.toContain('ip-less-host');
+    expect(ok).not.toContain('ws06');
+
+    const nonRoutable = String(
+      withAssetIdentity({}, identities, { field: 'src_endpoint.ip', value: '0.0.0.0' }, 'ocsf')._identityClause,
+    );
+    expect(nonRoutable).toContain('0.0.0.0');
+    expect(nonRoutable).not.toContain('web01');
   });
 
   it('classifies primary identifier fields', () => {

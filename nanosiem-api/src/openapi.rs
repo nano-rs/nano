@@ -198,6 +198,7 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::lookup::LookupApiDoc::openapi(),
         handlers::rule_repositories::RuleRepositoriesApiDoc::openapi(),
         handlers::detection_code_targets::DetectionCodeTargetsApiDoc::openapi(),
+        handlers::git_integrations::GitIntegrationsApiDoc::openapi(),
         handlers::parser_repositories::ParserRepositoriesApiDoc::openapi(),
         handlers::marketplace::MarketplaceApiDoc::openapi(),
         #[cfg(feature = "enterprise")]
@@ -1080,8 +1081,26 @@ mod tests {
         // v2.7.7 NAN-6301 Single-use cryptographic user invite links (+4 shared paths in both editions):
         // POST /api/users/invite, POST /api/users/{id}/invite, POST /api/auth/invite/preview,
         // POST /api/auth/invite/accept -> enterprise 899 / open 501.
+        // v2.7.8 NAN-6444 Detection rule canary attack fixtures replay (+1 shared path in both editions):
+        // POST /api/rules/{id}/canaries/test -> enterprise 900 / open 503.
+        // v2.7.8 NAN-6442 Unified Customer Git/GitHub SIEM Integration (+8 shared paths in both editions):
+        // /api/git/integrations, /api/git/integrations/{id}, /test, /sync, /runs,
+        // /github-app/manifest, /github-app/callback, /api/webhooks/github -> enterprise 908 / open 511.
+        // v2.7.8 NAN-6445 Tier-1 Decision AI deterministic 5% blind audit precision (+1 enterprise path):
+        // GET /api/settings/decision-ai/audit-precision -> enterprise 909 / open 511.
+        // v2.7.8 NAN-6446 Progressive Crystallization scorecard (+1 enterprise path):
+        // GET /api/tuning/scorecard -> enterprise 910 / open 511.
+        // v2.7.8 NAN-6456 Enterprise UI Self-Upgrades (+7 enterprise paths via extension_api_docs):
+        // GET /api/system/updates/status, POST /api/system/updates/preflight,
+        // POST /api/system/updates/start, GET /api/system/updates/runs,
+        // GET /api/system/updates/runs/{id}, POST /api/system/updates/runs/{id}/rollback,
+        // POST /api/system/updates/runs/{id}/resume -> enterprise 917 (open unchanged).
+        // v2.7.8 NAN-6447 Expiring rule exception leases (+4 enterprise paths):
+        // GET /api/tuning/exceptions, POST /api/tuning/exceptions/{id}/renew,
+        // POST /api/tuning/exceptions/{id}/keep-permanent, POST /api/tuning/exceptions/{id}/remove
+        // -> enterprise 921 / open 511.
         #[cfg(feature = "enterprise")]
-        let min_paths = 899;
+        let min_paths = 921;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1122,7 +1141,9 @@ mod tests {
         // NAN-6207 Stratified live-shape samples endpoint (GET /api/parsers/forge/samples) (+1): 497.
         // v2.7.7 NAN-6301 Single-use cryptographic user invite links (+4 shared paths): 501.
         // NAN-6308 PUT /api/dashboards/{id}/owner (+1) in both editions: 502.
-        let min_paths = 502;
+        // v2.7.8 NAN-6444 POST /api/rules/{id}/canaries/test (+1) in both editions: 503.
+        // v2.7.8 NAN-6442 Unified Customer Git/GitHub SIEM Integration (+8) in both editions: 511.
+        let min_paths = 511;
 
         assert!(
             path_count >= min_paths,
@@ -1144,6 +1165,31 @@ mod tests {
         assert!(
             spec.paths.paths.contains_key("/api/mitre/quarantine"),
             "GET /api/mitre/quarantine must be registered in MitreApiDoc"
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn verify_rule_exception_ttl_paths_are_documented() {
+        let spec = serde_json::to_value(build_openapi()).expect("serialize generated spec");
+        assert!(
+            spec["paths"]["/api/tuning/exceptions"]["get"].is_object(),
+            "GET /api/tuning/exceptions must be documented"
+        );
+        for path in [
+            "/api/tuning/exceptions/{id}/renew",
+            "/api/tuning/exceptions/{id}/keep-permanent",
+            "/api/tuning/exceptions/{id}/remove",
+        ] {
+            assert!(
+                spec["paths"][path]["post"].is_object(),
+                "POST {path} must be documented"
+            );
+        }
+        assert!(
+            spec["components"]["schemas"]["ApproveProposalRequest"]["properties"]["ttl_days"]
+                .is_object(),
+            "ApproveProposalRequest.ttl_days must be documented in OpenAPI"
         );
     }
 
@@ -1962,6 +2008,16 @@ mod tests {
             .expect("/api/settings/decision-ai/test must be registered in SettingsApiDoc");
         assert!(probe.post.is_some(), "POST /api/settings/decision-ai/test must be documented");
 
+        let audit_precision = spec
+            .paths
+            .paths
+            .get("/api/settings/decision-ai/audit-precision")
+            .expect("/api/settings/decision-ai/audit-precision must be registered in SettingsApiDoc");
+        assert!(
+            audit_precision.get.is_some(),
+            "GET /api/settings/decision-ai/audit-precision must be documented"
+        );
+
         let components = spec.components.expect("spec should have components");
         for schema in [
             "DecisionAiProviderKind",
@@ -1972,12 +2028,35 @@ mod tests {
             "UpdateDecisionAiSettingsRequest",
             "TestDecisionAiRequest",
             "TestDecisionAiResponse",
+            "DecisionAiAuditPrecisionResponse",
+            "BlindAuditSurfacePrecision",
+            "BlindAuditBySurface",
+            "BlindAuditOverturnSummary",
+            "BlindAuditSurface",
+            "BlindAuditReviewerKind",
         ] {
             assert!(
                 components.schemas.contains_key(schema),
-                "OpenAPI spec missing NAN-6284 schema {schema}"
+                "OpenAPI spec missing NAN-6284 / NAN-6445 schema {schema}"
             );
         }
+
+        // NAN-6445: DecisionAiProvenance includes `blind_audit_sample` and `original_tier1_verdict`.
+        let prov_schema = serde_json::to_value(
+            components
+                .schemas
+                .get("DecisionAiProvenance")
+                .expect("DecisionAiProvenance schema"),
+        )
+        .expect("serialize DecisionAiProvenance schema");
+        assert!(
+            prov_schema["properties"].get("blind_audit_sample").is_some(),
+            "DecisionAiProvenance schema missing blind_audit_sample: {prov_schema}"
+        );
+        assert!(
+            prov_schema["properties"].get("original_tier1_verdict").is_some(),
+            "DecisionAiProvenance schema missing original_tier1_verdict: {prov_schema}"
+        );
 
         // NAN-6303: DecisionAiProviderKind enum includes `google_gemini` and `decisions_api`.
         let provider_schema = serde_json::to_value(

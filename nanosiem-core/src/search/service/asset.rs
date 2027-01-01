@@ -427,8 +427,11 @@ impl SearchService {
         Ok(vec![asset_view])
     }
 
-    /// Collect unique IPs, hostnames, and users from identity data and the primary identifier.
-    /// Returns (ips, hostnames, users) vectors, all lowercased where appropriate.
+    /// Collect unique IPs, hostnames, and users from identity data and the primary identifier,
+    /// strictly scoped to the primary entity kind so host queries never expand via shared users
+    /// or foreign/reassigned/non-routable IPs and user queries never expand to hosts/IPs or
+    /// unrelated/built-in accounts.
+    /// Returns (ips, hostnames, users) vectors, all lowercased.
     pub(super) fn collect_asset_identifiers(
         identities: &[serde_json::Value],
         identifier_field: &str,
@@ -439,79 +442,171 @@ impl SearchService {
         let mut hostnames: Vec<String> = Vec::new();
         let mut users: Vec<String> = Vec::new();
 
-        for identity in identities {
-            if let Some(ip) = identity
-                .get("ip")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                if !ips.contains(&ip.to_string()) {
-                    ips.push(ip.to_string());
-                }
-            }
-            if let Some(hostname) = identity
-                .get("hostname")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                if !hostnames.contains(&hostname.to_lowercase()) {
-                    hostnames.push(hostname.to_lowercase());
-                }
-            }
-            if let Some(user) = identity
-                .get("user")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                if !users.contains(&user.to_lowercase()) {
-                    users.push(user.to_lowercase());
-                }
-            }
-        }
-
-        // Classify the seed identifier into ip/host/user. Two name spaces reach
+        // Classify the seed identifier into ip/host/user/mac. Two name spaces reach
         // here: native fields the profile knows (`profile.entity_type` — under
         // OCSF `device.hostname`, `src_endpoint.ip`, `user.name`, … which the old
         // hardcoded UDM-name match dropped → empty dossier, NAN-1300) AND
-        // UDM-CANONICAL names (`src_host`/`src_ip`/`user`) that the asset command
+        // UDM-CANONICAL names (`src_host`/`src_ip`/`user`/`mac`) that the asset command
         // emits as the `primary_identifier` even under OCSF (resolved downstream
-        // via `udm_column_sql`). The OCSF registry does NOT know the UDM-canonical
-        // aliases, so `entity_type("src_host")` is None there — classifying by
-        // `entity_type` alone regressed that common path to 0 results. Resolve via
-        // the profile first, then fall back to the UDM-canonical names so BOTH
-        // spaces bucket correctly under either schema.
+        // via `udm_column_sql`). Resolve via the profile first, then fall back to
+        // canonical/OCSF names so BOTH spaces bucket correctly under either schema.
         use crate::schema::EntityType;
-        let entity_type = profile
-            .entity_type(identifier_field)
-            .or_else(|| match identifier_field {
-                "src_ip" | "dest_ip" => Some(EntityType::Ip),
-                "src_host" | "dest_host" => Some(EntityType::Host),
-                "user" => Some(EntityType::User),
-                // OCSF identifiers the registry may not classify (NAN-6140): the
-                // reporting device / destination IP, and account uid / e-mail.
-                "device.ip" | "dst_endpoint.ip" | "src_endpoint.ip" => Some(EntityType::Ip),
-                "actor.user.uid" | "user.uid" | "actor.user.email_addr" | "user.email_addr" => {
-                    Some(EntityType::User)
-                }
-                _ => None,
-            });
-        match entity_type {
-            Some(EntityType::Ip) => {
-                if !ips.contains(&identifier_value.to_string()) {
-                    ips.push(identifier_value.to_string());
-                }
+        let field_lower = identifier_field.trim().to_ascii_lowercase();
+        let val_trimmed = identifier_value.trim();
+        let val_lower = val_trimmed.to_ascii_lowercase();
+        let is_mac_query = matches!(
+            field_lower.as_str(),
+            "mac" | "src_mac" | "device.mac" | "src_endpoint.mac"
+        );
+        let entity_type = if is_mac_query {
+            None
+        } else {
+            profile
+                .entity_type(identifier_field)
+                .or_else(|| match field_lower.as_str() {
+                    "src_ip" | "dest_ip" | "dst_ip" | "ip" | "device.ip" | "dst_endpoint.ip"
+                    | "src_endpoint.ip" => Some(EntityType::Ip),
+                    "src_host" | "dest_host" | "dst_host" | "host" | "hostname"
+                    | "device.hostname" | "src_endpoint.hostname" | "dst_endpoint.hostname" => {
+                        Some(EntityType::Host)
+                    }
+                    "user"
+                    | "username"
+                    | "user.name"
+                    | "actor.user.name"
+                    | "target.user.name"
+                    | "actor.user.uid"
+                    | "user.uid"
+                    | "target.user.uid"
+                    | "actor.user.email_addr"
+                    | "user.email_addr"
+                    | "target.user.email_addr" => Some(EntityType::User),
+                    _ => None,
+                })
+        };
+
+        if !val_trimmed.is_empty() {
+            match entity_type {
+                Some(EntityType::Ip) => ips.push(val_lower.clone()),
+                Some(EntityType::Host) => hostnames.push(val_lower.clone()),
+                Some(EntityType::User) => users.push(val_lower.clone()),
+                _ => {}
             }
-            Some(EntityType::Host) => {
-                if !hostnames.contains(&identifier_value.to_lowercase()) {
-                    hostnames.push(identifier_value.to_lowercase());
+        }
+
+        // Never expand identities when the seed IP itself is non-routable (e.g. 0.0.0.0 / 127.0.0.1).
+        let seed_ip_routable = !val_trimmed.is_empty() && !is_non_routable_asset_ip(val_trimmed);
+
+        for identity in identities {
+            let reassignment_suspected = identity
+                .get("reassignment_suspected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_network_observed = identity
+                .get("identity_source")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("network_observed"));
+            let ident_host = identity
+                .get("hostname")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !is_placeholder_asset_value(s));
+            let ident_ip = identity
+                .get("ip")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !is_non_routable_asset_ip(s));
+            let ident_mac = identity
+                .get("mac")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !is_placeholder_asset_value(s));
+            let ident_user = identity
+                .get("user")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !is_placeholder_asset_value(s));
+
+            if is_mac_query {
+                if !reassignment_suspected
+                    && !is_network_observed
+                    && !val_trimmed.is_empty()
+                    && ident_mac.is_some_and(|m| mac_matches(m, val_trimmed))
+                {
+                    if let Some(hostname) = ident_host {
+                        let norm = hostname.to_ascii_lowercase();
+                        if !hostnames.contains(&norm) {
+                            hostnames.push(norm);
+                        }
+                    }
+                    if let Some(ip) = ident_ip {
+                        let norm = ip.to_ascii_lowercase();
+                        if !ips.contains(&norm) {
+                            ips.push(norm);
+                        }
+                    }
                 }
+                continue;
             }
-            Some(EntityType::User) => {
-                if !users.contains(&identifier_value.to_lowercase()) {
-                    users.push(identifier_value.to_lowercase());
+
+            match entity_type {
+                Some(EntityType::Host) => {
+                    let host_matches = ident_host
+                        .is_some_and(|h| !val_lower.is_empty() && host_matches_family(h, &val_lower));
+                    if host_matches {
+                        if let Some(hostname) = ident_host {
+                            let norm = hostname.to_ascii_lowercase();
+                            if !hostnames.contains(&norm) {
+                                hostnames.push(norm);
+                            }
+                        }
+                        if !reassignment_suspected && !is_network_observed {
+                            if let Some(ip) = ident_ip {
+                                let norm = ip.to_ascii_lowercase();
+                                if !ips.contains(&norm) {
+                                    ips.push(norm);
+                                }
+                            }
+                        }
+                    }
                 }
+                Some(EntityType::User) => {
+                    if let Some(user) = ident_user {
+                        if !val_lower.is_empty()
+                            && !is_builtin_service_account(user)
+                            && user_matches_principal(user, &val_lower)
+                        {
+                            let norm = user.to_ascii_lowercase();
+                            if !users.contains(&norm) {
+                                users.push(norm);
+                            }
+                        }
+                    }
+                }
+                Some(EntityType::Ip) => {
+                    if !seed_ip_routable {
+                        continue;
+                    }
+                    let ip_matches = ident_ip.is_some_and(|ip| ip.eq_ignore_ascii_case(&val_lower));
+                    if ip_matches {
+                        if let Some(ip) = ident_ip {
+                            let norm = ip.to_ascii_lowercase();
+                            if !ips.contains(&norm) {
+                                ips.push(norm);
+                            }
+                        }
+                        if !reassignment_suspected && !is_network_observed {
+                            if let Some(hostname) = ident_host {
+                                let norm = hostname.to_ascii_lowercase();
+                                if !hostnames.contains(&norm) {
+                                    hostnames.push(norm);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
 
         (ips, hostnames, users)
@@ -2840,6 +2935,147 @@ fn extract_row_string_field(row: &serde_json::Value, path: &str) -> Option<Strin
     }
 }
 
+/// True when `s` is empty/whitespace or a common log placeholder (`-`, `unknown`, `n/a`, `none`, `null`).
+pub fn is_placeholder_asset_value(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t == "-"
+        || t.eq_ignore_ascii_case("unknown")
+        || t.eq_ignore_ascii_case("n/a")
+        || t.eq_ignore_ascii_case("none")
+        || t.eq_ignore_ascii_case("null")
+}
+
+/// True when `ip` is a placeholder, unspecified (`0.0.0.0`, `::`), loopback (`127.0.0.0/8`, `::1`),
+/// or IPv4-mapped unspecified/loopback IPv6 literal.
+pub fn is_non_routable_asset_ip(ip: &str) -> bool {
+    let t = ip.trim();
+    if is_placeholder_asset_value(t) {
+        return true;
+    }
+    match t.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_unspecified() || v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_unspecified() || v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Case-insensitive host-family equality: exact match, FQDN expansion (`web01.corp.local` ↔ `web01`),
+/// or shortname match when target is FQDN (trailing DNS dots stripped; placeholders rejected).
+pub fn host_matches_family(candidate: &str, target: &str) -> bool {
+    let c = candidate.trim().trim_end_matches('.');
+    let t = target.trim().trim_end_matches('.');
+    if is_placeholder_asset_value(c) || is_placeholder_asset_value(t) {
+        return false;
+    }
+    if c.eq_ignore_ascii_case(t) {
+        return true;
+    }
+    let cl = c.to_ascii_lowercase();
+    let tl = t.to_ascii_lowercase();
+    if cl.len() > tl.len() && cl.starts_with(&tl) && cl.as_bytes()[tl.len()] == b'.' {
+        return true;
+    }
+    if tl.len() > cl.len() && tl.starts_with(&cl) && tl.as_bytes()[cl.len()] == b'.' {
+        return true;
+    }
+    false
+}
+
+/// True for Windows/OS built-in service accounts and well-known system SIDs that must never be
+/// merged as aliases of another user principal.
+pub fn is_builtin_service_account(user: &str) -> bool {
+    let t = user.trim();
+    if is_placeholder_asset_value(t) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    let leaf = lower.rsplit('\\').next().unwrap_or(lower.as_str());
+    matches!(
+        leaf,
+        "system"
+            | "local service"
+            | "localservice"
+            | "network service"
+            | "networkservice"
+            | "anonymous logon"
+            | "anonymous"
+            | "localsystem"
+            | "local system"
+            | "s-1-5-18"
+            | "s-1-5-19"
+            | "s-1-5-20"
+            | "s-1-5-7"
+    ) || lower.starts_with("nt authority\\")
+}
+
+fn split_user_principal(raw: &str) -> (Option<&str>, &str, Option<&str>) {
+    let t = raw.trim();
+    if let Some((dom, name)) = t.split_once('\\') {
+        if let Some((local, mail_dom)) = name.split_once('@') {
+            (Some(dom), local, Some(mail_dom))
+        } else {
+            (Some(dom), name, None)
+        }
+    } else if let Some((local, mail_dom)) = t.split_once('@') {
+        (None, local, Some(mail_dom))
+    } else {
+        (None, t, None)
+    }
+}
+
+/// Case-insensitive principal equality matching exact usernames, `DOMAIN\user` ↔ `user`,
+/// and `user@domain` ↔ `user` / `DOMAIN\user` (without colliding conflicting domains or
+/// built-in service accounts).
+pub fn user_matches_principal(candidate: &str, target: &str) -> bool {
+    let c = candidate.trim();
+    let t = target.trim();
+    if is_placeholder_asset_value(c) || is_placeholder_asset_value(t) {
+        return false;
+    }
+    if c.eq_ignore_ascii_case(t) {
+        return true;
+    }
+    if is_builtin_service_account(c) || is_builtin_service_account(t) {
+        return false;
+    }
+    let (c_nt, c_local, c_mail) = split_user_principal(c);
+    let (t_nt, t_local, t_mail) = split_user_principal(t);
+    if c_local.is_empty() || t_local.is_empty() || !c_local.eq_ignore_ascii_case(t_local) {
+        return false;
+    }
+    if let (Some(cd), Some(td)) = (c_nt, t_nt) {
+        if !cd.eq_ignore_ascii_case(td) {
+            return false;
+        }
+    }
+    if let (Some(cd), Some(td)) = (c_mail, t_mail) {
+        if !cd.eq_ignore_ascii_case(td) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mac_matches(candidate: &str, target: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.trim()
+            .chars()
+            .filter(|c| !matches!(c, ':' | '-' | '.'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let cn = norm(candidate);
+    let tn = norm(target);
+    !cn.is_empty() && cn == tn
+}
+
 /// Build the production query used by [`SearchService::query_asset_true_time_range`].
 ///
 /// The unrestricted branch intentionally retains the legacy aggregate SQL
@@ -3372,6 +3608,79 @@ mod nan1300_tests {
         assert_eq!(hosts, vec!["ws-eng-001".to_string()]);
         let (_, _, users) = SearchService::collect_asset_identifiers(&[], "user", "MSanchez", &p);
         assert_eq!(users, vec!["msanchez".to_string()]);
+    }
+
+    #[test]
+    fn collect_asset_identifiers_prevents_cross_host_and_cross_kind_bleed() {
+        let p = OcsfProfile::new();
+        let identities = vec![
+            serde_json::json!({"hostname": "web01.corp.local", "ip": "10.10.1.20", "user": "SYSTEM"}),
+            serde_json::json!({"hostname": "web01.corp.local", "ip": "0.0.0.0", "user": "unknown"}),
+            serde_json::json!({"hostname": "web01.corp.local", "ip": "127.0.0.1", "user": "-"}),
+            serde_json::json!({"hostname": "web01.corp.local", "ip": "10.10.1.21", "reassignment_suspected": true}),
+            serde_json::json!({"hostname": "web01.corp.local", "ip": "10.10.1.22", "identity_source": "network_observed"}),
+            serde_json::json!({"ip": "10.10.1.23"}),
+            serde_json::json!({"hostname": "ws06.corp.local", "ip": "10.10.2.15", "user": "adm.r.cruz"}),
+            serde_json::json!({"hostname": "ws06.corp.local", "ip": "10.10.2.15", "user": "CORP\\jdoe"}),
+            serde_json::json!({"hostname": "ws06.corp.local", "ip": "10.10.2.15", "user": "jdoe@corp.local"}),
+            serde_json::json!({"hostname": "ws06.corp.local", "ip": "10.10.2.15", "user": "NT AUTHORITY\\SYSTEM"}),
+        ];
+
+        // Host query: only matching hostnames + clean, non-reassigned, non-network_observed IPs
+        // whose tuple explicitly carries a matching hostname (`is_some_and`); ZERO users!
+        let (ips, hosts, users) =
+            SearchService::collect_asset_identifiers(&identities, "device.hostname", "web01", &p);
+        assert_eq!(hosts, vec!["web01".to_string(), "web01.corp.local".to_string()]);
+        assert_eq!(ips, vec!["10.10.1.20".to_string()]);
+        assert!(!ips.contains(&"10.10.1.23".to_string()), "unattributed IP tuple must not bind to host");
+        assert!(users.is_empty(), "host query must not expand to users: {users:?}");
+
+        // User query: preserves matching principal aliases (`CORP\jdoe`, `jdoe@corp.local`),
+        // NEVER merges `SYSTEM`, `NT AUTHORITY\SYSTEM`, unrelated users (`adm.r.cruz`), placeholders, hosts, or IPs!
+        let (ips, hosts, users) =
+            SearchService::collect_asset_identifiers(&identities, "user.name", "JDoe", &p);
+        assert!(ips.is_empty(), "user query must not expand to IPs: {ips:?}");
+        assert!(hosts.is_empty(), "user query must not expand to hosts: {hosts:?}");
+        assert!(users.contains(&"jdoe".to_string()));
+        assert!(users.contains(&"corp\\jdoe".to_string()));
+        assert!(users.contains(&"jdoe@corp.local".to_string()));
+        assert!(!users.contains(&"system".to_string()), "SYSTEM must never bleed into JDoe: {users:?}");
+        assert!(!users.contains(&"nt authority\\system".to_string()));
+        assert!(!users.contains(&"adm.r.cruz".to_string()), "unrelated user must never bleed: {users:?}");
+        assert!(!users.contains(&"unknown".to_string()));
+        assert!(!users.contains(&"-".to_string()));
+
+        // IP query: keeps only matching IP + non-reassigned, non-network_observed hostnames explicitly bound to that IP; ZERO users!
+        let ip_identities = vec![
+            serde_json::json!({"ip": "10.10.1.20", "hostname": "web01.corp.local", "user": "SYSTEM"}),
+            serde_json::json!({"ip": "10.10.1.20", "hostname": "net-host", "identity_source": "network_observed"}),
+            serde_json::json!({"hostname": "ip-less-host"}),
+            serde_json::json!({"ip": "10.10.2.15", "hostname": "ws06.corp.local"}),
+        ];
+        let (ips, hosts, users) =
+            SearchService::collect_asset_identifiers(&ip_identities, "src_endpoint.ip", "10.10.1.20", &p);
+        assert_eq!(ips, vec!["10.10.1.20".to_string()]);
+        assert_eq!(hosts, vec!["web01.corp.local".to_string()]);
+        assert!(users.is_empty());
+
+        // Non-routable seed IP (0.0.0.0) must NEVER expand to hosts from identities.
+        let (ips, hosts, users) =
+            SearchService::collect_asset_identifiers(&identities, "src_endpoint.ip", "0.0.0.0", &p);
+        assert_eq!(ips, vec!["0.0.0.0".to_string()]);
+        assert!(hosts.is_empty(), "0.0.0.0 seed must not expand to hosts: {hosts:?}");
+        assert!(users.is_empty());
+
+        // MAC query: collects clean non-reassigned hostnames/IPs matching the MAC; ZERO users!
+        let mac_identities = vec![
+            serde_json::json!({"mac": "AA:BB:CC:DD:EE:01", "hostname": "web01.corp.local", "ip": "10.10.1.20", "user": "SYSTEM"}),
+            serde_json::json!({"mac": "aa-bb-cc-dd-ee-01", "hostname": "stale-host", "ip": "10.10.1.99", "reassignment_suspected": true}),
+            serde_json::json!({"mac": "AA:BB:CC:DD:EE:02", "hostname": "ws06.corp.local", "ip": "10.10.2.15"}),
+        ];
+        let (ips, hosts, users) =
+            SearchService::collect_asset_identifiers(&mac_identities, "mac", "aa:bb:cc:dd:ee:01", &p);
+        assert_eq!(hosts, vec!["web01.corp.local".to_string()]);
+        assert_eq!(ips, vec!["10.10.1.20".to_string()]);
+        assert!(users.is_empty());
     }
 }
 

@@ -6,7 +6,6 @@
 //! binary so it never shares the `NANOSIEM_WEBHOOK_ALLOW_PRIVATE` process env
 //! with the happy-path suite.
 //!
-//!   NANOSIEM_ALLOW_DEFAULT_KEYS=true \
 //!   cargo test -p nanosiem-core --test webhook_ssrf_block_integration \
 //!     -- --ignored --test-threads=1
 
@@ -25,7 +24,7 @@ async fn loopback_target_blocked_without_opt_in() {
     std::env::remove_var("NANOSIEM_WEBHOOK_ALLOW_PRIVATE");
     std::env::set_var(
         "NANOSIEM_ENCRYPTION_KEY",
-        "0123456789abcdef0123456789abcdef",
+        "nan6478-webhook-disposable-test-key-32b",
     );
 
     let pool = migrated_pool().await;

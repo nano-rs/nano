@@ -12,6 +12,8 @@ import type {
   UpdateDetectionRequest,
   DetectionResponse,
   TestDetectionResult,
+  CanaryEventFixture,
+  CanaryReplaySummary,
   ValidateDetectionResult,
   TimeRange,
   DailyStat,
@@ -154,7 +156,11 @@ export class DetectionsApi {
 
   async testDetection(
     id: string,
-    options?: { days?: number; timeRange?: TimeRange },
+    options?: {
+      days?: number;
+      timeRange?: TimeRange;
+      canaryEvents?: CanaryEventFixture[];
+    },
   ): Promise<TestDetectionResult> {
     const body: Record<string, unknown> = {};
     if (options?.timeRange) {
@@ -164,7 +170,31 @@ export class DetectionsApi {
     } else {
       body.days = options?.days ?? 7;
     }
+    if (options?.canaryEvents !== undefined) {
+      body.canary_events = options.canaryEvents;
+    }
     return this.request(`/api/rules/${pathSegment(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** Replay a rule's canary attack fixtures deterministically in memory (NAN-6444). */
+  async testRuleCanaries(
+    id: string,
+    options?: {
+      query?: string;
+      canaryEvents?: CanaryEventFixture[];
+    },
+  ): Promise<CanaryReplaySummary> {
+    const body: Record<string, unknown> = {};
+    if (options?.query !== undefined) {
+      body.query = options.query;
+    }
+    if (options?.canaryEvents !== undefined) {
+      body.canary_events = options.canaryEvents;
+    }
+    return this.request(`/api/rules/${pathSegment(id)}/canaries/test`, {
       method: 'POST',
       body: JSON.stringify(body),
     });
@@ -181,6 +211,10 @@ export class DetectionsApi {
       scheduleCron?: string;
       /** Per-tick lookback; backend default 15. */
       lookbackMinutes?: number;
+      /** Optional saved rule ID so ad-hoc tests also replay saved canaries (NAN-6444). */
+      ruleId?: string;
+      /** Optional candidate canary fixtures to replay alongside historical test (NAN-6444). */
+      canaryEvents?: CanaryEventFixture[];
     },
   ): Promise<TestDetectionResult> {
     const body: Record<string, unknown> = { query };
@@ -198,6 +232,8 @@ export class DetectionsApi {
     ) {
       body.lookback_minutes = Math.floor(options.lookbackMinutes);
     }
+    if (options?.ruleId) body.rule_id = options.ruleId;
+    if (options?.canaryEvents !== undefined) body.canary_events = options.canaryEvents;
     return this.request('/api/rules/test', {
       method: 'POST',
       body: JSON.stringify(body),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import React, { useRef, useState } from 'react';
+import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu';
 import { useNavigate } from 'react-router-dom';
 import {
   BookOpen,
@@ -14,7 +15,9 @@ import {
   Plus,
   ScanSearch,
   Search as SearchIcon,
+  WrapText,
 } from 'lucide-react';
+import { cn } from '@/lib/utils';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
 import {
   useIsOcsfOptional,
@@ -204,6 +207,16 @@ const ASSET_VIEW_TIME_PRESET = 'Last 4 hours';
 // instead of an empty now-anchored window. NAN-1451.
 const ASSET_VIEW_EVENT_HALF_WINDOW_MS = 3 * 60 * 60 * 1000;
 
+// Values longer than this (or containing newlines, such as `raw_data` JSON logs
+// and multi-line command lines) switch from the inline `field = value` header to
+// a bounded, scrollable monospace preview with a Wrap / No wrap toggle. NAN-6497.
+const LONG_VALUE_PREVIEW_THRESHOLD = 120;
+
+// Cap rendered preview text inside the dropdown so huge raw payloads (e.g.
+// 500 KB lines) never stall main-thread layout or hit horizontal scroll limits
+// in No wrap mode. Copy value and query actions always operate on full text.
+const MAX_PREVIEW_CHARS = 32_768;
+
 // NAN-955: exported so StatsView (sibling component) can reuse the same
 // popover on aggregated GROUP BY cells. Same affordances (Add to filter /
 // Exclude / Copy value / Open entity page) regardless of whether the
@@ -281,6 +294,12 @@ function FieldValueMenuPopup({
   onOpenChange: (open: boolean) => void;
   valueRef: React.RefObject<HTMLSpanElement | null>;
 }) {
+  const [wrapValue, setWrapValue] = useState(true);
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) setWrapValue(true);
+  }
   // This renders when the menu opens, so the query is the one on screen now.
   const query = getQuery ? getQuery() : queryProp;
   const navigate = useNavigate();
@@ -308,6 +327,11 @@ function FieldValueMenuPopup({
       ? JSON.stringify(value)
       : String(value ?? '');
   const canExcludeScalar = canFilterScalar && canNplExactExclude(stringValue);
+  const isLongScalarValue =
+    !isMultiElementScalarArray &&
+    (stringValue.length > LONG_VALUE_PREVIEW_THRESHOLD || stringValue.includes('\n'));
+  const isPreviewTruncated = isLongScalarValue && stringValue.length > MAX_PREVIEW_CHARS;
+  const previewValue = isPreviewTruncated ? stringValue.slice(0, MAX_PREVIEW_CHARS) : stringValue;
   const copyableValue = isMultiElementScalarArray ? distinctArrayValues.join(', ') : stringValue;
   const triggerAddToQuery = (val: string, exclude: boolean) => {
     if (eventTimestamp !== undefined) {
@@ -545,20 +569,87 @@ function FieldValueMenuPopup({
       <DropdownMenuTrigger asChild>
         <span aria-hidden="true" tabIndex={-1} className="inline-block w-0 overflow-hidden align-baseline" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-[200px] p-1" onCloseAutoFocus={(e) => {
-        e.preventDefault();
-        valueRef.current?.focus();
-      }}>
-        <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal break-all">
-          {vendorInfo.displayName}
-          {isMultiElementScalarArray ? (
-            <span className="text-primary font-medium"> ({distinctArrayValues.length} values)</span>
-          ) : (
-            <>
-              {' '}= <span className="text-primary font-medium">{stringValue}</span>
-            </>
-          )}
-        </DropdownMenuLabel>
+      <DropdownMenuContent
+        align="start"
+        collisionPadding={8}
+        data-stop-row-toggle
+        className="min-w-[200px] max-w-[min(36rem,calc(100vw-2rem))] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-auto overflow-x-hidden overflow-y-auto p-1"
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          valueRef.current?.focus();
+        }}
+      >
+        {isLongScalarValue ? (
+          <div className="px-2 py-1">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <DropdownMenuLabel
+                className="p-0 text-[11px] tracking-normal normal-case text-muted-foreground font-normal truncate min-w-0"
+                title={vendorInfo.displayName}
+              >
+                {vendorInfo.displayName}
+              </DropdownMenuLabel>
+              <DropdownMenuPrimitive.CheckboxItem
+                checked={wrapValue}
+                onCheckedChange={(checked) => setWrapValue(checked === true)}
+                onSelect={(e) => e.preventDefault()}
+                onClick={(e) => e.stopPropagation()}
+                aria-label="Wrap long lines"
+                textValue="Wrap long lines"
+                data-testid="field-value-wrap-toggle"
+                title={wrapValue ? 'Disable line wrap' : 'Wrap long lines'}
+                className={cn(
+                  'inline-flex h-5 shrink-0 cursor-pointer select-none items-center gap-1 rounded-sm px-1.5 text-[10.5px] font-normal outline-none transition-colors focus:bg-accent focus:text-accent-foreground',
+                  wrapValue
+                    ? 'bg-muted/60 text-foreground'
+                    : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                )}
+              >
+                <WrapText className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>{wrapValue ? 'Wrap' : 'No wrap'}</span>
+              </DropdownMenuPrimitive.CheckboxItem>
+            </div>
+            <div
+              data-testid="field-value-preview"
+              data-stop-row-toggle
+              onMouseDown={(e) => {
+                e.stopPropagation();
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+              }}
+              className={cn(
+                'max-h-[min(35vh,14rem)] overflow-y-auto select-text cursor-text font-mono text-[11px] leading-[1.5] text-primary bg-muted/40 border border-border/50 rounded-sm px-2 py-1.5 mt-1',
+                wrapValue
+                  ? 'whitespace-pre-wrap [overflow-wrap:anywhere]'
+                  : 'whitespace-pre overflow-x-auto',
+              )}
+            >
+              {previewValue}
+            </div>
+            {isPreviewTruncated && (
+              <div
+                data-testid="field-value-preview-truncated"
+                className="mt-1 text-[10.5px] leading-4 text-muted-foreground"
+              >
+                Showing first 32 KB of {Math.ceil(stringValue.length / 1024)} KB — Copy value copies full text
+              </div>
+            )}
+          </div>
+        ) : (
+          <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal break-words [overflow-wrap:anywhere]">
+            {vendorInfo.displayName}
+            {isMultiElementScalarArray ? (
+              <span className="text-primary font-medium"> ({distinctArrayValues.length} values)</span>
+            ) : (
+              <>
+                {' '}= <span className="text-primary font-medium">{stringValue}</span>
+              </>
+            )}
+          </DropdownMenuLabel>
+        )}
         <DropdownMenuSeparator className="-mx-1 my-1 h-px bg-border" />
         {isMultiElementScalarArray ? (
           <div className="max-h-60 overflow-y-auto">
@@ -567,18 +658,18 @@ function FieldValueMenuPopup({
               return (
                 <React.Fragment key={elem}>
                   <DropdownMenuItem
-                    onClick={() => triggerAddToQuery(elem, false)} className="gap-1.5 px-2"
+                    onClick={() => triggerAddToQuery(elem, false)} className="gap-1.5 px-2 min-w-0"
                   >
                     <Plus className="w-[13px] h-[13px] shrink-0" />
-                    <span className="truncate">Add {elem} to filter</span>
+                    <span className="min-w-0 truncate">Add {elem} to filter</span>
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     disabled={!canExcludeElem}
-                    onClick={canExcludeElem ? () => triggerAddToQuery(elem, true) : undefined} className="gap-1.5 px-2"
+                    onClick={canExcludeElem ? () => triggerAddToQuery(elem, true) : undefined} className="gap-1.5 px-2 min-w-0"
                     title={canExcludeElem ? undefined : 'Exact exclusion unavailable for >1024-byte multiline or mixed-quote values'}
                   >
                     <Minus className="w-[13px] h-[13px] shrink-0" />
-                    <span className="truncate">
+                    <span className="min-w-0 truncate">
                       {canExcludeElem ? `Exclude ${elem}` : 'Exclude unavailable (>1024B)'}
                     </span>
                   </DropdownMenuItem>
@@ -589,21 +680,21 @@ function FieldValueMenuPopup({
         ) : canFilterScalar ? (
           <>
             <DropdownMenuItem
-              onClick={() => triggerAddToQuery(stringValue, false)} className="gap-1.5 px-2"
+              onClick={() => triggerAddToQuery(stringValue, false)} className="gap-1.5 px-2 min-w-0"
             >
-              <Plus className="w-[13px] h-[13px]" />
-              <span>Add to filter</span>
-              <DropdownMenuShortcut className="text-[10.5px]">⏎</DropdownMenuShortcut>
+              <Plus className="w-[13px] h-[13px] shrink-0" />
+              <span className="min-w-0 truncate">Add to filter</span>
+              <DropdownMenuShortcut className="text-[10.5px] shrink-0">⏎</DropdownMenuShortcut>
             </DropdownMenuItem>
             <DropdownMenuItem
               disabled={!canExcludeScalar}
-              onClick={canExcludeScalar ? () => triggerAddToQuery(stringValue, true) : undefined} className="gap-1.5 px-2"
+              onClick={canExcludeScalar ? () => triggerAddToQuery(stringValue, true) : undefined} className="gap-1.5 px-2 min-w-0"
               title={canExcludeScalar ? undefined : 'Exact exclusion unavailable for >1024-byte multiline or mixed-quote values'}
             >
-              <Minus className="w-[13px] h-[13px]" />
-              <span>{canExcludeScalar ? 'Exclude' : 'Exclude unavailable (>1024B)'}</span>
+              <Minus className="w-[13px] h-[13px] shrink-0" />
+              <span className="min-w-0 truncate">{canExcludeScalar ? 'Exclude' : 'Exclude unavailable (>1024B)'}</span>
               {canExcludeScalar && (
-                <DropdownMenuShortcut className="text-[10.5px]">⇧⏎</DropdownMenuShortcut>
+                <DropdownMenuShortcut className="text-[10.5px] shrink-0">⇧⏎</DropdownMenuShortcut>
               )}
             </DropdownMenuItem>
           </>
@@ -619,18 +710,18 @@ function FieldValueMenuPopup({
             StatsView has no query to rewrite). */}
         {onSetQuery && (
           <DropdownMenuItem
-            onClick={() => onSetQuery(buildGroupByQuery(query, queryFieldName))} className="gap-1.5 px-2"
+            onClick={() => onSetQuery(buildGroupByQuery(query, queryFieldName))} className="gap-1.5 px-2 min-w-0"
           >
-            <GroupIcon className="w-[13px] h-[13px]" />
-            <span>Group by {vendorInfo.displayName}</span>
+            <GroupIcon className="w-[13px] h-[13px] shrink-0" />
+            <span className="min-w-0 truncate">Group by {vendorInfo.displayName}</span>
           </DropdownMenuItem>
         )}
         <DropdownMenuItem
-          onClick={() => { void copyText(copyableValue); }} className="gap-1.5 px-2"
+          onClick={() => { void copyText(copyableValue); }} className="gap-1.5 px-2 min-w-0"
         >
-          <Copy className="w-[13px] h-[13px]" />
-          <span>Copy value</span>
-          <DropdownMenuShortcut className="text-[10.5px]">⌘C</DropdownMenuShortcut>
+          <Copy className="w-[13px] h-[13px] shrink-0" />
+          <span className="min-w-0 truncate">Copy value</span>
+          <DropdownMenuShortcut className="text-[10.5px] shrink-0">⌘C</DropdownMenuShortcut>
         </DropdownMenuItem>
 
         {/* NAN-1450/1452: drill into the search-native asset view for entity
@@ -659,20 +750,20 @@ function FieldValueMenuPopup({
               // Hunt queries ride the URL fragment so they never reach server
               // or proxy logs (Search reads it via readSearchFragment).
               navigate(`/search#${params.toString()}`);
-            }} className="gap-1.5 px-2"
+            }} className="gap-1.5 px-2 min-w-0"
           >
-            <ExternalLink className="w-[13px] h-[13px]" />
-            <span>Open asset view</span>
+            <ExternalLink className="w-[13px] h-[13px] shrink-0" />
+            <span className="min-w-0 truncate">Open asset view</span>
           </DropdownMenuItem>
         )}
 
         {enrichType && (
           <DropdownMenuItem
             data-enrich-action
-            onClick={() => openEnrich({ artifact: stringValue, artifactType: enrichType, origin: 'analyst' })} className="gap-1.5 px-2"
+            onClick={() => openEnrich({ artifact: stringValue, artifactType: enrichType, origin: 'analyst' })} className="gap-1.5 px-2 min-w-0"
           >
-            <ScanSearch className="w-[13px] h-[13px]" />
-            <span>Enrich</span>
+            <ScanSearch className="w-[13px] h-[13px] shrink-0" />
+            <span className="min-w-0 truncate">Enrich</span>
           </DropdownMenuItem>
         )}
 
@@ -680,10 +771,10 @@ function FieldValueMenuPopup({
         {notebookActive && onAddToNotebook && entityType && typeof value === 'string' && value.trim() && (
           <DropdownMenuItem
             data-notebook-action
-            onClick={() => onAddToNotebook(entityType, value)} className="gap-1.5 px-2"
+            onClick={() => onAddToNotebook(entityType, value)} className="gap-1.5 px-2 min-w-0"
           >
-            <BookOpen className="w-[13px] h-[13px]" />
-            <span>Add to notebook</span>
+            <BookOpen className="w-[13px] h-[13px] shrink-0" />
+            <span className="min-w-0 truncate">Add to notebook</span>
           </DropdownMenuItem>
         )}
 
@@ -694,10 +785,10 @@ function FieldValueMenuPopup({
             {contextualActions.map((action, idx) => (
               <DropdownMenuItem
                 key={idx}
-                onClick={action.onClick} className="gap-1.5 px-2"
+                onClick={action.onClick} className="gap-1.5 px-2 min-w-0 [&>svg]:shrink-0"
               >
                 {action.icon}
-                {action.label}
+                <span className="min-w-0 truncate">{action.label}</span>
               </DropdownMenuItem>
             ))}
           </>

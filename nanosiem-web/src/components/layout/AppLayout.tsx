@@ -96,6 +96,7 @@ import { PivtSummon } from '@/enterprise/components/pivt/PivtSummon';
 import { PivtShellOverlay } from '@/enterprise/components/pivt/PivtShellOverlay';
 import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
 import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { useSelfHostedFlags } from '@/lib/update-banner';
 import { NotificationBell } from '@/components/NotificationBell';
 import { HelpMenu } from '@/components/support/HelpMenu';
 
@@ -931,7 +932,14 @@ function MainAppShell({ children }: AppLayoutProps) {
     branding.showInHeader && isValidBrandingLogoUrl(branding.logoDataUrl)
       ? branding.logoDataUrl
       : null;
-  const { storageEngine } = useDeploymentFlags();
+  const {
+    isAirGap,
+    storageEngine,
+    isManaged,
+    isMsspEnclave,
+    isHostedOperator,
+    isSelfUpgradeCallerEligible: callerEligible,
+  } = useSelfHostedFlags(useDeploymentFlags());
 
   // ── PIVT keyboard shortcuts (⌘. / ⌘⇧.) ────────────────────────────────
   useEffect(() => {
@@ -999,13 +1007,29 @@ function MainAppShell({ children }: AppLayoutProps) {
           capabilities,
           edition,
           isDemoUser,
-          isAirGap: false,
+          isAirGap,
           storageEngine,
+          isManaged,
+          isMsspEnclave,
+          isHostedOperator,
+          isSelfUpgradeCallerEligible: callerEligible,
           hasPermission,
           hasAnyPermission,
         }),
       ),
-    [capabilities, edition, isDemoUser, storageEngine, hasPermission, hasAnyPermission],
+    [
+      capabilities,
+      edition,
+      isDemoUser,
+      isAirGap,
+      storageEngine,
+      isManaged,
+      isMsspEnclave,
+      isHostedOperator,
+      callerEligible,
+      hasPermission,
+      hasAnyPermission,
+    ],
   );
 
   const automationNav = useAutomationNav();

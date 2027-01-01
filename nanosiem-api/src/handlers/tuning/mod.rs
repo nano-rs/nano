@@ -14,11 +14,15 @@
 #[cfg(feature = "enterprise")]
 mod baselines;
 #[cfg(feature = "enterprise")]
+mod exceptions;
+#[cfg(feature = "enterprise")]
 mod logs;
 #[cfg(feature = "enterprise")]
 mod notifications;
 #[cfg(feature = "enterprise")]
 mod proposals;
+#[cfg(feature = "enterprise")]
+mod scorecard;
 #[cfg(feature = "enterprise")]
 mod settings;
 mod types;
@@ -27,11 +31,15 @@ mod versions;
 #[cfg(feature = "enterprise")]
 pub use baselines::*;
 #[cfg(feature = "enterprise")]
+pub use exceptions::*;
+#[cfg(feature = "enterprise")]
 pub use logs::*;
 #[cfg(feature = "enterprise")]
 pub use notifications::*;
 #[cfg(feature = "enterprise")]
 pub use proposals::*;
+#[cfg(feature = "enterprise")]
+pub use scorecard::*;
 #[cfg(feature = "enterprise")]
 pub use settings::*;
 pub use types::*;
@@ -116,6 +124,7 @@ impl utoipa::OpenApi for TuningApiDoc {
                     get_proposal,
                     approve_proposal,
                     reject_proposal,
+                    get_crystallization_scorecard,
                     list_logs,
                     get_log,
                     revert_tuning,
@@ -124,6 +133,10 @@ impl utoipa::OpenApi for TuningApiDoc {
                     mark_all_tuning_notifications_read,
                     get_tuning_settings,
                     update_tuning_settings,
+                    list_rule_exceptions,
+                    renew_rule_exception,
+                    keep_rule_exception_permanent,
+                    remove_rule_exception,
                 ),
                 components(schemas(
                     ApproveProposalRequest,
@@ -133,6 +146,18 @@ impl utoipa::OpenApi for TuningApiDoc {
                     TuningSettings,
                     ApprovalOutcome,
                     RejectionResponse,
+                    RenewExceptionRequest,
+                    RemoveExceptionRequest,
+                    RuleExceptionActionResponse,
+                    nanosiem_rules::tuning::RuleExceptionStatus,
+                    nanosiem_rules::tuning::RuleExceptionFilter,
+                    nanosiem_rules::tuning::RuleExceptionLease,
+                    nanosiem_rules::tuning::RuleExceptionListResult,
+                    nanosiem_rules::tuning::ExceptionRemovalStrategy,
+                    CrystallizationScorecard,
+                    CrystallizationClassRow,
+                    CrystallizationClassKind,
+                    AvgTier2TokensSource,
                 ))
             )]
             struct EnterpriseApiDoc;
@@ -171,6 +196,18 @@ mod tests {
             (
                 "/api/tuning/logs/{id}/revert",
                 &["200", "400", "403", "404", "409", "422", "503", "500"][..],
+            ),
+            (
+                "/api/tuning/exceptions/{id}/renew",
+                &["200", "400", "403", "404", "409", "500"][..],
+            ),
+            (
+                "/api/tuning/exceptions/{id}/keep-permanent",
+                &["200", "403", "404", "409", "500"][..],
+            ),
+            (
+                "/api/tuning/exceptions/{id}/remove",
+                &["200", "403", "404", "409", "422", "500"][..],
             ),
         ]);
 

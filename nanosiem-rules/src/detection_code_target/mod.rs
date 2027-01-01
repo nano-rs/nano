@@ -33,7 +33,7 @@ pub use push_service::{DetectionCodePushService, PrExecutionError, PushError};
 pub use repository::{
     acquire_autonomous_tuning_dac_lock, DetectionCodeTargetError, DetectionCodeTargetRepository,
 };
-pub use serializer::{serialize_rule_to_npl, SerializeError};
+pub use serializer::{serialize_rule_to_npl, splice_query, SerializeError};
 pub use validation::{
     validate_git_ref, validate_path_template, validate_ref_prefix, TargetValidationError,
 };

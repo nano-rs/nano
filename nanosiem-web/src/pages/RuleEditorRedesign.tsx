@@ -102,6 +102,7 @@ import { UpstreamMergeModal } from '@/components/repositories/UpstreamMergeModal
 import { ruleDiffAccess } from '@/components/repositories/repository-action-policy';
 import type {
   AiTriageHints,
+  CanaryEventFixture,
   CaseVisibility,
   RuleVersionResponse,
 } from '@/lib/api/types';
@@ -237,6 +238,9 @@ export function RuleEditorRedesign() {
   const [caseGroupIds, setCaseGroupIds] = useState<string[]>([]);
   const [caseAssignedGroupId, setCaseAssignedGroupId] = useState<string | null>(null);
   const [caseChanged, setCaseChanged] = useState(false);
+  // NAN-6444 — synthetic positive OCSF 1.10 canary attack fixtures.
+  const [canaryEvents, setCanaryEvents] = useState<CanaryEventFixture[]>([]);
+  const [canaryEventsChanged, setCanaryEventsChanged] = useState(false);
   const [testDrawerOpen, setTestDrawerOpen] = useState(false);
   const [validationDetailsOpen, setValidationDetailsOpen] = useState(false);
   // NAN-4595: drafting a new rule from a narrative runs in the pivt panel
@@ -326,6 +330,8 @@ export function RuleEditorRedesign() {
     if (isNewMode && initialContent) {
       setEditorContent(initialContent);
       setSavedContent('');
+      setCanaryEvents([]);
+      setCanaryEventsChanged(false);
     }
   }, [isNewMode, initialContent]);
 
@@ -352,6 +358,8 @@ export function RuleEditorRedesign() {
       );
       setEditorContent(content);
       setSavedContent('');
+      setCanaryEvents([]);
+      setCanaryEventsChanged(false);
     }
     // initialTactics / initialTechniques are split arrays derived from the
     // query string once per mount — not reactive, so intentionally excluded
@@ -405,6 +413,8 @@ export function RuleEditorRedesign() {
       );
       setEditorContent(content);
       setSavedContent(content);
+      setCanaryEvents(duplicateRule.canary_events ?? []);
+      setCanaryEventsChanged(false);
       toast.success('Rule duplicated', {
         description: `Editing copy of "${duplicateRule.name}". Rename before saving.`,
       });
@@ -466,6 +476,8 @@ export function RuleEditorRedesign() {
         setTriageHints({ ignore_when: [], suspicious_when: [] });
       }
       setTriageHintsChanged(false);
+      setCanaryEvents(apiRule.canary_events ?? []);
+      setCanaryEventsChanged(false);
       if (pendingRestoreCloseRef.current) {
         pendingRestoreCloseRef.current = false;
         setComparingVersionId(null);
@@ -494,6 +506,8 @@ export function RuleEditorRedesign() {
       setValidation(null);
       setTriageHintsChanged(false);
       setCaseChanged(false);
+      setCanaryEvents([]);
+      setCanaryEventsChanged(false);
     }
   }, [noRuleSelected]);
 
@@ -506,6 +520,8 @@ export function RuleEditorRedesign() {
       } : {});
       setEditorContent(tpl);
       setSavedContent(tpl);
+      setCanaryEvents([]);
+      setCanaryEventsChanged(false);
     }
   }, [isNewMode, duplicateId, initialQuery, initialContent, initialMitre, initialMitreTactics, user?.name]);
 
@@ -539,8 +555,8 @@ export function RuleEditorRedesign() {
   const hasChanges = useMemo(() => {
     if (!isNewMode && ruleLoading) return false;
     if (!isNewMode && !savedContent) return false;
-    return editorContent !== savedContent || triageHintsChanged || caseChanged;
-  }, [editorContent, savedContent, isNewMode, ruleLoading, triageHintsChanged, caseChanged]);
+    return editorContent !== savedContent || triageHintsChanged || caseChanged || canaryEventsChanged;
+  }, [editorContent, savedContent, isNewMode, ruleLoading, triageHintsChanged, caseChanged, canaryEventsChanged]);
 
   const detectionModeLens = useMemo<'realtime' | 'scheduled' | null>(() => {
     if (metadata.detection_mode === 'scheduled') return 'scheduled';
@@ -705,6 +721,8 @@ export function RuleEditorRedesign() {
       case_visibility: caseVisibility,
       case_group_ids: caseGroupIds,
       case_assigned_group: caseAssignedGroupId,
+      // NAN-6444: synthetic positive OCSF 1.10 canary attack fixtures.
+      canary_events: canaryEvents,
     };
   }, [
     metadata,
@@ -713,6 +731,7 @@ export function RuleEditorRedesign() {
     caseVisibility,
     caseGroupIds,
     caseAssignedGroupId,
+    canaryEvents,
   ]);
 
   const handleConfirmSave = useCallback(async () => {
@@ -733,6 +752,7 @@ export function RuleEditorRedesign() {
       setSavedContent(editorContent);
       setTriageHintsChanged(false);
       setCaseChanged(false);
+      setCanaryEventsChanged(false);
       setShowSaveConfirm(false);
       refetchVersions();
       refetchRules();
@@ -760,6 +780,7 @@ export function RuleEditorRedesign() {
       setSavedContent(editorContent);
       setTriageHintsChanged(false);
       setCaseChanged(false);
+      setCanaryEventsChanged(false);
       refetchRules();
       navigate(`/rules/editor/${result.id}`, { replace: true });
     } catch (e: unknown) {
@@ -779,7 +800,11 @@ export function RuleEditorRedesign() {
 
   const handleDiscard = useCallback(() => {
     if (comparingVersionId !== null) return;
-    if (apiRule) setEditorContent(savedContent);
+    if (apiRule) {
+      setEditorContent(savedContent);
+      setCanaryEvents(apiRule.canary_events ?? []);
+      setCanaryEventsChanged(false);
+    }
   }, [comparingVersionId, apiRule, savedContent]);
 
   const handleFormat = useCallback(async () => {
@@ -1551,6 +1576,12 @@ export function RuleEditorRedesign() {
               setCaseAssignedGroupId(gid);
               setCaseChanged(true);
             }}
+            canaryEvents={canaryEvents}
+            onCanaryEventsChange={(next) => {
+              if (!canWriteRef.current) return;
+              setCanaryEvents(next);
+              setCanaryEventsChanged(true);
+            }}
             versions={sortedRuleVersions}
             versionsLoading={versionsLoading}
             versionsError={versionsError}
@@ -1575,6 +1606,8 @@ export function RuleEditorRedesign() {
             // use it while the editor matches what's saved — otherwise the drawer
             // would run the stale rule instead of the one being edited.
             ruleId={isNewMode || editorContent !== savedContent ? undefined : id}
+            canaryRuleId={isNewMode ? undefined : id}
+            canaryEvents={canaryEvents}
             runSavedTest={testDetectionMut}
             runUnsavedTest={testQueryMut}
             dataset={unsavedTestTarget.dataset}

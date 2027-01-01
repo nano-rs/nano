@@ -18,6 +18,10 @@ export interface DecisionAiProvenance {
   latency_ms: number;
   handed_off_to_main_ai: boolean;
   guardrail_override?: string | null;
+  /** True when Tier-1 suppress was held back by deterministic blind audit sampling (NAN-6445). */
+  blind_audit_sample?: boolean;
+  /** Original Tier-1 verdict before blind audit holdback (e.g. 'suppress'). */
+  original_tier1_verdict?: DecisionAiVerdict | null;
   decided_at: string;
 }
 

@@ -117,3 +117,8 @@ export function useTierContext(): UseTierResult {
   }
   return ctx;
 }
+
+/** Optional variant for shared chrome / isolated component tests outside TierProvider. */
+export function useTierOptional(): UseTierResult | null {
+  return useContext(TierContext);
+}

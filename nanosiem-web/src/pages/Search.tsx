@@ -55,6 +55,7 @@ import {
   Share2,
   Activity,
   Menu,
+  RotateCcw,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
@@ -86,7 +87,7 @@ import { datasetOfQuery } from '@/lib/dataset-prefix';
 import { setAutocompleteDataset } from '@/lib/query-autocomplete';
 import { useMelodJob } from '@/enterprise/hooks/use-melod-job';
 import { useAuth } from '@/contexts/AuthContext';
-import { useSearchHistory } from '@/hooks/useSearchHistory';
+import { useSearchHistory, type SearchHistoryEntry } from '@/hooks/useSearchHistory';
 import { resolveRunTimeRange, sameTimeRangeValue, urlTimeRange, type SearchRunScope } from './search-run-scope';
 import { computeZoomedTimeRange, extractRowEventTimestamp, formatTimeWindow, formatTimeWindowLabel, isTimeRangePreset, readTimeRangeParams, resolveClickToFilterTimeRange, savedSearchTimeRange, savedSearchTimeRangeValue, writeTimeRangeParams } from '@/lib/time-range';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
@@ -133,13 +134,14 @@ import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { useNotebookCapture } from '@/enterprise/contexts/NotebookContext';
 import { loadPinnedSearchIds, subscribePinnedSearchIds } from '@/components/search/pinned-searches';
-import { TimelineVisualization, FieldsPanel, FIELD_STATS_PINNED_COLUMNS, SearchResults, SearchQueryInput, SavedQueriesPalette, SearchJobsModal, DatasetSelector, type FieldStat } from '@/components/search';
+import { TimelineVisualization, FieldsPanel, FIELD_STATS_PINNED_COLUMNS, SearchResults, SearchQueryInput, type SearchQueryInputRef, SavedQueriesPalette, SearchJobsModal, DatasetSelector, type FieldStat } from '@/components/search';
 import { SaveQueryDialog, type SaveQueryValues } from '@/components/search/SaveQueryDialog';
 import { registerSearchAnalysisSource, startSearchAnalysis, MAX_ANALYZE_ROWS, NO_SEARCH_TO_ANALYZE, type SearchAnalysisContext } from '@/enterprise/components/pivt/drafts/search-analysis';
 import { openPivtPanel } from '@/enterprise/components/pivt/commands/router';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { ScheduleReportDialog, type ScheduleReportPreset } from '@/components/reports/ScheduleReportDialog';
 import { useSearchPivtPage, type SearchPivtState } from './search/useSearchPivtPage';
+import { computeSearchStage, selectIdleRecentQueries, useSearchDockTransition } from './search/useSearchDockTransition';
 import { isPageInStoredRange, jobFailureCode, jobPollPolicy, nextContinuationPage, pageableRowCount } from '@/lib/search-job';
 import { beginResultSet, createPageLoader, resetPaging, type PageLoader, type ResultSetRefs } from '@/lib/search-pages';
 import type { SearchJobSummary } from '@/lib/api';
@@ -531,6 +533,42 @@ export function Search() {
   // below it instead of sliding underneath.
   const searchPageRef = useRef<HTMLDivElement | null>(null);
   const searchBarRef = useRef<HTMLDivElement | null>(null);
+  const idleStartRef = useRef<HTMLDivElement | null>(null);
+  const queryInputRef = useRef<SearchQueryInputRef | null>(null);
+  // NAN-6454: deep links, saved/shared links, job links, and AI links start
+  // docked immediately with zero motion; fresh `/search` starts centered.
+  const hasInitialDeepLink = Boolean(
+    urlQuery.trim() || urlShortId || urlSavedId || urlJobId || urlAiMode,
+  );
+  const {
+    docked,
+    isDockTransitioning,
+    resultsEntering,
+    exitingIdleGeometry,
+    dock: dockSearchBar,
+    resetToIdle: resetDockToIdle,
+  } = useSearchDockTransition({
+    initialDocked: hasInitialDeepLink,
+    pageRef: searchPageRef,
+    barRef: searchBarRef,
+    idleStartRef,
+  });
+
+  // Auto-focus the query editor whenever `/search` enters `idle` (initial load
+  // or explicit reset), skipping if a dialog is currently open.
+  const autoFocusedIdleRef = useRef(false);
+  useEffect(() => {
+    if (docked) {
+      autoFocusedIdleRef.current = false;
+      return;
+    }
+    if (autoFocusedIdleRef.current) return;
+    autoFocusedIdleRef.current = true;
+    if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+      return;
+    }
+    queryInputRef.current?.focus();
+  }, [docked]);
   useEffect(() => {
     const page = searchPageRef.current;
     const bar = searchBarRef.current;
@@ -1140,6 +1178,7 @@ export function Search() {
     const match = allSaved.find((s) => String(s.id) === urlSavedId);
     if (!match) return;
     loadedSavedIdRef.current = urlSavedId;
+    dockSearchBar({ animate: false });
     const nextMode = parseQueryMode(match.query_mode);
     setQuery(match.query);
     setQueryMode(nextMode);
@@ -1147,7 +1186,7 @@ export function Search() {
     if (reopenRange) {
       setTimeRange(reopenRange);
     }
-  }, [urlSavedId, savedSearches, sharedSearches]);
+  }, [urlSavedId, savedSearches, sharedSearches, dockSearchBar]);
 
   // Read pinned search IDs from localStorage (shared with SavedQueriesPalette, scoped per enclave)
   const [pinnedSearchIds, setPinnedSearchIds] = useState<string[]>(loadPinnedSearchIds);
@@ -1160,6 +1199,11 @@ export function Search() {
   const { mutate: getSharedSearch } = useGetSharedSearch();
   const buildQueryJob = useMelodJob<MelodApiResponse>();
   const aiLoading = buildQueryJob.loading;
+  const { cancel: cancelBuildQueryJob, reset: resetBuildQueryJob } = buildQueryJob;
+  // Monotonic sequence & timer ref for handleAskMelod so resetting ("New search")
+  // cancels any in-flight AI translation and drops stale completions/errors.
+  const aiRunSeqRef = useRef(0);
+  const aiAutoRunTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { data: melodStatus } = useMelodStatus();
   const [aiSessionId, setAiSessionId] = useState<string | undefined>(
     () => sessionStorage.getItem(enclaveStorageKey('melod-session-search')) ?? undefined
@@ -2035,6 +2079,9 @@ export function Search() {
     setSearchError(null);
     setQueryReviewSuggestions([]);
     setLimitWarningDismissed(false);
+    // NAN-6454: dock the centered pre-search bar on the first real search run.
+    // Passive URL / history restores dock without motion; interactive runs glide.
+    dockSearchBar({ animate: !isRestoringFromHistory.current && useCache !== true });
     setIsSearching(true);
     setPhase2(null); // NAN-1598: clear phase-2 footer status on a fresh search
     // NAN-1602: an explicit user run is live (useCache !== true → bypass); the
@@ -2372,7 +2419,7 @@ export function Search() {
       }
       setHasSearched(true);
     }
-  }, [query, queryMode, timeRange, pageSize, search, searchSql, updateUrl, beginRunScope, addToSearchHistory, refreshHistory, captureSearch, prevalenceMax, startStreamingSearch, startBackgroundFieldStats, requestQueryCorrection, dataset]);
+  }, [query, queryMode, timeRange, pageSize, search, searchSql, updateUrl, beginRunScope, addToSearchHistory, refreshHistory, captureSearch, prevalenceMax, startStreamingSearch, startBackgroundFieldStats, requestQueryCorrection, dataset, dockSearchBar]);
 
   /** The query a tail read sends: comments stripped, rarity filter applied. */
   const tailRequestQuery = useCallback((tailQuery: string): string => {
@@ -2937,6 +2984,12 @@ export function Search() {
   const handleAskMelod = useCallback(async (overrideQuery?: string, isRefinement = false) => {
     const queryToUse = overrideQuery ?? naturalLanguageQuery;
     if (!queryToUse?.trim()) return;
+    const runSeq = ++aiRunSeqRef.current;
+    if (aiAutoRunTimerRef.current) {
+      clearTimeout(aiAutoRunTimerRef.current);
+      aiAutoRunTimerRef.current = null;
+    }
+    dockSearchBar({ animate: true });
     setAiError(null);
     setAiResponse(null);
     setAiGeneratedSql(null);
@@ -2964,6 +3017,7 @@ export function Search() {
         // Pass conversation history for refinements
         conversation_history: isRefinement ? aiConversationHistory : undefined,
       }));
+      if (aiRunSeqRef.current !== runSeq) return;
       if (result.session_id) {
         setAiSessionId(result.session_id);
         sessionStorage.setItem(enclaveStorageKey('melod-session-search'), result.session_id);
@@ -3076,6 +3130,7 @@ export function Search() {
             // Silently fail - caching is optional
             console.warn('Failed to cache query explanation');
           }
+          if (aiRunSeqRef.current !== runSeq) return;
 
           // Add to conversation history for potential refinements
           setAiConversationHistory(prev => [...prev, {
@@ -3085,7 +3140,9 @@ export function Search() {
           }]);
 
           // Auto-search with the effective time range (not stale closure value)
-          setTimeout(() => {
+          aiAutoRunTimerRef.current = setTimeout(() => {
+            aiAutoRunTimerRef.current = null;
+            if (aiRunSeqRef.current !== runSeq) return;
             handleSearch(1, false, generatedQuery, searchMode, effectiveTimeRange);
           }, 100);
         }
@@ -3094,9 +3151,10 @@ export function Search() {
         setAiError(result.message);
       }
     } catch (err) {
+      if (aiRunSeqRef.current !== runSeq) return;
       setAiError(err instanceof Error ? err.message : 'Failed to generate query');
     }
-  }, [naturalLanguageQuery, timeRange, buildQueryJob, handleSearch, storeQueryExplanation, userQueryMode, aiConversationHistory]);
+  }, [naturalLanguageQuery, timeRange, buildQueryJob, handleSearch, storeQueryExplanation, userQueryMode, aiConversationHistory, dockSearchBar]);
 
   // Save search
   const handleSaveSearch = useCallback(async ({ name, description, shared }: SaveQueryValues) => {
@@ -3915,6 +3973,7 @@ export function Search() {
 
     (async () => {
       try {
+        dockSearchBar({ animate: false });
         setIsSearching(true);
         setFieldsPanelVisible(true);
         const status = await api.getSearchJob(urlJobId);
@@ -4109,6 +4168,7 @@ export function Search() {
       // NAN-5703 review: every branch below replaces the result set on screen.
       beginResultSet(resultSetRefs);
       if (currentUrlQuery.trim() && currentUrlMode !== 'natural' && !urlChangeMayRun) {
+        dockSearchBar({ animate: false });
         setSearchResults([]);
         setHistogramData([]);
         setServerFieldStats(null);
@@ -4118,6 +4178,7 @@ export function Search() {
           isRestoringFromHistory.current = false;
         }, 50);
       } else if (currentUrlQuery.trim() && currentUrlMode !== 'natural') {
+        dockSearchBar({ animate: false });
         // If there's a query in the URL, check cache first, then fall back to search
         const cacheKey = buildCacheKey(
           currentUrlQuery,
@@ -4201,12 +4262,15 @@ export function Search() {
         setSearchError(null);
         setLimitWarningDismissed(false);
         setCachedResultsTimestamp(null);
+        if (currentUrlMode !== 'natural') {
+          resetDockToIdle();
+        }
         setTimeout(() => {
           isRestoringFromHistory.current = false;
         }, 50);
       }
     }
-  }, [searchParams, query, queryMode, timeRange, dataset, prevalenceMax, handleSearch]);
+  }, [searchParams, query, queryMode, timeRange, dataset, prevalenceMax, handleSearch, dockSearchBar, resetDockToIdle]);
 
   useEffect(() => {
     // Trigger search when time range changes (both custom and preset)
@@ -4253,6 +4317,11 @@ export function Search() {
     return () => {
       if (abortControllerRef.current) abortControllerRef.current.abort();
       runControllerRef.current?.abort();
+      aiRunSeqRef.current += 1;
+      if (aiAutoRunTimerRef.current) {
+        clearTimeout(aiAutoRunTimerRef.current);
+        aiAutoRunTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -4263,6 +4332,7 @@ export function Search() {
   const showLimitWarning =
     warningRowCount >= 1_000_000 && !isSearching && hasSearched && !limitWarningDismissed;
   const showErrorOrWarning = !!searchError || showLimitWarning;
+  const drawerVisible = showErrorOrWarning && !(docked && isDockTransitioning);
 
   // NAN-1598: for two-phase modes that adopt the phase-2 reporter, drive the
   // footer from the phase-2 status (the real view fetch) instead of the
@@ -4311,20 +4381,147 @@ export function Search() {
     displayType !== 'baseline' &&
     !(isAggregateQuery && hasSearched && timelineData.length === 0);
 
-  // NAN-6153: before any search runs (and when not showing a fatal search error,
-  // AI translation panel, or live tail), replace the empty Event Stream / Fields /
-  // Results panels under the search bar with the frameless animated lens state.
+  // NAN-6153 / NAN-6454: pre-search idle stage (centered bar + recent chips +
+  // decorative lens illustration) transitions once into the docked workspace.
   const hasFatalSearchError = Boolean(searchError && searchError.code !== 'EMPTY_QUERY');
   const hasSearchSurface = hasSearched || isSearching || Boolean(asyncJobId) || tailActive;
-  const showInitialEmptyState = !hasSearchSurface && !hasFatalSearchError && !aiLoading && !aiError;
+  const searchStage = computeSearchStage({
+    docked,
+    isSearching,
+    aiLoading,
+    hasAsyncJob: Boolean(asyncJobId),
+    isDockTransitioning,
+  });
+
+  const idleRecentQueries = useMemo(
+    () => selectIdleRecentQueries(searchHistory, { allowSql: canSql }),
+    [searchHistory, canSql],
+  );
+
+  // Freeze the idle stage's content while it fades out during the dock move so
+  // addToSearchHistory / refreshHistory never reorders chips mid-exit.
+  const lastIdleSnapshotRef = useRef<{
+    recents: SearchHistoryEntry[];
+    showIllustration: boolean;
+  }>({ recents: [], showIllustration: true });
+  if (!docked) {
+    lastIdleSnapshotRef.current = {
+      recents: idleRecentQueries,
+      showIllustration: !hasFatalSearchError && !aiLoading && !aiError,
+    };
+  }
+
+  const handleRunRecentQuery = useCallback((entry: SearchHistoryEntry) => {
+    const cleanQuery = entry.query.trim();
+    if (!cleanQuery) return;
+    const requestedMode: 'piped' | 'sql' = entry.queryMode === 'sql' ? 'sql' : 'piped';
+    if (requestedMode === 'sql' && !canSql) {
+      setSearchError({
+        code: 'PERMISSION_DENIED',
+        message: 'Raw SQL queries require the search:sql permission. Contact your administrator.',
+      });
+      queryInputRef.current?.focus();
+      return;
+    }
+    if (aiSuggestionTimeoutRef.current) {
+      clearTimeout(aiSuggestionTimeoutRef.current);
+      aiSuggestionTimeoutRef.current = null;
+    }
+    setShowAiSuggestion(false);
+    setShowAiThinking(false);
+    setAiError(null);
+    setAiResponse(null);
+    setQuery(cleanQuery);
+    setQueryMode(requestedMode);
+    setSearchError(null);
+    queryInputRef.current?.focus();
+    handleSearch(1, false, cleanQuery, requestedMode, timeRange);
+  }, [canSql, handleSearch, timeRange]);
+
+  const handleResetSearch = useCallback(() => {
+    handleStopSearch();
+    aiRunSeqRef.current += 1;
+    if (aiAutoRunTimerRef.current) {
+      clearTimeout(aiAutoRunTimerRef.current);
+      aiAutoRunTimerRef.current = null;
+    }
+    isAiSettingQueryRef.current = false;
+    cancelBuildQueryJob?.();
+    resetBuildQueryJob?.();
+    lastJobIdRef.current = null;
+    loadedSavedIdRef.current = '';
+    lastAutoRunQueryRef.current = null;
+    queryCorrectionSeqRef.current += 1;
+    setIsCorrectingQuery(false);
+    beginResultSet(resultSetRefs);
+    setQuery('');
+    setExecutedQuery('');
+    setExecutedDataset('logs');
+    setNaturalLanguageQuery('');
+    setQueryMode('piped');
+    setSearchResults([]);
+    setHistogramData([]);
+    setTimelineHold(null);
+    timelineIdentityRef.current = null;
+    setServerFieldStats(null);
+    setBaseFieldStats([]);
+    setFieldStatsReduced(false);
+    setFieldStatsGap(null);
+    setTotalCount(0);
+    setPeakRowsScanned(0);
+    setExecutionTimeMs(null);
+    setSearchTiming(null);
+    setDisplayType(undefined);
+    setColumnOrder(undefined);
+    setQueryCostScore(null);
+    setIsAggregateQuery(false);
+    setHasSearched(false);
+    setLinkedRunPending(false);
+    setSearchError(null);
+    setLimitWarningDismissed(false);
+    setCachedResultsTimestamp(null);
+    setShortUrlId(null);
+    setTailStoppedForRange(false);
+    setTailState(emptyTailState<SearchResult>());
+    setTailChartEndMs(null);
+    setFieldsPanelVisible(false);
+    setSelectedSearchEvent(null);
+    setShowAiSuggestion(false);
+    setShowAiThinking(false);
+    setShowAiDetails(false);
+    setAiResponse(null);
+    setAiError(null);
+    setAiGeneratedSql(null);
+    setAiFieldsUsed([]);
+    setAiComplexity(null);
+    setAiSuggestedTimeRange(null);
+    setAiReasoningSteps([]);
+    setAiConversationHistory([]);
+    setRefinementQuery('');
+    setQueryReviewSuggestions([]);
+    setPhase2(null);
+    const emptyParams = new URLSearchParams();
+    // NAN-3883: update only prevUrlRef (never seenUrlRef), so an urgent render
+    // before React Router flushes the cleared fragment doesn't read the old
+    // `#q=...` as back/forward navigation and re-dock / re-run the old query.
+    prevUrlRef.current = '';
+    setSearchParams(emptyParams, { replace: false });
+    resetDockToIdle();
+    queryInputRef.current?.focus();
+  }, [cancelBuildQueryJob, handleStopSearch, resetBuildQueryJob, resetDockToIdle, resultSetRefs, setSearchParams]);
 
   return (
     // overflow-x CLIP (never hidden) at every breakpoint: `overflow-x: hidden`
     // turns this into a scroll container and the sticky search bar below
     // would stick to it instead of the app's scroller.
-    <div ref={searchPageRef} className={`search-console-page flex flex-col gap-2.5 w-full min-w-0 [overflow-x:clip] ${showInitialEmptyState ? 'min-h-full' : ''} ${hlWipe ? 'hl-wipe' : ''}`}>
+    <div
+      ref={searchPageRef}
+      data-search-stage={searchStage}
+      data-dock-transitioning={isDockTransitioning ? 'true' : undefined}
+      className={`search-console-page flex flex-col gap-2.5 w-full min-w-0 [overflow-x:clip] ${!docked ? 'min-h-full' : ''} ${hlWipe ? 'hl-wipe' : ''}`}
+    >
       {/* Demo onboarding: sample queries */}
-      {!hasSearched && (
+      {!docked && (
         <SearchDemoHint onRunQuery={(q) => { setQuery(q); handleSearch(1, false, q); }} />
       )}
 
@@ -4335,6 +4532,10 @@ export function Search() {
         canAdmin={hasPermission('settings:system') || hasPermission('settings:retention')}
         enabled={isAuthenticated && (hasPermission('search:view') || hasPermission('search:execute'))}
       />
+
+      {/* Top centering spacer (NAN-6454): stays mounted at a fixed child index
+          so search-console-sticky never remounts between idle and docked. */}
+      <div aria-hidden="true" className={docked ? 'hidden' : 'search-idle-top-spacer'} />
 
       {/* Main Query Card, pinned (md+) while scrolling results. It must stay a
           DIRECT child of the page column or it has no room to stick. Holds
@@ -4355,7 +4556,7 @@ export function Search() {
           ? 'bg-ai-bg-subtle border-ai-border'
           : 'bg-card border-border'
       } ${
-        showErrorOrWarning
+        drawerVisible
           ? 'rounded-t-md rounded-b-none'
           : 'rounded-md'
       }`}>
@@ -4370,6 +4571,7 @@ export function Search() {
           <div className="flex flex-col md:flex-row md:items-start gap-2.5">
             {/* Search input that expands */}
             <SearchQueryInput
+              ref={queryInputRef}
               query={query}
               onQueryChange={(q) => {
                 setQuery(q);
@@ -4425,7 +4627,15 @@ export function Search() {
                 data-testid="search-run"
                 aria-label="Run search"
                 className="search-console-action rounded-md h-[34px] w-[34px] p-0 border bg-primary hover:bg-primary/90 border-border text-primary-foreground transition-colors duration-300 ease-out"
-                onClick={() => showAiSuggestion ? handleAskMelod(query) : handleSearch()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  queryInputRef.current?.focus();
+                  if (showAiSuggestion) {
+                    handleAskMelod(query);
+                  } else {
+                    handleSearch();
+                  }
+                }}
                 disabled={isSearching || aiLoading}
               >
                 {isSearching || aiLoading ? (
@@ -4740,6 +4950,22 @@ export function Search() {
               </>
             )}
 
+            {/* Reset to pre-search idle state (NAN-6454) */}
+            {docked && (
+              <Button
+                type="button"
+                data-testid="search-new"
+                onClick={handleResetSearch}
+                variant="ghost"
+                size="xs"
+                className={FOOTER_BUTTON}
+                title="Start a new search"
+              >
+                <RotateCcw className="w-3 h-3" strokeWidth={1.5} />
+                <span>New search</span>
+              </Button>
+            )}
+
             {/* Running jobs — surfaced directly in the toolbar */}
             <Button
               type="button"
@@ -4769,12 +4995,13 @@ export function Search() {
 
       {/* Error/warning drawer - slides out from bottom of search card. Kept
           OUT of the sticky bar (unbounded height) and pulled flush under the
-          card with -mt-2.5, cancelling the page column's gap. */}
+          card with -mt-2.5, cancelling the page column's gap. Veiled while the
+          dock FLIP transition is in flight so it slides open once docked. */}
       <div
-        className="-mt-2.5 grid transition-[grid-template-rows,opacity] duration-300 ease-out"
+        className="search-console-error-drawer -mt-2.5 grid transition-[grid-template-rows,opacity] duration-300 ease-out"
         style={{
-          gridTemplateRows: showErrorOrWarning ? '1fr' : '0fr',
-          opacity: showErrorOrWarning ? 1 : 0,
+          gridTemplateRows: drawerVisible ? '1fr' : '0fr',
+          opacity: drawerVisible ? 1 : 0,
         }}
       >
         <div className="overflow-hidden min-h-0">
@@ -4782,7 +5009,7 @@ export function Search() {
             no border line, no bold label color. Reads as "informational"
             without competing with results below. */}
         <div
-          data-testid={showErrorOrWarning ? 'search-error-drawer' : undefined}
+          data-testid={drawerVisible ? 'search-error-drawer' : undefined}
           data-error-code={searchError?.code}
           data-severity={searchError ? (searchError.warningSeverity ?? 'error') : 'warning'}
           className="px-5 py-2.5 rounded-b-md border-t border-border/40 flex items-center gap-3"
@@ -4942,7 +5169,15 @@ export function Search() {
       {/* AI Thinking Panel - shows when AI is processing or has response. Out
           of the sticky bar so a long answer never pins half the viewport. */}
       {(aiLoading || aiResponse || aiError) && (
-        <div className={`rounded-md border ${aiError ? 'border-destructive/20 bg-destructive/5' : 'border-ai-border/60 bg-ai-bg-subtle'}`}>
+        <div
+          data-testid="search-ai-panel"
+          className={cn(
+            'rounded-md border',
+            aiError ? 'border-destructive/20 bg-destructive/5' : 'border-ai-border/60 bg-ai-bg-subtle',
+            docked && isDockTransitioning && 'search-workspace-shell--waiting',
+            docked && resultsEntering && 'search-workspace-shell--entering',
+          )}
+        >
           {/* Collapsed header */}
           <Button
             onClick={() => setShowAiThinking(!showAiThinking)}
@@ -5132,7 +5367,14 @@ export function Search() {
 
       {/* AI Query Best Practices Suggestions */}
       {(queryReviewSuggestions.length > 0 || isReviewingQuery) && (
-        <div className="flex items-start gap-3 px-4 py-3 bg-ai-bg-subtle border border-ai-border rounded-md text-sm">
+        <div
+          data-testid="search-query-tuning-panel"
+          className={cn(
+            'flex items-start gap-3 px-4 py-3 bg-ai-bg-subtle border border-ai-border rounded-md text-sm',
+            docked && isDockTransitioning && 'search-workspace-shell--waiting',
+            docked && resultsEntering && 'search-workspace-shell--entering',
+          )}
+        >
           <PivtIcon className="w-4 h-4 text-ai mt-0.5 flex-shrink-0" />
           <div className="flex-1 min-w-0">
             {isReviewingQuery ? (
@@ -5174,10 +5416,83 @@ export function Search() {
         </div>
       )}
 
-      {showInitialEmptyState ? (
-        <SearchEmptyState />
-      ) : hasSearchSurface ? (
-      <div className="search-workspace-shell">
+      {!docked ? (
+        <>
+          <div
+            ref={idleStartRef}
+            data-testid="search-idle-stage"
+            className="search-idle-stage"
+          >
+            {idleRecentQueries.length > 0 && (
+              <div
+                data-testid="search-idle-recents"
+                className="flex flex-wrap items-center justify-center gap-1.5 w-full max-w-[780px] mx-auto px-1"
+              >
+                <span className="text-[11px] font-medium text-muted-foreground mr-0.5 select-none">
+                  Recent
+                </span>
+                {idleRecentQueries.map((entry) => (
+                  <Button
+                    key={entry.id}
+                    type="button"
+                    variant="outline"
+                    size="compact"
+                    data-testid="search-idle-recent-chip"
+                    title={entry.query}
+                    onClick={() => handleRunRecentQuery(entry)}
+                    className="h-7 max-w-full sm:max-w-[240px] px-2.5 font-mono text-[11.5px] font-normal text-muted-foreground hover:text-foreground hover:border-primary/45 bg-card/50 hover:bg-accent/60"
+                  >
+                    <span className="truncate">{entry.query}</span>
+                  </Button>
+                ))}
+              </div>
+            )}
+            {!hasFatalSearchError && !aiLoading && !aiError && <SearchEmptyState />}
+          </div>
+          <div aria-hidden="true" className="search-idle-bottom-spacer" />
+        </>
+      ) : (
+        <>
+          {exitingIdleGeometry && (
+            <div
+              data-testid="search-idle-stage-exiting"
+              aria-hidden="true"
+              inert
+              className="search-idle-stage search-idle-stage--exiting"
+              style={{
+                top: `${exitingIdleGeometry.top}px`,
+                left: `${exitingIdleGeometry.left}px`,
+                width: `${exitingIdleGeometry.width}px`,
+              }}
+            >
+              {lastIdleSnapshotRef.current.recents.length > 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-1.5 w-full max-w-[780px] mx-auto px-1">
+                  <span className="text-[11px] font-medium text-muted-foreground mr-0.5 select-none">
+                    Recent
+                  </span>
+                  {lastIdleSnapshotRef.current.recents.map((entry) => (
+                    <span
+                      key={entry.id}
+                      className="inline-flex items-center h-7 max-w-full sm:max-w-[240px] rounded-md border border-border bg-card/50 px-2.5 font-mono text-[11.5px] font-normal text-muted-foreground"
+                    >
+                      <span className="truncate">{entry.query}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {lastIdleSnapshotRef.current.showIllustration && (
+                <SearchEmptyState testId={null} />
+              )}
+            </div>
+          )}
+          {hasSearchSurface ? (
+      <div
+        className={cn(
+          'search-workspace-shell',
+          isDockTransitioning && 'search-workspace-shell--waiting',
+          resultsEntering && 'search-workspace-shell--entering',
+        )}
+      >
         {/* Hide timeline for visualization types that render their own charts
             or don't benefit from a histogram (lateral DAG has no per-bucket
             event density to show; cloud overview/dossier ship their own
@@ -5384,7 +5699,9 @@ export function Search() {
           );
         })()}
       </div>
-      ) : null}
+          ) : null}
+        </>
+      )}
 
       {/* Mobile Fields drawer */}
       <Sheet open={mobileFieldsOpen} onOpenChange={setMobileFieldsOpen}>

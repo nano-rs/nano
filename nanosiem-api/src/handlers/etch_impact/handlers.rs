@@ -383,7 +383,7 @@ async fn ensure_item_mutation_permission(
         "report" => {
             let svc = ReportService::with_node_id(
                 state.pool.clone(),
-                state.search_service.clone(),
+                state.event_search_service().clone(),
                 state.node_id.clone(),
             );
             match svc.get_definition(item.object_id).await {
@@ -464,7 +464,7 @@ async fn redact_impact_items_for_viewer(
         });
     let report_svc = ReportService::with_node_id(
         state.pool.clone(),
-        state.search_service.clone(),
+        state.event_search_service().clone(),
         state.node_id.clone(),
     );
 

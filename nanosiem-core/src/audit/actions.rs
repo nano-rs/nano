@@ -98,6 +98,16 @@ pub const PROPOSAL_REJECTED: &str = "proposal_rejected";
 pub const SETTINGS_UPDATED: &str = "settings_updated";
 /// Rule was reverted to a previous version
 pub const VERSION_REVERTED: &str = "version_reverted";
+/// Time-bounded rule exception lease was created from a tuning proposal approval (NAN-6447)
+pub const RULE_EXCEPTION_CREATED: &str = "rule_exception.created";
+/// Time-bounded rule exception lease entered the scheduled re-review window (NAN-6447)
+pub const RULE_EXCEPTION_REVIEW_DUE: &str = "rule_exception.review_due";
+/// Time-bounded rule exception lease was renewed with a new TTL (NAN-6447)
+pub const RULE_EXCEPTION_RENEWED: &str = "rule_exception.renewed";
+/// Time-bounded rule exception lease was converted to permanent (NAN-6447)
+pub const RULE_EXCEPTION_MADE_PERMANENT: &str = "rule_exception.made_permanent";
+/// Time-bounded rule exception lease was removed from its detection rule (NAN-6447)
+pub const RULE_EXCEPTION_REMOVED: &str = "rule_exception.removed";
 
 // =============================================================================
 // Case Actions
@@ -904,6 +914,24 @@ pub const DETECTION_CODE_TARGET_TOKEN_SET: &str = "detection_code_target_token_s
 pub const DETECTION_CODE_TARGET_CONNECTION_TESTED: &str = "detection_code_target_connection_tested";
 /// A tuning Pull Request was opened in a push target repo
 pub const DETECTION_CODE_PR_OPENED: &str = "detection_code_pr_opened";
+
+// Unified Customer Git Integration actions (NAN-6442)
+/// Customer Git integration was created
+pub const GIT_INTEGRATION_CREATED: &str = "git_integration_created";
+/// Customer Git integration settings or credentials were updated
+pub const GIT_INTEGRATION_UPDATED: &str = "git_integration_updated";
+/// Customer Git integration was deleted
+pub const GIT_INTEGRATION_DELETED: &str = "git_integration_deleted";
+/// Customer Git integration connectivity was tested
+pub const GIT_INTEGRATION_TESTED: &str = "git_integration_tested";
+/// Customer Git integration pull sync ran
+pub const GIT_INTEGRATION_SYNCED: &str = "git_integration_synced";
+/// Customer GitHub App was registered via Manifest conversion
+pub const GIT_INTEGRATION_APP_REGISTERED: &str = "git_integration_app_registered";
+/// Customer Git integration opened or updated a rolling Pull Request
+pub const GIT_INTEGRATION_PR_OPENED: &str = "git_integration_pr_opened";
+/// Inbound GitHub webhook delivery was verified and accepted
+pub const GIT_INTEGRATION_WEBHOOK_RECEIVED: &str = "git_integration_webhook_received";
 /// Rule was imported from repository
 pub const RULE_IMPORTED: &str = "rule_imported";
 /// Rules were batch imported from repository
@@ -1109,6 +1137,8 @@ pub const LOOKUP_ROW_UPDATED: &str = "lookup_row_updated";
 pub const LOOKUP_ROWS_DELETED: &str = "lookup_rows_deleted";
 /// A lookup ingestion job's fetch URL changed while it held stored auth headers
 pub const LOOKUP_INGESTION_URL_CHANGED: &str = "lookup_ingestion_url_changed";
+/// Expired allowlist lookup rows/entries were automatically purged by the TTL sweeper (NAN-6447)
+pub const LOOKUP_ALLOWLIST_EXPIRED: &str = "lookup_allowlist.expired";
 
 // =============================================================================
 // MFA Actions
@@ -1240,6 +1270,19 @@ pub const IP_ALLOWLIST_DELETED: &str = "ip_allowlist_deleted";
 pub const FOLDER_ICON_SET: &str = "folder_icon_set";
 /// Custom folder icon was cleared (folder reverts to default icon)
 pub const FOLDER_ICON_CLEARED: &str = "folder_icon_cleared";
+
+// =============================================================================
+// System Self-Upgrade Actions (NAN-6456, enterprise)
+// =============================================================================
+
+/// An administrator ran a self-upgrade preflight check against a target release.
+pub const SYSTEM_UPGRADE_PREFLIGHT: &str = "system_upgrade_preflight";
+/// An administrator initiated a self-hosted UI upgrade after step-up verification.
+pub const SYSTEM_UPGRADE_STARTED: &str = "system_upgrade_started";
+/// An administrator initiated a pre-migration self-upgrade rollback after step-up verification.
+pub const SYSTEM_UPGRADE_ROLLBACK_STARTED: &str = "system_upgrade_rollback_started";
+/// An administrator resumed an interrupted self-upgrade run after step-up verification.
+pub const SYSTEM_UPGRADE_RESUMED: &str = "system_upgrade_resumed";
 
 // =============================================================================
 // Durable-audit classifier (NAN-1625)
@@ -1427,6 +1470,12 @@ pub const SECURITY_CRITICAL_ACTIONS: &[&str] = &[
     PLAYBOOK_DELETED,
     PLAYBOOK_PERMISSION_SET,
     PLAYBOOK_PERMISSION_REMOVED,
+    // NAN-6456: Enterprise UI self-upgrade mutations. Admin-gated (`settings:system`
+    // + interactive admin session + step-up TOTP/password verification), low-volume,
+    // non-floodable deployment lifecycle changes.
+    SYSTEM_UPGRADE_STARTED,
+    SYSTEM_UPGRADE_ROLLBACK_STARTED,
+    SYSTEM_UPGRADE_RESUMED,
 ];
 
 /// Returns `true` when `action` must be emitted durably (synchronous insert,
@@ -1596,6 +1645,11 @@ mod durable_classifier_tests {
             "playbook_deleted",
             "playbook_permission_set",
             "playbook_permission_removed",
+            // NAN-6456: Enterprise UI self-upgrade lifecycle mutations (admin +
+            // interactive session + TOTP/password step-up verified).
+            "system_upgrade_started",
+            "system_upgrade_rollback_started",
+            "system_upgrade_resumed",
         ];
         let mut actual: Vec<&str> = SECURITY_CRITICAL_ACTIONS.to_vec();
         expected.sort_unstable();

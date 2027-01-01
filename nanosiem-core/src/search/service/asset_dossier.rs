@@ -330,6 +330,8 @@ impl SearchService {
             &bind_values,
             &start_str,
             &end_str,
+            &hostnames,
+            &ips,
         );
         let log_sources_fut = query_log_sources(
             clickhouse,
@@ -522,18 +524,67 @@ async fn fetch_rows(
 /// UTC (date + time + fraction), matching `first_seen_in_range` / `last_event`.
 const RECENT_TS_FORMAT: &str = "%Y-%m-%dT%H:%i:%S.%fZ";
 
+/// ClickHouse SQL predicate rejecting empty/placeholder values.
+fn valid_ocsf_str_pred(col: &str) -> String {
+    format!(
+        "({col} != '' AND lower(trimBoth({col})) NOT IN ('-', 'unknown', 'n/a', 'none', 'null'))"
+    )
+}
+
+/// ClickHouse SQL predicate rejecting empty/placeholder/unspecified/loopback IPs.
+fn valid_ocsf_ip_pred(col: &str) -> String {
+    format!(
+        "({col} != '' AND lower(trimBoth({col})) NOT IN ('-', 'unknown', 'n/a', 'none', 'null', '0.0.0.0', '::', '::1', '0:0:0:0:0:0:0:0', '0:0:0:0:0:0:0:1', '::ffff:0.0.0.0') AND NOT startsWith(lower(trimBoth({col})), '127.') AND NOT startsWith(lower(trimBoth({col})), '::ffff:127.'))"
+    )
+}
+
 /// Latest observed IP for the asset. Under OCSF the reporting device's own IP
-/// (`device.ip`: Sysmon / Windows Security) is preferred, falling back to the
-/// source endpoint IP on network events (NAN-6140). UDM keeps `src_ip`.
+/// (`device.ip`: Sysmon / Windows Security) is preferred across ALL matching rows,
+/// falling back to `src_endpoint.ip` only when `device.ip` is absent and the
+/// source endpoint plausibly belongs to the reporting host (never on inbound-client
+/// classes like Auth/HTTP/Network/API unless `src_endpoint.hostname` matches
+/// `device.hostname`). UDM keeps `src_ip`.
 fn identity_ip_select(profile: &dyn SchemaProfile) -> String {
+    identity_ip_select_scoped(profile, None)
+}
+
+fn identity_ip_select_scoped(profile: &dyn SchemaProfile, row_guard: Option<&str>) -> String {
     let src = profile.udm_column_sql("src_ip");
     if profile.id() == crate::schema::SchemaId::Ocsf {
         let dev = crate::query::escape_identifier("device.ip");
+        let dev_ok = valid_ocsf_ip_pred(&dev);
+        let guard = |pred: &str| match row_guard {
+            Some(g) => format!("({g} AND {pred})"),
+            None => pred.to_string(),
+        };
+        let dev_cond = guard(&dev_ok);
         return match src {
-            Some(src) => format!(
-                "argMaxIf(if({dev} != '', {dev}, {src}), timestamp, {dev} != '' OR {src} != '') AS ip"
-            ),
-            None => format!("argMaxIf({dev}, timestamp, {dev} != '') AS ip"),
+            Some(src) => {
+                let src_ok = valid_ocsf_ip_pred(&src);
+                let dev_host = crate::query::escape_identifier("device.hostname");
+                let src_host = crate::query::escape_identifier("src_endpoint.hostname");
+                let dst_ip = crate::query::escape_identifier("dst_endpoint.ip");
+                let dst_host = crate::query::escape_identifier("dst_endpoint.hostname");
+                let dev_host_ok = valid_ocsf_str_pred(&dev_host);
+                let src_host_ok = valid_ocsf_str_pred(&src_host);
+                let dst_ip_ok = valid_ocsf_str_pred(&dst_ip);
+                let dst_host_ok = valid_ocsf_str_pred(&dst_host);
+                let dev_norm = format!("lower(trimRight(trimBoth({dev_host}), '.'))");
+                let src_norm = format!("lower(trimRight(trimBoth({src_host}), '.'))");
+                // Only fall back to `src_endpoint.ip` when `device.hostname` is absent,
+                // `src_endpoint.hostname` matches `device.hostname`, OR the event is a
+                // local System (category 1) / DHCP (4004) event with no `dst_endpoint.*`
+                // and no conflicting `src_endpoint.hostname`. Never adopt remote client
+                // `src_endpoint.ip` on inbound Auth/Network/HTTP/DNS/API events!
+                let src_safe = format!(
+                    "({src_ok} AND (NOT {dev_host_ok} OR ({src_host_ok} AND ({src_norm} = {dev_norm} OR startsWith({src_norm}, concat({dev_norm}, '.')) OR startsWith({dev_norm}, concat({src_norm}, '.')))) OR ((category_uid = 1 OR class_uid = 4004) AND NOT {dst_ip_ok} AND NOT {dst_host_ok} AND NOT {src_host_ok})))"
+                );
+                let src_cond = guard(&src_safe);
+                format!(
+                    "if(argMaxIf({dev}, timestamp, {dev_cond}) != '', argMaxIf({dev}, timestamp, {dev_cond}), argMaxIf({src}, timestamp, {src_cond})) AS ip"
+                )
+            }
+            None => format!("argMaxIf({dev}, timestamp, {dev_cond}) AS ip"),
         };
     }
     match src {
@@ -542,33 +593,195 @@ fn identity_ip_select(profile: &dyn SchemaProfile) -> String {
     }
 }
 
-async fn query_identity(
-    ch: SourceScopedClient<'_>,
+/// Build the SQL and ordered bind values for [`query_identity`].
+/// Under OCSF:
+/// - With non-empty `self_hosts`: prefers rows whose reporting `device.hostname`
+///   (or `src_endpoint.hostname` when `device.hostname` is empty) matches `self_hosts`,
+///   falling back to all matched rows only if no row matched `self_hosts`.
+/// - With empty `self_hosts` and non-empty `self_ips` (e.g. external IP investigation):
+///   prefers rows where `device.ip` matches `self_ips`; when no row has `device.ip`
+///   matching `self_ips`, only reads the matching endpoint's own `hostname`/`ip` so an
+///   external IP is never mislabeled as the reporting sensor/server host.
+#[allow(clippy::too_many_arguments)]
+fn build_identity_query_sql(
     profile: &dyn SchemaProfile,
     logs: &str,
     ident: &str,
     binds: &[String],
     start: &str,
     end: &str,
-) -> Result<Option<AssetIdentity>, SearchError> {
-    // Use argMaxIf with a non-empty filter rather than argMaxOrNull on nullIf(col, '').
-    // With the old shape, if the row with the maximum timestamp happens to have the
-    // column blank (common for log sources that partially populate UDM — e.g. squid_proxy
-    // rows without src_host/user), the whole column returns NULL even when older events
-    // had a real value. argMaxIf skips rows where the column is blank so we always get
-    // the latest-populated value when any event has it.
-    //
-    // Each identity column is resolved through the active schema profile; a field
-    // the schema does not map (`udm_column_sql` → None) is projected as an empty
-    // literal so the alias still exists and the row deserializes to "—".
+    self_hosts: &[String],
+    self_ips: &[String],
+) -> (String, Vec<String>) {
+    let is_ocsf = profile.id() == crate::schema::SchemaId::Ocsf;
+    let mut self_binds: Vec<String> = Vec::new();
+
+    // Case 1: OCSF IP-only query (`self_hosts` empty, `self_ips` non-empty).
+    let clean_self_ips: Vec<String> = if is_ocsf && self_hosts.is_empty() && !self_ips.is_empty() {
+        let mut seen = std::collections::BTreeSet::new();
+        self_ips
+            .iter()
+            .map(|ip| ip.trim().to_ascii_lowercase())
+            .filter(|ip| !super::asset::is_placeholder_asset_value(ip) && seen.insert(ip.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !clean_self_ips.is_empty() {
+        let placeholders = vec!["?"; clean_self_ips.len()].join(", ");
+        let dev_ip = crate::query::escape_identifier("device.ip");
+        let src_ip = crate::query::escape_identifier("src_endpoint.ip");
+        let dst_ip = crate::query::escape_identifier("dst_endpoint.ip");
+        let dev_host = crate::query::escape_identifier("device.hostname");
+        let src_host = crate::query::escape_identifier("src_endpoint.hostname");
+        let dst_host = crate::query::escape_identifier("dst_endpoint.hostname");
+        let dev_ip_ok = valid_ocsf_ip_pred(&dev_ip);
+        let src_ip_ok = valid_ocsf_ip_pred(&src_ip);
+        let dst_ip_ok = valid_ocsf_ip_pred(&dst_ip);
+        let dev_host_ok = valid_ocsf_str_pred(&dev_host);
+        let src_host_ok = valid_ocsf_str_pred(&src_host);
+        let dst_host_ok = valid_ocsf_str_pred(&dst_host);
+
+        // Bind clean_self_ips once per IN (...) list in WITH.
+        for _ in 0..3 {
+            self_binds.extend(clean_self_ips.iter().cloned());
+        }
+
+        let dev_only_field = |udm_field: &str, alias: &str| -> String {
+            match profile.udm_column_sql(udm_field) {
+                Some(col) => {
+                    let valid = valid_ocsf_str_pred(&col);
+                    format!(
+                        "if(countIf(_is_self_dev) > 0, argMaxIf({col}, timestamp, _is_self_dev AND {valid}), '') AS {alias}"
+                    )
+                }
+                None => format!("'' AS {alias}"),
+            }
+        };
+
+        let sql = format!(
+            r#"WITH
+    lower(trimBoth({dev_ip})) IN ({placeholders}) AS _is_self_dev,
+    lower(trimBoth({src_ip})) IN ({placeholders}) AS _is_self_src,
+    lower(trimBoth({dst_ip})) IN ({placeholders}) AS _is_self_dst
+SELECT
+    if(countIf(_is_self_dev) > 0,
+       argMaxIf(if({dev_host_ok}, {dev_host}, {src_host}), timestamp, _is_self_dev AND ({dev_host_ok} OR {src_host_ok})),
+       argMaxIf(if(_is_self_src AND {src_host_ok}, {src_host}, {dst_host}), timestamp, (_is_self_src AND {src_host_ok}) OR (_is_self_dst AND {dst_host_ok}))) AS hostname,
+    if(countIf(_is_self_dev) > 0,
+       argMaxIf({dev_ip}, timestamp, _is_self_dev AND {dev_ip_ok}),
+       argMaxIf(if(_is_self_src AND {src_ip_ok}, {src_ip}, {dst_ip}), timestamp, (_is_self_src AND {src_ip_ok}) OR (_is_self_dst AND {dst_ip_ok}))) AS ip,
+    {mac},
+    {latest_user},
+    {vendor_product},
+    formatDateTime(min(timestamp), '%Y-%m-%dT%H:%i:%S.%fZ') AS first_seen_in_range,
+    formatDateTime(max(timestamp), '%Y-%m-%dT%H:%i:%S.%fZ') AS last_seen_in_range
+FROM {logs}
+WHERE timestamp BETWEEN '{start}' AND '{end}' AND ({ident})
+"#,
+            mac = dev_only_field("src_mac", "mac"),
+            latest_user = dev_only_field("user", "latest_user"),
+            vendor_product = dev_only_field("vendor_product", "vendor_product"),
+        );
+        self_binds.extend(binds.iter().cloned());
+        return (sql, self_binds);
+    }
+
+    // Case 2: OCSF host-scoped query (with factored `_eff_host` + deduped terms).
+    let with_clause = if is_ocsf && !self_hosts.is_empty() {
+        let dev_host = crate::query::escape_identifier("device.hostname");
+        let src_host = crate::query::escape_identifier("src_endpoint.hostname");
+        let dev_host_ok = valid_ocsf_str_pred(&dev_host);
+        let eff_host_expr = format!(
+            "if({dev_host_ok}, lower(trimRight(trimBoth({dev_host}), '.')), lower(trimRight(trimBoth({src_host}), '.')))"
+        );
+        let mut exact_terms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut prefix_terms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for raw_host in self_hosts {
+            let h = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if super::asset::is_placeholder_asset_value(&h) {
+                continue;
+            }
+            exact_terms.insert(h.clone());
+            prefix_terms.insert(format!("{h}."));
+            if let Some((short, _)) = h.split_once('.') {
+                if !super::asset::is_placeholder_asset_value(short) {
+                    exact_terms.insert(short.to_string());
+                }
+            }
+        }
+        let mut host_preds: Vec<String> = Vec::new();
+        if !exact_terms.is_empty() {
+            let phs = vec!["?"; exact_terms.len()].join(", ");
+            host_preds.push(format!("_eff_host IN ({phs})"));
+            self_binds.extend(exact_terms);
+        }
+        for pfx in prefix_terms {
+            host_preds.push("startsWith(_eff_host, ?)".to_string());
+            self_binds.push(pfx);
+        }
+        if host_preds.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "WITH\n    {eff_host_expr} AS _eff_host,\n    ({}) AS _is_self\n",
+                host_preds.join(" OR ")
+            ))
+        }
+    } else {
+        None
+    };
+
+    let has_self_cte = with_clause.is_some();
+    let pick_scoped = |val_expr: &str, valid_pred: &str, alias: &str| -> String {
+        if has_self_cte {
+            format!(
+                "if(countIf(_is_self) > 0, argMaxIf({val_expr}, timestamp, _is_self AND {valid_pred}), argMaxIf({val_expr}, timestamp, {valid_pred})) AS {alias}"
+            )
+        } else {
+            format!("argMaxIf({val_expr}, timestamp, {valid_pred}) AS {alias}")
+        }
+    };
+
+    let hostname = if is_ocsf {
+        let dev_host = crate::query::escape_identifier("device.hostname");
+        let src_host = crate::query::escape_identifier("src_endpoint.hostname");
+        let dev_ok = valid_ocsf_str_pred(&dev_host);
+        let src_ok = valid_ocsf_str_pred(&src_host);
+        let host_val = format!("if({dev_ok}, {dev_host}, {src_host})");
+        let host_valid = format!("({dev_ok} OR {src_ok})");
+        pick_scoped(&host_val, &host_valid, "hostname")
+    } else {
+        match profile.udm_column_sql("src_host") {
+            Some(col) => format!("argMaxIf({col}, timestamp, {col} != '') AS hostname"),
+            None => "'' AS hostname".to_string(),
+        }
+    };
+
+    let ip = if is_ocsf && has_self_cte {
+        let self_ip = identity_ip_select_scoped(profile, Some("_is_self"));
+        let all_ip = identity_ip_select_scoped(profile, None);
+        let self_expr = self_ip.strip_suffix(" AS ip").unwrap_or(&self_ip);
+        let all_expr = all_ip.strip_suffix(" AS ip").unwrap_or(&all_ip);
+        format!("if(countIf(_is_self) > 0, {self_expr}, {all_expr}) AS ip")
+    } else {
+        identity_ip_select(profile)
+    };
+
     let arg_max = |udm_field: &str, alias: &str| -> String {
         match profile.udm_column_sql(udm_field) {
+            Some(col) if is_ocsf => {
+                let valid = valid_ocsf_str_pred(&col);
+                pick_scoped(&col, &valid, alias)
+            }
             Some(col) => format!("argMaxIf({col}, timestamp, {col} != '') AS {alias}"),
             None => format!("'' AS {alias}"),
         }
     };
+
     let sql = format!(
-        r#"SELECT
+        r#"{with_prefix}SELECT
             {hostname},
             {ip},
             {mac},
@@ -579,32 +792,69 @@ async fn query_identity(
         FROM {logs}
         WHERE timestamp BETWEEN '{start}' AND '{end}' AND ({ident})
         "#,
-        hostname = arg_max("src_host", "hostname"),
-        ip = identity_ip_select(profile),
+        with_prefix = with_clause.unwrap_or_default(),
+        hostname = hostname,
+        ip = ip,
         mac = arg_max("src_mac", "mac"),
         latest_user = arg_max("user", "latest_user"),
         vendor_product = arg_max("vendor_product", "vendor_product"),
     );
+
+    self_binds.extend(binds.iter().cloned());
+    (sql, self_binds)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_identity(
+    ch: SourceScopedClient<'_>,
+    profile: &dyn SchemaProfile,
+    logs: &str,
+    ident: &str,
+    binds: &[String],
+    start: &str,
+    end: &str,
+    self_hosts: &[String],
+    self_ips: &[String],
+) -> Result<Option<AssetIdentity>, SearchError> {
+    let (sql, all_binds) =
+        build_identity_query_sql(profile, logs, ident, binds, start, end, self_hosts, self_ips);
     // argMaxIf on a String column returns "" (not null) when no row matches the filter —
-    // treat empty strings as "not observed" so the frontend renders "—" instead of "".
+    // treat empty/placeholder strings as "not observed" so the frontend renders "—" instead.
     let str_or_none = |row: &serde_json::Value, key: &str| -> Option<String> {
         row.get(key)
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .map(str::trim)
+            .filter(|s| !super::asset::is_placeholder_asset_value(s))
+            .map(String::from)
+    };
+    let ip_or_none = |row: &serde_json::Value, key: &str| -> Option<String> {
+        row.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !super::asset::is_non_routable_asset_ip(s))
             .map(String::from)
     };
 
-    let rows = fetch_rows(apply_binds(ch.query(&sql), binds), "identity").await?;
-    Ok(rows.into_iter().next().map(|row| AssetIdentity {
-        hostname: str_or_none(&row, "hostname"),
-        ip: str_or_none(&row, "ip"),
-        mac: str_or_none(&row, "mac"),
-        user: str_or_none(&row, "latest_user"),
-        vendor_product: str_or_none(&row, "vendor_product"),
-        first_seen_in_range: str_or_none(&row, "first_seen_in_range"),
-        last_seen_in_range: str_or_none(&row, "last_seen_in_range"),
-        log_sources: Vec::new(),
-        domain: None,
+    let rows = fetch_rows(apply_binds(ch.query(&sql), &all_binds), "identity").await?;
+    Ok(rows.into_iter().next().map(|row| {
+        let mut ip = ip_or_none(&row, "ip");
+        if ip.is_none() && self_hosts.is_empty() && !self_ips.is_empty() {
+            ip = self_ips
+                .iter()
+                .find(|s| !super::asset::is_non_routable_asset_ip(s))
+                .cloned();
+        }
+        AssetIdentity {
+            hostname: str_or_none(&row, "hostname"),
+            ip,
+            mac: str_or_none(&row, "mac"),
+            user: str_or_none(&row, "latest_user"),
+            vendor_product: str_or_none(&row, "vendor_product"),
+            first_seen_in_range: str_or_none(&row, "first_seen_in_range"),
+            last_seen_in_range: str_or_none(&row, "last_seen_in_range"),
+            log_sources: Vec::new(),
+            domain: None,
+        }
     }))
 }
 
@@ -1103,8 +1353,10 @@ async fn query_network(
             // NAN-1327: the asset match clause unions src/device/dst (NAN-1318), so
             // events where THIS host is the destination surface its own hostname as a
             // "top destination". A host isn't a destination of itself — drop it.
-            // `self_hosts` and `dst_endpoint.hostname` are both lowercased.
-            if self_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            if self_hosts
+                .iter()
+                .any(|h| super::asset::host_matches_family(&host, h))
+            {
                 return None;
             }
             let prev = r.get("prev").and_then(|v| v.as_u64()).unwrap_or(9999);
@@ -1598,9 +1850,69 @@ mod nan6140_tests {
         let sql = identity_ip_select(&OcsfProfile::new());
         assert!(sql.contains("\"device.ip\""), "{sql}");
         assert!(sql.contains("\"src_endpoint.ip\""), "{sql}");
+        assert!(sql.contains("0.0.0.0"), "filters unspecified IP: {sql}");
+        assert!(sql.contains("0:0:0:0:0:0:0:0"), "filters full-zero IPv6: {sql}");
+        assert!(sql.contains("0:0:0:0:0:0:0:1"), "filters full-form loopback IPv6: {sql}");
+        assert!(sql.contains("127."), "filters loopback IP: {sql}");
+        assert!(
+            sql.contains("(category_uid = 1 OR class_uid = 4004)"),
+            "restricts src_endpoint.ip fallback to local System/DHCP classes: {sql}"
+        );
         assert!(sql.ends_with(" AS ip"), "{sql}");
         let udm = identity_ip_select(&UdmProfile::new());
         assert_eq!(udm, "argMaxIf(src_ip, timestamp, src_ip != '') AS ip");
+    }
+
+    #[test]
+    fn ocsf_identity_query_prefers_self_hosts_with_matching_bind_count() {
+        let (sql, binds) = super::build_identity_query_sql(
+            &OcsfProfile::new(),
+            "ocsf_logs",
+            "lower(\"device.hostname\") = ?",
+            &["web01".to_string()],
+            "2026-12-01 00:00:00.000000",
+            "2026-12-02 00:00:00.000000",
+            &["web01.corp.local".to_string(), "web01".to_string()],
+            &["10.10.1.20".to_string()],
+        );
+        assert!(sql.starts_with("WITH\n"), "{sql}");
+        assert!(sql.contains("AS _eff_host"), "{sql}");
+        assert!(sql.contains("trimRight(trimBoth("), "{sql}");
+        assert!(sql.contains("AS _is_self"), "{sql}");
+        assert!(sql.contains("countIf(_is_self) > 0"), "{sql}");
+        assert_eq!(
+            sql.matches('?').count(),
+            binds.len(),
+            "placeholder count must match binds: {binds:?}\n{sql}"
+        );
+        // Deduplicated exact terms: `web01` appears once in `_eff_host IN (?, ?)` + once in WHERE ident.
+        assert_eq!(binds.iter().filter(|b| b.as_str() == "web01.corp.local").count(), 1);
+        assert_eq!(binds.iter().filter(|b| b.as_str() == "web01").count(), 2);
+        assert!(binds.contains(&"web01.corp.local.".to_string()));
+        assert!(binds.contains(&"web01.".to_string()));
+    }
+
+    #[test]
+    fn ocsf_identity_query_ip_only_protects_external_ip_from_reporting_host_bleed() {
+        let (sql, binds) = super::build_identity_query_sql(
+            &OcsfProfile::new(),
+            "ocsf_logs",
+            "\"src_endpoint.ip\" = ?",
+            &["37.27.52.19".to_string()],
+            "2026-12-01 00:00:00.000000",
+            "2026-12-02 00:00:00.000000",
+            &[],
+            &["37.27.52.19".to_string()],
+        );
+        assert!(sql.contains("AS _is_self_dev"), "{sql}");
+        assert!(sql.contains("AS _is_self_src"), "{sql}");
+        assert!(sql.contains("AS _is_self_dst"), "{sql}");
+        assert!(sql.contains("countIf(_is_self_dev) > 0"), "{sql}");
+        assert_eq!(
+            sql.matches('?').count(),
+            binds.len(),
+            "placeholder count must match binds: {binds:?}\n{sql}"
+        );
     }
 
     #[test]

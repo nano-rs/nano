@@ -283,12 +283,35 @@ fn api_user_searches_use_the_search_identity() {
     assert!(dal.contains("self.dual_pool.clickhouse_search().clone()"), "meloD data access");
     let constructors = read("nanosiem-api/src/state/constructors.rs");
     assert!(constructors.contains("search_service.with_clickhouse_identity(dual_pool.clickhouse_search().clone())"));
-    let shadow = constructors.split("ShadowInvestigationService::new(").nth(1).unwrap();
-    assert!(shadow.trim_start().starts_with("pg_pool.clone(),\n                    user_search_service.clone(),"));
+    // Shadow investigation: startup hands its builder the search-identity
+    // service, and the one constructor call there uses a clone of that service.
+    let flat = constructors.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("build_shadow_investigation_service_with_sql_executor( pg_pool.clone(), &dual_pool, &user_search_service,"),
+        "shadow investigation searches"
+    );
+    assert_eq!(flat.matches("ShadowInvestigationService::new(").count(), 1);
+    let builder = flat.split("fn build_shadow_investigation_service_with_sql_executor(").nth(1).unwrap();
+    let (before_new, new_args) = builder.split_once("ShadowInvestigationService::new(").unwrap();
+    assert!(before_new.contains("let mut shadow_search = user_search_service.clone();"));
+    assert_eq!(before_new.matches("shadow_search =").count(), 1, "shadow_search is never replaced");
+    assert!(!before_new.contains("with_clickhouse_identity"), "the search identity is kept");
+    assert!(new_args.starts_with("pg_pool, shadow_search,"));
     let state = read("nanosiem-api/src/state/mod.rs");
     let notebooks = state.split("impl nanosiem_enterprise::handlers::notebooks::NotebooksAppState for AppState").nth(1).unwrap();
     let search_fn = notebooks.split("fn search_service(&self)").nth(1).unwrap().split('}').next().unwrap();
     assert!(search_fn.contains("&self.user_search_service"), "notebook chat searches");
+
+    // Caller-driven event reads pick their service here: the app's own one only
+    // on nano/spool, which has no ClickHouse users.
+    let event_search = state.split("pub fn event_search_service(&self) -> &SearchService {").nth(1).unwrap();
+    let event_search = event_search.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        event_search.starts_with(
+            "if self.nano_ocsf.is_some() { &self.search_service } else { &self.user_search_service } }"
+        ),
+        "event searches on ClickHouse use the search identity"
+    );
 
     // User-facing search paths: the search identity.
     let user_paths = [
@@ -299,6 +322,12 @@ fn api_user_searches_use_the_search_identity() {
         "nanosiem-api/src/handlers/observability_synthetics.rs",
         "nanosiem-api/src/handlers/reports.rs",
         "nanosiem-api/src/handlers/hunts/recon.rs",
+        // A hunt agent's own nPL, Etch's check of a rewritten query, baseline
+        // exemplar events and the enclave IOC sweep.
+        "nanosiem-api/src/handlers/hunts/shim_query.rs",
+        "nanosiem-api/src/handlers/etch_impact/migrator.rs",
+        "nanosiem-api/src/handlers/baselines.rs",
+        "nanosiem-api/src/handlers/mssp_enclave.rs",
         // Hunt source inventory (GET /api/hunts/source-inventory): discover
         // probes over the caller's event data.
         "nanosiem-api/src/handlers/hunts/authoring.rs",
@@ -328,6 +357,8 @@ fn api_user_searches_use_the_search_identity() {
         // a user writes.
         "nanosiem-api/src/handlers/log_source_connect.rs",
         "nanosiem-api/src/handlers/log_source_health_series.rs",
+        // The auto-heal background job's source activity: the same fixed reader.
+        "nanosiem-api/src/handlers/parsers_forge_auto_heal.rs",
     ];
     // The field, not `NotebooksAppState::search_service()` (which returns the
     // user search service, asserted above).

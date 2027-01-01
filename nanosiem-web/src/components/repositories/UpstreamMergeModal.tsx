@@ -20,7 +20,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import { api } from '@/lib/api';
+import { ruleRepositoriesApi } from '@/lib/api/rule-repositories';
 import {
   repositoryQueryEnabled,
   type ActionAccess,
@@ -314,7 +314,7 @@ export function UpstreamMergeModal({
   // Fetch the diff
   const { data: diff, isLoading } = useQuery({
     queryKey: ['upstream-diff', detectionRuleId],
-    queryFn: () => api.ruleRepositories.getUpstreamDiff(detectionRuleId),
+    queryFn: () => ruleRepositoriesApi.getUpstreamDiff(detectionRuleId),
     enabled: repositoryQueryEnabled(diffAccess, open),
   });
 

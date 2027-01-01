@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { CloudOverviewAnomaly, CloudRiskBand } from '@/lib/api/types';
-import { CloudCard, cloudSevTone } from './shared';
+import { CloudCard, cloudSevTone, formatCloudTime } from './shared';
 
 type Filter = 'all' | CloudRiskBand;
 const FILTERS: Filter[] = ['all', 'critical', 'high', 'medium', 'low'];
@@ -47,6 +47,7 @@ export function AnomalyFeed({ anomalies, windowLabel, onOpen }: AnomalyFeedProps
       <div className="divide-y divide-border max-h-[360px] overflow-auto">
         {filtered.map((a) => {
           const tone = cloudSevTone(a.severity);
+          const { display: atDisplay, full: atFull } = formatCloudTime(a.at);
           return (
             <button
               key={a.id}
@@ -54,8 +55,11 @@ export function AnomalyFeed({ anomalies, windowLabel, onOpen }: AnomalyFeedProps
               className="w-full flex items-start gap-2.5 px-3 py-2 hover:bg-foreground/[0.03] text-left"
             >
               <span className={cn('mt-1 w-1.5 h-1.5 rounded-full shrink-0', tone.dot)} />
-              <span className="font-mono text-[10.5px] text-muted-foreground/80 tabular-nums w-[38px] shrink-0 mt-0.5">
-                {a.at}
+              <span
+                className="font-mono text-[10.5px] text-muted-foreground/80 tabular-nums w-[60px] shrink-0 whitespace-nowrap mt-0.5"
+                title={atFull || undefined}
+              >
+                {atDisplay}
               </span>
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">

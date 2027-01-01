@@ -84,7 +84,7 @@ export function DecisionAiBadge({
           variant={badgeVariantFor(provenance.verdict)}
           tabIndex={0}
           data-testid={testId}
-          aria-label={`Decision AI: ${verdictText}, ${confText}, ${handoffText}`}
+          aria-label={`Decision pivt: ${verdictText}, ${confText}, ${handoffText}`}
           className={cn(
             'cursor-default select-none gap-1.5 font-sans text-[11px] font-medium whitespace-nowrap',
             className,
@@ -94,7 +94,7 @@ export function DecisionAiBadge({
             className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dotToneClass(provenance.verdict))}
             aria-hidden="true"
           />
-          <span>Decision AI</span>
+          <span>Decision pivt</span>
           <span className="opacity-85">{verdictText}</span>
           {!compact && (
             <span className="font-mono text-[10.5px] tabular-nums opacity-90">
@@ -110,7 +110,7 @@ export function DecisionAiBadge({
         className="max-w-[300px] p-2.5 text-[11.5px]"
       >
         <div className="flex items-center justify-between gap-3">
-          <span className="font-medium text-foreground">Decision AI</span>
+          <span className="font-medium text-foreground">Decision pivt</span>
           <span className="text-[11px] text-muted-foreground">{handoffText}</span>
         </div>
         <dl className="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11px]">
@@ -127,6 +127,19 @@ export function DecisionAiBadge({
           <dd className="text-foreground">{providerText}</dd>
           <dt className="text-muted-foreground">Latency</dt>
           <dd className="font-mono tabular-nums text-foreground">{latencyText}</dd>
+          {provenance.blind_audit_sample && (
+            <>
+              <dt className="text-muted-foreground">Blind audit</dt>
+              <dd className="text-foreground">
+                Held back for independent pivt verification
+                {provenance.original_tier1_verdict && (
+                  <span className="ml-1 font-mono text-[10.5px] text-muted-foreground">
+                    (orig: {provenance.original_tier1_verdict})
+                  </span>
+                )}
+              </dd>
+            </>
+          )}
           {provenance.guardrail_override && (
             <>
               <dt className="text-muted-foreground">Guardrail</dt>

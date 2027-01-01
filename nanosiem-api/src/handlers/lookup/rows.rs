@@ -12,6 +12,9 @@ use nanosiem_core::audit::{
     LOOKUP_ROW_UPDATED,
 };
 use nanosiem_core::auth::permissions;
+use nanosiem_core::lookup::{
+    extract_row_expires_at, resolve_allowlist_expiry, LookupAllowlistTtlRepository, RowTtlUpdate,
+};
 use nanosiem_core::lookup::row_id::{parse_row_id, row_id_to_wire};
 use nanosiem_core::LookupRowsPage;
 
@@ -98,12 +101,37 @@ pub async fn add_lookup_rows(
         ));
     }
 
-    let lookup_service = state.lookup_service.clone();
+    let batch_expires_at =
+        resolve_allowlist_expiry(req.ttl_days, req.expires_at, chrono::Utc::now())
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let row_ids = lookup_service
-        .insert_rows(&name, req.rows)
+    let per_row_expires: Vec<Option<chrono::DateTime<chrono::Utc>>> = req
+        .rows
+        .iter()
+        .map(|row| batch_expires_at.or_else(|| extract_row_expires_at(row)))
+        .collect();
+
+    let lookup_service = state.lookup_service.clone();
+    let ttl_repo = LookupAllowlistTtlRepository::new(state.pool.clone());
+
+    let (row_ids, ttl_rows_recorded) = lookup_service
+        .insert_rows_with_expirations(
+            &name,
+            req.rows,
+            per_row_expires,
+            Some(auth.user_id()),
+            &ttl_repo,
+        )
         .await
         .map_err(lookup_error_to_api)?;
+
+    if let Some(provider) = state
+        .nano_ocsf
+        .as_ref()
+        .and_then(|nano| nano.lookup_provider())
+    {
+        provider.invalidate_table(&name);
+    }
 
     let inserted = row_ids.len();
 
@@ -113,7 +141,11 @@ pub async fn add_lookup_rows(
             .api_key(auth.api_key_id, auth.api_key_name.clone())
             .resource("lookup_table", None, Some(name))
             .client_context(&client)
-            .details(serde_json::json!({ "rows_added": inserted }))
+            .details(serde_json::json!({
+                "rows_added": inserted,
+                "ttl_rows_recorded": ttl_rows_recorded,
+                "expires_at": batch_expires_at,
+            }))
             .build(),
     );
 
@@ -147,13 +179,45 @@ pub async fn update_lookup_row(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::LOOKUP_EDIT)?;
     let row_id = parse_path_row_id(&row_id)?;
+    let explicit_expires =
+        resolve_allowlist_expiry(req.ttl_days, req.expires_at, chrono::Utc::now())
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let clears_expires_field = explicit_expires.is_none()
+        && req.fields.get("expires_at").is_some_and(|v| {
+            v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+        });
+    let row_expires = explicit_expires.or_else(|| extract_row_expires_at(&req.fields));
+
+    let ttl_update = if let Some(exp) = row_expires {
+        RowTtlUpdate::Set(exp)
+    } else if clears_expires_field {
+        RowTtlUpdate::Clear
+    } else {
+        RowTtlUpdate::Unchanged
+    };
 
     let lookup_service = state.lookup_service.clone();
+    let ttl_repo = LookupAllowlistTtlRepository::new(state.pool.clone());
 
-    lookup_service
-        .update_row(&name, row_id, req.fields)
+    let ttl_rows_updated = lookup_service
+        .update_row_with_expiration(
+            &name,
+            row_id,
+            req.fields,
+            ttl_update,
+            Some(auth.user_id()),
+            &ttl_repo,
+        )
         .await
         .map_err(lookup_error_to_api)?;
+
+    if let Some(provider) = state
+        .nano_ocsf
+        .as_ref()
+        .and_then(|nano| nano.lookup_provider())
+    {
+        provider.invalidate_table(&name);
+    }
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::Lookup, LOOKUP_ROW_UPDATED)
@@ -161,7 +225,11 @@ pub async fn update_lookup_row(
             .api_key(auth.api_key_id, auth.api_key_name.clone())
             .resource("lookup_table", None, Some(name))
             .client_context(&client)
-            .details(serde_json::json!({ "row_id": row_id_to_wire(row_id) }))
+            .details(serde_json::json!({
+                "row_id": row_id_to_wire(row_id),
+                "ttl_rows_updated": ttl_rows_updated,
+                "expires_at": row_expires,
+            }))
             .build(),
     );
 
@@ -199,6 +267,16 @@ pub async fn delete_lookup_row(
         .delete_row(&name, row_id)
         .await
         .map_err(lookup_error_to_api)?;
+
+    let ttl_repo = LookupAllowlistTtlRepository::new(state.pool.clone());
+    let _ = ttl_repo.delete_row_expirations(&name, &[row_id]).await;
+    if let Some(provider) = state
+        .nano_ocsf
+        .as_ref()
+        .and_then(|nano| nano.lookup_provider())
+    {
+        provider.invalidate_table(&name);
+    }
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::Lookup, LOOKUP_ROWS_DELETED)
@@ -244,6 +322,16 @@ pub async fn delete_lookup_rows(
         .delete_rows(&name, &req.row_ids)
         .await
         .map_err(lookup_error_to_api)?;
+
+    let ttl_repo = LookupAllowlistTtlRepository::new(state.pool.clone());
+    let _ = ttl_repo.delete_row_expirations(&name, &req.row_ids).await;
+    if let Some(provider) = state
+        .nano_ocsf
+        .as_ref()
+        .and_then(|nano| nano.lookup_provider())
+    {
+        provider.invalidate_table(&name);
+    }
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::Lookup, LOOKUP_ROWS_DELETED)

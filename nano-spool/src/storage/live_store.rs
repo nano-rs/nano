@@ -564,9 +564,11 @@ pub const DEFAULT_MAX_CACHED_SEGMENT_READERS: usize = 2_048;
 
 /// Pure resolver for [`configured_max_open_readers`]: explicit positive `NANO_OCSF_MAX_OPEN_READERS`
 /// override (clamped `1..=65_536`), otherwise [`nano_budget::RuntimeResourceBudget::local_max_open_readers`]
-/// (`clamp(ram_gib * 64, 512, 4_096)`, bounded safely against OS `ulimit -n`).
+/// (`clamp(ram_gib * 64, 512, 4_096)`), at most half of `soft_fd_limit` (`ulimit -n`): a host with
+/// much memory and the usual limit of 1,024 must not spend every file handle on cached readers.
 pub fn resolve_max_open_readers<F>(
     budget: &nano_budget::RuntimeResourceBudget,
+    soft_fd_limit: Option<u64>,
     lookup_env: F,
 ) -> usize
 where
@@ -581,17 +583,20 @@ where
             }
         }
     }
-    budget.local_max_open_readers()
+    let fd_share = soft_fd_limit.map_or(usize::MAX, |n| usize::try_from(n / 2).unwrap_or(usize::MAX));
+    budget.local_max_open_readers().min(fd_share.max(1))
 }
 
 /// Resolve the configured Single-VM open-FD reader cache capacity from
 /// `NANO_OCSF_MAX_OPEN_READERS` (explicit positive override clamped `1..=65_536`, or `"auto"` /
 /// unset scaling with RAM via [`nano_budget::RuntimeResourceBudget::local_max_open_readers`] in
-/// `512..=4_096`).
+/// `512..=4_096`, at most half of `ulimit -n`).
 pub fn configured_max_open_readers() -> usize {
-    resolve_max_open_readers(nano_budget::RuntimeResourceBudget::detect(), |k| {
-        std::env::var(k).ok()
-    })
+    resolve_max_open_readers(
+        nano_budget::RuntimeResourceBudget::detect(),
+        nano_budget::open_file_soft_limit(),
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// Resolve the configured bounded LRU `SegmentReader` metadata cache capacity from
@@ -6583,14 +6588,18 @@ pub fn save_prevalence_snapshot_as(
     Ok(target)
 }
 
-/// Load a persisted `PrevalenceSnapshot` + finalized [`PrevalenceSnapshotIndex`] from disk with
-/// bounded Zstd decompression AND bounded `bincode` deserialization cap.
-pub fn load_prevalence_snapshot_with_index(
-    path: impl AsRef<Path>,
-) -> Result<(PrevalenceSnapshot, PrevalenceSnapshotIndex)> {
-    let path_ref = path.as_ref();
-    let meta = fs::metadata(path_ref)
+/// Read and decode a persisted `PrevalenceSnapshot` + finalized [`PrevalenceSnapshotIndex`] from
+/// disk (without opening any companion `.prev` disk index), returning the exact OS file
+/// fingerprint of the opened inode alongside the decoded snapshot so callers avoid TOCTOU races.
+fn decode_prevalence_snapshot_file_without_disk(
+    path_ref: &Path,
+) -> Result<(PrevalenceSnapshot, PrevalenceSnapshotIndex, FileFingerprint)> {
+    let file = File::open(path_ref)
+        .with_context(|| format!("open prevalence snapshot {}", path_ref.display()))?;
+    let meta = file
+        .metadata()
         .with_context(|| format!("stat prevalence snapshot {}", path_ref.display()))?;
+    let fp = file_fingerprint_from_meta(&meta);
     let decode_cap = configured_prevalence_snapshot_decode_cap_bytes();
     if meta.len() > decode_cap as u64 {
         bail!(
@@ -6600,10 +6609,31 @@ pub fn load_prevalence_snapshot_with_index(
             decode_cap
         );
     }
-    let compressed = fs::read(path_ref)
+    let init_cap = (meta.len() as usize).min(decode_cap).min(16 * 1024 * 1024);
+    let mut compressed = Vec::with_capacity(init_cap);
+    file.take((decode_cap as u64).saturating_add(1))
+        .read_to_end(&mut compressed)
         .with_context(|| format!("read prevalence snapshot {}", path_ref.display()))?;
-    let (mut snap, idx) = decode_prevalence_snapshot_with_index_bytes(&compressed)
+    if compressed.len() > decode_cap {
+        bail!(
+            "prevalence snapshot {} read size {} exceeds cap {}",
+            path_ref.display(),
+            compressed.len(),
+            decode_cap
+        );
+    }
+    let (snap, idx) = decode_prevalence_snapshot_with_index_bytes(&compressed)
         .with_context(|| format!("decode PrevalenceSnapshot {}", path_ref.display()))?;
+    Ok((snap, idx, fp))
+}
+
+/// Load a persisted `PrevalenceSnapshot` + finalized [`PrevalenceSnapshotIndex`] from disk with
+/// bounded Zstd decompression AND bounded `bincode` deserialization cap.
+pub fn load_prevalence_snapshot_with_index(
+    path: impl AsRef<Path>,
+) -> Result<(PrevalenceSnapshot, PrevalenceSnapshotIndex)> {
+    let path_ref = path.as_ref();
+    let (mut snap, idx, _) = decode_prevalence_snapshot_file_without_disk(path_ref)?;
     if crate::storage::prevalence_disk::configured_prevalence_disk_enabled() {
         if let Some(parent) = path_ref.parent() {
             let prev_path = parent.join(crate::storage::prevalence_disk::PREVALENCE_DISK_FILE_NAME);
@@ -6617,7 +6647,7 @@ pub fn load_prevalence_snapshot_with_index(
                     Err(err) => {
                         tracing::warn!(
                             path = %prev_path.display(),
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "failed opening local prevalence.prev disk index; falling back to hot RAM snapshot"
                         );
                     }
@@ -8153,11 +8183,11 @@ impl std::fmt::Debug for LiveStoreSnapshot {
 struct FileFingerprint {
     len: u64,
     mtime_nanos: u128,
+    dev: u64,
     inode: u64,
 }
 
-fn stat_fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let meta = fs::metadata(path).ok()?;
+fn file_fingerprint_from_meta(meta: &fs::Metadata) -> FileFingerprint {
     let mtime_nanos = meta
         .modified()
         .ok()
@@ -8165,17 +8195,40 @@ fn stat_fingerprint(path: &Path) -> Option<FileFingerprint> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     #[cfg(unix)]
-    let inode = {
+    let (dev, inode) = {
         use std::os::unix::fs::MetadataExt;
-        meta.ino()
+        (meta.dev(), meta.ino())
     };
     #[cfg(not(unix))]
-    let inode = 0u64;
-    Some(FileFingerprint {
+    let (dev, inode) = (0u64, 0u64);
+    FileFingerprint {
         len: meta.len(),
         mtime_nanos,
+        dev,
         inode,
-    })
+    }
+}
+
+fn stat_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    Some(file_fingerprint_from_meta(&meta))
+}
+
+fn stat_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(file_fingerprint_from_meta(&meta))
+}
+
+fn detect_prevalence_disk_file(data_dir: &Path) -> Option<(String, FileFingerprint)> {
+    if !crate::storage::prevalence_disk::configured_prevalence_disk_enabled() {
+        return None;
+    }
+    let name = crate::storage::prevalence_disk::PREVALENCE_DISK_FILE_NAME;
+    let fp = stat_file_fingerprint(&data_dir.join(name))?;
+    Some((name.to_string(), fp))
 }
 
 #[cfg(unix)]
@@ -8701,20 +8754,74 @@ impl BoundedSegmentReaderCache {
     }
 }
 
+/// Controls how [`LiveOcsfStore::refresh_if_changed_with_mode`] handles heavy sidecar reloads
+/// (`prevalence.snap`, `prevalence.prev`, `entity_dir.snap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarReloadMode {
+    /// Reload any changed sidecars synchronously before returning (used at store open, GDPR
+    /// purges, and deterministic tests). Heavy sidecar disk I/O, checksums, and decompression
+    /// still execute strictly outside `refresh_state` so concurrent readers never stall.
+    Blocking,
+    /// Mount newly flushed `.seg` files immediately, return with the previously verified sidecar
+    /// snapshots in `0 ms`, and signal the deduplicated background worker to verify and atomically
+    /// publish any changed sidecars (`NAN-6496`).
+    Background,
+}
+
+/// Cooldown before retrying an unchanged corrupt sidecar file in background mode so a permanently
+/// damaged sidecar cannot spin the background worker at 100% CPU on every incoming request.
+const SIDECAR_RELOAD_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+
+#[inline]
+fn is_sidecar_in_backoff(
+    failed: &Option<(String, FileFingerprint, Instant)>,
+    name: &str,
+    fp: FileFingerprint,
+) -> bool {
+    failed.as_ref().is_some_and(|(fnm, ffp, at)| {
+        fnm == name && *ffp == fp && at.elapsed() < SIDECAR_RELOAD_FAILURE_BACKOFF
+    })
+}
+
+/// Maximum retry attempts when a sidecar file is atomically replaced mid-decode so stale inodes
+/// are never published (GDPR / concurrent-publish anti-resurrection, `NAN-6496`).
+const SIDECAR_CONCURRENT_REWRITE_MAX_ATTEMPTS: usize = 3;
+
+struct SidecarReloadControl {
+    dirty: bool,
+    shutdown: bool,
+}
+
+type SharedPrevalenceDiskSlot =
+    Arc<ArcSwap<Option<Arc<dyn crate::types::PrevalenceDiskLookup>>>>;
+
 struct RefreshState {
     manifest_fp: Option<FileFingerprint>,
     deltas_fp: Option<FileFingerprint>,
     manifest_generation: u64,
+    /// Last prevalence snapshot filename recorded in `manifest.json` (if any).
+    manifest_prevalence_file_name: Option<String>,
     /// Fallback directory fingerprint when neither `manifest.json` nor `manifest.deltas.jsonl` exists yet.
     dir_scan_fps: Vec<(String, FileFingerprint)>,
     /// Active prevalence file name + fingerprint for incremental reload skipping.
     prevalence_file: Option<(String, FileFingerprint)>,
+    /// Active `.prev` disk index file name + fingerprint for reusing verified mmapped handles
+    /// without re-reading/re-hashing hundreds of MiB when only `prevalence.snap` changes (`NAN-6496`).
+    prevalence_disk_file: Option<(String, FileFingerprint)>,
+    prevalence_disk_index: Option<Arc<dyn crate::types::PrevalenceDiskLookup>>,
+    /// Per-snapshot wait-free `ArcSwap` disk slot attached to `state.prevalence`, enabling O(1)
+    /// (~5 ns, zero-clone) inline `.prev` detach on GDPR / file deletion under `refresh_state`.
+    prevalence_disk_slot: Option<SharedPrevalenceDiskSlot>,
     prevalence: Option<Arc<PrevalenceSnapshot>>,
     prevalence_index: Option<Arc<PrevalenceSnapshotIndex>>,
     /// Active entity-directory file name + fingerprint (`entity_dir.snap`) for incremental reload
     /// skipping without touching `SegmentManifest` (100% v2.6.0 rollback safe).
     entity_dir_file: Option<(String, FileFingerprint)>,
     entity_directory: Option<Arc<EntityDirectorySnapshot>>,
+    /// Backoff state for failed background sidecar loads (cleared on fingerprint change or removal).
+    prevalence_failed: Option<(String, FileFingerprint, Instant)>,
+    prevalence_disk_failed: Option<(String, FileFingerprint, Instant)>,
+    entity_dir_failed: Option<(String, FileFingerprint, Instant)>,
     /// Currently quarantined corrupt/unreadable manifest-listed `.seg` file names.
     quarantined_segments: BTreeSet<String>,
     /// Last manifest generation that already deferred fingerprint advancement once due to an
@@ -8732,23 +8839,799 @@ struct RefreshState {
     manifest_tail: Option<ManifestTail>,
 }
 
+/// Shared state accessed by both [`LiveOcsfStore`] and its lazily spawned single background
+/// sidecar reloader thread (`nano-sidecar-reload`).
+///
+/// Lock ordering invariant (provably acyclic):
+/// `{prevalence_load_mutex | entity_dir_load_mutex}` -> `refresh_state` (microseconds only;
+/// NEVER held across sidecar disk reads, zstd decompression, xxh3/SHA-256 verification, or
+/// bincode deserialization). `control` is a strict leaf mutex: it may be acquired under
+/// `{prevalence_load_mutex | entity_dir_load_mutex}` on retry exhaustion, is never nested in
+/// reverse, and is never nested with `refresh_state`.
+struct LiveSidecarShared {
+    data_dir: PathBuf,
+    snapshot: ArcSwap<LiveStoreSnapshot>,
+    refresh_state: Mutex<RefreshState>,
+    prevalence_load_mutex: Mutex<()>,
+    entity_dir_load_mutex: Mutex<()>,
+    control: (Mutex<SidecarReloadControl>, Condvar),
+    bg_active: AtomicBool,
+    #[cfg(test)]
+    prevalence_disk_opens: AtomicU64,
+    #[cfg(test)]
+    sidecar_load_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    entity_dir_max_bytes_override: AtomicUsize,
+}
+
+impl LiveSidecarShared {
+    #[cfg(test)]
+    fn run_test_load_hook(&self) {
+        let hook = self
+            .sidecar_load_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    fn effective_entity_dir_max_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            let ov = self.entity_dir_max_bytes_override.load(Ordering::Relaxed);
+            if ov > 0 {
+                return ov;
+            }
+        }
+        crate::storage::entity_directory::configured_entity_dir_snapshot_max_bytes()
+    }
+
+    /// Re-arm `control.dirty` (leaf lock, never nested with `refresh_state`) when a bounded retry
+    /// loop observed continuous concurrent rewrites, ensuring the background worker converges on
+    /// the latest on-disk generation without dropping updates.
+    fn rearm_dirty_if_not_shutdown(&self) {
+        let (lock, cvar) = &self.control;
+        if let Ok(mut ctrl) = lock.lock() {
+            if !ctrl.shutdown && !ctrl.dirty {
+                ctrl.dirty = true;
+                self.bg_active.store(true, Ordering::Release);
+                cvar.notify_one();
+            }
+        }
+    }
+
+    /// Barrier acquiring and releasing both off-lock sidecar mutexes sequentially (never nested,
+    /// never holding `refresh_state`) so `Blocking` refreshes and `purge_gdpr_erased` cannot
+    /// return while a pre-purge background decode is still in flight (`NAN-6496`). Recovers
+    /// poisoning on these zero-data serialization barriers so a `catch_unwind`-recovered decode
+    /// panic can never disable future fences.
+    fn fence_inflight_sidecar_loads(&self) {
+        drop(
+            self.prevalence_load_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        drop(
+            self.entity_dir_load_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+
+    fn desired_prevalence_snap(&self, state: &RefreshState) -> Option<(String, FileFingerprint)> {
+        let name = state
+            .manifest_prevalence_file_name
+            .clone()
+            .or_else(|| detect_prevalence_file(&self.data_dir))?;
+        let fp = stat_file_fingerprint(&self.data_dir.join(&name))?;
+        Some((name, fp))
+    }
+
+    fn desired_entity_dir(&self) -> Option<(String, FileFingerprint)> {
+        let name = detect_entity_directory_file(&self.data_dir)?;
+        let fp = stat_file_fingerprint(&self.data_dir.join(&name))?;
+        Some((name, fp))
+    }
+
+    fn clear_deleted_prevalence_locked(state: &mut RefreshState) -> bool {
+        state.prevalence_failed = None;
+        state.prevalence_disk_failed = None;
+        if state.prevalence.is_some()
+            || state.prevalence_file.is_some()
+            || state.prevalence_disk_file.is_some()
+            || state.prevalence_disk_index.is_some()
+            || state.prevalence_disk_slot.is_some()
+        {
+            if let Some(ref slot) = state.prevalence_disk_slot {
+                slot.store(Arc::new(None));
+            }
+            state.prevalence = None;
+            state.prevalence_index = None;
+            state.prevalence_file = None;
+            state.prevalence_disk_file = None;
+            state.prevalence_disk_index = None;
+            state.prevalence_disk_slot = None;
+            return true;
+        }
+        false
+    }
+
+    fn detach_deleted_prevalence_disk_locked(state: &mut RefreshState) -> bool {
+        state.prevalence_disk_failed = None;
+        if state.prevalence_disk_file.is_some()
+            || state.prevalence_disk_index.is_some()
+            || state
+                .prevalence
+                .as_ref()
+                .is_some_and(|p| p.active_disk_index().is_some())
+        {
+            state.prevalence_disk_file = None;
+            state.prevalence_disk_index = None;
+            if let Some(ref slot) = state.prevalence_disk_slot {
+                // O(1) wait-free detach (~5 ns): drops `.prev` immediately from both
+                // `LiveOcsfStore` and any mounted `QueryEngine` snapshot with zero cloning.
+                slot.store(Arc::new(None));
+            } else if let Some(existing_prev) = state.prevalence.as_ref() {
+                let detached_slot: SharedPrevalenceDiskSlot =
+                    Arc::new(ArcSwap::from_pointee(None));
+                let detached = (**existing_prev)
+                    .clone()
+                    .with_shared_disk_index(Arc::clone(&detached_slot));
+                state.prevalence = Some(Arc::new(detached));
+                state.prevalence_disk_slot = Some(detached_slot);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn clear_deleted_entity_dir_locked(state: &mut RefreshState) -> bool {
+        state.entity_dir_failed = None;
+        if state.entity_directory.is_some() || state.entity_dir_file.is_some() {
+            state.entity_directory = None;
+            state.entity_dir_file = None;
+            return true;
+        }
+        false
+    }
+
+    /// Clear deleted sidecar snapshots (`Some -> None`) AND detach deleted `.prev` disk indexes
+    /// immediately under `refresh_state` in O(1) (zero I/O, zero `HashMap` cloning, fail-closed
+    /// for GDPR removal). Also clears stale failure backoff entries whenever the target file is
+    /// absent on disk. Only call with freshly statted on-disk fingerprints for all 3 sidecars.
+    /// Returns `true` if the published snapshot changed.
+    fn clear_deleted_sidecars_locked(
+        &self,
+        state: &mut RefreshState,
+        desired_prev: &Option<(String, FileFingerprint)>,
+        desired_disk: &Option<(String, FileFingerprint)>,
+        desired_ed: &Option<(String, FileFingerprint)>,
+    ) -> bool {
+        let mut cleared = false;
+        if desired_prev.is_none() {
+            cleared |= Self::clear_deleted_prevalence_locked(state);
+        } else if desired_disk.is_none() {
+            cleared |= Self::detach_deleted_prevalence_disk_locked(state);
+        }
+        if desired_ed.is_none() {
+            cleared |= Self::clear_deleted_entity_dir_locked(state);
+        }
+        cleared
+    }
+
+    /// Returns `(need_prev_reload, need_ed_reload)` given already-statted sidecar fingerprints.
+    fn sidecar_work_needed_locked(
+        &self,
+        state: &RefreshState,
+        desired_prev: &Option<(String, FileFingerprint)>,
+        desired_disk: &Option<(String, FileFingerprint)>,
+        desired_ed: &Option<(String, FileFingerprint)>,
+        respect_backoff: bool,
+    ) -> (bool, bool) {
+        let snap_unchanged = state.prevalence_file == *desired_prev;
+        let disk_unchanged = state.prevalence_disk_file == *desired_disk;
+        let snap_backed_off = respect_backoff
+            && !snap_unchanged
+            && desired_prev
+                .as_ref()
+                .is_some_and(|(n, fp)| is_sidecar_in_backoff(&state.prevalence_failed, n, *fp));
+        let disk_backed_off = respect_backoff
+            && !disk_unchanged
+            && desired_disk
+                .as_ref()
+                .is_some_and(|(n, fp)| is_sidecar_in_backoff(&state.prevalence_disk_failed, n, *fp));
+        // Suppress `.prev`-only triggers when `prevalence.snap` itself is backed off and no
+        // `PrevalenceSnapshot` is loaded yet (prevents per-request hot-spin on cold-start corrupt
+        // `.snap` + existing `.prev`).
+        let need_prev = desired_prev.is_some()
+            && ((!snap_unchanged && !snap_backed_off)
+                || (!disk_unchanged
+                    && !disk_backed_off
+                    && !(snap_backed_off && state.prevalence.is_none())));
+
+        let ed_unchanged = state.entity_dir_file == *desired_ed;
+        let ed_backed_off = respect_backoff
+            && !ed_unchanged
+            && desired_ed
+                .as_ref()
+                .is_some_and(|(n, fp)| is_sidecar_in_backoff(&state.entity_dir_failed, n, *fp));
+        let need_ed = desired_ed.is_some() && !ed_unchanged && !ed_backed_off;
+
+        (need_prev, need_ed)
+    }
+
+    /// Atomically splice the latest sidecar `Arc`s from `state` into the published
+    /// `ArcSwap<LiveStoreSnapshot>`, preserving any newer segments mounted concurrently while
+    /// sidecar decoding ran outside `refresh_state`.
+    fn publish_sidecars_locked(&self, state: &mut RefreshState) {
+        let current = self.snapshot.load_full();
+        let mut updated = (*current).clone();
+        updated.prevalence = state.prevalence.clone();
+        updated.prevalence_index = state.prevalence_index.clone();
+        updated.entity_directory = state.entity_directory.clone();
+        if state.manifest_fp.is_none() && state.deltas_fp.is_none() {
+            let still_empty_initial = updated.segments.is_empty()
+                && updated.prevalence.is_none()
+                && updated.entity_directory.is_none()
+                && state.manifest_generation == 0;
+            if !still_empty_initial {
+                state.manifest_generation = state.manifest_generation.saturating_add(1);
+                updated.generation = state.manifest_generation;
+            }
+        }
+        self.snapshot.store(Arc::new(updated));
+    }
+
+    /// Reload `prevalence.snap` and/or `prevalence.prev` strictly OUTSIDE `refresh_state` lock,
+    /// reusing the verified mmapped `Arc<PrevalenceDiskIndex>` whenever `prevalence.prev`'s
+    /// `(file_name, FileFingerprint)` is unchanged, and verifying exact post-decode on-disk
+    /// fingerprints under lock #2 before publishing so stale pre-GDPR inodes can NEVER be
+    /// published (`NAN-6496`).
+    ///
+    /// Returns `true` if the published snapshot changed.
+    fn reload_prevalence_outside_lock(&self, respect_backoff: bool) -> bool {
+        let _io_guard = self
+            .prevalence_load_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for _attempt in 0..SIDECAR_CONCURRENT_REWRITE_MAX_ATTEMPTS {
+            // Short lock #1 (~5 us): inspect fingerprints and copy Arc handles needed off-lock.
+            let (
+                snap_name,
+                snap_fp,
+                desired_disk,
+                need_load_snap,
+                need_load_disk,
+                disk_backed_off,
+                cached_disk,
+                cached_disk_file,
+                existing_prev,
+                existing_prev_index,
+            ) = {
+                let Ok(mut state) = self.refresh_state.lock() else {
+                    return false;
+                };
+                let desired_snap = self.desired_prevalence_snap(&state);
+                let desired_disk = if desired_snap.is_some() {
+                    detect_prevalence_disk_file(&self.data_dir)
+                } else {
+                    None
+                };
+                if desired_snap.is_none() {
+                    let cleared = Self::clear_deleted_prevalence_locked(&mut state);
+                    if cleared {
+                        self.publish_sidecars_locked(&mut state);
+                    }
+                    return cleared;
+                }
+                let (snap_name, snap_fp) = desired_snap.unwrap();
+                let snap_unchanged =
+                    state.prevalence_file.as_ref() == Some(&(snap_name.clone(), snap_fp));
+                let disk_unchanged = state.prevalence_disk_file == desired_disk;
+                let snap_backed_off = respect_backoff
+                    && !snap_unchanged
+                    && is_sidecar_in_backoff(&state.prevalence_failed, &snap_name, snap_fp);
+                let disk_backed_off = respect_backoff
+                    && !disk_unchanged
+                    && desired_disk.as_ref().is_some_and(|(n, fp)| {
+                        is_sidecar_in_backoff(&state.prevalence_disk_failed, n, *fp)
+                    });
+
+                let mut need_load_snap = !snap_unchanged && !snap_backed_off;
+                let need_load_disk = !disk_unchanged && !disk_backed_off;
+                if !need_load_snap && !need_load_disk {
+                    return false;
+                }
+                // If only `.prev` changed but we don't yet have a loaded `PrevalenceSnapshot` in RAM,
+                // reload `prevalence.snap` too so we have a snapshot to attach it to.
+                if !need_load_snap && state.prevalence.is_none() {
+                    if snap_backed_off {
+                        return false;
+                    }
+                    need_load_snap = true;
+                }
+                // Preserve cached `.prev` both when `.prev` is unchanged AND when an updated
+                // corrupt `.prev` is in backoff (so `snap_v2` doesn't wipe the last valid `.prev`
+                // or reset its backoff).
+                let (cached_disk, cached_disk_file) = if disk_unchanged || disk_backed_off {
+                    (
+                        state.prevalence_disk_index.clone(),
+                        state.prevalence_disk_file.clone(),
+                    )
+                } else {
+                    (None, None)
+                };
+                (
+                    snap_name,
+                    snap_fp,
+                    desired_disk,
+                    need_load_snap,
+                    need_load_disk,
+                    disk_backed_off,
+                    cached_disk,
+                    cached_disk_file,
+                    state.prevalence.clone(),
+                    state.prevalence_index.clone(),
+                )
+            };
+
+            // Heavy I/O + checksum verification + zstd/bincode decode: ZERO locks on `refresh_state`!
+            let snap_path = self.data_dir.join(&snap_name);
+            if need_load_snap {
+                let (mut snap, idx, actual_snap_fp) =
+                    match decode_prevalence_snapshot_file_without_disk(&snap_path) {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            let cur_snap = stat_file_fingerprint(&snap_path);
+                            if cur_snap.is_some_and(|fp| fp != snap_fp) {
+                                continue;
+                            }
+                            tracing::warn!(
+                                path = %snap_path.display(),
+                                error = %format!("{err:#}"),
+                                "failed to load prevalence snapshot; preserving last valid snapshot"
+                            );
+                            if let Ok(mut state) = self.refresh_state.lock() {
+                                if cur_snap.is_none() {
+                                    if Self::clear_deleted_prevalence_locked(&mut state) {
+                                        self.publish_sidecars_locked(&mut state);
+                                        return true;
+                                    }
+                                } else {
+                                    state.prevalence_failed =
+                                        Some((snap_name, snap_fp, Instant::now()));
+                                }
+                            }
+                            return false;
+                        }
+                    };
+
+                let mut next_disk_state: Option<(
+                    String,
+                    FileFingerprint,
+                    Arc<dyn crate::types::PrevalenceDiskLookup>,
+                )> = None;
+                let mut next_disk_failed: Option<(String, FileFingerprint, Instant)> = None;
+                let mut reused_cached_disk = false;
+                let mut disk_slot: Option<SharedPrevalenceDiskSlot> = None;
+
+                if need_load_disk {
+                    if let Some((ref disk_name, disk_fp)) = desired_disk {
+                        let disk_path = self.data_dir.join(disk_name);
+                        #[cfg(test)]
+                        self.prevalence_disk_opens.fetch_add(1, Ordering::Relaxed);
+                        match crate::storage::prevalence_disk::PrevalenceDiskIndex::open_with_metadata(
+                            &disk_path,
+                        ) {
+                            Ok((disk_idx, disk_meta)) => {
+                                let actual_disk_fp = file_fingerprint_from_meta(&disk_meta);
+                                let dyn_idx: Arc<dyn crate::types::PrevalenceDiskLookup> =
+                                    Arc::new(disk_idx);
+                                let slot: SharedPrevalenceDiskSlot =
+                                    Arc::new(ArcSwap::from_pointee(Some(Arc::clone(&dyn_idx))));
+                                snap = snap.with_shared_disk_index(Arc::clone(&slot));
+                                disk_slot = Some(slot);
+                                next_disk_state = Some((disk_name.clone(), actual_disk_fp, dyn_idx));
+                            }
+                            Err(err) => {
+                                let cur_fp = stat_file_fingerprint(&disk_path);
+                                if cur_fp.is_some_and(|fp| fp != disk_fp) {
+                                    continue;
+                                }
+                                tracing::warn!(
+                                    path = %disk_path.display(),
+                                    error = %format!("{err:#}"),
+                                    "failed opening local prevalence.prev disk index; falling back to hot RAM snapshot"
+                                );
+                                next_disk_failed =
+                                    Some((disk_name.clone(), disk_fp, Instant::now()));
+                            }
+                        }
+                    }
+                } else if let Some(cached) = cached_disk {
+                    let slot: SharedPrevalenceDiskSlot =
+                        Arc::new(ArcSwap::from_pointee(Some(cached)));
+                    snap = snap.with_shared_disk_index(Arc::clone(&slot));
+                    disk_slot = Some(slot);
+                    reused_cached_disk = true;
+                }
+
+                // Post-decode test barrier hook: allows deterministic tests to simulate concurrent
+                // GDPR scrub or v3 publish AFTER v2 bytes are already decoded in memory!
+                #[cfg(test)]
+                self.run_test_load_hook();
+
+                // Short lock #2 (~5 us): verify exact post-decode on-disk fingerprints BEFORE
+                // publishing so stale pre-GDPR inodes can NEVER be installed.
+                let Ok(mut state) = self.refresh_state.lock() else {
+                    return false;
+                };
+                let cur_snap = self.desired_prevalence_snap(&state);
+                let cur_disk = if cur_snap.is_some() {
+                    detect_prevalence_disk_file(&self.data_dir)
+                } else {
+                    None
+                };
+                if cur_snap.is_none() {
+                    let cleared = Self::clear_deleted_prevalence_locked(&mut state);
+                    if cleared {
+                        self.publish_sidecars_locked(&mut state);
+                    }
+                    return cleared;
+                }
+                if cur_snap.as_ref() != Some(&(snap_name.clone(), actual_snap_fp)) {
+                    // `prevalence.snap` was replaced mid-decode (e.g. GDPR scrub / newer publish):
+                    // drop stale inode and retry!
+                    drop(state);
+                    continue;
+                }
+
+                // Validate `.prev` state against current on-disk `cur_disk`.
+                if let Some((ref dn, dfp, _)) = next_disk_state {
+                    if cur_disk.is_none() {
+                        if let Some(ref slot) = disk_slot {
+                            slot.store(Arc::new(None));
+                        }
+                        next_disk_state = None;
+                        disk_slot = None;
+                    } else if cur_disk.as_ref() != Some(&(dn.clone(), dfp)) {
+                        // `.prev` was replaced mid-decode: drop stale inode and retry!
+                        drop(state);
+                        continue;
+                    }
+                } else if disk_backed_off {
+                    if cur_disk.is_none() {
+                        if let Some(ref slot) = disk_slot {
+                            slot.store(Arc::new(None));
+                        }
+                        disk_slot = None;
+                        reused_cached_disk = false;
+                        state.prevalence_disk_file = None;
+                        state.prevalence_disk_index = None;
+                        state.prevalence_disk_failed = None;
+                    } else if cur_disk != desired_disk {
+                        // Backed-off `.prev` was replaced by a new file mid-decode: retry!
+                        drop(state);
+                        continue;
+                    }
+                } else if reused_cached_disk {
+                    if cur_disk.is_none() {
+                        if let Some(ref slot) = disk_slot {
+                            slot.store(Arc::new(None));
+                        }
+                        disk_slot = None;
+                        reused_cached_disk = false;
+                    } else if cur_disk != cached_disk_file {
+                        // Cached `.prev` was replaced mid-decode: retry so new `.prev` is opened!
+                        drop(state);
+                        continue;
+                    }
+                } else if next_disk_failed.is_some() {
+                    if cur_disk.is_some() && cur_disk != desired_disk {
+                        drop(state);
+                        continue;
+                    }
+                } else if cur_disk.is_some() {
+                    // A new `.prev` appeared while we were decoding `prevalence.snap`: retry!
+                    drop(state);
+                    continue;
+                }
+
+                state.prevalence = Some(Arc::new(snap));
+                state.prevalence_index = Some(Arc::new(idx));
+                state.prevalence_file = Some((snap_name, actual_snap_fp));
+                state.prevalence_failed = None;
+                state.prevalence_disk_slot = disk_slot;
+                if let Some((dn, dfp, didx)) = next_disk_state {
+                    state.prevalence_disk_file = Some((dn, dfp));
+                    state.prevalence_disk_index = Some(didx);
+                    state.prevalence_disk_failed = None;
+                } else if let Some(failed) = next_disk_failed {
+                    state.prevalence_disk_file = None;
+                    state.prevalence_disk_index = None;
+                    state.prevalence_disk_failed = if cur_disk.is_some() {
+                        Some(failed)
+                    } else {
+                        None
+                    };
+                } else if disk_backed_off && cur_disk.is_some() {
+                    // Preserve `state.prevalence_disk_file`, `state.prevalence_disk_index`, and
+                    // `state.prevalence_disk_failed` untouched while corrupt `.prev` stays in backoff.
+                } else if !reused_cached_disk {
+                    state.prevalence_disk_file = None;
+                    state.prevalence_disk_index = None;
+                    state.prevalence_disk_failed = None;
+                }
+                self.publish_sidecars_locked(&mut state);
+                return true;
+            }
+
+            // Only `prevalence.prev` changed (or was added/deleted) while `prevalence.snap` stayed
+            // identical: avoid re-reading/re-decompressing `prevalence.snap`!
+            let Some(prev_arc) = existing_prev else {
+                return false;
+            };
+            let (updated_snap, next_disk_file, next_disk_idx, next_disk_slot) = match desired_disk {
+                Some((disk_name, disk_fp)) => {
+                    let disk_path = self.data_dir.join(&disk_name);
+                    #[cfg(test)]
+                    self.prevalence_disk_opens.fetch_add(1, Ordering::Relaxed);
+                    match crate::storage::prevalence_disk::PrevalenceDiskIndex::open_with_metadata(
+                        &disk_path,
+                    ) {
+                        Ok((disk_idx, disk_meta)) => {
+                            let actual_disk_fp = file_fingerprint_from_meta(&disk_meta);
+                            let dyn_idx: Arc<dyn crate::types::PrevalenceDiskLookup> =
+                                Arc::new(disk_idx);
+                            let slot: SharedPrevalenceDiskSlot =
+                                Arc::new(ArcSwap::from_pointee(Some(Arc::clone(&dyn_idx))));
+                            let cloned =
+                                (*prev_arc).clone().with_shared_disk_index(Arc::clone(&slot));
+                            (
+                                cloned,
+                                Some((disk_name, actual_disk_fp)),
+                                Some(dyn_idx),
+                                Some(slot),
+                            )
+                        }
+                        Err(err) => {
+                            let cur_fp = stat_file_fingerprint(&disk_path);
+                            if cur_fp.is_some_and(|fp| fp != disk_fp) {
+                                continue;
+                            }
+                            tracing::warn!(
+                                path = %disk_path.display(),
+                                error = %format!("{err:#}"),
+                                "failed opening updated local prevalence.prev disk index; preserving last valid snapshot"
+                            );
+                            if let Ok(mut state) = self.refresh_state.lock() {
+                                if cur_fp.is_none() {
+                                    if Self::detach_deleted_prevalence_disk_locked(&mut state) {
+                                        self.publish_sidecars_locked(&mut state);
+                                        return true;
+                                    }
+                                } else {
+                                    state.prevalence_disk_failed =
+                                        Some((disk_name, disk_fp, Instant::now()));
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                }
+                None => {
+                    let cloned = (*prev_arc).clone().with_disk_index(None);
+                    (cloned, None, None, None)
+                }
+            };
+
+            #[cfg(test)]
+            self.run_test_load_hook();
+
+            // Short lock #2 (~5 us): verify exact post-decode on-disk fingerprints BEFORE publish!
+            let Ok(mut state) = self.refresh_state.lock() else {
+                return false;
+            };
+            let cur_snap = self.desired_prevalence_snap(&state);
+            let cur_disk = if cur_snap.is_some() {
+                detect_prevalence_disk_file(&self.data_dir)
+            } else {
+                None
+            };
+            if cur_snap.is_none() {
+                let cleared = Self::clear_deleted_prevalence_locked(&mut state);
+                if cleared {
+                    self.publish_sidecars_locked(&mut state);
+                }
+                return cleared;
+            }
+            if cur_snap.as_ref() != Some(&(snap_name.clone(), snap_fp)) || cur_disk != next_disk_file
+            {
+                // Either `prevalence.snap` or `prevalence.prev` changed mid-decode (e.g. GDPR
+                // scrub or newer compaction): drop stale inode and retry!
+                drop(state);
+                continue;
+            }
+            state.prevalence = Some(Arc::new(updated_snap));
+            if state.prevalence_index.is_none() {
+                state.prevalence_index = existing_prev_index;
+            }
+            state.prevalence_disk_file = next_disk_file;
+            state.prevalence_disk_index = next_disk_idx;
+            state.prevalence_disk_slot = next_disk_slot;
+            state.prevalence_disk_failed = None;
+            self.publish_sidecars_locked(&mut state);
+            return true;
+        }
+
+        // All bounded attempts saw concurrent writers replacing files mid-decode; in background
+        // mode re-arm dirty so the worker converges once writers settle (without ever publishing
+        // stale bytes or setting `bg_active = true` in `Blocking` mode with no worker spawned).
+        if respect_backoff {
+            self.rearm_dirty_if_not_shutdown();
+        }
+        false
+    }
+
+    /// Reload `entity_dir.snap` strictly OUTSIDE `refresh_state` lock, enforcing pre-read byte
+    /// caps, preserving full zstd, `xxh3_64`, bincode cap, and `validate_after_decode`
+    /// verification, and verifying exact post-decode on-disk fingerprint under lock #2 so stale
+    /// pre-GDPR inodes can NEVER be published (`NAN-6496`).
+    ///
+    /// Returns `true` if the published snapshot changed.
+    fn reload_entity_directory_outside_lock(&self, respect_backoff: bool) -> bool {
+        let _io_guard = self
+            .entity_dir_load_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for _attempt in 0..SIDECAR_CONCURRENT_REWRITE_MAX_ATTEMPTS {
+            // Short lock #1 (~5 us): inspect fingerprint and drop lock before heavy I/O + decode.
+            let (ed_name, ed_fp) = {
+                let Ok(mut state) = self.refresh_state.lock() else {
+                    return false;
+                };
+                let desired_ed = self.desired_entity_dir();
+                if desired_ed.is_none() {
+                    let cleared = Self::clear_deleted_entity_dir_locked(&mut state);
+                    if cleared {
+                        self.publish_sidecars_locked(&mut state);
+                    }
+                    return cleared;
+                }
+                let (ed_name, ed_fp) = desired_ed.unwrap();
+                if state.entity_dir_file.as_ref() == Some(&(ed_name.clone(), ed_fp)) {
+                    return false;
+                }
+                if respect_backoff && is_sidecar_in_backoff(&state.entity_dir_failed, &ed_name, ed_fp)
+                {
+                    return false;
+                }
+                (ed_name, ed_fp)
+            };
+
+            // Heavy I/O + bounded read + zstd + xxh3 + bincode decode: ZERO locks on `refresh_state`!
+            let max_bytes = self.effective_entity_dir_max_bytes();
+            let ed_path = self.data_dir.join(&ed_name);
+            let decoded = File::open(&ed_path)
+                .with_context(|| format!("open entity directory snapshot {}", ed_path.display()))
+                .and_then(|file| {
+                    let meta = file.metadata().with_context(|| {
+                        format!("stat entity directory snapshot {}", ed_path.display())
+                    })?;
+                    let actual_fp = file_fingerprint_from_meta(&meta);
+                    if meta.len() > max_bytes as u64 {
+                        crate::storage::entity_directory::record_entity_dir_snapshot_oversize_skip();
+                        bail!(
+                            "entity directory snapshot {} size {} exceeds cap {}",
+                            ed_path.display(),
+                            meta.len(),
+                            max_bytes
+                        );
+                    }
+                    let init_cap = (meta.len() as usize).min(max_bytes).min(16 * 1024 * 1024);
+                    let mut bytes = Vec::with_capacity(init_cap);
+                    file.take((max_bytes as u64).saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .with_context(|| {
+                            format!("read entity directory snapshot {}", ed_path.display())
+                        })?;
+                    if bytes.len() > max_bytes {
+                        crate::storage::entity_directory::record_entity_dir_snapshot_oversize_skip();
+                        bail!(
+                            "entity directory snapshot {} read size {} exceeds cap {}",
+                            ed_path.display(),
+                            bytes.len(),
+                            max_bytes
+                        );
+                    }
+                    let snap =
+                        crate::storage::entity_directory::decode_entity_directory_snapshot_bytes_with_cap(
+                            &bytes, max_bytes,
+                        )?;
+                    Ok((snap, actual_fp))
+                });
+
+            #[cfg(test)]
+            self.run_test_load_hook();
+
+            // Short lock #2 (~5 us): verify exact post-decode on-disk fingerprint BEFORE publish!
+            let Ok(mut state) = self.refresh_state.lock() else {
+                return false;
+            };
+            let cur_ed = self.desired_entity_dir();
+            match decoded {
+                Ok((snap, actual_fp)) => {
+                    if cur_ed.is_none() {
+                        let cleared = Self::clear_deleted_entity_dir_locked(&mut state);
+                        if cleared {
+                            self.publish_sidecars_locked(&mut state);
+                        }
+                        return cleared;
+                    }
+                    if cur_ed.as_ref() != Some(&(ed_name.clone(), actual_fp)) {
+                        // `entity_dir.snap` was replaced mid-decode (e.g. GDPR scrub / newer
+                        // publish): drop stale inode and retry!
+                        drop(state);
+                        continue;
+                    }
+                    state.entity_directory = Some(Arc::new(snap));
+                    state.entity_dir_file = Some((ed_name, actual_fp));
+                    state.entity_dir_failed = None;
+                    self.publish_sidecars_locked(&mut state);
+                    return true;
+                }
+                Err(err) => {
+                    if cur_ed.is_none() {
+                        let cleared = Self::clear_deleted_entity_dir_locked(&mut state);
+                        if cleared {
+                            self.publish_sidecars_locked(&mut state);
+                        }
+                        return cleared;
+                    }
+                    if cur_ed.as_ref() != Some(&(ed_name.clone(), ed_fp)) {
+                        drop(state);
+                        continue;
+                    }
+                    tracing::warn!(
+                        path = %ed_path.display(),
+                        error = %format!("{err:#}"),
+                        "failed to load entity directory snapshot; preserving last valid snapshot"
+                    );
+                    state.entity_dir_failed = Some((ed_name, ed_fp, Instant::now()));
+                    return false;
+                }
+            }
+        }
+
+        if respect_backoff {
+            self.rearm_dirty_if_not_shutdown();
+        }
+        false
+    }
+}
+
 /// Thread-safe, lock-free read-side store over a live `nano-spool` data directory.
 ///
 /// Readers call [`LiveOcsfStore::snapshot`] completely lock-free (`ArcSwap::load_full`) and call
-/// [`LiveOcsfStore::refresh_if_changed`] on a timer or per-query (~5–20 µs no-op `stat()`, `< 1 ms`
-/// incremental swap reusing cached headers while capping open OS file descriptors via a bounded LRU
-/// FD pool configured by `NANO_OCSF_MAX_OPEN_READERS`, default `512`, and capping in-memory
-/// `Arc<SegmentReader>` metadata footers/filters via `NANO_OCSF_MAX_CACHED_SEGMENT_READERS`,
-/// default `2048`).
+/// [`LiveOcsfStore::refresh_if_changed`] or [`LiveOcsfStore::refresh_if_changed_nonblocking_sidecars`]
+/// on a timer or per-query (~5–20 µs no-op `stat()`, `< 1 ms` incremental segment swap reusing
+/// cached headers while capping open OS file descriptors via a bounded LRU FD pool configured by
+/// `NANO_OCSF_MAX_OPEN_READERS`, default `512`, and capping in-memory `Arc<SegmentReader>` metadata
+/// footers/filters via `NANO_OCSF_MAX_CACHED_SEGMENT_READERS`, default `2048`).
 pub struct LiveOcsfStore {
     data_dir: PathBuf,
-    snapshot: ArcSwap<LiveStoreSnapshot>,
+    sidecar: Arc<LiveSidecarShared>,
+    /// Lazily spawned single background OS worker thread (`nano-sidecar-reload`) joined on `Drop`.
+    sidecar_worker_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Full lightweight segment metadata index across ALL active segments (even cold segments
     /// whose `Arc<SegmentReader>` footer has been LRU-evicted and will re-open lazily on demand).
     manifest_entries: ArcSwap<Vec<ManifestSegmentEntry>>,
     /// Last hot segment count logged as over the reader cache cap (0 = under the cap).
     segments_over_cache_cap_warned: AtomicU64,
-    refresh_state: Mutex<RefreshState>,
     fd_pool: Arc<BoundedOpenFdPool>,
     reader_cache: Arc<BoundedSegmentReaderCache>,
     /// Shared lazy opener handed to every [`LiveSegment`] in this store's snapshots.
@@ -8772,6 +9655,23 @@ pub struct LiveOcsfStore {
     /// Wall-clock timestamp (`Unix ms`) of the most recent successful `refresh_if_changed()` sync
     /// (`0` until synced; used by hot-tail `epoch_reset_sync_at_ms` fencing on Single-VM, Fable P2-1).
     last_synced_at_ms: std::sync::atomic::AtomicI64,
+}
+
+impl Drop for LiveOcsfStore {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &self.sidecar.control;
+            if let Ok(mut ctrl) = lock.lock() {
+                ctrl.shutdown = true;
+                cvar.notify_all();
+            }
+        }
+        if let Ok(mut guard) = self.sidecar_worker_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for LiveOcsfStore {
@@ -8890,8 +9790,8 @@ impl LiveOcsfStore {
             Arc::clone(&fd_pool),
             Arc::clone(&reader_cache),
         ));
-        let store = Self {
-            data_dir: dir,
+        let sidecar = Arc::new(LiveSidecarShared {
+            data_dir: dir.clone(),
             snapshot: ArcSwap::from_pointee(LiveStoreSnapshot {
                 generation: 0,
                 segments: Vec::new(),
@@ -8904,24 +9804,52 @@ impl LiveOcsfStore {
                 total_rows: 0,
                 committed_flush_ids: Arc::new(HashSet::new()),
             }),
-            manifest_entries: ArcSwap::from_pointee(Vec::new()),
-            segments_over_cache_cap_warned: AtomicU64::new(0),
             refresh_state: Mutex::new(RefreshState {
                 manifest_fp: None,
                 deltas_fp: None,
                 manifest_generation: 0,
+                manifest_prevalence_file_name: None,
                 dir_scan_fps: Vec::new(),
                 prevalence_file: None,
+                prevalence_disk_file: None,
+                prevalence_disk_index: None,
+                prevalence_disk_slot: None,
                 prevalence: None,
                 prevalence_index: None,
                 entity_dir_file: None,
                 entity_directory: None,
+                prevalence_failed: None,
+                prevalence_disk_failed: None,
+                entity_dir_failed: None,
                 quarantined_segments: BTreeSet::new(),
                 not_found_deferred_generation: None,
                 snapshot_segments: HashMap::new(),
                 prev_cold_seg_versions: HashMap::new(),
                 manifest_tail: None,
             }),
+            prevalence_load_mutex: Mutex::new(()),
+            entity_dir_load_mutex: Mutex::new(()),
+            control: (
+                Mutex::new(SidecarReloadControl {
+                    dirty: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            ),
+            bg_active: AtomicBool::new(false),
+            #[cfg(test)]
+            prevalence_disk_opens: AtomicU64::new(0),
+            #[cfg(test)]
+            sidecar_load_hook: Mutex::new(None),
+            #[cfg(test)]
+            entity_dir_max_bytes_override: AtomicUsize::new(0),
+        });
+        let store = Self {
+            data_dir: dir,
+            sidecar,
+            sidecar_worker_thread: Mutex::new(None),
+            manifest_entries: ArcSwap::from_pointee(Vec::new()),
+            segments_over_cache_cap_warned: AtomicU64::new(0),
             fd_pool,
             reader_cache,
             opener,
@@ -9265,22 +10193,252 @@ impl LiveOcsfStore {
         self.last_synced_at_ms.load(Ordering::Acquire)
     }
 
+    /// Ensure the single deduplicated background sidecar reloader thread (`nano-sidecar-reload`)
+    /// is running (reaping and respawning if a prior thread died unexpectedly), then mark it dirty
+    /// and wake it if needed.
+    fn trigger_background_sidecar_reload(&self) {
+        {
+            let Ok(mut slot) = self.sidecar_worker_thread.lock() else {
+                return;
+            };
+            if slot.as_ref().is_some_and(|h| h.is_finished()) {
+                tracing::error!(
+                    data_dir = %self.data_dir.display(),
+                    "nano-sidecar-reload background worker exited unexpectedly; reaping and respawning"
+                );
+                if let Some(dead) = slot.take() {
+                    let _ = dead.join();
+                }
+            }
+            if slot.is_none() {
+                let shared = Arc::clone(&self.sidecar);
+                match std::thread::Builder::new()
+                    .name("nano-sidecar-reload".to_string())
+                    .spawn(move || {
+                        struct BgActiveResetGuard(Arc<LiveSidecarShared>);
+                        impl Drop for BgActiveResetGuard {
+                            fn drop(&mut self) {
+                                self.0.bg_active.store(false, Ordering::Release);
+                            }
+                        }
+                        let _exit_guard = BgActiveResetGuard(Arc::clone(&shared));
+
+                        let format_panic = |payload: Box<dyn std::any::Any + Send>| -> String {
+                            if let Some(s) = payload.downcast_ref::<&str>() {
+                                (*s).to_string()
+                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "non-string panic payload".to_string()
+                            }
+                        };
+
+                        loop {
+                            {
+                                let (lock, cvar) = &shared.control;
+                                let Ok(mut ctrl) = lock.lock() else { break };
+                                while !ctrl.dirty && !ctrl.shutdown {
+                                    shared.bg_active.store(false, Ordering::Release);
+                                    match cvar.wait(ctrl) {
+                                        Ok(g) => ctrl = g,
+                                        Err(_) => return,
+                                    }
+                                }
+                                if ctrl.shutdown {
+                                    break;
+                                }
+                                // Consume `dirty` BEFORE loading so any file change arriving
+                                // mid-reload sets `dirty = true` again and triggers one more
+                                // verification pass without dropping updates.
+                                ctrl.dirty = false;
+                                shared.bg_active.store(true, Ordering::Release);
+                            }
+
+                            if let Err(payload) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    let _ = shared.reload_prevalence_outside_lock(true);
+                                }),
+                            ) {
+                                tracing::error!(
+                                    data_dir = %shared.data_dir.display(),
+                                    panic = %format_panic(payload),
+                                    "nano-sidecar-reload panicked during prevalence reload; preserving last valid snapshot"
+                                );
+                            }
+                            if shared.control.0.lock().is_ok_and(|c| c.shutdown) {
+                                break;
+                            }
+                            if let Err(payload) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    let _ = shared.reload_entity_directory_outside_lock(true);
+                                }),
+                            ) {
+                                tracing::error!(
+                                    data_dir = %shared.data_dir.display(),
+                                    panic = %format_panic(payload),
+                                    "nano-sidecar-reload panicked during entity_directory reload; preserving last valid snapshot"
+                                );
+                            }
+                        }
+                    }) {
+                    Ok(handle) => {
+                        *slot = Some(handle);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            data_dir = %self.data_dir.display(),
+                            error = %format!("{err:#}"),
+                            "failed to spawn nano-sidecar-reload background worker"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        let (lock, cvar) = &self.sidecar.control;
+        if let Ok(mut ctrl) = lock.lock() {
+            if ctrl.shutdown {
+                return;
+            }
+            if !ctrl.dirty {
+                ctrl.dirty = true;
+                self.sidecar.bg_active.store(true, Ordering::Release);
+                cvar.notify_one();
+            }
+        }
+    }
+
+    /// Returns `true` when the deduplicated background sidecar reloader has work queued or in flight.
+    #[inline]
+    pub fn sidecar_reload_in_flight(&self) -> bool {
+        self.sidecar.bg_active.load(Ordering::Acquire)
+    }
+
+    /// Cold-start `None -> Some` barrier for `PrevalenceSnapshot`: returns immediately in `~5 ns`
+    /// once prevalence is loaded (or if no `prevalence.snap`/`.bin` exists on disk), and loads
+    /// synchronously ONCE outside `refresh_state` when transitioning from `None -> Some` (honoring
+    /// per-fingerprint failure backoff, which resets immediately on any file change).
+    pub fn ensure_prevalence_loaded_if_present(&self) -> bool {
+        if self.sidecar.snapshot.load().prevalence.is_some() {
+            return false;
+        }
+        let exists_on_disk = self
+            .sidecar
+            .refresh_state
+            .lock()
+            .ok()
+            .and_then(|st| self.sidecar.desired_prevalence_snap(&st))
+            .is_some();
+        if !exists_on_disk {
+            return false;
+        }
+        self.sidecar.reload_prevalence_outside_lock(true)
+    }
+
+    /// Cold-start `None -> Some` barrier for `EntityDirectorySnapshot`: returns immediately in
+    /// `~5 ns` once `entity_dir.snap` is loaded (or if no `entity_dir.snap` exists on disk), and
+    /// loads synchronously ONCE outside `refresh_state` when transitioning from `None -> Some`
+    /// (honoring per-fingerprint failure backoff, which resets immediately on any file change).
+    pub fn ensure_entity_directory_loaded_if_present(&self) -> bool {
+        if self.sidecar.snapshot.load().entity_directory.is_some() {
+            return false;
+        }
+        if self.sidecar.desired_entity_dir().is_none() {
+            return false;
+        }
+        self.sidecar.reload_entity_directory_outside_lock(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prevalence_disk_open_count(&self) -> u64 {
+        self.sidecar.prevalence_disk_opens.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sidecar_load_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut g) = self.sidecar.sidecar_load_hook.lock() {
+            *g = hook;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_entity_dir_max_bytes_override_for_test(&self, max_bytes: Option<usize>) {
+        self.sidecar
+            .entity_dir_max_bytes_override
+            .store(max_bytes.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// Cheap `stat()` / generation check on `<data_dir>/manifest.json` (or `.seg` directory listing
     /// fallback if `manifest.json` does not exist yet).
     ///
     /// Opens ONLY newly added `.seg` files (reusing already-open `Arc<SegmentReader>`s), drops
-    /// compacted-away segments, reloads `PrevalenceSnapshot` only if changed, and atomically swaps
-    /// the `ArcSwap<LiveStoreSnapshot>` in `< 1 ms`.
+    /// compacted-away segments, synchronously reloads any changed sidecars (`prevalence.snap`,
+    /// `prevalence.prev`, `entity_dir.snap`) strictly outside `refresh_state.lock()` while reusing
+    /// unchanged verified `PrevalenceDiskIndex` handles, and atomically swaps
+    /// `ArcSwap<LiveStoreSnapshot>`.
     ///
     /// Returns `Ok(true)` if the snapshot changed, `Ok(false)` on fast no-op.
     pub fn refresh_if_changed(&self) -> Result<bool> {
-        let changed = self.refresh_if_changed_inner()?;
+        self.refresh_if_changed_with_mode(SidecarReloadMode::Blocking)
+    }
+
+    /// Interactive-safe variant of [`Self::refresh_if_changed`] (`NAN-6496`): mounts newly flushed
+    /// `.seg` files immediately (`~1-5 ms`) so fresh logs are searchable with zero lag, while
+    /// offloading heavy `prevalence.snap` / `prevalence.prev` / `entity_dir.snap` reloads to the
+    /// deduplicated background worker (`0 ms` caller wait, preserving the last verified sidecars
+    /// until the new verified snapshot is atomically published).
+    pub fn refresh_if_changed_nonblocking_sidecars(&self) -> Result<bool> {
+        self.refresh_if_changed_with_mode(SidecarReloadMode::Background)
+    }
+
+    /// Refresh segments and handle sidecar updates according to `mode`.
+    pub fn refresh_if_changed_with_mode(&self, mode: SidecarReloadMode) -> Result<bool> {
+        let (mut changed, need_prev, need_ed) = self.refresh_segments_locked(mode)?;
+        match mode {
+            SidecarReloadMode::Blocking => {
+                let bg_in_flight = self.sidecar_reload_in_flight();
+                if need_prev {
+                    if self.sidecar.reload_prevalence_outside_lock(false) {
+                        changed = true;
+                    }
+                } else if bg_in_flight {
+                    drop(
+                        self.sidecar
+                            .prevalence_load_mutex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+                if need_ed {
+                    if self.sidecar.reload_entity_directory_outside_lock(false) {
+                        changed = true;
+                    }
+                } else if bg_in_flight {
+                    drop(
+                        self.sidecar
+                            .entity_dir_load_mutex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            }
+            SidecarReloadMode::Background => {
+                if need_prev || need_ed {
+                    self.trigger_background_sidecar_reload();
+                }
+            }
+        }
         self.last_synced_at_ms.store(now_ms(), Ordering::Release);
         Ok(changed)
     }
 
-    fn refresh_if_changed_inner(&self) -> Result<bool> {
+    /// Fast manifest/segment refresh under `refresh_state` (NEVER performs heavy sidecar I/O or
+    /// decompression while holding `refresh_state`). Returns `(snapshot_changed, need_prev_reload,
+    /// need_ed_reload)`.
+    fn refresh_segments_locked(&self, mode: SidecarReloadMode) -> Result<(bool, bool, bool)> {
+        let respect_backoff = mode == SidecarReloadMode::Background;
         let mut state = self
+            .sidecar
             .refresh_state
             .lock()
             .map_err(|_| anyhow!("LiveOcsfStore refresh mutex poisoned"))?;
@@ -9290,36 +10448,33 @@ impl LiveOcsfStore {
         let m_fp = stat_fingerprint(&manifest_path);
         let d_fp = stat_fingerprint(&deltas_path);
         if m_fp.is_some() || d_fp.is_some() {
-            // Fast path: manifest checkpoint, delta log, prevalence file, AND entity_dir.snap
-            // unchanged -> ~5 µs no-op!
-            let fast_prev_name = detect_prevalence_file(&self.data_dir);
-            let fast_prev_fp = fast_prev_name
-                .as_deref()
-                .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
-            let prev_unchanged = match (&state.prevalence_file, &fast_prev_name, fast_prev_fp) {
-                (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
-                    old_n == new_n && *old_fp == new_fp
-                }
-                (None, None, _) | (None, Some(_), None) => true,
-                _ => false,
+            // Fast path: manifest checkpoint and delta log unchanged -> never touch manifest.json!
+            // Check sidecar fingerprints (~5 us) and clear deletions inline / report reload work.
+            let fast_prev = self.sidecar.desired_prevalence_snap(&state);
+            let fast_disk = if fast_prev.is_some() {
+                detect_prevalence_disk_file(&self.data_dir)
+            } else {
+                None
             };
-            let fast_ed_name = detect_entity_directory_file(&self.data_dir);
-            let fast_ed_fp = fast_ed_name
-                .as_deref()
-                .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
-            let ed_unchanged = match (&state.entity_dir_file, &fast_ed_name, fast_ed_fp) {
-                (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
-                    old_n == new_n && *old_fp == new_fp
+            let fast_ed = self.sidecar.desired_entity_dir();
+            if state.manifest_fp == m_fp && state.deltas_fp == d_fp {
+                let cleared = self.sidecar.clear_deleted_sidecars_locked(
+                    &mut state,
+                    &fast_prev,
+                    &fast_disk,
+                    &fast_ed,
+                );
+                if cleared {
+                    self.sidecar.publish_sidecars_locked(&mut state);
                 }
-                (None, None, _) | (None, Some(_), None) => true,
-                _ => false,
-            };
-            if state.manifest_fp == m_fp
-                && state.deltas_fp == d_fp
-                && prev_unchanged
-                && ed_unchanged
-            {
-                return Ok(false);
+                let (need_prev, need_ed) = self.sidecar.sidecar_work_needed_locked(
+                    &state,
+                    &fast_prev,
+                    &fast_disk,
+                    &fast_ed,
+                    respect_backoff,
+                );
+                return Ok((cleared, need_prev, need_ed));
             }
 
             // Retry up to 2 times if concurrent compaction or TTL eviction removed a segment mid-refresh.
@@ -9331,43 +10486,37 @@ impl LiveOcsfStore {
                 else {
                     break;
                 };
-                let desired_prev_name = manifest
-                    .prevalence_snapshot_file
-                    .clone()
-                    .or_else(|| detect_prevalence_file(&self.data_dir));
-                let desired_prev_fp = desired_prev_name
-                    .as_deref()
-                    .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
-
-                let same_prev = match (&state.prevalence_file, &desired_prev_name, desired_prev_fp)
-                {
-                    (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
-                        old_n == new_n && *old_fp == new_fp
-                    }
-                    (None, None, _) | (None, Some(_), None) => true,
-                    _ => false,
+                state.manifest_prevalence_file_name = manifest.prevalence_snapshot_file.clone();
+                let desired_prev = self.sidecar.desired_prevalence_snap(&state);
+                let desired_disk = if desired_prev.is_some() {
+                    detect_prevalence_disk_file(&self.data_dir)
+                } else {
+                    None
                 };
-
-                let desired_ed_name = detect_entity_directory_file(&self.data_dir);
-                let desired_ed_fp = desired_ed_name
-                    .as_deref()
-                    .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
-                let same_ed = match (&state.entity_dir_file, &desired_ed_name, desired_ed_fp) {
-                    (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
-                        old_n == new_n && *old_fp == new_fp
-                    }
-                    (None, None, _) | (None, Some(_), None) => true,
-                    _ => false,
-                };
+                let desired_ed = self.sidecar.desired_entity_dir();
 
                 if (state.manifest_fp.is_some() || state.deltas_fp.is_some())
                     && manifest.generation == state.manifest_generation
-                    && same_prev
-                    && same_ed
                 {
                     state.manifest_fp = cur_m_fp;
                     state.deltas_fp = cur_d_fp;
-                    return Ok(false);
+                    let cleared = self.sidecar.clear_deleted_sidecars_locked(
+                        &mut state,
+                        &desired_prev,
+                        &desired_disk,
+                        &desired_ed,
+                    );
+                    if cleared {
+                        self.sidecar.publish_sidecars_locked(&mut state);
+                    }
+                    let (need_prev, need_ed) = self.sidecar.sidecar_work_needed_locked(
+                        &state,
+                        &desired_prev,
+                        &desired_disk,
+                        &desired_ed,
+                        respect_backoff,
+                    );
+                    return Ok((cleared, need_prev, need_ed));
                 }
 
                 let cache_cap = self.reader_cache.max_entries();
@@ -9533,62 +10682,21 @@ impl LiveOcsfStore {
                     *m = next_missing.clone();
                 }
 
-                // Incrementally reload PrevalenceSnapshot ONLY if file name or fingerprint changed.
-                if !same_prev {
-                    match (&desired_prev_name, desired_prev_fp) {
-                        (Some(pf_name), Some(pf_fp)) => {
-                            let pf_path = self.data_dir.join(pf_name);
-                            match load_prevalence_snapshot_with_index(&pf_path) {
-                                Ok((snap, index)) => {
-                                    state.prevalence = Some(Arc::new(snap));
-                                    state.prevalence_index = Some(Arc::new(index));
-                                    state.prevalence_file = Some((pf_name.clone(), pf_fp));
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "failed to load prevalence snapshot {}: {err}",
-                                        pf_path.display()
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            state.prevalence = None;
-                            state.prevalence_index = None;
-                            state.prevalence_file = None;
-                        }
-                    }
-                }
-
-                // Incrementally reload EntityDirectorySnapshot ONLY if `entity_dir.snap` fingerprint changed.
-                if !same_ed {
-                    match (&desired_ed_name, desired_ed_fp) {
-                        (Some(ed_name), Some(ed_fp)) => {
-                            let ed_path = self.data_dir.join(ed_name);
-                            match fs::read(&ed_path)
-                                .with_context(|| {
-                                    format!("read entity directory snapshot {}", ed_path.display())
-                                })
-                                .and_then(|bytes| decode_entity_directory_snapshot_bytes(&bytes))
-                            {
-                                Ok(snap) => {
-                                    state.entity_directory = Some(Arc::new(snap));
-                                    state.entity_dir_file = Some((ed_name.clone(), ed_fp));
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "failed to load entity directory snapshot {}: {err}",
-                                        ed_path.display()
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            state.entity_directory = None;
-                            state.entity_dir_file = None;
-                        }
-                    }
-                }
+                // Clear deleted sidecars (and detach deleted `.prev`) immediately in O(1); defer
+                // heavy sidecar reloads until strictly AFTER `refresh_state` is dropped (`NAN-6496`).
+                let _ = self.sidecar.clear_deleted_sidecars_locked(
+                    &mut state,
+                    &desired_prev,
+                    &desired_disk,
+                    &desired_ed,
+                );
+                let (need_prev, need_ed) = self.sidecar.sidecar_work_needed_locked(
+                    &state,
+                    &desired_prev,
+                    &desired_disk,
+                    &desired_ed,
+                    respect_backoff,
+                );
 
                 let hot_segments_count = segments.len();
                 let hot_rows: u64 = segments.iter().map(|s| s.meta().row_count).sum();
@@ -9723,7 +10831,7 @@ impl LiveOcsfStore {
                     state.manifest_generation = manifest.generation;
                 }
                 state.dir_scan_fps.clear();
-                self.snapshot.store(new_snap);
+                self.sidecar.snapshot.store(new_snap);
                 let active_paths: HashSet<PathBuf> = active_file_set
                     .iter()
                     .filter(|f| !f.starts_with("cold:"))
@@ -9746,11 +10854,12 @@ impl LiveOcsfStore {
                         }
                     }
                 }
-                return Ok(true);
+                return Ok((true, need_prev, need_ed));
             }
         }
 
         // Fallback mode (no `manifest.json` yet — supports existing `--out-dir` directories!).
+        state.manifest_prevalence_file_name = None;
         let seg_names = list_seg_file_names_sorted(&self.data_dir)?;
         let mut scan_fps: Vec<(String, FileFingerprint)> = Vec::with_capacity(seg_names.len());
         for name in seg_names {
@@ -9758,36 +10867,35 @@ impl LiveOcsfStore {
                 scan_fps.push((name, fp));
             }
         }
-        let detected_prev_name = detect_prevalence_file(&self.data_dir);
-        let detected_prev_fp = detected_prev_name
-            .as_deref()
-            .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
-        let same_prev = match (&state.prevalence_file, &detected_prev_name, detected_prev_fp) {
-            (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
-                old_n == new_n && *old_fp == new_fp
-            }
-            (None, None, _) | (None, Some(_), None) => true,
-            _ => false,
+        let detected_prev = self.sidecar.desired_prevalence_snap(&state);
+        let detected_disk = if detected_prev.is_some() {
+            detect_prevalence_disk_file(&self.data_dir)
+        } else {
+            None
         };
-        let detected_ed_name = detect_entity_directory_file(&self.data_dir);
-        let detected_ed_fp = detected_ed_name
-            .as_deref()
-            .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
-        let same_ed = match (&state.entity_dir_file, &detected_ed_name, detected_ed_fp) {
-            (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
-                old_n == new_n && *old_fp == new_fp
-            }
-            (None, None, _) | (None, Some(_), None) => true,
-            _ => false,
-        };
+        let detected_ed = self.sidecar.desired_entity_dir();
 
         if state.manifest_fp.is_none()
             && state.deltas_fp.is_none()
             && scan_fps == state.dir_scan_fps
-            && same_prev
-            && same_ed
         {
-            return Ok(false);
+            let cleared = self.sidecar.clear_deleted_sidecars_locked(
+                &mut state,
+                &detected_prev,
+                &detected_disk,
+                &detected_ed,
+            );
+            if cleared {
+                self.sidecar.publish_sidecars_locked(&mut state);
+            }
+            let (need_prev, need_ed) = self.sidecar.sidecar_work_needed_locked(
+                &state,
+                &detected_prev,
+                &detected_disk,
+                &detected_ed,
+                respect_backoff,
+            );
+            return Ok((cleared, need_prev, need_ed));
         }
 
         // R2 A-1: like the manifest path, every readable segment goes into the snapshot. The
@@ -9886,60 +10994,19 @@ impl LiveOcsfStore {
         }
         state.quarantined_segments = next_quarantined;
 
-        if !same_prev {
-            match (&detected_prev_name, detected_prev_fp) {
-                (Some(pf_name), Some(pf_fp)) => {
-                    let pf_path = self.data_dir.join(pf_name);
-                    match load_prevalence_snapshot_with_index(&pf_path) {
-                        Ok((snap, index)) => {
-                            state.prevalence = Some(Arc::new(snap));
-                            state.prevalence_index = Some(Arc::new(index));
-                            state.prevalence_file = Some((pf_name.clone(), pf_fp));
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "failed to load prevalence snapshot {}: {err}",
-                                pf_path.display()
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    state.prevalence = None;
-                    state.prevalence_index = None;
-                    state.prevalence_file = None;
-                }
-            }
-        }
-
-        if !same_ed {
-            match (&detected_ed_name, detected_ed_fp) {
-                (Some(ed_name), Some(ed_fp)) => {
-                    let ed_path = self.data_dir.join(ed_name);
-                    match fs::read(&ed_path)
-                        .with_context(|| {
-                            format!("read entity directory snapshot {}", ed_path.display())
-                        })
-                        .and_then(|bytes| decode_entity_directory_snapshot_bytes(&bytes))
-                    {
-                        Ok(snap) => {
-                            state.entity_directory = Some(Arc::new(snap));
-                            state.entity_dir_file = Some((ed_name.clone(), ed_fp));
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "failed to load entity directory snapshot {}: {err}",
-                                ed_path.display()
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    state.entity_directory = None;
-                    state.entity_dir_file = None;
-                }
-            }
-        }
+        let _ = self.sidecar.clear_deleted_sidecars_locked(
+            &mut state,
+            &detected_prev,
+            &detected_disk,
+            &detected_ed,
+        );
+        let (need_prev, need_ed) = self.sidecar.sidecar_work_needed_locked(
+            &state,
+            &detected_prev,
+            &detected_disk,
+            &detected_ed,
+            respect_backoff,
+        );
 
         let next_gen = if fallback_entries.is_empty()
             && state.prevalence.is_none()
@@ -9985,7 +11052,7 @@ impl LiveOcsfStore {
         state.deltas_fp = None;
         state.manifest_generation = next_gen;
         state.dir_scan_fps = accepted_fps;
-        self.snapshot.store(new_snap);
+        self.sidecar.snapshot.store(new_snap);
         for fname in removed_files {
             if let Some(rest) = fname.strip_prefix("cold:") {
                 if let Some((obj_key, _sha)) = rest.rsplit_once(':') {
@@ -10002,7 +11069,7 @@ impl LiveOcsfStore {
                 }
             }
         }
-        Ok(true)
+        Ok((true, need_prev, need_ed))
     }
 
     #[cfg(test)]
@@ -10013,7 +11080,7 @@ impl LiveOcsfStore {
     /// Lock-free atomic read of the current store snapshot (`~5 ns`).
     #[inline]
     pub fn snapshot(&self) -> Arc<LiveStoreSnapshot> {
-        self.snapshot.load_full()
+        self.sidecar.snapshot.load_full()
     }
 
     /// Backing data directory watched by this store.
@@ -10025,7 +11092,7 @@ impl LiveOcsfStore {
     /// Current manifest/store generation.
     #[inline]
     pub fn generation(&self) -> u64 {
-        self.snapshot.load().generation
+        self.sidecar.snapshot.load().generation
     }
 
     /// Number of active healthy `.seg` files tracked by this store (including cold segments whose
@@ -10036,38 +11103,38 @@ impl LiveOcsfStore {
         if m > 0 {
             m
         } else {
-            self.snapshot.load().segments.len()
+            self.sidecar.snapshot.load().segments.len()
         }
     }
 
     /// Total rows across all mounted `.seg` readers.
     #[inline]
     pub fn total_rows(&self) -> u64 {
-        self.snapshot.load().total_rows
+        self.sidecar.snapshot.load().total_rows
     }
 
     /// Current immutable `PrevalenceSnapshot`, if loaded.
     #[inline]
     pub fn prevalence(&self) -> Option<Arc<PrevalenceSnapshot>> {
-        self.snapshot.load().prevalence.clone()
+        self.sidecar.snapshot.load().prevalence.clone()
     }
 
     /// Current finalized `PrevalenceSnapshotIndex` (pre-sorted + RBAC source attribution), if loaded.
     #[inline]
     pub fn prevalence_index(&self) -> Option<Arc<PrevalenceSnapshotIndex>> {
-        self.snapshot.load().prevalence_index.clone()
+        self.sidecar.snapshot.load().prevalence_index.clone()
     }
 
     /// Live hot NVMe + cold Parquet storage counters from the active snapshot.
     #[inline]
     pub fn stats(&self) -> LiveStoreStats {
-        self.snapshot.load().stats.clone()
+        self.sidecar.snapshot.load().stats.clone()
     }
 
     /// Cold Parquet segment references from the active snapshot.
     #[inline]
     pub fn cold_segments(&self) -> Vec<ColdSegmentRef> {
-        self.snapshot.load().cold_segments.clone()
+        self.sidecar.snapshot.load().cold_segments.clone()
     }
 
     /// Number of currently quarantined corrupt/unreadable manifest segments skipped during refresh.
@@ -10107,7 +11174,7 @@ impl LiveOcsfStore {
     /// Non-secret cold-tier policy & status metadata from the active snapshot.
     #[inline]
     pub fn cold_tier_state(&self) -> ColdTierManifestState {
-        self.snapshot.load().cold_tier.clone()
+        self.sidecar.snapshot.load().cold_tier.clone()
     }
 
     /// Physical on-demand GDPR erasure rewrite over all active hot segments in `coordinator`:
@@ -10132,8 +11199,10 @@ impl LiveOcsfStore {
         purge_gdpr_erased_segments_impl(coordinator, rules, gc_grace_secs, now_ms_val)
     }
 
-    /// Run [`LiveOcsfStore::purge_gdpr_erased_segments`] and immediately refresh this live store
-    /// so superseded `.seg` readers and file descriptors are evicted without waiting for a timer.
+    /// Run [`LiveOcsfStore::purge_gdpr_erased_segments`], fence any in-flight background sidecar
+    /// decode so pre-purge inodes can never be published after erasure, and immediately refresh
+    /// this live store so superseded `.seg` readers, file descriptors, and sidecars are updated
+    /// synchronously before returning (`NAN-6496`).
     pub fn purge_gdpr_erased(
         &self,
         coordinator: &ManifestCoordinator,
@@ -10141,7 +11210,11 @@ impl LiveOcsfStore {
         gc_grace_secs: u64,
     ) -> Result<GdprPurgeReport> {
         let rep = Self::purge_gdpr_erased_segments(coordinator, rules, gc_grace_secs)?;
+        // Fence any pre-purge background decode holding `prevalence_load_mutex` or
+        // `entity_dir_load_mutex` before running the blocking post-purge refresh.
+        self.sidecar.fence_inflight_sidecar_loads();
         let _ = self.refresh_if_changed()?;
+        self.sidecar.fence_inflight_sidecar_loads();
         Ok(rep)
     }
 }
@@ -29208,6 +30281,20 @@ mod tests {
         );
     }
 
+    /// The reader cache may not take every file handle of a host with much memory and the usual
+    /// `ulimit -n` of 1,024. An explicit setting wins.
+    #[test]
+    fn max_open_readers_leaves_half_of_the_open_file_limit() {
+        let detected = nano_budget::RuntimeResourceBudget::detect();
+        let by_ram = resolve_max_open_readers(detected, None, |_| None);
+        assert!(by_ram >= 512);
+        assert_eq!(resolve_max_open_readers(detected, Some(1_048_576), |_| None), by_ram);
+        assert_eq!(resolve_max_open_readers(detected, Some(1_024), |_| None), 512);
+        assert_eq!(resolve_max_open_readers(detected, Some(256), |_| None), 128);
+        let explicit = |_: &str| Some("3000".to_string());
+        assert_eq!(resolve_max_open_readers(detected, Some(1_024), explicit), 3_000);
+    }
+
     #[test]
     fn test_live_ocsf_store_bounded_lru_open_fd_cap_and_lazy_scan() {
         let tmp = tempfile::tempdir().unwrap();
@@ -38010,7 +39097,7 @@ mod rc17_ws1_compaction_tests {
                 8,
             );
             assert_eq!(
-                resolve_max_open_readers(&budget, empty),
+                resolve_max_open_readers(&budget, None, empty),
                 expected,
                 "{ram_gib} GiB local max_open_readers mismatch"
             );
@@ -38019,21 +39106,21 @@ mod rc17_ws1_compaction_tests {
         // Explicit env var override wins (clamped 1..=65_536); "auto", "", "0" fall back to budget.
         let b32 = nano_budget::RuntimeResourceBudget::for_testing(32 * nano_budget::GIB, 8);
         assert_eq!(
-            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV).then(|| "777".into())),
+            resolve_max_open_readers(&b32, None, |k| (k == MAX_OPEN_READERS_ENV).then(|| "777".into())),
             777
         );
         assert_eq!(
-            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV)
+            resolve_max_open_readers(&b32, None, |k| (k == MAX_OPEN_READERS_ENV)
                 .then(|| "100000".into())),
             65_536
         );
         assert_eq!(
-            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV)
+            resolve_max_open_readers(&b32, None, |k| (k == MAX_OPEN_READERS_ENV)
                 .then(|| "auto".into())),
             2_048
         );
         assert_eq!(
-            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV).then(|| "0".into())),
+            resolve_max_open_readers(&b32, None, |k| (k == MAX_OPEN_READERS_ENV).then(|| "0".into())),
             2_048
         );
     }
@@ -39722,5 +40809,906 @@ mod rc17_ws1_compaction_tests {
             })
         )
         .is_ok());
+    }
+
+    fn nan_6496_build_prevalence_snap(rev: &str, domain: &str, hosts: u32, now_ms: i64) -> PrevalenceSnapshot {
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                DEFAULT_TENANT_ID.to_string(),
+                PrevalenceEntityKind::Domain,
+                domain.to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: hosts,
+                is_exact: true,
+                first_seen_ms: now_ms - 60_000,
+                last_seen_ms: now_ms,
+                event_count: 10,
+            },
+        );
+        PrevalenceSnapshot {
+            snapshot_sha256: format!("sha-{rev}"),
+            revision: rev.to_string(),
+            built_at_ms: now_ms,
+            window_days: 30,
+            entries: HashMap::new(),
+            tenant_entries,
+            ..Default::default()
+        }
+    }
+
+    fn nan_6496_build_entity_dir_snap(rev: &str, ip: &str, host: &str, now_ms: i64) -> EntityDirectorySnapshot {
+        use crate::storage::entity_directory::{
+            IdentityIpIntervalObservation, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            source_type_names: BTreeMap::from([(1u16, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: ip.parse().unwrap(),
+                hostname: Some(host.to_string()),
+                user: Some(format!("user-{rev}")),
+                source_type_id: 1,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        builder.build_snapshot(now_ms, 0, rev.to_string())
+    }
+
+    fn nan_6496_write_prev_disk(
+        dir: &Path,
+        spill_subdir: &str,
+        domain: &str,
+        hosts: Vec<u64>,
+        now_ms: i64,
+    ) {
+        use crate::storage::prevalence_disk::{
+            PrevalenceDiskCompactor, PrevalenceSpillDir, PREVALENCE_DISK_FILE_NAME,
+        };
+        use crate::types::{
+            prevalence_disk_key_hash, PrevalenceSpillDayBucket, PrevalenceSpillHostSketch,
+            PrevalenceSpillRecord,
+        };
+        let spill_dir = PrevalenceSpillDir::new(dir.join(spill_subdir)).unwrap();
+        let prev_path = dir.join(PREVALENCE_DISK_FILE_NAME);
+        let day = (now_ms / 86_400_000) as i32;
+        let sec = (now_ms / 1_000) as u32;
+        let rec = PrevalenceSpillRecord {
+            key_hash: prevalence_disk_key_hash(
+                DEFAULT_TENANT_ID,
+                PrevalenceEntityKind::Domain,
+                domain,
+            ),
+            kind: PrevalenceEntityKind::Domain,
+            days: vec![PrevalenceSpillDayBucket {
+                day,
+                first_seen_secs: sec,
+                last_seen_secs: sec,
+                event_count: 5,
+                hosts: PrevalenceSpillHostSketch::Exact(hosts),
+            }],
+        };
+        PrevalenceDiskCompactor::compact_to_disk_index(
+            &spill_dir,
+            vec![rec],
+            &prev_path,
+            30,
+            now_ms,
+            now_ms,
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn nan_6496_nonblocking_sidecar_refresh_mounts_segments_immediately_and_coalesces_mid_reload_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let coord = ManifestCoordinator::open(dir).unwrap();
+        let ts = now_ms();
+
+        // Seed seg1 + v1 sidecars.
+        let r1 = super::tests::make_record(ts - 10_000, 4001, 1, "fw", 1, "h1", "10.0.0.1", "seg1");
+        let meta1 = SegmentWriter::write_to_file(
+            dir.join("seg1.seg"),
+            vec![r1],
+            WriterConfig {
+                segment_id: "seg1".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("v1", "v1.example", 2, ts))
+            .unwrap();
+        save_entity_directory_snapshot(
+            dir,
+            &nan_6496_build_entity_dir_snap("v1", "10.1.0.1", "host-v1", ts),
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta1, "seg1.seg".into(), TIER_L0),
+                Some(PREVALENCE_SNAPSHOT_FILE_NAME.to_string()),
+            )
+            .unwrap();
+
+        let store = LiveOcsfStore::open(dir).unwrap();
+        assert_eq!(store.segment_count(), 1);
+        assert_eq!(store.prevalence().unwrap().revision, "v1");
+        assert_eq!(
+            store.snapshot().entity_directory.as_ref().unwrap().revision(),
+            "v1"
+        );
+
+        // Install a deterministic POST-decode barrier inside the off-lock sidecar reloader so the
+        // background worker parks AFTER v2 bytes are already read and decoded in RAM, right before
+        // Short lock #2. This proves both zero-block segment mounting AND post-decode stale-inode
+        // rejection + dirty-loop coalescing when v3 overwrites v2 mid-reload.
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        store.set_sidecar_load_hook_for_test(Some(Arc::new(move || {
+            {
+                let (m, cv) = &*entered_hook;
+                let mut g = m.lock().unwrap();
+                *g = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*release_hook;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        })));
+
+        // Write v2 sidecars on disk and trigger non-blocking refresh.
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("v2", "v2.example", 4, ts))
+            .unwrap();
+        save_entity_directory_snapshot(
+            dir,
+            &nan_6496_build_entity_dir_snap("v2", "10.1.0.1", "host-v2", ts),
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        let changed = store.refresh_if_changed_nonblocking_sidecars().unwrap();
+        assert!(!changed, "manifest unchanged, sidecar reload runs off-path");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "non-blocking sidecar refresh must return immediately"
+        );
+        // Wait until the background worker has ALREADY read & decoded v2 in RAM and is parked at
+        // the POST-decode barrier right before Short lock #2!
+        {
+            let (m, cv) = &*entered;
+            let mut g = m.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*g {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "background worker did not reach post-decode barrier within 5s");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+        }
+        assert!(store.sidecar_reload_in_flight());
+        // Last valid v1 snapshots remain atomically visible while v2 is parked post-decode.
+        assert_eq!(store.prevalence().unwrap().revision, "v1");
+        assert_eq!(
+            store.snapshot().entity_directory.as_ref().unwrap().revision(),
+            "v1"
+        );
+
+        // WHILE the background worker is paused post-decode with v2 in RAM:
+        // 1. Flush & commit a brand-new seg2 -> `refresh_if_changed_nonblocking_sidecars()` MUST
+        //    acquire `refresh_state` immediately (NOT blocked!) and mount seg2 with zero lag!
+        let r2 = super::tests::make_record(ts - 5_000, 4001, 1, "fw", 2, "h2", "10.0.0.2", "seg2");
+        let meta2 = SegmentWriter::write_to_file(
+            dir.join("seg2.seg"),
+            vec![r2],
+            WriterConfig {
+                segment_id: "seg2".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta2, "seg2.seg".into(), TIER_L0),
+                None,
+            )
+            .unwrap();
+
+        let t_seg = Instant::now();
+        assert!(
+            store.refresh_if_changed_nonblocking_sidecars().unwrap(),
+            "new segment must mount immediately while sidecar worker is paused"
+        );
+        assert!(
+            t_seg.elapsed() < Duration::from_millis(200),
+            "segment mount must NEVER block on in-flight sidecar reload"
+        );
+        assert_eq!(store.segment_count(), 2);
+        assert_eq!(store.total_rows(), 2);
+        assert_eq!(store.prevalence().unwrap().revision, "v1");
+
+        // 2. Overwrite sidecars on disk with v3 AFTER v2 has already been decoded in RAM!
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("v3", "v3.example", 9, ts))
+            .unwrap();
+        save_entity_directory_snapshot(
+            dir,
+            &nan_6496_build_entity_dir_snap("v3", "10.1.0.1", "host-v3", ts),
+        )
+        .unwrap();
+        let _ = store.refresh_if_changed_nonblocking_sidecars().unwrap();
+
+        // Clear hook and release the barrier: Short lock #2 detects `cur != decoded(v2)`, drops
+        // stale v2 without publishing it, and loads + publishes v3 cleanly!
+        store.set_sidecar_load_hook_for_test(None);
+        {
+            let (m, cv) = &*release;
+            let mut g = m.lock().unwrap();
+            *g = true;
+            cv.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let snap = store.snapshot();
+            if snap.prevalence.as_deref().map(|p| p.revision.as_str()) == Some("v3")
+                && snap.entity_directory.as_deref().map(|e| e.revision()) == Some("v3")
+                && !store.sidecar_reload_in_flight()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let final_snap = store.snapshot();
+        assert_eq!(
+            final_snap.segments.len(),
+            2,
+            "background sidecar publish MUST preserve concurrently mounted seg2"
+        );
+        assert_eq!(final_snap.total_rows, 2);
+        assert_eq!(
+            final_snap.prevalence.as_deref().map(|p| p.revision.as_str()),
+            Some("v3"),
+            "second prevalence update arriving post-decode must replace stale v2 with v3"
+        );
+        assert_eq!(
+            final_snap.entity_directory.as_deref().map(|e| e.revision()),
+            Some("v3"),
+            "second entity_dir update arriving post-decode must replace stale v2 with v3"
+        );
+    }
+
+    #[test]
+    fn nan_6496_unchanged_prevalence_prev_reuses_verified_disk_index_and_tracks_prev_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ts = now_ms();
+
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("s1", "hot-v1.example", 2, ts))
+            .unwrap();
+        nan_6496_write_prev_disk(dir, "spill_1", "disk-v1.example", vec![1, 2, 3], ts);
+
+        let store = LiveOcsfStore::open(dir).unwrap();
+        assert_eq!(store.prevalence_disk_open_count(), 1);
+        let p1 = store.prevalence().unwrap();
+        assert!(p1
+            .lookup_record_for_tenant(DEFAULT_TENANT_ID, PrevalenceEntityKind::Domain, "disk-v1.example")
+            .is_some());
+
+        // Rewrite ONLY `prevalence.snap` while leaving `prevalence.prev` completely untouched!
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("s2", "hot-v2.example", 7, ts))
+            .unwrap();
+        assert!(store.refresh_if_changed().unwrap());
+        assert_eq!(
+            store.prevalence_disk_open_count(),
+            1,
+            "unchanged prevalence.prev MUST reuse the already-verified Arc<PrevalenceDiskIndex> without re-hashing"
+        );
+        let p2 = store.prevalence().unwrap();
+        assert_eq!(p2.revision, "s2");
+        assert!(p2
+            .lookup_record_for_tenant(DEFAULT_TENANT_ID, PrevalenceEntityKind::Domain, "hot-v2.example")
+            .is_some());
+        assert!(p2
+            .lookup_record_for_tenant(DEFAULT_TENANT_ID, PrevalenceEntityKind::Domain, "disk-v1.example")
+            .is_some());
+
+        // Now replace ONLY `prevalence.prev` without modifying `prevalence.snap`!
+        nan_6496_write_prev_disk(dir, "spill_2", "disk-v2.example", vec![10, 20], ts);
+        assert!(
+            store.refresh_if_changed().unwrap(),
+            "replacing prevalence.prev independently MUST be detected by fingerprint tracking"
+        );
+        assert_eq!(store.prevalence_disk_open_count(), 2);
+        let p3 = store.prevalence().unwrap();
+        assert_eq!(p3.revision, "s2");
+        assert!(p3
+            .lookup_record_for_tenant(DEFAULT_TENANT_ID, PrevalenceEntityKind::Domain, "disk-v2.example")
+            .is_some());
+
+        // Now delete `prevalence.prev` while keeping `prevalence.snap` (e.g. GDPR disk clear).
+        fs::remove_file(dir.join(crate::storage::prevalence_disk::PREVALENCE_DISK_FILE_NAME))
+            .unwrap();
+        assert!(store.refresh_if_changed().unwrap());
+        let p4 = store.prevalence().unwrap();
+        assert!(
+            p4.active_disk_index().is_none(),
+            "deleting prevalence.prev must detach disk_index cleanly"
+        );
+    }
+
+    #[test]
+    fn nan_6496_corrupt_sidecar_on_background_reload_preserves_last_valid_snapshot_and_handles_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ts = now_ms();
+
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("v1", "ok-v1.example", 2, ts))
+            .unwrap();
+        save_entity_directory_snapshot(
+            dir,
+            &nan_6496_build_entity_dir_snap("v1", "10.2.0.1", "host-ok-v1", ts),
+        )
+        .unwrap();
+
+        let store = LiveOcsfStore::open(dir).unwrap();
+        assert_eq!(store.prevalence().unwrap().revision, "v1");
+        assert_eq!(
+            store.snapshot().entity_directory.as_ref().unwrap().revision(),
+            "v1"
+        );
+
+        // Atomically overwrite BOTH sidecars with corrupt bytes.
+        atomic_write_bytes(&dir.join(PREVALENCE_SNAPSHOT_FILE_NAME), b"CORRUPT_PREV").unwrap();
+        atomic_write_bytes(&dir.join(ENTITY_DIR_DEFAULT_FILE_NAME), b"CORRUPT_ED").unwrap();
+
+        let _ = store.refresh_if_changed_nonblocking_sidecars().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.sidecar_reload_in_flight() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!store.sidecar_reload_in_flight());
+
+        // Last valid v1 snapshots MUST be preserved fail-safe!
+        assert_eq!(store.prevalence().unwrap().revision, "v1");
+        assert_eq!(
+            store.snapshot().entity_directory.as_ref().unwrap().revision(),
+            "v1"
+        );
+
+        // Immediate follow-up call hits failure backoff (no background hot-spin).
+        assert!(!store.refresh_if_changed_nonblocking_sidecars().unwrap());
+        assert!(!store.sidecar_reload_in_flight());
+
+        // Replace with valid v2 files -> new fingerprints bypass backoff and reload cleanly.
+        save_prevalence_snapshot(dir, &nan_6496_build_prevalence_snap("v2", "ok-v2.example", 5, ts))
+            .unwrap();
+        save_entity_directory_snapshot(
+            dir,
+            &nan_6496_build_entity_dir_snap("v2", "10.2.0.1", "host-ok-v2", ts),
+        )
+        .unwrap();
+        let _ = store.refresh_if_changed_nonblocking_sidecars().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let snap = store.snapshot();
+            if snap.prevalence.as_deref().map(|p| p.revision.as_str()) == Some("v2")
+                && snap.entity_directory.as_deref().map(|e| e.revision()) == Some("v2")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.prevalence().unwrap().revision, "v2");
+        assert_eq!(
+            store.snapshot().entity_directory.as_ref().unwrap().revision(),
+            "v2"
+        );
+
+        // Deleting sidecars clears them immediately inline (fail-closed, zero I/O).
+        fs::remove_file(dir.join(PREVALENCE_SNAPSHOT_FILE_NAME)).unwrap();
+        fs::remove_file(dir.join(ENTITY_DIR_DEFAULT_FILE_NAME)).unwrap();
+        assert!(store.refresh_if_changed_nonblocking_sidecars().unwrap());
+        assert!(store.prevalence().is_none());
+        assert!(store.snapshot().entity_directory.is_none());
+    }
+
+    #[test]
+    fn nan_6496_live_store_drop_shuts_down_sidecar_worker_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ts = now_ms();
+
+        let store = LiveOcsfStore::open(dir).unwrap();
+        save_entity_directory_snapshot(
+            dir,
+            &nan_6496_build_entity_dir_snap("drop-v1", "10.3.0.1", "host-drop", ts),
+        )
+        .unwrap();
+        let _ = store.refresh_if_changed_nonblocking_sidecars().unwrap();
+        // Dropping `LiveOcsfStore` immediately after triggering background reload must join and
+        // exit cleanly without deadlock or dangling thread access to `tmp`.
+        drop(store);
+    }
+
+    #[test]
+    fn nan_6496_gdpr_purge_fences_inflight_background_worker_and_never_publishes_erased_pii() {
+        use crate::storage::entity_directory::{
+            EntityIpLookupResult, IdentityIpIntervalObservation, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use crate::storage::prevalence_disk::PREVALENCE_DISK_FILE_NAME;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let coord = Arc::new(ManifestCoordinator::open(dir).unwrap());
+        let ts = now_ms();
+
+        let erased_subject = "alice.pii@corp.test";
+        let erased_disk_domain = "alice-disk.pii@corp.test";
+        let kept_subject = "bob.keep@corp.test";
+
+        let build_prev = |rev: &str| {
+            let mut tenant_entries = HashMap::new();
+            for (val, hosts) in [(erased_subject, 2u32), (kept_subject, 4u32)] {
+                tenant_entries.insert(
+                    (
+                        DEFAULT_TENANT_ID.to_string(),
+                        PrevalenceEntityKind::Domain,
+                        val.to_string(),
+                    ),
+                    PrevalenceRecord {
+                        host_count: hosts,
+                        is_exact: true,
+                        first_seen_ms: ts - 60_000,
+                        last_seen_ms: ts,
+                        event_count: 10,
+                    },
+                );
+            }
+            PrevalenceSnapshot {
+                snapshot_sha256: format!("sha-{rev}"),
+                revision: rev.to_string(),
+                built_at_ms: ts,
+                window_days: 30,
+                entries: HashMap::new(),
+                tenant_entries,
+                ..Default::default()
+            }
+        };
+
+        let build_ed = |rev: &str| {
+            let mut builder = EntityDirectoryBuilder::new(90);
+            builder.fold_sidecar(&SegmentIdentitySidecar {
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                source_type_names: BTreeMap::from([(1u16, "dhcp".to_string())]),
+                ip_intervals: vec![
+                    IdentityIpIntervalObservation {
+                        ip: "10.88.0.5".parse().unwrap(),
+                        hostname: Some(erased_subject.to_string()),
+                        user: Some(erased_subject.to_string()),
+                        source_type_id: 1,
+                        priority: ENTITY_DIR_PRIORITY_DHCP,
+                        valid_from_ms: ts - 60_000,
+                        valid_to_ms: ts,
+                    },
+                    IdentityIpIntervalObservation {
+                        ip: "10.88.0.6".parse().unwrap(),
+                        hostname: Some("bob-host".to_string()),
+                        user: Some(kept_subject.to_string()),
+                        source_type_id: 1,
+                        priority: ENTITY_DIR_PRIORITY_DHCP,
+                        valid_from_ms: ts - 60_000,
+                        valid_to_ms: ts,
+                    },
+                ],
+                ..Default::default()
+            });
+            builder.build_snapshot(ts, 0, rev.to_string())
+        };
+
+        // Seed seg1 with both erased and kept rows + v1 sidecars + `.prev` disk index.
+        let r_erase = super::tests::make_record(
+            ts - 10_000,
+            4001,
+            1,
+            "fw",
+            1,
+            erased_subject,
+            "10.88.0.5",
+            erased_subject,
+        );
+        let r_keep = super::tests::make_record(
+            ts - 9_000,
+            4001,
+            1,
+            "fw",
+            2,
+            "bob-host",
+            "10.88.0.6",
+            kept_subject,
+        );
+        let meta1 = SegmentWriter::write_to_file(
+            dir.join("seg1.seg"),
+            vec![r_erase, r_keep],
+            WriterConfig {
+                segment_id: "seg1".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        save_prevalence_snapshot(dir, &build_prev("gdpr-v1")).unwrap();
+        nan_6496_write_prev_disk(dir, "spill_gdpr_1", erased_disk_domain, vec![1, 2], ts);
+        save_entity_directory_snapshot(dir, &build_ed("gdpr-v1")).unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta1, "seg1.seg".into(), TIER_L0),
+                Some(PREVALENCE_SNAPSHOT_FILE_NAME.to_string()),
+            )
+            .unwrap();
+
+        let store = Arc::new(LiveOcsfStore::open(dir).unwrap());
+        assert!(store
+            .prevalence()
+            .unwrap()
+            .lookup_record_for_tenant(DEFAULT_TENANT_ID, PrevalenceEntityKind::Domain, erased_subject)
+            .is_some());
+        assert!(store
+            .prevalence()
+            .unwrap()
+            .lookup_record_for_tenant(
+                DEFAULT_TENANT_ID,
+                PrevalenceEntityKind::Domain,
+                erased_disk_domain
+            )
+            .is_some());
+
+        // Install POST-decode barrier and trigger a pre-GDPR v2 reload so the background worker
+        // ALREADY has pre-GDPR `erased_subject` decoded in RAM when GDPR purge runs!
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        store.set_sidecar_load_hook_for_test(Some(Arc::new(move || {
+            {
+                let (m, cv) = &*entered_hook;
+                let mut g = m.lock().unwrap();
+                *g = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*release_hook;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        })));
+
+        save_prevalence_snapshot(dir, &build_prev("gdpr-pre-erase-v2")).unwrap();
+        save_entity_directory_snapshot(dir, &build_ed("gdpr-pre-erase-v2")).unwrap();
+        let _ = store.refresh_if_changed_nonblocking_sidecars().unwrap();
+        {
+            let (m, cv) = &*entered;
+            let mut g = m.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*g {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "background worker did not reach post-decode barrier within 5s"
+                );
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+        }
+
+        // Launch `purge_gdpr_erased` concurrently while the worker holds decoded pre-GDPR bytes.
+        let rules = vec![GdprErasureRule {
+            rule_id: "gdpr-nan6496-1".into(),
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            subject_values: vec![erased_subject.into(), erased_disk_domain.into()],
+            subject_hashes: vec![
+                gdpr_subject_hash(erased_subject),
+                gdpr_subject_hash(erased_disk_domain),
+            ],
+            subject_lengths: vec![erased_subject.len(), erased_disk_domain.len()],
+            created_at_ms: ts,
+            mode: GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        }];
+        let purge_finished = Arc::new(AtomicBool::new(false));
+        let purge_finished_bg = Arc::clone(&purge_finished);
+        let store_bg = Arc::clone(&store);
+        let coord_bg = Arc::clone(&coord);
+        let purge_thread = std::thread::spawn(move || {
+            let res = store_bg.purge_gdpr_erased(&coord_bg, &rules, 0);
+            purge_finished_bg.store(true, Ordering::Release);
+            res
+        });
+
+        // Give `purge_gdpr_erased` time to scrub disk files and reach the worker fence.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !purge_finished.load(Ordering::Acquire),
+            "purge_gdpr_erased MUST fence the in-flight pre-GDPR background decode before returning"
+        );
+
+        // Clear hook and release the paused worker!
+        store.set_sidecar_load_hook_for_test(None);
+        {
+            let (m, cv) = &*release;
+            let mut g = m.lock().unwrap();
+            *g = true;
+            cv.notify_all();
+        }
+
+        let report = purge_thread.join().unwrap().unwrap();
+        assert!(report.errors.is_empty(), "GDPR purge errors: {:?}", report.errors);
+        assert_eq!(report.rows_dropped, 1, "expected erased row dropped: {report:?}");
+
+        // Wait for any trailing background worker wakeup to go idle so we prove a late worker pass
+        // ALSO cannot resurrect pre-GDPR PII.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.sidecar_reload_in_flight() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!store.sidecar_reload_in_flight());
+
+        assert!(
+            !dir.join(PREVALENCE_DISK_FILE_NAME).exists(),
+            "GDPR purge must remove prevalence.prev from disk"
+        );
+        let prev_after = store
+            .prevalence()
+            .expect("scrubbed prevalence snapshot should remain loaded for non-erased entities");
+        assert!(
+            prev_after.active_disk_index().is_none(),
+            "GDPR purge must detach prevalence.prev in live store"
+        );
+        assert!(
+            prev_after
+                .lookup_record_for_tenant(
+                    DEFAULT_TENANT_ID,
+                    PrevalenceEntityKind::Domain,
+                    erased_subject
+                )
+                .is_none(),
+            "erased PII subject MUST NOT be published from pre-GDPR background decode"
+        );
+        assert!(
+            prev_after
+                .lookup_record_for_tenant(
+                    DEFAULT_TENANT_ID,
+                    PrevalenceEntityKind::Domain,
+                    erased_disk_domain
+                )
+                .is_none(),
+            "erased .prev disk PII subject MUST NOT remain visible after GDPR purge"
+        );
+        assert!(
+            prev_after
+                .lookup_record_for_tenant(
+                    DEFAULT_TENANT_ID,
+                    PrevalenceEntityKind::Domain,
+                    kept_subject
+                )
+                .is_some(),
+            "non-erased prevalence entry must remain intact"
+        );
+
+        let snap_after = store.snapshot();
+        if let Some(ref ed_after) = snap_after.entity_directory {
+            let erased_lookup =
+                ed_after.lookup_ip_at(DEFAULT_TENANT_ID, "10.88.0.5", ts - 1_000, 86_400_000, None);
+            if let EntityIpLookupResult::Hit(lease) = erased_lookup {
+                assert_ne!(
+                    lease.hostname.as_deref(),
+                    Some(erased_subject),
+                    "erased hostname MUST NOT survive in entity_directory"
+                );
+                assert_ne!(
+                    lease.user.as_deref(),
+                    Some(erased_subject),
+                    "erased user MUST NOT survive in entity_directory"
+                );
+            }
+            let kept_lookup =
+                ed_after.lookup_ip_at(DEFAULT_TENANT_ID, "10.88.0.6", ts - 1_000, 86_400_000, None);
+            match kept_lookup {
+                EntityIpLookupResult::Hit(lease) => {
+                    assert_eq!(lease.hostname.as_deref(), Some("bob-host"));
+                }
+                other => panic!("expected non-erased bob-host intact, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn nan_6496_cold_corrupt_snap_backoff_disk_backoff_preservation_inline_prev_detach_and_oversize_ed_cap() {
+        use crate::storage::prevalence_disk::PREVALENCE_DISK_FILE_NAME;
+
+        let ts = now_ms();
+
+        // Part A: Cold-start corrupt `prevalence.snap` + valid `prevalence.prev` MUST NOT hot-spin
+        // or open `.prev` once `.snap` enters failure backoff.
+        let tmp_a = tempfile::tempdir().unwrap();
+        let dir_a = tmp_a.path();
+        let store_a = LiveOcsfStore::open(dir_a).unwrap();
+        atomic_write_bytes(&dir_a.join(PREVALENCE_SNAPSHOT_FILE_NAME), b"CORRUPT_COLD_SNAP")
+            .unwrap();
+        nan_6496_write_prev_disk(dir_a, "spill_cold", "cold-disk.example", vec![1, 2], ts);
+        let _ = store_a.refresh_if_changed_nonblocking_sidecars().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store_a.sidecar_reload_in_flight() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(store_a.prevalence().is_none());
+        assert_eq!(
+            store_a.prevalence_disk_open_count(),
+            0,
+            "corrupt prevalence.snap must fail before opening prevalence.prev"
+        );
+        // Second call MUST suppress `need_prev` due to `snap_backed_off && state.prevalence.is_none()`.
+        assert!(!store_a.refresh_if_changed_nonblocking_sidecars().unwrap());
+        assert!(
+            !store_a.sidecar_reload_in_flight(),
+            "backed-off cold corrupt prevalence.snap + valid prevalence.prev must not hot-spin"
+        );
+        assert_eq!(store_a.prevalence_disk_open_count(), 0);
+
+        // Part B: Corrupt `prevalence.prev` enters disk backoff, preserves last-valid `prev_v1`,
+        // AND keeps both `prev_v1` and disk backoff intact when `snap_v2` reloads!
+        let tmp_b = tempfile::tempdir().unwrap();
+        let dir_b = tmp_b.path();
+        save_prevalence_snapshot(dir_b, &nan_6496_build_prevalence_snap("s1", "hot-s1.example", 2, ts))
+            .unwrap();
+        nan_6496_write_prev_disk(dir_b, "spill_b1", "disk-b1.example", vec![1, 2, 3], ts);
+        let store_b = LiveOcsfStore::open(dir_b).unwrap();
+        assert_eq!(store_b.prevalence_disk_open_count(), 1);
+        assert!(store_b
+            .prevalence()
+            .unwrap()
+            .lookup_record_for_tenant(DEFAULT_TENANT_ID, PrevalenceEntityKind::Domain, "disk-b1.example")
+            .is_some());
+
+        atomic_write_bytes(&dir_b.join(PREVALENCE_DISK_FILE_NAME), b"CORRUPT_PREV_DISK").unwrap();
+        let _ = store_b.refresh_if_changed_nonblocking_sidecars().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store_b.sidecar_reload_in_flight() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store_b.prevalence_disk_open_count(), 2);
+        assert!(
+            store_b
+                .prevalence()
+                .unwrap()
+                .lookup_record_for_tenant(
+                    DEFAULT_TENANT_ID,
+                    PrevalenceEntityKind::Domain,
+                    "disk-b1.example"
+                )
+                .is_some(),
+            "corrupt prevalence.prev must preserve last valid disk index"
+        );
+        // Backoff prevents immediate re-trigger.
+        assert!(!store_b.refresh_if_changed_nonblocking_sidecars().unwrap());
+        assert!(!store_b.sidecar_reload_in_flight());
+
+        // Now write a valid `snap_v2` while corrupt `prevalence.prev` stays in backoff!
+        save_prevalence_snapshot(dir_b, &nan_6496_build_prevalence_snap("s2", "hot-s2.example", 5, ts))
+            .unwrap();
+        let _ = store_b.refresh_if_changed_nonblocking_sidecars().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if store_b.prevalence().as_deref().map(|p| p.revision.as_str()) == Some("s2")
+                && !store_b.sidecar_reload_in_flight()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let p_s2 = store_b.prevalence().unwrap();
+        assert_eq!(p_s2.revision, "s2");
+        assert!(
+            p_s2.lookup_record_for_tenant(
+                DEFAULT_TENANT_ID,
+                PrevalenceEntityKind::Domain,
+                "disk-b1.example"
+            )
+            .is_some(),
+            "reloading snap_v2 while corrupt .prev is in backoff must keep last valid prev_v1 attached"
+        );
+        assert_eq!(
+            store_b.prevalence_disk_open_count(),
+            2,
+            "snap_v2 reload must not re-open a backed-off corrupt prevalence.prev"
+        );
+        assert!(
+            !store_b.refresh_if_changed_nonblocking_sidecars().unwrap(),
+            "disk backoff must stay preserved after snap_v2 reload"
+        );
+        assert!(!store_b.sidecar_reload_in_flight());
+
+        // Part C: Inline `.prev`-only deletion in `Background` mode detaches immediately in O(1)
+        // without spawning or waiting for the background worker!
+        fs::remove_file(dir_b.join(PREVALENCE_DISK_FILE_NAME)).unwrap();
+        assert!(
+            store_b.refresh_if_changed_nonblocking_sidecars().unwrap(),
+            "deleting prevalence.prev while prevalence.snap remains must detach inline"
+        );
+        assert!(
+            !store_b.sidecar_reload_in_flight(),
+            "inline .prev deletion detach must not spawn background worker"
+        );
+        let p_detached = store_b.prevalence().unwrap();
+        assert_eq!(p_detached.revision, "s2");
+        assert!(
+            p_detached.active_disk_index().is_none(),
+            "active_disk_index must be None immediately after inline .prev deletion"
+        );
+
+        // Part D: Tight-cap oversize `entity_dir.snap` rejected pre-read (OOM guard), preserving
+        // last valid `ed-v1`, then recovering cleanly once cap is restored.
+        save_entity_directory_snapshot(
+            dir_b,
+            &nan_6496_build_entity_dir_snap("ed-v1", "10.4.0.1", "host-ed-v1", ts),
+        )
+        .unwrap();
+        assert!(store_b.refresh_if_changed().unwrap());
+        assert_eq!(
+            store_b
+                .snapshot()
+                .entity_directory
+                .as_ref()
+                .unwrap()
+                .revision(),
+            "ed-v1"
+        );
+
+        store_b.set_entity_dir_max_bytes_override_for_test(Some(64));
+        save_entity_directory_snapshot(
+            dir_b,
+            &nan_6496_build_entity_dir_snap("ed-v2-oversize", "10.4.0.1", "host-ed-v2", ts),
+        )
+        .unwrap();
+        assert!(
+            !store_b.refresh_if_changed().unwrap(),
+            "oversize entity_dir.snap exceeding cap must be rejected pre-read"
+        );
+        assert_eq!(
+            store_b
+                .snapshot()
+                .entity_directory
+                .as_ref()
+                .unwrap()
+                .revision(),
+            "ed-v1",
+            "oversize entity_dir.snap rejection must preserve last valid snapshot"
+        );
+
+        store_b.set_entity_dir_max_bytes_override_for_test(None);
+        save_entity_directory_snapshot(
+            dir_b,
+            &nan_6496_build_entity_dir_snap("ed-v3-ok", "10.4.0.1", "host-ed-v3", ts),
+        )
+        .unwrap();
+        assert!(store_b.refresh_if_changed().unwrap());
+        assert_eq!(
+            store_b
+                .snapshot()
+                .entity_directory
+                .as_ref()
+                .unwrap()
+                .revision(),
+            "ed-v3-ok"
+        );
     }
 }

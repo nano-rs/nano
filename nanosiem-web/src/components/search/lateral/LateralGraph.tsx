@@ -18,8 +18,10 @@ const COL_GAP = 96;
 const NODE_W = 200;
 const NODE_H = 56;
 const ROW_GAP = 12;
+const DENSE_ROW_GAP = 8;
 const PAD_X = 28;
-const PAD_Y = 32;
+export const PAD_Y = 32;
+export const DENSE_COL_THRESHOLD = 8;
 
 interface NodePos {
   x: number;
@@ -44,17 +46,22 @@ function computeLayout(nodes: LateralNode[]): Layout {
   const hops = Object.keys(hopBuckets).map(Number);
   const maxHop = hops.length > 0 ? Math.max(...hops) : 0;
   const maxColCount = Math.max(1, ...Object.values(hopBuckets).map((a) => a.length));
-  const maxColHeight = maxColCount * (NODE_H + ROW_GAP);
+  const isDense = maxColCount > DENSE_COL_THRESHOLD;
+  const rowGap = isDense ? DENSE_ROW_GAP : ROW_GAP;
+  const maxColHeight = maxColCount * (NODE_H + rowGap) - rowGap;
 
   const positions: Record<string, NodePos> = {};
   for (let h = 0; h <= maxHop; h++) {
     const col = hopBuckets[h] ?? [];
-    const totalH = col.length * (NODE_H + ROW_GAP) - ROW_GAP;
-    const startY = PAD_Y + (maxColHeight - totalH) / 2;
+    const totalH = col.length > 0 ? col.length * (NODE_H + rowGap) - rowGap : 0;
+    // Top-align columns when any hop column has > 8 nodes so hop 0 (seed) and
+    // the highest-priority nodes in hop 1+ stay immediately visible at scrollTop=0
+    // instead of being vertically centered thousands of pixels off-screen.
+    const startY = isDense ? PAD_Y : PAD_Y + (maxColHeight - totalH) / 2;
     col.forEach((n, i) => {
       positions[n.id] = {
         x: PAD_X + h * (COL_W + COL_GAP),
-        y: startY + i * (NODE_H + ROW_GAP),
+        y: startY + i * (NODE_H + rowGap),
         w: NODE_W,
         h: NODE_H,
       };
@@ -363,7 +370,7 @@ export function LateralGraph({
 
   return (
     <div
-      className="relative h-full w-full min-h-0 min-w-0 overflow-auto bg-background/40"
+      className="relative h-full w-full min-h-0 min-w-0 overflow-auto overscroll-contain bg-background/40"
       onClick={() => {
         onSelectNode(null);
         onSelectEdge(null);
@@ -602,6 +609,7 @@ export function LateralGraph({
           return (
             <div
               key={n.id}
+              data-node-id={n.id}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelectNode(n.id);

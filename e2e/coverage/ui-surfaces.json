@@ -59,10 +59,10 @@
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/enterprise/ui/test_deep_soar.py::test_deep_soar_pack_browsing_and_install",
-        "tests/enterprise/ui/test_soar_capabilities_layout.py::test_capability_cells_keep_their_chips_inside",
+        "tests/enterprise/ui/test_soar_capabilities_layout.py::test_capabilities_map_layout_and_interactions",
         "tests/enterprise/ui/test_v262_soar_custom_pack_editor.py::test_v262_custom_pack_editor_create_validate_edit_and_delete_ui"
       ],
-      "note": "test_deep_soar_pack_browsing_and_install and test_capability_cells_keep_their_chips_inside (NAN-5759 crowded-catalog layout) need the soar-lab catalog signer: they run under `scripts/e2e.sh run soar ui` and SKIP on a plain `run ui` / `run enterprise` stack. Only the page smoke and custom-pack editor tests cover this route there.",
+      "note": "test_deep_soar_pack_browsing_and_install and test_capabilities_map_layout_and_interactions (NAN-6488 redesigned tile map layout and crowded pack-list capping) need the soar-lab catalog signer: they run under `scripts/e2e.sh run soar ui` and SKIP on a plain `run ui` / `run enterprise` stack. Only the page smoke and custom-pack editor tests cover this route there.",
       "edition": "enterprise"
     },
     "/automation/playbooks": {
@@ -1096,6 +1096,13 @@
         "tests/ui/test_v262_etch_impact_proposals.py::test_v262_etch_proposal_sheet_diff_migrate_approve_and_rollback_ui"
       ]
     },
+    "/settings/git": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_git_integration_settings.py::test_settings_git_integration_page_and_crud"
+      ]
+    },
     "/settings/search": {
       "smoke": true,
       "tests": [
@@ -1129,6 +1136,15 @@
         "tests/ui/test_deep_admin_settings.py::test_retention_raise_and_restore",
         "tests/ui/test_spool_onboarding_mtls_ui.py::test_storage_settings_spool_tab_ui"
       ]
+    },
+    "/settings/updates": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v2036_shell_launchers_enterprise.py::test_v2036_update_and_license_banners"
+      ],
+      "edition": "enterprise",
+      "note": "NAN-6458: Enterprise self-hosted UI self-upgrades (Phase 1A + 1B)."
     },
     "/settings/user": {
       "smoke": true,

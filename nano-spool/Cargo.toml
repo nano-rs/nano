@@ -62,6 +62,8 @@ rand = "0.8"
 tempfile = "3.15"
 nom = "8.0"
 rayon = "1.10"
+# Deep `eval` trees continue on a new stack segment instead of overflowing a small thread.
+stacker = "0.1.23"
 maxminddb = { version = "0.30", features = ["mmap"] }
 
 # Autonomous OCSF 1.10.0 CEGIS parser compiler & 5-Gate verifier (NAN-6021)
@@ -96,4 +98,5 @@ tikv-jemallocator = { version = "0.7", features = ["stats"] }
 cc = "1"
 
 [dev-dependencies]
+nanosiem-test-db = { path = "../nanosiem-test-db" }
 hyper = { version = "1", features = ["http2", "server", "client"] }

@@ -486,6 +486,9 @@ fn rotation_targets_cover_every_encrypted_column() {
         "webhooks.secret_encrypted",
         "agentlane_network.key_enc",
         "vector_native_client_certs.ca_key_enc",
+        "melod_settings.decision_ai_credentials_encrypted",
+        "git_integrations.encrypted_credentials",
+        "git_integrations.encrypted_webhook_secret",
     ];
     let names: Vec<_> = rotation::TARGETS.iter().map(|t| t.name).collect();
     assert_eq!(names, expected);

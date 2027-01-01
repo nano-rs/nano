@@ -546,7 +546,7 @@ impl NanoOcsfBackend {
         let scope = scope.clone();
 
         tokio::task::spawn_blocking(move || {
-            let snap = this.refresh_metadata_snapshot();
+            let snap = this.ensure_single_vm_prevalence_if_cold(this.refresh_metadata_snapshot());
             let now = Utc::now();
             let now_ms = now.timestamp_millis();
             let window_start = now - Duration::hours(time_window.hours());
@@ -1191,7 +1191,7 @@ impl NanoOcsfBackend {
         let scope = scope.clone();
 
         tokio::task::spawn_blocking(move || {
-            let snap = this.refresh_metadata_snapshot();
+            let snap = this.ensure_single_vm_prevalence_if_cold(this.refresh_metadata_snapshot());
             let now = Utc::now();
             let now_ms = now.timestamp_millis();
             let cutoff_ms = (now - Duration::hours(time_window.hours())).timestamp_millis();
@@ -1861,7 +1861,7 @@ impl NanoOcsfBackend {
             let now_ms = Utc::now().timestamp_millis();
             let report = evict_expired_segments(this.store().data_dir(), retention_days, now_ms)
                 .map_err(|e| SearchError::InternalError(format!("nanostore retention failed: {e}")))?;
-            let _ = this.store().refresh_if_changed();
+            let _ = this.store().refresh_if_changed_nonblocking_sidecars();
             Ok(report.rows_evicted)
         })
         .await

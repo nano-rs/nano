@@ -15,14 +15,12 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
-vi.mock('@/lib/api', () => ({
-  api: {
-    ruleRepositories: {
-      previewImport: mocks.previewImport,
-      getRule: mocks.getRule,
-      getUpstreamDiff: vi.fn(),
-      dismissUpstreamChanges: vi.fn(),
-    },
+vi.mock('@/lib/api/rule-repositories', () => ({
+  ruleRepositoriesApi: {
+    previewImport: mocks.previewImport,
+    getRule: mocks.getRule,
+    getUpstreamDiff: vi.fn(),
+    dismissUpstreamChanges: vi.fn(),
   },
 }));
 

@@ -40,20 +40,22 @@ vi.mock('@/contexts/AuthContext', () => ({
 vi.mock('@/hooks/use-air-gap', () => ({ useAirGap: () => state.airGap }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
 vi.mock('@/contexts/pivt-page', () => ({ usePivtPage: () => {} }));
+vi.mock('@/lib/api/rule-repositories', () => ({
+  ruleRepositoriesApi: {
+    listRepositories: mocks.listRepositories,
+    listRules: mocks.listRules,
+    getUpstreamUpdates: mocks.getUpstreamUpdates,
+    previewImport: mocks.previewImport,
+    syncRepository: vi.fn(),
+    importRule: vi.fn(),
+    batchImport: vi.fn(),
+    deleteRepository: vi.fn(),
+    getUpstreamDiff: vi.fn(),
+    dismissUpstreamChanges: vi.fn(),
+  },
+}));
 vi.mock('@/lib/api', () => ({
   api: {
-    ruleRepositories: {
-      listRepositories: mocks.listRepositories,
-      listRules: mocks.listRules,
-      getUpstreamUpdates: mocks.getUpstreamUpdates,
-      previewImport: mocks.previewImport,
-      syncRepository: vi.fn(),
-      importRule: vi.fn(),
-      batchImport: vi.fn(),
-      deleteRepository: vi.fn(),
-      getUpstreamDiff: vi.fn(),
-      dismissUpstreamChanges: vi.fn(),
-    },
     getSourceTypes: mocks.getSourceTypes,
   },
 }));
@@ -212,10 +214,10 @@ describe('NAN-6165 /rules/repositories redesign', () => {
     const rows = await screen.findAllByTestId('repo-rule-row');
     expect(rows).toHaveLength(3);
 
-    // Header actions & no beta badge
+    // Header actions & no beta badge (legacy Push targets moved to /settings/git)
     expect(screen.getByRole('heading', { level: 1, name: 'Rule repositories' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Detection rules' }).getAttribute('href')).toBe('/rules');
-    expect(screen.getByRole('button', { name: 'Push targets' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Push targets' })).toBeNull();
 
     // 4 borderless stats & multi-repo tabs
     expect(screen.getByText('In this repository')).toBeTruthy();

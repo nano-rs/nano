@@ -4,7 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use nanosiem_rules::tuning::{ProposalType, TuningStatus};
+use nanosiem_rules::tuning::{
+    ExceptionRemovalStrategy, ProposalType, RuleExceptionFilter, RuleExceptionLease, TuningStatus,
+};
 
 /// Query parameters for listing proposals
 #[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
@@ -86,6 +88,11 @@ pub struct ApproveProposalRequest {
     /// Skip syntax validation (default: false). Requires detections:promote and a non-empty comment.
     #[serde(default)]
     pub skip_validation: bool,
+    /// Optional time-to-live in days (`1..=365`; omit or `null` for permanent).
+    /// Common presets: 30, 90. When set on a query-tuning approval, records an
+    /// expiring rule exception lease for scheduled re-review (NAN-6447).
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
 }
 
 /// Request to reject a tuning proposal
@@ -145,6 +152,57 @@ pub struct ApprovalResponse {
     pub effective_query: Option<String>,
     /// True when PostgreSQL committed but real-time ClickHouse DDL will retry.
     pub runtime_sync_pending: bool,
+    pub runtime_sync_error: Option<String>,
+    /// Rule exception lease ID created when approved with `ttl_days` (NAN-6447).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception_lease_id: Option<Uuid>,
+    /// Expiration timestamp of the created exception lease (NAN-6447).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Query parameters for listing rule exception leases (`GET /api/tuning/exceptions`)
+#[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
+pub struct ListExceptionsQuery {
+    /// Filter by status: `review_due`, `active`, or `all` (default: `all`)
+    pub status: Option<RuleExceptionFilter>,
+    /// Limit number of results (1..=200, default: 50)
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    /// Offset for pagination
+    #[serde(default)]
+    pub offset: i64,
+}
+
+/// Request to renew an expiring/expired rule exception lease (`POST /api/tuning/exceptions/{id}/renew`)
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct RenewExceptionRequest {
+    /// New TTL in days from now (`1..=365`; common presets: 30, 90)
+    pub ttl_days: u32,
+}
+
+/// Optional request body for removing a rule exception (`POST /api/tuning/exceptions/{id}/remove`)
+#[derive(Debug, Deserialize, Default, utoipa::ToSchema)]
+pub struct RemoveExceptionRequest {
+    /// Optional audit reason recorded on the new detection rule version
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response for rule exception lease review actions (renew, keep-permanent, remove)
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RuleExceptionActionResponse {
+    pub success: bool,
+    pub message: String,
+    pub exception: RuleExceptionLease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_strategy: Option<ExceptionRemovalStrategy>,
+    pub runtime_sync_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_sync_error: Option<String>,
 }
 

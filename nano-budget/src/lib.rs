@@ -47,6 +47,7 @@ pub use cgroup::{
     cgroup_memory_usage_candidate_paths, read_cgroup_cpu_limit, read_cgroup_memory_limit_bytes,
     read_cgroup_memory_limit_with_source, read_current_memory_usage_bytes,
     read_host_physical_memory_bytes,
+    open_file_soft_limit,
 };
 pub use disk::{
     apply_duckdb_scratch_floor, dir_usage_bytes, disk_budget, disk_dev_id,

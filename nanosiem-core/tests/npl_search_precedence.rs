@@ -84,6 +84,17 @@ fn sql_generation_uses_search_tree() {
     };
     assert_eq!(sql, format!("({} AND ({} OR {}))", atom("a"), atom("b"), atom("c")));
 
+    // `| where "a"="b"` compares two literals while a search reads "a" as a
+    // field name (NAN-6244), so build each expected atom in its own context.
+    let where_atom = |text: &str| {
+        let Query::Piped { command: Command::Where { condition }, .. } =
+            parse_query(&format!("* | where {text}")).unwrap()
+        else {
+            panic!("expected where");
+        };
+        generator.generate_search_expr(&condition).unwrap()
+    };
+
     // Literal comparisons exercise the production parser and SQL generator
     // without depending on a log schema. Pin the FULL parenthesized predicate,
     // since SQL's AND-before-OR default is the opposite of search semantics.
@@ -103,7 +114,7 @@ fn sql_generation_uses_search_tree() {
                 };
                 assert_eq!(
                     generator.generate_search_expr(&condition).unwrap(),
-                    format!("(({} AND {}) OR {})", atom(a), atom(b), atom(c))
+                    format!("(({} AND {}) OR {})", where_atom(a), where_atom(b), where_atom(c))
                 );
             }
         }

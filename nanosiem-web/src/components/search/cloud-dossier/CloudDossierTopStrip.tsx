@@ -22,8 +22,8 @@ export function CloudDossierTopStrip({
   lastEventLabel,
 }: CloudDossierTopStripProps) {
   return (
-    <div className="py-2 px-3 border-b border-border flex items-center gap-2 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold whitespace-nowrap shrink-0">
-      <span className="flex items-center gap-1.5 shrink-0">
+    <div className="py-2 px-3 border-b border-border flex flex-wrap items-center gap-x-2 gap-y-1.5 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold shrink-0 min-w-0">
+      <span className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
         <Cloud className="w-[12px] h-[12px] text-primary" />
         Cloud · <span className="normal-case tracking-normal text-foreground">principal dossier</span>
       </span>
@@ -36,7 +36,7 @@ export function CloudDossierTopStrip({
       {typeof fieldsCount === 'number' && onExpandFields && (
         <button
           onClick={onExpandFields}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-primary/40 text-[10px] normal-case tracking-normal font-semibold text-primary hover:bg-primary/10 transition-colors"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-primary/40 text-[10px] normal-case tracking-normal font-semibold text-primary hover:bg-primary/10 transition-colors shrink-0 whitespace-nowrap"
         >
           <span className="w-1.5 h-1.5 rounded-full bg-primary/70" />
           Fields <span className="font-mono">{fieldsCount}</span>
@@ -44,9 +44,9 @@ export function CloudDossierTopStrip({
         </button>
       )}
 
-      <span className="flex-1" />
+      <span className="flex-1 min-w-[12px]" />
 
-      <span className="text-muted-foreground/70 font-mono normal-case tracking-normal">
+      <span className="text-muted-foreground/70 font-mono normal-case tracking-normal whitespace-nowrap max-w-full truncate">
         identity resolved from <span className="text-foreground">CloudTrail · IAM · Access Analyzer</span>
         {lastEventLabel && (
           <>
@@ -60,9 +60,12 @@ export function CloudDossierTopStrip({
 
 function Chip({ label, value }: { label: string; value: string }) {
   return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border text-[10px] normal-case tracking-normal font-semibold text-foreground">
-      <span className="text-muted-foreground/70">{label}</span>
-      <span className="text-primary font-mono">{value}</span>
+    <span
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border text-[10px] normal-case tracking-normal font-semibold text-foreground max-w-[260px] min-w-0"
+      title={`${label}: ${value}`}
+    >
+      <span className="text-muted-foreground/70 shrink-0">{label}</span>
+      <span className="text-primary font-mono truncate">{value}</span>
     </span>
   );
 }

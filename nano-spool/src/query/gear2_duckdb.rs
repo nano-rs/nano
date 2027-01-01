@@ -10122,7 +10122,22 @@ fn compile_eval_funccall_math_cast_sql(
             let arg = args
                 .first()
                 .ok_or_else(|| anyhow!("typeof() requires 1 argument"))?;
-            format!("typeof({})", eval_expr_to_duckdb_sql(arg, col_types)?)
+            // The nPL type names of Gear-1, not DuckDB's (`VARCHAR`). A field is text in Gear-1
+            // whatever its column type, and a missing one is "".
+            if matches!(arg, EvalExpr::Field(_)) {
+                "'String'".to_string()
+            } else {
+                let name = match infer_eval_output_type(arg, col_types) {
+                    DataType::Boolean => "Bool",
+                    DataType::List(_) | DataType::LargeList(_) => "List",
+                    dt if is_numeric_dtype(&dt) => "Number",
+                    _ => "String",
+                };
+                format!(
+                    "(CASE WHEN ({}) IS NULL THEN 'Null' ELSE '{name}' END)",
+                    eval_expr_to_duckdb_sql(arg, col_types)?
+                )
+            }
         }
         "sqrt" => {
             let arg = args

@@ -280,6 +280,14 @@ pub fn create_router(state: AppState) -> Router {
             "/api/detection-code-targets/{id}/test",
             post(handlers::detection_code_targets::test_connection),
         )
+        .route(
+            "/api/git/integrations/{id}/test",
+            post(handlers::git_integrations::test_git_integration),
+        )
+        .route(
+            "/api/git/integrations/{id}/sync",
+            post(handlers::git_integrations::sync_git_integration),
+        )
         .layer(axum_middleware::from_fn_with_state(
             (*rate_limit_state).clone(),
             detection_code_probe_rate_limit_middleware,
@@ -694,6 +702,10 @@ pub fn create_router(state: AppState) -> Router {
             post(handlers::reset_detection_circuit_breaker),
         )
         .route("/api/rules/{id}/test", post(handlers::test_detection))
+        .route(
+            "/api/rules/{id}/canaries/test",
+            post(handlers::test_rule_canaries),
+        )
         .route("/api/rules/{id}/promote", post(handlers::promote_detection))
         .route("/api/rules/{id}/demote", post(handlers::demote_detection))
         .route("/api/rules/{id}/trigger", post(handlers::trigger_detection))
@@ -2177,6 +2189,11 @@ pub fn create_router(state: AppState) -> Router {
                 "/api/settings/decision-ai/test",
                 post(handlers::test_decision_ai_connection),
             )
+            // Tier-1 Decision AI blind audit precision metrics (NAN-6445)
+            .route(
+                "/api/settings/decision-ai/audit-precision",
+                get(handlers::get_decision_ai_audit_precision),
+            )
             // Agent model configuration
             .route(
                 "/api/settings/agent-models",
@@ -2694,6 +2711,30 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/detection-code-targets/{id}/token",
             post(handlers::detection_code_targets::set_token),
+        )
+        // Unified Customer Git / GitHub SIEM Integrations (NAN-6442).
+        .route(
+            "/api/git/integrations",
+            get(handlers::git_integrations::list_git_integrations)
+                .post(handlers::git_integrations::create_git_integration),
+        )
+        .route(
+            "/api/git/integrations/github-app/manifest",
+            get(handlers::git_integrations::get_github_app_manifest),
+        )
+        .route(
+            "/api/git/integrations/github-app/callback",
+            post(handlers::git_integrations::github_app_manifest_callback),
+        )
+        .route(
+            "/api/git/integrations/{id}",
+            get(handlers::git_integrations::get_git_integration)
+                .put(handlers::git_integrations::update_git_integration)
+                .delete(handlers::git_integrations::delete_git_integration),
+        )
+        .route(
+            "/api/git/integrations/{id}/runs",
+            get(handlers::git_integrations::list_git_sync_runs),
         )
         // Rule Repositories (first-party nPL rule syncing)
         .route(
@@ -4016,6 +4057,10 @@ pub fn create_router(state: AppState) -> Router {
                 get(handlers::get_breaches),
             )
             .route("/api/tuning/proposals", get(handlers::list_proposals))
+            .route(
+                "/api/tuning/scorecard",
+                get(handlers::get_crystallization_scorecard),
+            )
             .route("/api/tuning/proposals/{id}", get(handlers::get_proposal))
             .route(
                 "/api/tuning/proposals/{id}/approve",
@@ -4050,6 +4095,23 @@ pub fn create_router(state: AppState) -> Router {
             .route(
                 "/api/tuning/settings/{rule_id}",
                 put(handlers::update_tuning_settings),
+            )
+            // NAN-6447: Expiring rule exception lease re-review endpoints
+            .route(
+                "/api/tuning/exceptions",
+                get(handlers::list_rule_exceptions),
+            )
+            .route(
+                "/api/tuning/exceptions/{id}/renew",
+                post(handlers::renew_rule_exception),
+            )
+            .route(
+                "/api/tuning/exceptions/{id}/keep-permanent",
+                post(handlers::keep_rule_exception_permanent),
+            )
+            .route(
+                "/api/tuning/exceptions/{id}/remove",
+                post(handlers::remove_rule_exception),
             );
     }
 
@@ -4208,6 +4270,32 @@ pub fn create_router(state: AppState) -> Router {
             auth_state,
             auth_middleware,
         ));
+
+    // NAN-6442: Self-authenticated inbound GitHub webhook (constant-time
+    // HMAC-SHA256 `X-Hub-Signature-256`, hard-capped at 1 MiB, per-IP rate
+    // limited at 60 req/min/IP, replay-protected). Merged outside
+    // `auth_middleware` so GitHub deliveries authenticate via HMAC in both
+    // Open and Enterprise builds while still respecting backup_mutation_fence.
+    {
+        let github_webhook_route = Router::new()
+            .route(
+                "/api/webhooks/github",
+                post(handlers::git_integrations::receive_github_webhook),
+            )
+            .layer(DefaultBodyLimit::max(
+                nanosiem_core::git_integration::MAX_WEBHOOK_BODY_BYTES,
+            ))
+            .with_state(state.clone())
+            .layer(axum_middleware::from_fn_with_state(
+                (*rate_limit_state).clone(),
+                crate::middleware::rate_limit::github_webhook_rate_limit_middleware,
+            ))
+            .layer(axum_middleware::from_fn_with_state(
+                backup_mutation_fence.clone(),
+                crate::middleware::backup_mutation_fence,
+            ));
+        app = app.merge(github_webhook_route);
+    }
 
     // Enterprise routes that authenticate THEMSELVES (not with a session) are
     // merged after the session auth layer, so it never sees them. They keep

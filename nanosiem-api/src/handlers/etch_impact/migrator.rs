@@ -486,7 +486,7 @@ pub(crate) async fn validate_rewritten_query_inner(
     } else {
         tokio::time::timeout(
             Duration::from_secs(LIVE_VALIDATION_TIMEOUT_SECS),
-            state.search_service.search(search_req, scope),
+            state.event_search_service().search(search_req, scope),
         )
         .await
         .map(|inner| inner.map(|resp| resp.results.len()).map_err(|e| e.to_string()))
@@ -1133,11 +1133,7 @@ Respond ONLY with a single JSON object matching this exact schema (no markdown p
 }
 
 fn build_report_service(state: &AppState) -> ReportService {
-    let search = if state.nano_ocsf.is_some() {
-        state.search_service.clone()
-    } else {
-        state.user_search_service.clone()
-    };
+    let search = state.event_search_service().clone();
     ReportService::with_node_id(state.pool.clone(), search, state.node_id.clone())
         .with_denied_source_audit(
             nanosiem_core::search::denied_source_audit::EmitterDeniedSourceAuditSink::new(

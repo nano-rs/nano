@@ -28,7 +28,7 @@ import { cn } from '@/lib/utils';
 import { InfoTip } from '@/components/ui/info-tip';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { api } from '@/lib/api';
+import { ruleRepositoriesApi } from '@/lib/api/rule-repositories';
 import type { ImportPreview, ImportRequest } from '@/lib/api/rule-repositories';
 import { useToast } from '@/hooks/use-toast';
 import { SeverityDot, StatusChip } from './chips';
@@ -117,7 +117,7 @@ export function RepoPreview({
     queryKey: ['rule-import-preview', repositoryId, rule?.raw.file_path],
     queryFn: () =>
       repositoryId && rule
-        ? api.ruleRepositories.previewImport(repositoryId, rule.raw.file_path)
+        ? ruleRepositoriesApi.previewImport(repositoryId, rule.raw.file_path)
         : Promise.resolve(null),
     enabled: repositoryQueryEnabled(
       previewAccess,
@@ -140,7 +140,7 @@ export function RepoPreview({
     queryKey: ['rule-repository-rule-body', repositoryId, rule?.raw.file_path, rule?.raw.file_sha],
     queryFn: () =>
       repositoryId && rule
-        ? api.ruleRepositories.getRule(repositoryId, rule.raw.file_path)
+        ? ruleRepositoriesApi.getRule(repositoryId, rule.raw.file_path)
         : Promise.resolve(null),
     enabled: needsRuleBody,
     staleTime: 60 * 1000,
@@ -1027,7 +1027,7 @@ function DiffTab({
     queryKey: ['rule-upstream-diff', detectionRuleId],
     queryFn: () =>
       detectionRuleId
-        ? api.ruleRepositories.getUpstreamDiff(detectionRuleId)
+        ? ruleRepositoriesApi.getUpstreamDiff(detectionRuleId)
         : Promise.resolve(null),
     enabled: repositoryQueryEnabled(diffAccess, !!detectionRuleId),
   });
@@ -1035,7 +1035,7 @@ function DiffTab({
   const dismissMutation = useMutation({
     mutationFn: () =>
       detectionRuleId
-        ? api.ruleRepositories.dismissUpstreamChanges(detectionRuleId)
+        ? ruleRepositoriesApi.dismissUpstreamChanges(detectionRuleId)
         : Promise.resolve(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['rule-repository-upstream'] });

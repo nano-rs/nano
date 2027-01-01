@@ -172,7 +172,9 @@ fn r3_bug_adapter_exec_vs_npl_exec() {
             Ok(x) => Ok(x.split(" [").next().unwrap_or("").to_string()),
             Err(e) => Err(e.clone()),
         };
-        let same = strip(&npl) == strip(&adapter);
+        // The adapter names a vendor field by its full path (`unmapped.tb`), npl.rs by the
+        // name in the query (`tb`). This test compares values, not that spelling.
+        let same = strip(&npl) == strip(&adapter).map(|rows| rows.replace("\"unmapped.tb\"", "\"tb\""));
         if !same {
             div += 1;
         }

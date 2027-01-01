@@ -58,7 +58,7 @@ const CALIBRATION_RULE_MATCH_SAMPLE_CAP: i64 = 512;
 const MAX_RETURNED_STRATA: usize = 16;
 
 fn state_supports_deviations(state: &AppState) -> bool {
-    state.nano_ocsf.is_some() || state.search_service.supports_deviations_dataset()
+    state.nano_ocsf.is_some() || state.event_search_service().supports_deviations_dataset()
 }
 
 fn effective_match_scope(auth: &AuthContext) -> MatchScope {

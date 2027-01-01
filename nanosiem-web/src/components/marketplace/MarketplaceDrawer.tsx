@@ -32,6 +32,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { PreviewModal } from './PreviewModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { api } from '@/lib/api';
+import { marketplaceApi } from '@/lib/api/marketplace';
 import { useAirGap } from '@/hooks/use-air-gap';
 import type { ConfigureRequest, CredentialFieldDef, MarketplaceCatalogEntry } from '@/lib/api/marketplace';
 import { useToast } from '@/hooks/use-toast';
@@ -168,7 +169,7 @@ export function MarketplaceDrawer({
     setUninstallOpen(false);
     setDeleteOpen(false);
     setTab(initialTab === 'connections' && (!sandboxAvailable || !canViewConnections) ? 'config' : initialTab);
-    api.marketplace.getCatalogEntry(slug)
+    marketplaceApi.getCatalogEntry(slug)
       .then(loaded => {
         setEntry(loaded);
         const initialReadable: Record<string, string> = {};
@@ -211,7 +212,7 @@ export function MarketplaceDrawer({
   const refreshEntry = useCallback(async () => {
     if (!slug) return;
     try {
-      setEntry(await api.marketplace.getCatalogEntry(slug));
+      setEntry(await marketplaceApi.getCatalogEntry(slug));
     } catch {
       // Keep the last-known entry; a transient refresh failure should not blank
       // an open drawer or raise a toast the operator did not ask for.
@@ -289,7 +290,7 @@ export function MarketplaceDrawer({
   const handleToggleEnabled = async (enabled: boolean) => {
     if (!entry) return;
     try {
-      const updated = await api.marketplace.configureEnrichment(entry.slug, { enabled });
+      const updated = await marketplaceApi.configureEnrichment(entry.slug, { enabled });
       setEntry(updated);
       onUpdated();
       toast({ title: enabled ? 'Enabled' : 'Disabled', description: `${entry.name} has been ${enabled ? 'enabled' : 'disabled'}` });
@@ -306,7 +307,7 @@ export function MarketplaceDrawer({
     if (!entry) return;
     setSyncing(true);
     try {
-      await api.marketplace.syncEnrichment(entry.slug);
+      await marketplaceApi.syncEnrichment(entry.slug);
       toast({ title: 'Sync triggered', description: 'Data sync is running' });
       // NAN-1108: fire the parent refetch so the catalog page sees
       // is_syncing=true on the next load and kicks off polling. Without
@@ -336,7 +337,7 @@ export function MarketplaceDrawer({
     if (!entry) return;
     setUninstalling(true);
     try {
-      await api.marketplace.uninstallEnrichment(entry.slug);
+      await marketplaceApi.uninstallEnrichment(entry.slug);
       setUninstallOpen(false);
       toast({ title: 'Uninstalled', description: `${entry.name} has been uninstalled` });
       onUpdated();
@@ -405,7 +406,7 @@ export function MarketplaceDrawer({
     if (!entry) return;
     setUpdating(true);
     try {
-      const updated = await api.marketplace.updateEnrichment(entry.slug);
+      const updated = await marketplaceApi.updateEnrichment(entry.slug);
       setEntry(updated);
       onUpdated();
       toast({ title: 'Updated', description: `${entry.name} updated to v${updated.manifest_version}` });
@@ -424,7 +425,7 @@ export function MarketplaceDrawer({
     if (!entry) return;
     setExporting(true);
     try {
-      const exported = await api.marketplace.exportEnrichment(entry.slug);
+      const exported = await marketplaceApi.exportEnrichment(entry.slug);
       const files = [
         { name: `${exported.slug}-manifest.yaml`, content: exported.manifest_yaml },
         { name: `${exported.slug}-code.ts`, content: exported.code },
@@ -468,7 +469,7 @@ export function MarketplaceDrawer({
       if (supportsIpGeo && bulkReplaceDirty) {
         payload.replaces_slot = bulkReplaceIpGeo ? 'ip_geo' : '';
       }
-      const updated = await api.marketplace.configureEnrichment(entry.slug, payload);
+      const updated = await marketplaceApi.configureEnrichment(entry.slug, payload);
       setEntry(updated);
       const nextConn =
         updated.bulk_feed_install?.connection_id ??
@@ -518,7 +519,7 @@ export function MarketplaceDrawer({
         toast({ title: 'No changes', description: 'Credentials are unchanged' });
         return;
       }
-      const updated = await api.marketplace.configureEnrichment(entry.slug, { credentials: changed });
+      const updated = await marketplaceApi.configureEnrichment(entry.slug, { credentials: changed });
       setEntry(updated);
       setCredsDirty(false);
       // Keep readable (non-secret) values on screen after saving; what was just

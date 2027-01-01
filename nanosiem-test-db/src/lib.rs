@@ -530,6 +530,86 @@ impl PgSchema {
     }
 }
 
+/// A throwaway Postgres database on the test server, for suites that drop,
+/// truncate or migrate whole tables and so must not touch the shared test
+/// database. It starts empty (no migrations). Dropping the value removes the
+/// database, also when the test panics.
+pub struct PgDatabase {
+    /// URL of the throwaway database, for code under test that connects itself.
+    pub url: String,
+    pub name: String,
+    server_url: String,
+}
+
+impl PgDatabase {
+    /// Create `<prefix>_<random>` on the test Postgres. `Err` when unset.
+    /// `prefix` must be lowercase ASCII letters, digits and `_`.
+    pub async fn create(prefix: &str) -> Result<Self, Unset> {
+        let server_url = pg_url()?;
+        assert!(
+            !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "database prefix must be lowercase ASCII letters, digits and _: {prefix:?}"
+        );
+        let name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+        // Postgres silently truncates longer names, and the URL would then
+        // name a database that does not exist.
+        assert!(name.len() <= 63, "database prefix is too long: {prefix:?}");
+        let admin = connect_pg(pg_pool_options(1), &server_url).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|e| panic!("create database {name}: {e}"));
+        admin.close().await;
+        Ok(Self { url: with_database(&server_url, &name), name, server_url })
+    }
+
+    /// [`PgDatabase::create`] for a test that is not async.
+    pub fn create_blocking(prefix: &str) -> Result<Self, Unset> {
+        let prefix = prefix.to_string();
+        on_own_runtime(async move { Self::create(&prefix).await })
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// A pool of `max` connections to the throwaway database.
+    pub async fn pool(&self, max: u32) -> sqlx::PgPool {
+        connect_pg(pg_pool_options(max), &self.url).await
+    }
+}
+
+impl Drop for PgDatabase {
+    fn drop(&mut self) {
+        let (server_url, name) = (self.server_url.clone(), self.name.clone());
+        // FORCE ends the sessions the test's own pools still hold.
+        let dropped = on_own_runtime(async move {
+            let admin = pg_pool_options(1).connect(&server_url).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+                .execute(&admin)
+                .await?;
+            admin.close().await;
+            Ok::<(), sqlx::Error>(())
+        });
+        // Never panic here: the test may already be unwinding.
+        if !matches!(dropped, Ok(Ok(()))) {
+            eprintln!("could not drop throwaway test database {}", self.name);
+        }
+    }
+}
+
+/// Run `future` to completion on a separate thread with its own runtime, so it
+/// works from sync code and from inside any test's runtime.
+fn on_own_runtime<T: Send + 'static>(
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> std::thread::Result<T> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test-db runtime")
+            .block_on(future)
+    })
+    .join()
+}
+
 // -------------------------------------------------------------- ClickHouse
 
 /// A `clickhouse::Client` for `url` (from [`ch_url`]) with the test
@@ -596,3 +676,58 @@ impl ChDatabase {
 // rejected); the NAN-5964 localhost guard skips this one file.
 #[cfg(test)]
 mod tests;
+
+/// For tests whose fault is a directory without write permission. Root ignores
+/// that, so as root (CI containers) there is no fault to test: this runs the
+/// calling test again as an unprivileged user and returns `true`, and the caller
+/// returns. Not root: `false`, carry on.
+///
+/// `test` is the full name, as `cargo test` prints it. Panics unless exactly that
+/// one test passed in the second run.
+#[cfg(unix)]
+pub fn reran_as_unprivileged_user(test: &str) -> bool {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    const NOBODY: u32 = 65_534;
+
+    // A new file belongs to the effective user.
+    let probe = std::env::temp_dir().join(format!("nano-uid-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&probe, b"").expect("write uid probe");
+    let uid = std::fs::metadata(&probe).expect("stat uid probe").uid();
+    let _ = std::fs::remove_file(&probe);
+    if uid != 0 {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", test, "--nocapture"])
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .output()
+        .expect("run the test as an unprivileged user");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{test} failed as uid {NOBODY}: {}",
+        out.status
+    );
+    true
+}
+
+#[cfg(all(test, unix))]
+mod unprivileged_tests {
+    #[test]
+    fn a_read_only_directory_blocks_writes_after_the_rerun() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::reran_as_unprivileged_user(
+            "unprivileged_tests::a_read_only_directory_blocks_writes_after_the_rerun",
+        ) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nano-read-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let write = std::fs::write(dir.join("x"), b"x");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(write.is_err());
+    }
+}

@@ -252,6 +252,7 @@ impl DetectionService {
             failed_windows: 0,
             error_sample: None,
             warning: prevalence_backtest_warning_for_query(&rule.query, false),
+            canary_results: None,
         })
     }
 
@@ -541,6 +542,7 @@ impl DetectionService {
             failed_windows,
             error_sample,
             warning: prevalence_backtest_warning_for_query(query, false),
+            canary_results: None,
         }
     }
 
@@ -660,6 +662,7 @@ impl DetectionService {
             failed_windows: 0,
             error_sample: None,
             warning: prevalence_backtest_warning_for_ast(&parsed, false),
+            canary_results: None,
         })
     }
 
@@ -925,6 +928,7 @@ impl DetectionService {
             failed_windows: 0,
             error_sample: None,
             warning: prevalence_backtest_warning_for_query(query, false),
+            canary_results: None,
         })
     }
 
@@ -2227,6 +2231,7 @@ mod tests {
             failed_windows: 0,
             error_sample: None,
             warning: None,
+            canary_results: None,
         };
         let serialized_none = serde_json::to_value(&res).unwrap();
         assert!(serialized_none.get("warning").is_none());

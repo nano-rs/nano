@@ -275,6 +275,23 @@ pub fn read_cgroup_cpu_limit() -> Option<usize> {
     read_cgroup_cpu_limit_with_reader(&proc_cgroup, |p| fs::read_to_string(p).ok())
 }
 
+/// The soft limit on open files of this process (`ulimit -n`); `None` when unlimited or unknown.
+pub fn open_file_soft_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` only writes the `rlimit` struct it is given.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+        if rc == 0 && lim.rlim_cur != libc::RLIM_INFINITY {
+            return Some(lim.rlim_cur as u64);
+        }
+    }
+    None
+}
+
 fn probe_host_physical_memory_bytes() -> Option<u64> {
     if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
         if let Some(bytes) = parse_proc_meminfo_total_bytes(&raw) {

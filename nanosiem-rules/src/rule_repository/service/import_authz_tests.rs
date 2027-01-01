@@ -96,9 +96,11 @@ fn npl_rule(
         tags: Vec::new(),
         ai_triage_hints: None,
         folder: None,
+        exception_expires_at: None,
         query: "source_type=nan2029_no_events".to_string(),
         source_types: Vec::new(),
         required_fields: Vec::new(),
+        canary_events: None,
     }
 }
 

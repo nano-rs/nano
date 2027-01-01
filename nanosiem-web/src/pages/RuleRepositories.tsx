@@ -8,11 +8,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowUpRight, GitPullRequest } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight } from 'lucide-react';
 import { useSyncCompleteEffect } from '@/hooks/use-sync-complete';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
-import { DetectionCodeTargetsDrawer } from '@/components/repositories/DetectionCodeTargetsDrawer';
 import { ImportBundleButton } from '@/components/airgap/ImportBundleButton';
 import { importRulesBundle } from '@/lib/api/airgap';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -21,6 +20,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
+import { ruleRepositoriesApi } from '@/lib/api/rule-repositories';
 import { useAirGap } from '@/hooks/use-air-gap';
 import type { ImportRequest } from '@/lib/api/rule-repositories';
 import { RepoSidebar } from '@/components/repositories/RepoSidebar';
@@ -94,10 +94,6 @@ export function RuleRepositories() {
   const queryClient = useQueryClient();
   const { hasPermission } = useAuth();
 
-  // Detection-as-Code push targets (NAN-1745): a push destination for AI-tuned
-  // rules, distinct from the pull-only rule repositories on this page.
-  const canViewDac = hasPermission('detection_code_targets:view');
-  const canManageDac = hasPermission('detection_code_targets:manage');
   // NAN-5709: the page opens on rule_repositories:view (every user); each write
   // control renders only for the permission its endpoint checks.
   const canSync = hasPermission('rule_repositories:sync');
@@ -109,7 +105,6 @@ export function RuleRepositories() {
   const dismissAccess = ruleDismissAccess(hasPermission);
   const liveRuleViewAccess = detectionViewAccess(hasPermission);
   const inventoryAccess = sourceInventoryAccess(hasPermission);
-  const [dacOpen, setDacOpen] = useState(false);
 
   const rulesLinkSlot = liveRuleViewAccess.allowed ? (
     <Link
@@ -118,17 +113,6 @@ export function RuleRepositories() {
     >
       Detection rules
     </Link>
-  ) : null;
-
-  const pushTargetsButton = canViewDac ? (
-    <button
-      type="button"
-      onClick={() => setDacOpen(true)}
-      className="h-8 px-3 rounded-md border border-input-border bg-transparent hover:bg-card/60 text-[13px] text-foreground inline-flex items-center gap-1.5 shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <GitPullRequest className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
-      Push targets
-    </button>
   ) : null;
 
   // Air-gap mode: rule repositories sync from Git over the internet, which is
@@ -181,7 +165,7 @@ export function RuleRepositories() {
     refetch: refetchRepos,
   } = useQuery({
     queryKey: ['rule-repositories'],
-    queryFn: () => api.ruleRepositories.listRepositories(),
+    queryFn: () => ruleRepositoriesApi.listRepositories(),
     refetchInterval: (q) => {
       const repos = q.state.data?.repositories ?? [];
       return repos.some((r) => r.last_sync_status === 'syncing') ? 1500 : false;
@@ -215,7 +199,7 @@ export function RuleRepositories() {
     queryKey: ['rule-repository-rules', activeRepoId, useSummaryList ? 'summary' : 'full'],
     queryFn: () =>
       activeRepoId
-        ? api.ruleRepositories.listRules(
+        ? ruleRepositoriesApi.listRules(
             activeRepoId,
             useSummaryList ? { view: 'summary' } : undefined,
           )
@@ -246,7 +230,7 @@ export function RuleRepositories() {
     queryKey: ['rule-repository-upstream', activeRepoId],
     queryFn: () =>
       activeRepoId
-        ? api.ruleRepositories.getUpstreamUpdates(activeRepoId)
+        ? ruleRepositoriesApi.getUpstreamUpdates(activeRepoId)
         : Promise.resolve({ updates: [], total_count: 0 }),
     enabled: !!activeRepoId,
   });
@@ -435,7 +419,7 @@ export function RuleRepositories() {
   // ----------------------------------------------------------------
 
   const syncMutation = useMutation({
-    mutationFn: (id: string) => api.ruleRepositories.syncRepository(id),
+    mutationFn: (id: string) => ruleRepositoriesApi.syncRepository(id),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
       toast({ title: 'Sync started', description: result.message });
@@ -447,7 +431,7 @@ export function RuleRepositories() {
 
   const importMutation = useMutation({
     mutationFn: ({ repoId, path, req }: { repoId: string; path: string; req: ImportRequest }) =>
-      api.ruleRepositories.importRule(repoId, path, req),
+      ruleRepositoriesApi.importRule(repoId, path, req),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['rule-repository-rules', activeRepoId] });
       queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
@@ -474,7 +458,7 @@ export function RuleRepositories() {
         mode?: string;
         merge_to_single_source_type?: string;
       }[];
-    }) => api.ruleRepositories.batchImport(repoId, items),
+    }) => ruleRepositoriesApi.batchImport(repoId, items),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['rule-repository-rules', activeRepoId] });
       queryClient.invalidateQueries({ queryKey: ['rule-repository-upstream', activeRepoId] });
@@ -498,7 +482,7 @@ export function RuleRepositories() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.ruleRepositories.deleteRepository(id),
+    mutationFn: (id: string) => ruleRepositoriesApi.deleteRepository(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
       setDeleteRepoId(null);
@@ -633,7 +617,6 @@ export function RuleRepositories() {
         <div className="w-full px-6 pt-5 pb-6">
           <ReposHeader
             rulesLinkSlot={rulesLinkSlot}
-            pushTargetsSlot={pushTargetsButton}
             airgapSlot={airgapSlot}
           />
           <div className="mt-6">
@@ -650,7 +633,6 @@ export function RuleRepositories() {
         <div className="w-full px-6 pt-5 pb-6">
           <ReposHeader
             rulesLinkSlot={rulesLinkSlot}
-            pushTargetsSlot={pushTargetsButton}
             airgapSlot={airgapSlot}
           />
           <div
@@ -672,11 +654,6 @@ export function RuleRepositories() {
               Retry
             </button>
           </div>
-          <DetectionCodeTargetsDrawer
-            open={dacOpen}
-            onClose={() => setDacOpen(false)}
-            canManage={canManageDac}
-          />
         </div>
       </TooltipProvider>
     );
@@ -689,7 +666,6 @@ export function RuleRepositories() {
         <div className="w-full px-6 pt-5 pb-6">
           <ReposHeader
             rulesLinkSlot={rulesLinkSlot}
-            pushTargetsSlot={pushTargetsButton}
             airgapSlot={airgapSlot}
             description={
               airGap
@@ -727,12 +703,6 @@ export function RuleRepositories() {
               </p>
             )}
           </div>
-
-          <DetectionCodeTargetsDrawer
-            open={dacOpen}
-            onClose={() => setDacOpen(false)}
-            canManage={canManageDac}
-          />
         </div>
       </TooltipProvider>
     );
@@ -743,7 +713,6 @@ export function RuleRepositories() {
       <div className="w-full px-6 pt-5 pb-6">
         <ReposHeader
           rulesLinkSlot={rulesLinkSlot}
-          pushTargetsSlot={pushTargetsButton}
           airgapSlot={airgapSlot}
         />
 
@@ -939,12 +908,6 @@ export function RuleRepositories() {
           description="All cached rules will be deleted. You can re-add it later to sync again."
           confirmLabel="Remove"
           onConfirm={() => deleteRepoId && deleteMutation.mutate(deleteRepoId)}
-        />
-
-        <DetectionCodeTargetsDrawer
-          open={dacOpen}
-          onClose={() => setDacOpen(false)}
-          canManage={canManageDac}
         />
       </div>
     </TooltipProvider>

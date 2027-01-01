@@ -158,15 +158,7 @@ pub struct TriggerReportResponse {
 // ============================================================================
 
 fn report_service(state: &AppState) -> ReportService {
-    // In nanostore mode, reports execute through the trusted internal search
-    // service so `priority: Some("analytics")` enters `QueryLane::Background` /
-    // `SearchLane::HeavyLongHaul` (supporting REPORT_RESULT_ROW_CAP = 50,000
-    // rows cleanly). ClickHouse mode keeps `user_search_service`.
-    let search = if state.nano_ocsf.is_some() {
-        state.search_service.clone()
-    } else {
-        state.user_search_service.clone()
-    };
+    let search = state.event_search_service().clone();
     ReportService::with_node_id(state.pool.clone(), search, state.node_id.clone())
         .with_denied_source_audit(
             nanosiem_core::search::denied_source_audit::EmitterDeniedSourceAuditSink::new(

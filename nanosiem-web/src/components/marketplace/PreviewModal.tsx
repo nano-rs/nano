@@ -29,7 +29,7 @@ import { Label } from '@/components/ui/label';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
-import { api } from '@/lib/api';
+import { marketplaceApi } from '@/lib/api/marketplace';
 import type { PreviewResponse } from '@/lib/api/marketplace';
 import { cn } from '@/lib/utils';
 import { StatusText } from '@/components/ui/status-text';
@@ -75,7 +75,7 @@ export function PreviewModal({ slug, name, open, onOpenChange }: PreviewModalPro
     setRunning(true);
     setResponse(null);
     try {
-      const resp = await api.marketplace.previewEnrichment(slug, {
+      const resp = await marketplaceApi.previewEnrichment(slug, {
         artifact_type: typeOverride ?? artifactType,
         artifact: (valueOverride ?? artifact).trim() || undefined,
       });

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useRef, useCallback, useEffect, useState, useMemo } from 'react';
+import { useRef, useCallback, useEffect, useImperativeHandle, useState, useMemo, type Ref } from 'react';
 import { Clock, Pin, Search, X, Settings2, Trash2, Info } from 'lucide-react';
 import type { SearchHistoryEntry } from '@/hooks/useSearchHistory';
 import { formatRelativeCompact } from '@/lib/date-utils';
@@ -15,6 +15,10 @@ interface SavedSearchSuggestion {
   name: string;
   query: string;
   query_mode: 'piped' | 'sql';
+}
+
+export interface SearchQueryInputRef {
+  focus: () => void;
 }
 
 interface SearchQueryInputProps {
@@ -33,6 +37,7 @@ interface SearchQueryInputProps {
   pinnedSearchIds?: string[];
   onSelectHistoryItem?: (query: string, mode: 'piped' | 'sql') => void;
   timeRange?: { start: string; end: string };
+  ref?: Ref<SearchQueryInputRef>;
 }
 
 
@@ -52,9 +57,14 @@ export function SearchQueryInput({
   pinnedSearchIds = [],
   onSelectHistoryItem,
   timeRange,
+  ref,
 }: SearchQueryInputProps) {
   const editorRef = useRef<SearchQueryEditorRef>(null);
   const historyDropdownRef = useRef<HTMLDivElement>(null);
+
+  useImperativeHandle(ref, () => ({
+    focus: () => editorRef.current?.focus(),
+  }), []);
 
   // Sync time range to shared autocomplete module for source type queries
   useEffect(() => {
@@ -172,7 +182,7 @@ export function SearchQueryInput({
   }, [historySuggestions]);
 
   const placeholder = queryMode === 'piped'
-    ? 'Search logs… e.g. metadata.log_source=windows_sysmon'
+    ? ''
     : 'SELECT … FROM ocsf_logs';
 
 

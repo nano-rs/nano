@@ -50,3 +50,81 @@ it('a USER filter hides events that have no user', async () => {
   expect(screen.queryByRole('button', { name: /message=other/ })).toBeNull();
   expect(screen.getAllByRole('button', { name: /message=same/ })).toHaveLength(3);
 });
+
+it('renders message instead of event_kind for OCSF 1008 EVENT_LOG rows', async () => {
+  mocks.events.mockResolvedValueOnce({
+    events: [
+      {
+        id: 'ev-1008',
+        timestamp: '2026-09-30T00:02:00Z',
+        source_type: 'windows_security',
+        event_kind: 'EVENT_LOG',
+        summary: {},
+        details: {
+          class_uid: 1008,
+          event_kind: 'EVENT_LOG',
+          log_name: 'Filtering Platform Connection',
+          message: 'WinSec 5156 task=Filtering Platform Connection host=ws07',
+        },
+      },
+    ],
+    total_count: 1,
+    total_count_exact: true,
+    facets: {},
+    has_more: false,
+    offset: 0,
+  });
+
+  view();
+  expect(
+    await screen.findByText('message=WinSec 5156 task=Filtering Platform Connection host=ws07'),
+  ).toBeTruthy();
+  expect(screen.queryByText(/event_kind=EVENT_LOG/)).toBeNull();
+  expect(screen.queryByText(/event_kind=EVENT/)).toBeNull();
+});
+
+it('skips "-" placeholder in summarize fallback fields', async () => {
+  mocks.events.mockResolvedValueOnce({
+    events: [
+      {
+        id: 'ev-dash',
+        timestamp: '2026-09-30T00:02:00Z',
+        source_type: 'windows_security',
+        event_kind: 'EVENT_LOG',
+        summary: {},
+        details: {
+          class_uid: 1008,
+          event_kind: 'EVENT_LOG',
+          message: '-',
+          log_name: 'Security',
+        },
+      },
+    ],
+    total_count: 1,
+    total_count_exact: true,
+    facets: {},
+    has_more: false,
+    offset: 0,
+  });
+
+  view();
+  expect(await screen.findByText('log_name=Security')).toBeTruthy();
+  expect(screen.queryByText('message=-')).toBeNull();
+});
+
+it('clears previous host events immediately when identifierValue changes', async () => {
+  const client = new QueryClient();
+  const tr = { start: '2026-09-30T00:00:00Z', end: '2026-09-30T01:00:00Z' };
+  const renderFor = (host: string) => (
+    <QueryClientProvider client={client}>
+      <AssetStream identifierField="device.hostname" identifierValue={host} identities={[]} timeRange={tr} />
+    </QueryClientProvider>
+  );
+
+  const mounted = render(renderFor('web01'));
+  expect(await screen.findAllByRole('button', { name: /message=same/ })).toHaveLength(3);
+
+  mocks.events.mockImplementationOnce(() => new Promise(() => {}));
+  mounted.rerender(renderFor('ws06'));
+  expect(screen.queryByRole('button', { name: /message=same/ })).toBeNull();
+});

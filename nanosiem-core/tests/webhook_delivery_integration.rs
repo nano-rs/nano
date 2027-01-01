@@ -32,12 +32,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Test-fixed 32-byte encryption key + internal-target opt-in. Set before any
-/// `WebhookRepository::new` (which reads the key via `EncryptionService::from_env`).
+/// Disposable test encryption key (public placeholders are refused) and the
+/// internal-target opt-in. Set before any `WebhookRepository::new` (which reads
+/// the key via `EncryptionService::from_env`).
 fn set_env() {
     std::env::set_var(
         "NANOSIEM_ENCRYPTION_KEY",
-        "0123456789abcdef0123456789abcdef",
+        "nan6478-webhook-disposable-test-key-32b",
     );
     std::env::set_var("NANOSIEM_WEBHOOK_ALLOW_PRIVATE", "1");
 }

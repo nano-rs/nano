@@ -2,7 +2,7 @@
 
 //! Round 2 lane A: cost of one full `nanostore_segments` resync on a search pod.
 //!
-//! Needs a throwaway Postgres: R2A_PG_URL=postgres://postgres:r2a@127.0.0.1:18132/r2a
+//! Needs a throwaway Postgres: R2A_PG_TEST_URL=postgres://postgres:r2a@127.0.0.1:18132/r2a
 //! Rows are inserted out of band (generate_series) so this test only measures the read side:
 //! the exact `list_changes_since(0)` query the crate runs, then the same BTreeMap rebuild +
 //! clone + sort that `IncrementalCatalogMirror::poll` (nanosiem-search backend.rs:516-555) and
@@ -23,8 +23,8 @@ fn rss_mib() -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "R2: heavy fuzz/load/measurement run; run explicitly with --ignored under memcap-run"]
 async fn r2_a_catalog_full_resync_cost() {
-    let Ok(url) = std::env::var("R2A_PG_URL") else {
-        println!("R2A_CATALOG skipped: set R2A_PG_URL");
+    let Ok(url) = nanosiem_test_db::dedicated_url(nanosiem_test_db::Db::Postgres, "R2A_PG_TEST_URL") else {
+        println!("R2A_CATALOG skipped: set R2A_PG_TEST_URL");
         return;
     };
     let catalog = PgSegmentCatalog::connect(&url).await.expect("connect");

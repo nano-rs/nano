@@ -42,7 +42,11 @@ fn rule_reads_apply_the_callers_rule_scope() {
     }
     check!("detections/crud.rs", "list_detections", "get_detection");
     check!("detections/import_export.rs", "export_detections");
-    check!("detections/testing.rs", "test_detection");
+    check!(
+        "detections/testing.rs",
+        "test_detection",
+        "test_rule_canaries"
+    );
     check!("detections/retro_hunt.rs", "get_retro_hunt", "list_retro_hunt_runs");
     check!(
         "detections/stats.rs",

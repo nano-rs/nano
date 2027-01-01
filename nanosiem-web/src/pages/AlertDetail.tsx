@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-6164 — redesigned Alert Detail page (/alerts/:id).
+// NAN-6473 — reworked Alert Detail page (/alerts/:id).
 //
-// Event-first headline + breadcrumb, consistent alert severity & inline owner
-// assignment, primary case CTA ("Open CASE-#" or enterprise-gated "Add to case"),
-// clean 3-column OCSF Facts grid with a single calm neutral Baseline slot,
-// closed-by-default sample Events with inline field inspection + Raw JSON toggle,
-// inline line-numbered "Why it fired" rule logic, and concise chronological Activity.
+// Meaningful headline (including hunt-finding context), prominent "Show full
+// hunt escalation" CTA alongside "Open CASE-#", inline copyable Alert ID &
+// triage/MITRE/source metadata, pixel-aligned 2-column Summary/Facts card with
+// per-value copy & search pivots, aligned Baseline context slot, horizontally
+// scrollable Events table with cell copy & inline field/JSON inspection,
+// copyable "Why it fired" rule logic, and chronological Activity.
 // Preserves MonitorAlertHero for observability monitor alerts.
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
@@ -14,9 +15,10 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Activity as ActivityIcon,
   AlertTriangle,
-  ChevronRight,
+  Crosshair,
   ExternalLink,
   MoreHorizontal,
+  Search as SearchIcon,
   Zap,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -35,7 +37,7 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { useRecordActivity } from '@/hooks/useRecentActivity';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
-import { useIsOcsfOptional } from '@/hooks/useSchemaFieldMap';
+import { useIsOcsfOptional, useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { useAlertAssignees } from '@/hooks/use-alert-assignees';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
@@ -47,9 +49,16 @@ import {
   pickableAssignee,
 } from '@/lib/alert-assignee';
 import { riskNotableEntity } from '@/lib/risk-notable';
+import {
+  buildFieldFilter,
+  buildMultiFieldFilter,
+  type SchemaProfileId,
+} from '@/lib/schema-fields';
 import { matchSearchUrl } from '@/components/matches/search-window';
 import { retroMatchOf, retroSearchUrl, type RetroMatch } from '@/components/search/retro/links';
+import { buildDeviationSearchUrl, formatEpisodeTitle, formatSurpriseBits } from '@/components/baselines/helpers';
 
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { FieldName } from '@/components/ui/field-label';
@@ -81,15 +90,25 @@ import { parseMonitorAlert } from '@/components/alerts/monitorAlert';
 import { AlertTriageBar } from '@/components/alerts/AlertTriageBar';
 import { AssociateCaseButton } from '@/components/alerts/AssociateCaseButton';
 import { RuleLogicBlock } from '@/components/alerts/RuleLogicBlock';
-import { lateEventNote, topEntities as rankEntities } from '@/components/alerts/alertHeroModel';
+import { AlertEventsTable } from '@/components/alerts/AlertEventsTable';
+import { CopyInlineButton } from '@/components/alerts/CopyInlineButton';
+import {
+  entitySearchQuery,
+  eventWindow,
+  fmtUtc,
+  lateEventNote,
+  topEntities as rankEntities,
+} from '@/components/alerts/alertHeroModel';
 import {
   deriveAlertHeadline,
   extractAlertFacts,
-  extractEventSummary,
-  flattenEventFields,
   formatAlertOwner,
+  isExactIpLiteral,
+  isHuntFindingAlert,
+  resolveHuntLeadId,
   severityLabel,
   severityTextClass,
+  type AlertFactEntityType,
 } from '@/components/alerts/alertHeadline';
 import { RiskNotableBreakdown } from '@/enterprise/components/risk/RiskNotableBreakdown';
 import { copyText } from '@/lib/clipboard';
@@ -98,12 +117,42 @@ type Disposition = 'true_positive' | 'false_positive' | 'benign';
 
 export type RuleState = 'loading' | 'ready' | 'deleted' | 'unavailable';
 
+interface HuntLeadContext {
+  id: string;
+  huntTitle?: string;
+  entityValue?: string;
+  entityType?: string;
+  mitreTechnique?: string;
+  leadClass?: string;
+}
+
+interface SummaryFactItem {
+  key: string;
+  label: string;
+  value: string;
+  copyValue?: string;
+  multiline?: boolean;
+  mono?: boolean;
+  linkTo?: string;
+  searchUrl?: string | null;
+}
+
 const ACTIVE_BASELINE_STATUSES = new Set(['open', 'triaging', 'annotated', 'escalated']);
+const MAX_INLINE_BASELINE_EPISODES = 3;
 
 const DISPOSITION_LABELS: Record<string, string> = {
   true_positive: 'True positive',
   false_positive: 'False positive',
   benign: 'Benign',
+};
+
+const TRIAGE_VERDICT_LABELS: Record<string, { label: string; tone: 'destructive' | 'warning' | 'success' | 'neutral' }> = {
+  true_positive: { label: 'True positive', tone: 'destructive' },
+  likely_true_positive: { label: 'Likely true positive', tone: 'warning' },
+  needs_investigation: { label: 'Needs investigation', tone: 'warning' },
+  likely_false_positive: { label: 'Likely false positive', tone: 'neutral' },
+  false_positive: { label: 'False positive', tone: 'success' },
+  benign: { label: 'Benign', tone: 'success' },
 };
 
 function fmtHeaderTimestamp(d: Date, now: Date = new Date()): string {
@@ -135,7 +184,166 @@ function statusDisplay(status: string): string {
   return status;
 }
 
-/** Lightweight hook fetching single-entity baseline summary for the calm Baseline facts slot. */
+function formatTriageConfidence(confidence: number | undefined | null): string | null {
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return null;
+  const pct = confidence <= 1 ? Math.round(confidence * 100) : Math.round(confidence);
+  return `${Math.min(100, Math.max(0, pct))}%`;
+}
+
+function formatTriageSummary(verdict: string, confidence?: number | null): {
+  text: string;
+  tone: 'destructive' | 'warning' | 'success' | 'neutral';
+} {
+  const meta = TRIAGE_VERDICT_LABELS[verdict.toLowerCase()] ?? {
+    label: verdict.replace(/_/g, ' '),
+    tone: 'neutral' as const,
+  };
+  const pct = formatTriageConfidence(confidence);
+  return {
+    text: pct ? `${meta.label} (${pct})` : meta.label,
+    tone: meta.tone,
+  };
+}
+
+function mapHuntEntityType(
+  rawType: string | undefined,
+  entityValue: string,
+): AlertFactEntityType | undefined {
+  switch ((rawType ?? '').trim().toLowerCase()) {
+    case 'user':
+    case 'account':
+    case 'username':
+    case 'identity':
+      return 'user';
+    case 'email':
+      return 'email';
+    case 'host':
+    case 'hostname':
+    case 'device':
+    case 'asset':
+      return 'host';
+    case 'ip':
+    case 'ipv4':
+    case 'ipv6':
+    case 'ip_address':
+    case 'src_ip':
+    case 'dest_ip':
+      return 'ip';
+    case 'domain':
+      return 'domain';
+    case 'url':
+      return 'url';
+    case 'process':
+    case 'process_name':
+      return 'process';
+    case 'file':
+    case 'file_path':
+      return 'file';
+    case 'hash':
+    case 'file_hash':
+    case 'process_hash':
+      return 'hash';
+    case 'cloud_account':
+    case 'cloud_account_id':
+      return 'cloud_account';
+    default:
+      return isExactIpLiteral(entityValue) ? 'ip' : undefined;
+  }
+}
+
+function buildFactSearchUrl(
+  value: string,
+  entityType: AlertFactEntityType | undefined,
+  schemaProfile: SchemaProfileId,
+  matchedEvents: readonly Record<string, unknown>[],
+  detectedAt: Date,
+  dataset: string | null,
+): string | null {
+  if (!entityType) return null;
+  const clean = value.trim();
+  if (!clean) return null;
+
+  let query: string | null = null;
+  if (entityType === 'user' || entityType === 'role' || entityType === 'host' || entityType === 'ip') {
+    // Strip trailing :port on IPv4/host:port or [IPv6]:port without truncating bare IPv6 literals.
+    const bracketedV6 = /^\[([^\]]+)\]:\d+$/.exec(clean);
+    const singleColonPort = /^([^:]+):\d+$/.exec(clean);
+    const hostOrIp =
+      (entityType === 'ip' || entityType === 'host') && bracketedV6
+        ? bracketedV6[1]
+        : (entityType === 'ip' || entityType === 'host') && singleColonPort
+          ? singleColonPort[1]
+          : clean;
+    query = entitySearchQuery(
+      { id: hostOrIp, label: hostOrIp, raw: hostOrIp, type: entityType },
+      schemaProfile,
+    );
+  } else if (entityType === 'email') {
+    query = buildMultiFieldFilter(schemaProfile, ['email', 'user'], clean);
+  } else if (entityType === 'process') {
+    query = buildFieldFilter(schemaProfile, 'processName', clean);
+  } else if (entityType === 'domain') {
+    query = buildMultiFieldFilter(schemaProfile, ['dnsQuery', 'domain'], clean);
+  } else if (entityType === 'file') {
+    query = buildMultiFieldFilter(schemaProfile, ['filePath', 'fileName'], clean);
+  } else if (entityType === 'hash') {
+    query = buildMultiFieldFilter(schemaProfile, ['fileHash', 'processHash'], clean);
+  } else if (entityType === 'url') {
+    query = buildFieldFilter(schemaProfile, 'url', clean);
+  } else if (entityType === 'cloud_account') {
+    query = buildFieldFilter(schemaProfile, 'cloudAccountId', clean);
+  }
+
+  if (!query) return null;
+  return matchSearchUrl(query, { events: [...matchedEvents], detectedAt }, undefined, dataset);
+}
+
+function extractUniqueSources(
+  alertSourceTypes: readonly string[] | undefined,
+  events: readonly Record<string, unknown>[],
+): string[] {
+  const seen = new Set<string>();
+  const add = (v: unknown) => {
+    if (typeof v !== 'string') return;
+    const trimmed = v.trim();
+    if (!trimmed || trimmed === '-' || trimmed.startsWith('_')) return;
+    seen.add(trimmed);
+  };
+  if (Array.isArray(alertSourceTypes)) {
+    for (const s of alertSourceTypes) add(s);
+  }
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    add(ev['metadata.log_source']);
+    const meta = ev.metadata;
+    if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+      add((meta as Record<string, unknown>).log_source);
+    }
+    add(ev.source_type);
+  }
+  return [...seen];
+}
+
+function extractFallbackEntityFromEvents(events: readonly Record<string, unknown>[]): string | null {
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    for (const key of ['entity_value', 'entity', '_match_entity', '_hunt_entity'] as const) {
+      const val = ev[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+  }
+  // Hunt evidence stubs sometimes carry a bare IP address as `message` (e.g. "10.10.1.20").
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    const msg = ev.message;
+    if (typeof msg === 'string' && isExactIpLiteral(msg)) {
+      return msg.trim();
+    }
+  }
+  return null;
+}
+
+/** Lightweight hook fetching single-entity baseline summary for the aligned Baseline slot. */
 function useAlertBaselineSummary(subject: string | null, enabled: boolean) {
   const [baseline, setBaseline] = useState<EntityBaselineSummary | null>(null);
   const [episodes, setEpisodes] = useState<BaselineEpisodeSummary[]>([]);
@@ -192,6 +400,65 @@ function useAlertBaselineSummary(subject: string | null, enabled: boolean) {
   return { baseline, episodes, loading };
 }
 
+interface HuntLeadWireResponse {
+  lead?: {
+    id?: string;
+    hunt_title?: string | null;
+    entity_value?: string | null;
+    entity_type?: string | null;
+    mitre_technique?: string | null;
+    class?: string | null;
+  } | null;
+}
+
+interface HuntLeadClientShape {
+  lead?: (id: string) => Promise<HuntLeadWireResponse | null>;
+}
+
+/**
+ * Best-effort enterprise hunt lead lookup for hunt-finding alerts.
+ * Uses a narrow structural type so open-core builds (where `HuntsApi.lead` stubs
+ * to 0-arg `Promise<never>`) type-check cleanly while `enabled` stays false.
+ */
+function useHuntLeadContext(leadId: string | null, enabled: boolean): HuntLeadContext | null {
+  const [leadCtx, setLeadCtx] = useState<HuntLeadContext | null>(null);
+
+  useEffect(() => {
+    setLeadCtx(null);
+    const huntsClient = (api as unknown as { hunts?: HuntLeadClientShape }).hunts;
+    if (!enabled || !leadId || typeof huntsClient?.lead !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    huntsClient
+      .lead(leadId)
+      .then((detail) => {
+        if (cancelled || !detail?.lead) return;
+        const lead = detail.lead;
+        setLeadCtx({
+          id: lead.id || leadId,
+          huntTitle: typeof lead.hunt_title === 'string' && lead.hunt_title.trim() ? lead.hunt_title.trim() : undefined,
+          entityValue: typeof lead.entity_value === 'string' && lead.entity_value.trim() ? lead.entity_value.trim() : undefined,
+          entityType: typeof lead.entity_type === 'string' && lead.entity_type.trim() ? lead.entity_type.trim() : undefined,
+          mitreTechnique:
+            typeof lead.mitre_technique === 'string' && lead.mitre_technique.trim()
+              ? lead.mitre_technique.trim()
+              : undefined,
+          leadClass: typeof lead.class === 'string' && lead.class.trim() ? lead.class.trim() : undefined,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setLeadCtx(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, leadId]);
+
+  return leadCtx && leadCtx.id === leadId ? leadCtx : null;
+}
+
 export function AlertDetail() {
   const { capabilities } = useCapabilities();
   const { hasPermission } = useAuth();
@@ -206,14 +473,24 @@ export function AlertDetail() {
   const isMonitor = monitor != null;
   const riskNotable = useMemo(() => riskNotableEntity(apiAlert), [apiAlert]);
 
+  const isHuntFinding = useMemo(() => isHuntFindingAlert(apiAlert), [apiAlert]);
+  const huntLeadId = useMemo(() => resolveHuntLeadId(apiAlert), [apiAlert]);
+  const canViewHunts = Boolean(capabilities.hunts) && hasPermission('hunts:view');
+  const huntLead = useHuntLeadContext(huntLeadId, canViewHunts && !isMonitor && Boolean(huntLeadId));
+
   const headline = useMemo(() => {
     if (!apiAlert) return null;
     if (monitor) return monitor.title;
-    return deriveAlertHeadline(apiAlert);
-  }, [apiAlert, monitor]);
+    return deriveAlertHeadline({
+      ...apiAlert,
+      hunt_title: huntLead?.huntTitle,
+      entity_value: huntLead?.entityValue,
+    });
+  }, [apiAlert, monitor, huntLead?.huntTitle, huntLead?.entityValue]);
 
   const { data: apiRule, loading: ruleLoading } = useDetection(alert?.ruleId);
   const { resolveEntityType } = useSchemaEntityMap();
+  const { profile: schemaProfile } = useSchemaFieldMap();
 
   const ruleState: RuleState = !alert?.ruleId
     ? 'deleted'
@@ -225,7 +502,7 @@ export function AlertDetail() {
   const ruleQuery = alert?.ruleQuery ?? apiRule?.query ?? null;
   const ruleDataset = apiRule?.dataset ?? null;
 
-  useDocumentTitle(headline ? `Alert: ${headline}` : 'Alert', [alert?.id]);
+  useDocumentTitle(headline ? `Alert: ${headline}` : 'Alert', [alert?.id, headline]);
   useBreadcrumbTitle(headline ?? null);
 
   const { recordView } = useRecordActivity();
@@ -250,11 +527,7 @@ export function AlertDetail() {
   const canViewCases = capabilities.cases && hasPermission('cases:view');
 
   useEffect(() => {
-    if (
-      !canViewCases ||
-      !apiAlert?.case_id ||
-      apiAlert.case_number != null
-    ) {
+    if (!canViewCases || !apiAlert?.case_id || apiAlert.case_number != null) {
       return;
     }
     let cancelled = false;
@@ -273,7 +546,8 @@ export function AlertDetail() {
     };
   }, [apiAlert?.case_id, apiAlert?.case_number, canViewCases]);
 
-  // Primary entity for baseline lookup.
+  // Primary entity for baseline lookup (covers standard detections, risk notables,
+  // and hunt-finding alerts whose evidence rows may only carry entity_value or stub IPs).
   const primaryBaselineEntity = useMemo(() => {
     if (isMonitor) return null;
     const ranked = rankEntities(matchedEvents, resolveEntityType, 4);
@@ -282,8 +556,11 @@ export function AlertDetail() {
       ranked[0];
     if (preferred) return (preferred.raw || preferred.label || '').trim() || null;
     if (riskNotable?.entity) return riskNotable.entity.trim() || null;
-    return null;
-  }, [isMonitor, matchedEvents, resolveEntityType, riskNotable]);
+    if (huntLead?.entityValue) return huntLead.entityValue;
+    const topLevelEntity = (apiAlert as { entity_value?: unknown } | null | undefined)?.entity_value;
+    if (typeof topLevelEntity === 'string' && topLevelEntity.trim()) return topLevelEntity.trim();
+    return extractFallbackEntityFromEvents(matchedEvents);
+  }, [apiAlert, huntLead?.entityValue, isMonitor, matchedEvents, resolveEntityType, riskNotable]);
 
   const baselinesAllowed =
     Boolean(capabilities.continuousBaselines) &&
@@ -304,15 +581,6 @@ export function AlertDetail() {
   const [assignTo, setAssignTo] = useState('');
   const assignees = useAlertAssignees(assignOpen);
   const pickedAssignee = pickableAssignee(assignees.users, assignTo);
-
-  // Sample events accordion state (ALL closed by default!).
-  const [expandedEvents, setExpandedEvents] = useState<Set<number>>(new Set());
-  const [rawJsonEvents, setRawJsonEvents] = useState<Set<number>>(new Set());
-
-  useEffect(() => {
-    setExpandedEvents(new Set());
-    setRawJsonEvents(new Set());
-  }, [alert?.id]);
 
   // Track recent view once per alert.
   useEffect(() => {
@@ -449,7 +717,154 @@ export function AlertDetail() {
       : undefined,
   });
 
-  const facts = useMemo(() => extractAlertFacts(matchedEvents, 5), [matchedEvents]);
+  const extractedFacts = useMemo(() => extractAlertFacts(matchedEvents, 8), [matchedEvents]);
+  const alertSources = useMemo(
+    () => extractUniqueSources(apiAlert?.source_types, matchedEvents),
+    [apiAlert?.source_types, matchedEvents],
+  );
+  const mitreTags = useMemo(() => {
+    const seen = new Set<string>();
+    const push = (v: unknown) => {
+      if (typeof v !== 'string') return;
+      const t = v.trim();
+      if (t) seen.add(t);
+    };
+    for (const tech of apiRule?.mitre_techniques ?? []) push(tech);
+    for (const tactic of apiRule?.mitre_tactics ?? []) push(tactic);
+    if (huntLead?.mitreTechnique) push(huntLead.mitreTechnique);
+    return [...seen];
+  }, [apiRule?.mitre_techniques, apiRule?.mitre_tactics, huntLead?.mitreTechnique]);
+
+  const summaryFacts = useMemo<SummaryFactItem[]>(() => {
+    if (!alert || !apiAlert) return [];
+    const items: SummaryFactItem[] = [];
+    const seenLabels = new Set<string>();
+    const seenValues = new Set<string>();
+
+    const pushItem = (item: SummaryFactItem) => {
+      const labelKey = item.label.toLowerCase();
+      if (seenLabels.has(labelKey)) return;
+      seenLabels.add(labelKey);
+      if (item.copyValue) seenValues.add(item.copyValue.toLowerCase());
+      items.push(item);
+    };
+
+    // 1. Extracted OCSF / telemetry facts first (Account, Role, Host, From, Target, Process, Command, ...).
+    for (const fact of extractedFacts) {
+      pushItem({
+        key: `ev:${fact.label}:${fact.field ?? fact.value}`,
+        label: fact.label,
+        value: fact.value,
+        copyValue: fact.value,
+        multiline: fact.multiline,
+        mono: true,
+        searchUrl: buildFactSearchUrl(
+          fact.value,
+          fact.entityType,
+          schemaProfile,
+          matchedEvents,
+          alert.timestamp,
+          ruleDataset,
+        ),
+      });
+    }
+
+    // 2. Hunt entity if not already covered by an extracted fact.
+    if (huntLead?.entityValue && !seenValues.has(huntLead.entityValue.toLowerCase())) {
+      const mappedType = mapHuntEntityType(huntLead.entityType, huntLead.entityValue);
+      pushItem({
+        key: `hunt-entity:${huntLead.entityValue}`,
+        label: 'Entity',
+        value: huntLead.entityValue,
+        copyValue: huntLead.entityValue,
+        mono: true,
+        searchUrl: buildFactSearchUrl(
+          huntLead.entityValue,
+          mappedType,
+          schemaProfile,
+          matchedEvents,
+          alert.timestamp,
+          ruleDataset,
+        ),
+      });
+    }
+
+    // 3. Origin / Rule context.
+    if (isHuntFinding) {
+      const originValue = huntLead?.huntTitle || 'Hunt finding';
+      pushItem({
+        key: 'origin:hunt',
+        label: 'Origin',
+        value: originValue,
+        copyValue: originValue,
+        mono: false,
+        linkTo: canViewHunts && huntLeadId ? `/hunts/leads/${encodeURIComponent(huntLeadId)}` : undefined,
+      });
+      if (huntLeadId) {
+        pushItem({
+          key: `hunt-lead-id:${huntLeadId}`,
+          label: 'Finding ID',
+          value: huntLeadId,
+          copyValue: huntLeadId,
+          mono: true,
+        });
+      }
+    } else if (alert.ruleId || apiAlert.rule_name) {
+      const ruleDisplay = apiRule?.name || apiAlert.rule_name || alert.ruleName;
+      pushItem({
+        key: `origin:rule:${alert.ruleId ?? ruleDisplay}`,
+        label: 'Rule',
+        value: ruleDisplay,
+        copyValue: ruleDisplay,
+        mono: true,
+        linkTo: alert.ruleId ? `/rules/${alert.ruleId}/matches` : undefined,
+      });
+    }
+
+    // 4. Log sources (kept solely in Facts so it is copyable and never duplicated as header chips).
+    if (alertSources.length > 0 && !seenLabels.has('source')) {
+      const joined = alertSources.join(', ');
+      pushItem({
+        key: `sources:${joined}`,
+        label: alertSources.length > 1 ? 'Sources' : 'Source',
+        value: joined,
+        copyValue: joined,
+        mono: true,
+      });
+    }
+
+    // 5. Matched events count & time span.
+    const win = eventWindow(matchedEvents);
+    const countLabel = `${alert.matchedEventCount.toLocaleString()} ${alert.matchedEventCount === 1 ? 'event' : 'events'}`;
+    const spanText = win
+      ? win.durationMs > 0
+        ? `${countLabel} (${fmtUtc(win.first)} to ${fmtUtc(win.last)})`
+        : `${countLabel} (${fmtUtc(win.first)})`
+      : countLabel;
+    pushItem({
+      key: 'meta:matched-events',
+      label: 'Matched',
+      value: spanText,
+      mono: true,
+    });
+
+    return items;
+  }, [
+    alert,
+    alertSources,
+    apiAlert,
+    apiRule?.name,
+    canViewHunts,
+    extractedFacts,
+    huntLead?.entityType,
+    huntLead?.entityValue,
+    huntLead?.huntTitle,
+    huntLeadId,
+    isHuntFinding,
+    matchedEvents,
+    ruleDataset,
+    schemaProfile,
+  ]);
 
   if (loading) {
     return (
@@ -540,6 +955,16 @@ export function AlertDetail() {
   const entityBaselineUrl = primaryBaselineEntity
     ? `/baselines?tab=baselines&subject=${encodeURIComponent(primaryBaselineEntity)}`
     : '/baselines';
+  const deviationsSearchUrl = primaryBaselineEntity
+    ? buildDeviationSearchUrl({ primarySubject: primaryBaselineEntity, families: [] })
+    : null;
+  const triageMeta = apiAlert.triage_verdict
+    ? formatTriageSummary(apiAlert.triage_verdict, apiAlert.triage_confidence)
+    : null;
+  const showRuleSubtitle =
+    Boolean(apiAlert.rule_name?.trim()) &&
+    apiAlert.rule_name!.trim().toLowerCase() !== (headline ?? '').trim().toLowerCase() &&
+    !(isHuntFinding && apiAlert.rule_name!.trim().toLowerCase() === 'hunt finding');
 
   // Build chronological Activity list.
   const activityEntries: Array<{ key: string; at: Date; sortOrder: number; content: ReactNode }> = [
@@ -547,7 +972,20 @@ export function AlertDetail() {
       key: 'raised',
       at: alert.timestamp,
       sortOrder: 0,
-      content: 'Alert raised',
+      content:
+        isHuntFinding && canViewHunts && huntLeadId ? (
+          <>
+            Alert raised from{' '}
+            <Link
+              to={`/hunts/leads/${encodeURIComponent(huntLeadId)}`}
+              className="font-mono text-primary hover:underline"
+            >
+              hunt escalation
+            </Link>
+          </>
+        ) : (
+          'Alert raised'
+        ),
     },
   ];
   if (capabilities.cases && linkedCaseId) {
@@ -601,10 +1039,10 @@ export function AlertDetail() {
     return diff !== 0 ? diff : a.sortOrder - b.sortOrder;
   });
 
-  // Calm Baseline summary inside the Facts grid.
+  // Aligned Baseline summary cell inside the Facts card.
   const renderBaselineCell = () => {
     if (baselinesAllowed && baselineState.loading && !baselineState.baseline) {
-      return <span className="text-[12.5px] text-muted-foreground">Checking baseline...</span>;
+      return <span>Checking baseline...</span>;
     }
     const b = baselineState.baseline;
     const hasBaselineData = Boolean(b && (b.active_days > 0 || b.total_events > 0));
@@ -618,59 +1056,152 @@ export function AlertDetail() {
           ? `${activeEpisodes.length} active deviation episode${activeEpisodes.length === 1 ? '' : 's'} across ${b.active_days}d of activity.`
           : `Seen over ${b.active_days}d (${b.total_events.toLocaleString()} events), no active deviation episodes.`;
       return (
-        <span className="font-sans text-[12.5px] leading-5 text-muted-foreground">
-          {summaryText}{' '}
-          <Link to={entityBaselineUrl} className="text-primary hover:underline">
-            View baseline
-          </Link>
-        </span>
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+            {primaryBaselineEntity && (
+              <span className="inline-flex items-baseline gap-1 font-mono text-[11.5px] text-foreground">
+                {primaryBaselineEntity}
+                <CopyInlineButton
+                  value={primaryBaselineEntity}
+                  label="baseline entity"
+                  revealClassName="group-hover/baseline:opacity-100 group-focus-within/baseline:opacity-100"
+                />
+              </span>
+            )}
+            <span>{summaryText}</span>
+            <Link to={entityBaselineUrl} className="text-primary hover:underline">
+              View baseline
+            </Link>
+            {deviationsSearchUrl && (
+              <Link
+                to={deviationsSearchUrl}
+                className="text-muted-foreground hover:text-foreground hover:underline"
+              >
+                Search deviations
+              </Link>
+            )}
+          </div>
+
+          {activeEpisodes.length > 0 && (
+            <div
+              data-testid="alert-baseline-episodes"
+              className="rounded-sm border border-border/70 bg-background/50 divide-y divide-border/50"
+            >
+              {activeEpisodes.slice(0, MAX_INLINE_BASELINE_EPISODES).map((ep) => (
+                <Link
+                  key={ep.id}
+                  to={`/baselines?episode=${encodeURIComponent(ep.id)}`}
+                  className="flex items-center gap-2.5 px-2.5 py-1.5 text-[11.5px] hover:bg-card/60 transition-colors"
+                >
+                  <span className="min-w-0 flex-1 truncate text-foreground">
+                    {formatEpisodeTitle(ep.title)}
+                  </span>
+                  {typeof ep.maxSurpriseBits === 'number' && (
+                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-foreground">
+                      {formatSurpriseBits(ep.maxSurpriseBits)}
+                    </span>
+                  )}
+                  {typeof ep.deviationCount === 'number' && (
+                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                      {ep.deviationCount} sig
+                    </span>
+                  )}
+                </Link>
+              ))}
+            </div>
+          )}
+        </div>
       );
     }
 
     return (
-      <span className="font-sans text-[12.5px] leading-5 text-muted-foreground">
-        None yet for this entity, so we can&apos;t say if it&apos;s unusual.
-        {baselinesAllowed && (
-          <>
-            {' '}
-            <Link to={entityBaselineUrl} className="text-primary hover:underline">
-              View baseline
-            </Link>
-          </>
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        {primaryBaselineEntity && (
+          <span className="inline-flex items-baseline gap-1 font-mono text-[11.5px] text-foreground">
+            {primaryBaselineEntity}
+            <CopyInlineButton
+              value={primaryBaselineEntity}
+              label="baseline entity"
+              revealClassName="group-hover/baseline:opacity-100 group-focus-within/baseline:opacity-100"
+            />
+          </span>
         )}
-      </span>
+        <span>None yet for this entity, so we can&apos;t say if it&apos;s unusual.</span>
+        {baselinesAllowed && (
+          <Link to={entityBaselineUrl} className="text-primary hover:underline">
+            View baseline
+          </Link>
+        )}
+      </div>
     );
-  };
-
-  const toggleEventExpanded = (index: number) => {
-    setExpandedEvents((prev) => {
-      const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
-  };
-
-  const toggleEventRawJson = (index: number) => {
-    setRawJsonEvents((prev) => {
-      const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
   };
 
   return (
     <div className="w-full px-1 sm:px-6 pt-5 pb-6">
       {/* Header + Actions */}
       <div className="flex flex-wrap items-start gap-3 sm:gap-5">
-        <h1 className="flex-1 min-w-[240px] text-[20px] leading-[26px] font-semibold tracking-tight text-foreground break-words">
-          {headline}
-        </h1>
+        <div className="flex-1 min-w-[240px] space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-[20px] leading-[26px] font-semibold tracking-tight text-foreground break-words">
+              {headline}
+            </h1>
+            {isHuntFinding && (
+              <Badge
+                variant="outline"
+                data-testid="alert-source-badge"
+                className="font-mono text-[10.5px] border-primary/35 bg-primary/10 text-primary"
+              >
+                Hunt finding
+              </Badge>
+            )}
+            {!isHuntFinding && riskNotable && (
+              <Badge
+                variant="outline"
+                data-testid="alert-source-badge"
+                className="font-mono text-[10.5px] text-muted-foreground"
+              >
+                Risk notable
+              </Badge>
+            )}
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {showRuleSubtitle && (
+            <div className="text-[11.5px] font-mono text-muted-foreground truncate">
+              {alert.ruleId ? (
+                <Link to={`/rules/${alert.ruleId}/matches`} className="hover:text-primary hover:underline">
+                  {apiAlert.rule_name}
+                </Link>
+              ) : (
+                <span>{apiAlert.rule_name}</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          {canViewHunts && huntLeadId && (
+            <Button
+              variant={capabilities.cases && linkedCaseId ? 'outline' : 'default'}
+              asChild
+              className={cn(
+                'h-8 px-3 text-[12.5px]',
+                capabilities.cases &&
+                  linkedCaseId &&
+                  'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary',
+              )}
+            >
+              <Link
+                to={`/hunts/leads/${encodeURIComponent(huntLeadId)}`}
+                data-testid="show-hunt-escalation"
+              >
+                <Crosshair className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                Show full hunt escalation
+              </Link>
+            </Button>
+          )}
+
           {openInSearchUrl && (
-            <Button variant="outline" asChild className="h-8 px-3 text-[13px]">
+            <Button variant="outline" asChild className="h-8 px-3 text-[12.5px]">
               <Link to={openInSearchUrl} data-testid="alert-open-in-search">
                 Open in search
               </Link>
@@ -682,7 +1213,7 @@ export function AlertDetail() {
               variant="outline"
               onClick={() => void handleAcknowledge()}
               disabled={actionBusy}
-              className="h-8 px-3 text-[13px]"
+              className="h-8 px-3 text-[12.5px]"
             >
               Acknowledge
             </Button>
@@ -693,7 +1224,7 @@ export function AlertDetail() {
               variant="outline"
               onClick={() => setCloseOpen(true)}
               disabled={actionBusy}
-              className="h-8 px-3 text-[13px]"
+              className="h-8 px-3 text-[12.5px]"
             >
               Close alert
             </Button>
@@ -704,14 +1235,14 @@ export function AlertDetail() {
               variant="outline"
               disabled
               title="Reopening closed alerts is not supported yet"
-              className="h-8 px-3 text-[13px]"
+              className="h-8 px-3 text-[12.5px]"
             >
               Reopen
             </Button>
           )}
 
           {capabilities.cases && linkedCaseId ? (
-            <Button asChild className="h-8 px-3 text-[13px]">
+            <Button asChild className="h-8 px-3 text-[12.5px]">
               <Link to={`/cases/${linkedCaseId}`} data-testid="open-linked-case">
                 {caseButtonLabel}
               </Link>
@@ -719,7 +1250,7 @@ export function AlertDetail() {
           ) : (
             <AssociateCaseButton
               alertId={alert.id}
-              variant="default"
+              variant={canViewHunts && huntLeadId ? 'outline' : 'default'}
               label="Add to case"
               onAssociated={(caseInfo) => {
                 if (caseInfo) setResolvedCase(caseInfo);
@@ -754,6 +1285,14 @@ export function AlertDetail() {
                   Copy rule ID
                 </DropdownMenuItem>
               )}
+              {huntLeadId && (
+                <DropdownMenuItem
+                  density="compact"
+                  onSelect={() => void copyId('Hunt finding ID', huntLeadId)}
+                >
+                  Copy hunt finding ID
+                </DropdownMenuItem>
+              )}
               {canAssign && apiAlert.status !== 'closed' && (
                 <DropdownMenuItem
                   density="compact"
@@ -770,32 +1309,64 @@ export function AlertDetail() {
         </div>
       </div>
 
-      {/* Meta Row: consistent alert.severity, status, owner (inline picker), timestamp */}
+      {/* Meta Row: severity, status, disposition, AI triage, owner, timestamp, copyable Alert ID */}
       <div
         data-testid="alert-meta-row"
-        className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px]"
+        className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[12px]"
       >
         <span data-testid="alert-severity" className={severityTextClass(apiAlert.severity)}>
           {severityLabel(apiAlert.severity)}
         </span>
+
         <span data-testid="alert-status" className="text-foreground">
           {statusDisplay(apiAlert.status)}
         </span>
+
+        {alert.disposition && (
+          <Badge
+            variant="secondary"
+            data-testid="alert-disposition"
+            className="text-[11px] font-normal"
+          >
+            {DISPOSITION_LABELS[alert.disposition] ?? alert.disposition}
+          </Badge>
+        )}
+
+        {triageMeta && (
+          <Badge
+            variant={
+              triageMeta.tone === 'destructive'
+                ? 'destructive'
+                : triageMeta.tone === 'warning'
+                  ? 'warning'
+                  : triageMeta.tone === 'success'
+                    ? 'success'
+                    : 'outline'
+            }
+            data-testid="alert-triage-verdict"
+            className="text-[11px]"
+          >
+            AI: {triageMeta.text}
+          </Badge>
+        )}
+
         {canAssign && apiAlert.status !== 'closed' ? (
-          <button
+          <Button
             type="button"
+            variant="link"
+            size="inline"
             data-testid="alert-owner-trigger"
             onClick={() => {
               setAssignTo(apiAlert.assigned_to ?? '');
               setAssignOpen(true);
             }}
             className={cn(
-              'hover:text-primary transition-colors underline-offset-4 hover:underline',
+              'text-[12px] hover:text-primary',
               owner.isAssigned ? 'text-foreground' : 'text-muted-foreground',
             )}
           >
             {owner.detailLabel}
-          </button>
+          </Button>
         ) : (
           <span
             data-testid="alert-owner"
@@ -804,46 +1375,138 @@ export function AlertDetail() {
             {owner.detailLabel}
           </span>
         )}
+
         <span
           title={fmtFullUtc(alert.timestamp)}
-          className="text-muted-foreground tabular-nums"
+          className="font-mono text-[11.5px] text-muted-foreground tabular-nums"
         >
           {fmtHeaderTimestamp(alert.timestamp)}
         </span>
+
+        <span
+          data-testid="alert-id-chip"
+          className="inline-flex items-center gap-1 rounded border border-border/80 bg-card/60 pl-2 pr-0.5 py-0.5 font-mono text-[10.5px] text-muted-foreground"
+        >
+          <span className="select-text text-foreground/85">{alert.id}</span>
+          <CopyInlineButton
+            value={alert.id}
+            label="Alert ID"
+            alwaysVisible
+            data-testid="copy-alert-id-inline"
+          />
+        </span>
       </div>
 
+      {/* MITRE ATT&CK tags when present (kept solely here, not duplicated in Facts) */}
+      {mitreTags.length > 0 && (
+        <div
+          data-testid="alert-tags-row"
+          className="mt-2 flex flex-wrap items-center gap-1.5"
+        >
+          {mitreTags.map((tag) => (
+            <Badge
+              key={`mitre:${tag}`}
+              variant="secondary"
+              className="font-mono text-[10.5px]"
+            >
+              {tag}
+            </Badge>
+          ))}
+        </div>
+      )}
+
       {lateNote && (
-        <p data-testid="alert-late-event" className="mt-2 text-[12.5px] text-muted-foreground">
+        <p data-testid="alert-late-event" className="mt-2 text-[12px] text-muted-foreground">
           {lateNote}
         </p>
       )}
 
-      {/* Facts First (3-column clean key/value grid + calm Baseline slot) */}
-      <section aria-label="Facts" data-testid="alert-facts-grid" className="mt-6 border-t border-border">
-        <dl className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-10">
-          {facts.map((fact) => (
-            <div
-              key={`${fact.label}:${fact.field ?? fact.value}`}
-              className="flex gap-3 py-2.5 border-b border-border/60 min-w-0"
-            >
-              <dt className="w-[88px] shrink-0 text-[12px] text-muted-foreground">
+      {/* Structured Summary / Facts Card + Pixel-Aligned Baseline Row */}
+      <section
+        aria-label="Alert facts"
+        data-testid="alert-facts-grid"
+        className="mt-5 rounded-md border border-border bg-card/40 overflow-hidden"
+      >
+        <dl className="grid grid-cols-1 lg:grid-cols-2">
+          {summaryFacts.map((fact, idx) => {
+            const isTrailingOdd =
+              summaryFacts.length % 2 === 1 && idx === summaryFacts.length - 1;
+            return (
+              <div
+                key={fact.key}
+                className={cn(
+                  'group/fact grid grid-cols-[108px_minmax(0,1fr)] items-baseline gap-x-4 px-3.5 py-2 border-b border-border/60 min-w-0',
+                  isTrailingOdd
+                    ? 'lg:col-span-2'
+                    : 'lg:odd:border-r lg:odd:border-border/60',
+                )}
+              >
+              <dt
+                className="text-[11.5px] leading-5 font-medium text-muted-foreground truncate"
+                title={fact.label}
+              >
                 {fact.label}
               </dt>
-              <dd className="min-w-0 flex-1 font-mono text-[12.5px] leading-5 text-foreground break-words whitespace-pre-line">
-                {fact.value}
+              <dd className="min-w-0 flex items-baseline justify-between gap-2 text-[12px] leading-5 text-foreground">
+                <span
+                  className={cn(
+                    'min-w-0 flex-1 break-words select-text',
+                    fact.mono && 'font-mono text-[12px]',
+                    fact.multiline && 'whitespace-pre-line',
+                  )}
+                >
+                  {fact.linkTo ? (
+                    <Link to={fact.linkTo} className="text-primary hover:underline">
+                      {fact.value}
+                    </Link>
+                  ) : (
+                    fact.value
+                  )}
+                </span>
+
+                {(fact.copyValue || fact.searchUrl) && (
+                  <span className="inline-flex shrink-0 items-center gap-0.5 self-start">
+                    {fact.searchUrl && (
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        asChild
+                        className="min-h-6 min-w-6 h-6 w-6 rounded-sm text-muted-foreground hover:text-primary opacity-0 group-hover/fact:opacity-100 group-focus-within/fact:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity"
+                      >
+                        <Link
+                          to={fact.searchUrl}
+                          aria-label={`Search ${fact.label} in logs`}
+                          title={`Search ${fact.label} in logs`}
+                        >
+                          <SearchIcon className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+                        </Link>
+                      </Button>
+                    )}
+                    {fact.copyValue && (
+                      <CopyInlineButton
+                        value={fact.copyValue}
+                        label={fact.label}
+                        revealClassName="group-hover/fact:opacity-100 group-focus-within/fact:opacity-100"
+                      />
+                    )}
+                  </span>
+                )}
               </dd>
             </div>
-          ))}
+            );
+          })}
 
-          {/* Single calm Baseline slot */}
+          {/* Full-width Baseline row aligned to identical 108px label grid & leading-5 baseline */}
           <div
             data-testid="alert-baseline-slot"
-            className="flex gap-3 py-2.5 border-b border-border/60 min-w-0"
+            className="group/baseline lg:col-span-2 grid grid-cols-[108px_minmax(0,1fr)] items-baseline gap-x-4 px-3.5 py-2.5 min-w-0 bg-background/25"
           >
-            <dt className="w-[88px] shrink-0 text-[12px] text-muted-foreground">
+            <dt className="text-[11.5px] leading-5 font-medium text-muted-foreground">
               Baseline
             </dt>
-            <dd className="min-w-0 flex-1">{renderBaselineCell()}</dd>
+            <dd className="min-w-0 text-[12px] leading-5 text-muted-foreground">
+              {renderBaselineCell()}
+            </dd>
           </div>
         </dl>
       </section>
@@ -859,110 +1522,14 @@ export function AlertDetail() {
         </div>
       )}
 
-      {/* Events Section (closed by default) */}
-      <section className="mt-7">
-        <div className="border-b border-border pb-2 flex flex-wrap items-baseline gap-3">
-          <h2 className="text-[13.5px] font-semibold text-foreground">Events</h2>
-          <span data-testid="alert-events-summary" className="text-[12px] text-muted-foreground">
-            {matchedEvents.length > 0
-              ? `${alert.matchedEventCount.toLocaleString()} matched, ${matchedEvents.length.toLocaleString()} kept as a sample`
-              : `${alert.matchedEventCount.toLocaleString()} matched`}
-          </span>
-        </div>
-
-        {retro && (
-          <div className="mt-2.5">
-            <RetroMatchStrip match={retro} />
-          </div>
-        )}
-
-        {matchedEvents.length === 0 ? (
-          <p className="py-4 text-[12.5px] text-muted-foreground">
-            No sample events were kept for this alert.
-          </p>
-        ) : (
-          <div>
-            {matchedEvents.map((ev, idx) => {
-              const isOpen = expandedEvents.has(idx);
-              const showRaw = rawJsonEvents.has(idx);
-              const summary = extractEventSummary(ev, alert.timestamp);
-              const flatFields = isOpen ? flattenEventFields(ev) : [];
-
-              return (
-                <div
-                  key={idx}
-                  data-testid="alert-event-row"
-                  className="border-b border-border/60"
-                >
-                  <button
-                    type="button"
-                    aria-expanded={isOpen}
-                    onClick={() => toggleEventExpanded(idx)}
-                    className="w-full min-h-[44px] py-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-left hover:bg-muted/30 transition-colors"
-                  >
-                    <ChevronRight
-                      aria-hidden="true"
-                      strokeWidth={1.5}
-                      className={cn(
-                        'h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform',
-                        isOpen && 'rotate-90',
-                      )}
-                    />
-                    <span className="font-mono text-[12px] tabular-nums text-muted-foreground">
-                      {summary.time}
-                    </span>
-                    <span className="font-mono text-[12px] text-foreground">
-                      {summary.action}
-                    </span>
-                    {summary.context && (
-                      <span className="text-[12.5px] text-muted-foreground">
-                        {summary.context}
-                      </span>
-                    )}
-                  </button>
-
-                  {isOpen && (
-                    <div
-                      data-testid="alert-event-expanded"
-                      className="pb-4 pl-6 pt-1 space-y-1 font-mono text-[12px] leading-[22px]"
-                    >
-                      {flatFields.map(([key, val]) => (
-                        <div key={key} className="flex gap-4 min-w-0">
-                          <span className="w-[168px] shrink-0 text-muted-foreground truncate" title={key}>
-                            {key}
-                          </span>
-                          <span className="min-w-0 flex-1 text-foreground break-words">
-                            {val}
-                          </span>
-                        </div>
-                      ))}
-
-                      <div className="pt-1.5 font-sans">
-                        <button
-                          type="button"
-                          onClick={() => toggleEventRawJson(idx)}
-                          className="text-[12.5px] text-primary hover:underline"
-                        >
-                          {showRaw ? 'Hide raw JSON' : 'Raw JSON'}
-                        </button>
-                      </div>
-
-                      {showRaw && (
-                        <pre
-                          data-testid="alert-event-raw-json"
-                          className="mt-2 rounded-md border border-border bg-card p-3 overflow-x-auto font-mono text-[11.5px] leading-5 text-foreground"
-                        >
-                          {JSON.stringify(ev, null, 2)}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+      {/* Horizontally Scrollable Events Table + Copy Buttons + Inline Field/JSON Inspector */}
+      <AlertEventsTable
+        key={alert.id}
+        events={matchedEvents}
+        matchedEventCount={alert.matchedEventCount}
+        fallbackDate={alert.timestamp}
+        retroBanner={retro ? <RetroMatchStrip match={retro} /> : undefined}
+      />
 
       {/* Why it fired */}
       {(alert.ruleId || ruleQuery) && (
@@ -983,7 +1550,7 @@ export function AlertDetail() {
 
           <div className="pt-3">
             {ruleQuery ? (
-              <RuleLogicBlock code={ruleQuery} />
+              <RuleLogicBlock code={ruleQuery} copyable />
             ) : ruleState === 'loading' ? (
               <p className="text-[12.5px] text-muted-foreground">Loading rule logic...</p>
             ) : (
@@ -1101,13 +1668,15 @@ export function AlertDetail() {
                 className="flex items-center gap-2 text-[11.5px] text-destructive"
               >
                 <span>Could not load users: {assignees.error}</span>
-                <button
+                <Button
                   type="button"
+                  variant="link"
+                  size="inline"
                   onClick={assignees.retry}
-                  className="underline underline-offset-2 hover:text-foreground"
+                  className="text-destructive hover:text-foreground underline underline-offset-2"
                 >
                   Retry
-                </button>
+                </Button>
               </div>
             )}
           </div>

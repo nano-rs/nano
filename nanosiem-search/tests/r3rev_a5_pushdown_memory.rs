@@ -112,6 +112,9 @@ fn stages_for(q: &str) -> Vec<Command> {
 }
 
 fn run(label: &str, stages: &[Command], result_limit: usize) -> (u64, u64, usize, bool, bool) {
+    // The default budget grows with host memory; these tests are about 256 MiB.
+    // Callers hold MEASURE_LOCK, so no other test reads the environment now.
+    std::env::set_var("NANO_OCSF_GEAR2_MAX_RESULT_BYTES", "256MB");
     let now_ms = 1_770_000_000_000i64;
     let segs = wide_segments(now_ms);
     let base = rss_mb();

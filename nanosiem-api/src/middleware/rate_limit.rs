@@ -88,6 +88,10 @@ pub struct RateLimitConfig {
     pub marketplace_preview_provider_max_requests: u32,
     /// Time window for marketplace enrichment previews.
     pub marketplace_preview_window_seconds: u64,
+    /// Max inbound GitHub webhook requests per IP in the time window (NAN-6442).
+    pub github_webhook_max_requests: u32,
+    /// Time window for inbound GitHub webhook rate limiting.
+    pub github_webhook_window_seconds: u64,
 }
 
 impl Default for RateLimitConfig {
@@ -120,6 +124,8 @@ impl Default for RateLimitConfig {
             marketplace_preview_principal_max_requests: 6, // 6 sandbox runs per principal
             marketplace_preview_provider_max_requests: 30, // 30 runs per provider across principals
             marketplace_preview_window_seconds: 60, // per minute
+            github_webhook_max_requests: 60,        // 60 webhook deliveries per IP
+            github_webhook_window_seconds: 60,      // per minute
         }
     }
 }
@@ -228,6 +234,14 @@ impl RateLimitState {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60),
+            github_webhook_max_requests: std::env::var("RATE_LIMIT_GITHUB_WEBHOOK_MAX")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+            github_webhook_window_seconds: std::env::var("RATE_LIMIT_GITHUB_WEBHOOK_WINDOW_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
         };
         Self::new(pool, config)
     }
@@ -577,9 +591,19 @@ pub async fn kafka_probe_rate_limit_middleware(
     }
 }
 
-/// Rate-limit detection-as-code target connection tests (NAN-2064).
+fn detection_code_probe_target(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed
+        .strip_suffix("/test")
+        .or_else(|| trimmed.strip_suffix("/sync"))
+        .and_then(|p| p.rsplit('/').next())
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or("unknown")
+}
+
+/// Rate-limit detection-as-code target connection tests & manual Git syncs (NAN-2064, NAN-6442).
 ///
-/// The endpoint decrypts a stored GitHub PAT and spends third-party API budget.
+/// The endpoint decrypts a stored GitHub credential and spends third-party API budget.
 /// Buckets include the target ID and distinguish an interactive user from each
 /// delegated API key so one credential cannot exhaust another's allowance.
 pub async fn detection_code_probe_rate_limit_middleware(
@@ -587,14 +611,7 @@ pub async fn detection_code_probe_rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response<Body> {
-    let target = req
-        .uri()
-        .path()
-        .trim_end_matches('/')
-        .strip_suffix("/test")
-        .and_then(|path| path.rsplit('/').next())
-        .filter(|segment| !segment.is_empty())
-        .unwrap_or("unknown");
+    let target = detection_code_probe_target(req.uri().path());
 
     let (category, principal) = match req.extensions().get::<crate::middleware::AuthContext>() {
         Some(auth) => match auth.api_key_id {
@@ -737,6 +754,45 @@ pub async fn marketplace_preview_rate_limit_middleware(
     }
 }
 
+/// Rate-limit inbound GitHub webhook deliveries per source IP (NAN-6442).
+///
+/// Prevents unauthenticated webhook floods from triggering repeated PostgreSQL
+/// decryption queries before signature verification rejects the request.
+pub async fn github_webhook_rate_limit_middleware(
+    State(state): State<RateLimitState>,
+    req: Request,
+    next: Next,
+) -> Response<Body> {
+    let ip = extract_client_ip(&req);
+    match state
+        .check(
+            "github_webhook_ip",
+            &ip,
+            state.config.github_webhook_window_seconds,
+            state.config.github_webhook_max_requests,
+        )
+        .await
+    {
+        Ok(_) => next.run(req).await,
+        Err(retry_after) => {
+            tracing::warn!(%ip, "Inbound GitHub webhook rate limit exceeded");
+            let error = RateLimitError {
+                error: "Too many webhook requests. Please try again later.".to_string(),
+                retry_after_seconds: retry_after,
+            };
+            let body = serde_json::to_string(&error)
+                .unwrap_or_else(|_| r#"{"error":"Too many requests"}"#.to_string());
+
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("Content-Type", "application/json")
+                .header("Retry-After", retry_after.to_string())
+                .body(Body::from(body))
+                .unwrap()
+        }
+    }
+}
+
 /// The upload bucket for a request: the authenticated principal (API key id
 /// for a key, user id otherwise), falling back to the client address only
 /// when no AuthContext is present.
@@ -862,6 +918,29 @@ mod tests {
         assert_eq!(config.marketplace_preview_principal_max_requests, 6);
         assert_eq!(config.marketplace_preview_provider_max_requests, 30);
         assert_eq!(config.marketplace_preview_window_seconds, 60);
+        assert_eq!(config.github_webhook_max_requests, 60);
+        assert_eq!(config.github_webhook_window_seconds, 60);
+    }
+
+    #[test]
+    fn detection_code_probe_target_strips_both_test_and_sync_suffixes() {
+        assert_eq!(
+            detection_code_probe_target("/api/detection-code-targets/target-1/test"),
+            "target-1"
+        );
+        assert_eq!(
+            detection_code_probe_target("/api/git/integrations/int-42/test"),
+            "int-42"
+        );
+        assert_eq!(
+            detection_code_probe_target("/api/git/integrations/int-42/sync"),
+            "int-42"
+        );
+        assert_eq!(
+            detection_code_probe_target("/api/git/integrations/int-42/sync/"),
+            "int-42"
+        );
+        assert_eq!(detection_code_probe_target("/sync"), "unknown");
     }
 
     /// Dan's shared-egress rule (security review 2026-11-08): distinct

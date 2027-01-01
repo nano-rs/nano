@@ -3261,11 +3261,12 @@ mod tests {
         assert!(fallback.contains(&format!("AND (ls.enabled OR NOT {rule})")), "{fallback}\n{rule}");
     }
 
-    /// NAN-6314: `run` opens a starting node once `hydrate_once` succeeds. Needs a migrated test
-    /// database (`ASTRA_R2_PG_URL`).
+    /// NAN-6314: `run` opens a starting node once `hydrate_once` succeeds. Needs a test
+    /// database (`NANOSIEM_TEST_DATABASE_URL`).
     #[tokio::test]
     async fn a_node_starts_from_a_snapshot_with_a_refused_program() {
-        let Ok(url) = std::env::var("ASTRA_R2_PG_URL") else { return };
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("cpsync").await else { return };
+        let url = test_db.url.clone();
         // One connection, so that the temporary table hides the real one.
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
         sqlx::query(
@@ -3395,10 +3396,11 @@ mod tests {
     }
 
     /// The same with the real table, with and without the columns of migration 425. Needs a test
-    /// database (`ASTRA_R2_PG_URL`).
+    /// database (`NANOSIEM_TEST_DATABASE_URL`).
     #[tokio::test]
     async fn nan_6368_otel_retention_is_read_from_postgres() {
-        let Ok(url) = std::env::var("ASTRA_R2_PG_URL") else { return };
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("cpsync").await else { return };
+        let url = test_db.url.clone();
         // One connection, so that the temporary table hides the real one.
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
         let dir = tempfile::tempdir().unwrap();

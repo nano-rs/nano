@@ -8,7 +8,7 @@
 //! copy: every send carries a body-derived `Idempotency-Key`, which NanoStore dedupes on.
 //! Routine events have no outbox: what an outage costs is pinned here too.
 //!
-//! Needs a throwaway Postgres in `R2FIX_PG_URL` (skipped otherwise). The outage lasts
+//! Needs a test Postgres in `NANOSIEM_TEST_DATABASE_URL` (skipped otherwise). The outage lasts
 //! `FABLE1_OUTAGE_SECS` seconds (default 10).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -28,11 +28,11 @@ async fn start_ingest(listener: std::net::TcpListener, stall_event: Option<Uuid>
     let server = MockServer::builder().listener(listener).start().await;
     if let Some(id) = stall_event {
         // The first delivery of this event is received and then answered after the client's
-        // 5 s timeout: it landed, but the emitter never sees the ack.
+        // timeout: it landed, but the emitter never sees the ack.
         Mock::given(method("POST"))
             .and(path("/ingest"))
             .and(body_string_contains(id.to_string()))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(7)))
+            .respond_with(ResponseTemplate::new(200).set_delay(super::emitter::NANO_INGEST_HTTP_TIMEOUT + Duration::from_secs(2)))
             .up_to_n_times(1)
             .with_priority(1)
             .mount(&server)
@@ -97,10 +97,11 @@ fn critical(n: usize) -> AuditEvent {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fable1_audit_outbox_survives_ingest_outage_and_stall_without_drops_or_duplicates() {
-    let Ok(pg_url) = std::env::var("R2FIX_PG_URL") else {
-        eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+    let Ok(test_db) = nanosiem_test_db::PgDatabase::create("outbox").await else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let pg_url = test_db.url.clone();
     let outage = Duration::from_secs(
         std::env::var("FABLE1_OUTAGE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10),
     );
@@ -157,7 +158,8 @@ async fn fable1_audit_outbox_survives_ingest_outage_and_stall_without_drops_or_d
     let server = start_ingest(listener, Some(stalled.event_id)).await;
     ids.push(stalled.event_id);
     let out = emitter.emit_durable(&stalled).await.unwrap();
-    assert!(matches!(out, DurableOutcome::Deferred { .. }), "stalled delivery must defer: {out:?}");
+    // The emitter gives up on the first request and retries it at once with the same key.
+    assert!(matches!(out, DurableOutcome::Delivered), "the retry must deliver: {out:?}");
 
     // 4. Drain until every critical event is delivered.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -199,7 +201,12 @@ async fn fable1_audit_outbox_survives_ingest_outage_and_stall_without_drops_or_d
     // Routine events have no outbox: the ones emitted during the outage never arrive.
     let delivered: HashSet<String> = keys_per_event.keys().cloned().collect();
     let lost = routine_lost.iter().filter(|r| !delivered.contains(&r.to_string())).count();
-    assert_eq!(lost, routine_lost.len(), "routine events are fire-and-forget (documented loss)");
+    // The emitter retries them for a few seconds, so the last ones may outlive the outage. The
+    // first one cannot, and none is stored twice.
+    assert!(!delivered.contains(&routine_lost[0].to_string()), "routine events are fire-and-forget (documented loss)");
+    for (id, keys) in &keys_per_event {
+        assert_eq!(keys.len(), 1, "event {id} would be stored more than once: {keys:?}");
+    }
     eprintln!(
         "fable1 audit outage: {} critical events delivered once each over {} requests; {} routine events lost during a {:?} outage",
         ids.len(),

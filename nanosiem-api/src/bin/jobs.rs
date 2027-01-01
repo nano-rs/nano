@@ -64,6 +64,7 @@ impl LeaderHooks for JobsLeaderTasks {
         // them without exiting.
         let mut started = self.state.start_leader_schedulers().await;
         started.push(spawn_bulk_feed_scheduler(&self.state));
+        started.push(spawn_git_integration_poll_scheduler(&self.state));
         self.handles = self.state.supervise_tasks("leader_scheduler", started);
         set_jobs_leader(true);
     }
@@ -72,6 +73,125 @@ impl LeaderHooks for JobsLeaderTasks {
         set_jobs_leader(false);
         abort_and_await_leader_tasks(&mut self.handles).await;
     }
+}
+
+/// Leader-only periodic poll scheduler for Unified Customer Git Integration (NAN-6442).
+///
+/// Polls the single enabled `git_integrations` row every 15 minutes (900s,
+/// overridable via `NANO_GIT_SYNC_POLL_INTERVAL_SECS` clamped `[60, 86400]`) so
+/// NAT / private-network deployments stay synchronized with zero inbound ingress.
+/// Stays alive in air-gap mode until shutdown so leader task supervision stays healthy.
+fn spawn_git_integration_poll_scheduler(state: &AppState) -> tokio::task::JoinHandle<()> {
+    let pool = state.pool.clone();
+    let crypto = (*state.encryption_service).clone();
+    let git_credentials = (*state.git_credentials).clone();
+    let log_source_service = state.log_source_service.clone();
+    let shutdown = state.shutdown_token();
+    let airgap = state.config.airgap;
+    let poll_secs = std::env::var("NANO_GIT_SYNC_POLL_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| s.clamp(60, 86_400))
+        .unwrap_or(900);
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip immediate tick on process startup so boot stays quiet; first poll after `poll_secs`.
+        interval.tick().await;
+        tracing::info!(
+            airgap,
+            poll_secs,
+            "Customer Git integration poll scheduler started"
+        );
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("Customer Git integration poll scheduler stopping on shutdown");
+                    break;
+                }
+                _ = interval.tick() => {
+                    let engine = nanosiem_api::git_sync::GitSyncEngine::with_credentials(
+                        pool.clone(),
+                        crypto.clone(),
+                        git_credentials.clone(),
+                    );
+                    // Unconditionally prune expired webhook deliveries (>7d) and expired
+                    // GitHub App manifest CSRF states on every poll tick.
+                    let _ = engine
+                        .repository()
+                        .prune_webhook_deliveries(
+                            chrono::Utc::now() - chrono::Duration::days(7),
+                        )
+                        .await;
+                    let _ = engine
+                        .repository()
+                        .prune_expired_manifest_states()
+                        .await;
+
+                    if airgap || nanosiem_core::ai_provider::airgap_mode_enabled() {
+                        continue;
+                    }
+                    match engine.repository().find_active().await {
+                        Ok(Some(integration)) => {
+                            if !integration.has_credentials
+                                && integration.auth_mode
+                                    != nanosiem_core::git_integration::GitAuthMode::GithubAppManaged
+                            {
+                                continue;
+                            }
+                            let pull_future = tokio::time::timeout(
+                                std::time::Duration::from_secs(300),
+                                engine.pull_sync(
+                                    &integration,
+                                    nanosiem_core::git_integration::GitSyncTrigger::Poll,
+                                ),
+                            );
+                            tokio::select! {
+                                _ = shutdown.cancelled() => {
+                                    tracing::info!("Customer Git integration poll interrupted by shutdown");
+                                    break;
+                                }
+                                timed = pull_future => match timed {
+                                    Ok(Ok(report)) => {
+                                        if report.active_etch_updated {
+                                            nanosiem_api::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_best_effort(
+                                                &pool,
+                                                &log_source_service,
+                                                "git_sync_poll_etch_update",
+                                            )
+                                            .await;
+                                        }
+                                        tracing::info!(
+                                            integration_id = %integration.id,
+                                            commit_sha = %report.commit_sha,
+                                            rules_created = report.rules_created,
+                                            rules_updated = report.rules_updated,
+                                            "Scheduled customer Git pull sync completed"
+                                        );
+                                    }
+                                    Ok(Err(err)) => tracing::warn!(
+                                        integration_id = %integration.id,
+                                        error = %err,
+                                        "Scheduled customer Git pull sync failed"
+                                    ),
+                                    Err(_) => tracing::warn!(
+                                        integration_id = %integration.id,
+                                        "Scheduled customer Git pull sync timed out after 300s"
+                                    ),
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => tracing::warn!(
+                            error = %err,
+                            "Customer Git poll scheduler failed to check active integration"
+                        ),
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Leader-only periodic scheduler for installed declarative BulkFeeds (P1-7).

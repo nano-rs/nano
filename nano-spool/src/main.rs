@@ -2554,14 +2554,14 @@ fn main() -> Result<()> {
     // nothing else may run in that process.
     ocsf_forge::vrl_sandbox::run_worker_if_requested();
     nano_spool::install_rjem_allocator_hooks!();
+    // Phase 1 Hybrid PQC TLS: install the aws-lc-rs provider (X25519MLKEM768 preferred
+    // unless NANO_TLS_POST_QUANTUM=false) before any runtime/reqwest/sqlx TLS client is constructed.
+    nano_spool::internal_tls::install_default_crypto_provider();
     let (runtime, worker_threads, max_blocking_threads) = build_bounded_tokio_runtime()?;
     runtime.block_on(async_main(worker_threads, max_blocking_threads))
 }
 
 async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Result<()> {
-    // Phase 1 Hybrid PQC TLS: install the aws-lc-rs provider (X25519MLKEM768 preferred
-    // unless NANO_TLS_POST_QUANTUM=false) before any reqwest/sqlx TLS client is constructed.
-    nano_spool::internal_tls::install_default_crypto_provider();
     // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
     let _sentry_guard = nano_spool::sentry_telemetry::init_from_env("nano-spool");
     {

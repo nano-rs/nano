@@ -132,6 +132,7 @@ fn test_validate_realtime_rule_simple_filter() {
         source_repo_url: None,
         alert_cooldown_minutes: None,
         baseline_version: None,
+        canary_events: None,
     };
 
     assert!(DetectionService::validate_realtime_rule_static(&rule).is_ok());
@@ -176,6 +177,7 @@ fn test_validate_realtime_rule_with_aggregation() {
         source_repo_url: None,
         alert_cooldown_minutes: None,
         baseline_version: None,
+        canary_events: None,
     };
 
     let result = DetectionService::validate_realtime_rule_static(&rule);
@@ -224,6 +226,7 @@ fn test_validate_realtime_rule_with_join() {
         source_repo_url: None,
         alert_cooldown_minutes: None,
         baseline_version: None,
+        canary_events: None,
     };
 
     let result = DetectionService::validate_realtime_rule_static(&rule);
@@ -272,6 +275,7 @@ fn test_validate_realtime_rule_without_risk_entity() {
         source_repo_url: None,
         alert_cooldown_minutes: None,
         baseline_version: None,
+        canary_events: None,
     };
 
     // Should succeed with auto-detection

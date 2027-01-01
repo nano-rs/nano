@@ -8,7 +8,7 @@ import type {
   CloudDossierAssumeHop,
   CloudDossierKeyAction,
 } from '@/lib/api/types';
-import { CloudCard, cloudSevTone } from '../cloud-overview/shared';
+import { CloudCard, cloudSevTone, formatCloudTime } from '../cloud-overview/shared';
 
 interface AssumeRoleChainProps {
   chain: CloudDossierAssumeChain;
@@ -62,7 +62,7 @@ export function AssumeRoleChain({
             <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground/80 mb-2">
               Key actions along the chain
             </div>
-            <div className="space-y-1">
+            <div className="space-y-1 max-h-[260px] overflow-y-auto pr-1">
               {chain.key_actions.map((a, i) => (
                 <KeyActionRow
                   key={`${a.at}-${i}`}
@@ -202,9 +202,15 @@ function AssumeArrow({
   sessionName: string;
   calls: number;
 }) {
+  const { display: atDisplay, full: atFull } = formatCloudTime(at);
   return (
     <div className="flex flex-col items-center justify-center px-2 py-2 shrink-0 w-[130px]">
-      <div className="text-[9.5px] font-mono text-muted-foreground/70 tabular-nums mb-1">{at}</div>
+      <div
+        className="text-[9.5px] font-mono text-muted-foreground/70 tabular-nums whitespace-nowrap mb-1"
+        title={atFull || undefined}
+      >
+        {atDisplay}
+      </div>
       <div className="w-full flex items-center">
         <span className="h-px flex-1 bg-gradient-to-r from-border to-[oklch(68%_0.18_28)]" />
         <svg viewBox="0 0 16 16" className="w-3 h-3 text-[oklch(68%_0.18_28)] shrink-0" fill="currentColor">
@@ -238,25 +244,33 @@ function KeyActionRow({
   onPivotTarget?: (target: string) => void;
 }) {
   const tone = cloudSevTone(action.severity);
+  const { display: atDisplay, full: atFull } = formatCloudTime(action.at);
   return (
-    <div className="grid grid-cols-[52px_auto_1fr_auto] items-center gap-2 text-[12px] py-[3px] px-2 rounded-sm hover:bg-foreground/[0.03] font-mono">
-      <span className="text-muted-foreground/80 tabular-nums text-[11.5px] shrink-0 whitespace-nowrap">
-        {action.at}
+    <div className="flex items-center gap-2 text-[12px] py-[3px] px-2 rounded-sm hover:bg-foreground/[0.03] font-mono min-w-0">
+      <span
+        className="w-[64px] text-muted-foreground/80 tabular-nums text-[11.5px] shrink-0 whitespace-nowrap"
+        title={atFull || undefined}
+      >
+        {atDisplay}
       </span>
-      {onPivotPrincipal && action.role ? (
-        <button
-          onClick={() => onPivotPrincipal(action.role)}
-          className="text-muted-foreground/90 text-[11.5px] shrink-0 whitespace-nowrap hover:text-primary hover:underline text-left"
-          title={`Open dossier for ${action.role}`}
-        >
-          {action.role}
-        </button>
-      ) : (
-        <span className="text-muted-foreground/90 text-[11.5px] shrink-0 whitespace-nowrap">
-          {action.role}
-        </span>
-      )}
-      <span className="min-w-0 flex items-center gap-2 overflow-hidden">
+      {action.role &&
+        (onPivotPrincipal ? (
+          <button
+            onClick={() => onPivotPrincipal(action.role)}
+            className="text-muted-foreground/90 text-[11.5px] max-w-[140px] min-w-0 truncate whitespace-nowrap hover:text-primary hover:underline text-left"
+            title={`Open dossier for ${action.role}`}
+          >
+            {action.role}
+          </button>
+        ) : (
+          <span
+            className="text-muted-foreground/90 text-[11.5px] max-w-[140px] min-w-0 truncate whitespace-nowrap"
+            title={action.role}
+          >
+            {action.role}
+          </span>
+        ))}
+      <span className="flex-1 min-w-0 flex items-center gap-1.5 overflow-hidden">
         {onPivotAction ? (
           <button
             onClick={() => onPivotAction(action.action)}
@@ -266,7 +280,9 @@ function KeyActionRow({
             {action.action}
           </button>
         ) : (
-          <span className="text-primary text-[11.5px] truncate min-w-0">{action.action}</span>
+          <span className="text-primary text-[11.5px] truncate min-w-0" title={action.action}>
+            {action.action}
+          </span>
         )}
         {action.target && (
           <>
@@ -280,7 +296,7 @@ function KeyActionRow({
                 {action.target}
               </button>
             ) : (
-              <span className="text-foreground truncate text-[11.5px] min-w-0">
+              <span className="text-foreground truncate text-[11.5px] min-w-0" title={action.target}>
                 {action.target}
               </span>
             )}

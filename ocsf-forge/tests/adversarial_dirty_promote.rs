@@ -45,6 +45,7 @@ fn mixed_3dialect_win_av_samples() -> Vec<String> {
 
 #[tokio::test]
 async fn fixture1_mixed_3dialect_win_av_kv_forges_validates_and_parses_yaml() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let samples = mixed_3dialect_win_av_samples();
     let engine = ForgeEngine::offline(ForgeConfig::default());
     let artifact = engine
@@ -104,6 +105,7 @@ async fn fixture1_mixed_3dialect_win_av_kv_forges_validates_and_parses_yaml() {
 
 #[test]
 fn fixture2_llm_quirk_ir_torture_normalize_contract_guards_and_deep_grounding() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let contract = OcsfContract::v1_10_0();
 
     // A. Deep Round-1 Grounding Card for 2004 must include `evidences.*` paths AND nested rules
@@ -264,6 +266,7 @@ fn fixture2_llm_quirk_ir_torture_normalize_contract_guards_and_deep_grounding() 
 
 #[test]
 fn fixture3_sparse_partial_subobjects_prune_while_dead_bindings_trigger_sem006() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let contract = OcsfContract::v1_10_0();
     let samples: Vec<String> = (0..8)
         .map(|i| {
@@ -373,6 +376,7 @@ fn fixture3_sparse_partial_subobjects_prune_while_dead_bindings_trigger_sem006()
 
 #[tokio::test]
 async fn fixture4_multiplexed_panos_dirty_csv_with_midbatch_header() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let mut samples = vec![
         "1,2026/11/28 16:00:01,001801001,TRAFFIC,end,2561,2026/11/28 16:00:01,10.1.1.10,198.51.100.20,0.0.0.0,0.0.0.0,allow-web,corp\\alice,,ssl,vsys1,trust,untrust,ethernet1/1,ethernet1/2,log-fwd,2026/11/28 16:00:01,1001,1,51234,443,0,0,0x19,tcp,allow,4096,1024,3072,12,2026/11/28 16:00:00,1,any,0,1001,0x0,US,US,0,5,7,tcp-fin".to_string(),
         "1,2026/11/28 16:00:02,001801001,TRAFFIC,end,2561,2026/11/28 16:00:02,10.1.1.11,198.51.100.21,0.0.0.0,0.0.0.0,allow-web,corp\\bob,,dns,vsys1,trust,untrust,ethernet1/1,ethernet1/2,log-fwd,2026/11/28 16:00:02,1002,1,51235,53,0,0,0x19,udp,allow,512,256,256,2,2026/11/28 16:00:01,1,any,0,1002,0x0,US,US,0,1,1,aged-out".to_string(),
@@ -439,6 +443,7 @@ fn fixture5_syslog_cef_leef2_and_stage1_stage3_framing_parity() {
 
 #[tokio::test]
 async fn fixture6_dialect4_drift_repair_preserves_v1_goldens_and_field_retention() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let v1_samples = mixed_3dialect_win_av_samples();
     let engine = ForgeEngine::offline(ForgeConfig::default());
     let v1_artifact = engine
@@ -473,6 +478,7 @@ async fn fixture6_dialect4_drift_repair_preserves_v1_goldens_and_field_retention
 
 #[tokio::test]
 async fn fixture7_multiplexed_nested_sase_json_passes_offline_5_gates() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let samples = vec![
         r#"{"event_kind":"ztna_auth","event_id":"tt-auth-5000","observed_at":"2026-11-28T18:10:00.120Z","severity":"info","outcome":"ALLOW","reason":"","principal":{"email":"alice.chen@acme.io","user_id":"u-1042"},"client":{"ip":"198.51.100.14","geo_city":"New York","geo_country":"US"},"endpoint":{"hostname":"mbp-alice.corp.local","os_name":"macOS 15.2"},"auth":{"protocol":"OIDC","mfa_verified":true,"target_app":"github-enterprise"}}"#.to_string(),
         r#"{"event_kind":"ztna_auth","event_id":"tt-auth-5001","observed_at":"2026-11-28T18:10:06.120Z","severity":"high","outcome":"DENY","reason":"invalid_mfa_challenge","principal":{"email":"admin@acme.io","user_id":"u-0001"},"client":{"ip":"185.220.101.33","geo_city":"","geo_country":""},"endpoint":{"hostname":"","os_name":""},"auth":{"protocol":"Password","mfa_verified":false,"target_app":"okta-admin"}}"#.to_string(),
@@ -533,6 +539,7 @@ async fn fixture7_multiplexed_nested_sase_json_passes_offline_5_gates() {
 
 #[tokio::test]
 async fn fixture8_classic_multiline_wineventlog_section_kv_passes_offline_5_gates() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let base = vec![
         "11/28/2026 02:54:32 PM\n\
 LogName=Security\n\
@@ -737,6 +744,7 @@ Process Information:\n\
 
 #[tokio::test]
 async fn fixture9_proofpoint_pod_deep_email_json_passes_offline_5_gates() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let base = vec![
         r#"{"guid":"aOH73jx-Jt3cX8BzsgT0mtadA3boGiIG","ts":"2026-11-28T10:15:32.124586-0500","connection":{"protocol":"smtp:smtp","ip":"40.107.215.72","host":"mail-sgaapc01on2072.outbound.protection.outlook.com","sid":"3j6jew035h","resolveStatus":"ok","helo":"apc01-sg2.outbound.protection.outlook.com","country":"us","tls":{"inbound":{"version":"TLSv1.2","cipher":"ECDHE-RSA-AES256-GCM-SHA384","cipherBits":256}}},"envelope":{"from":"billing@vendor-evil.example","rcpts":["cfo@acme.io"]},"msg":{"sizeBytes":48210,"header":{"from":["Billing <billing@vendor-evil.example>"],"to":["cfo@acme.io"],"subject":["URGENT: Overdue Wire Invoice #98234"],"message_id":["<20261128101530.98234@vendor-evil.example>"]},"normalizedHeader":{"from":"billing@vendor-evil.example","to":"cfo@acme.io","subject":"URGENT: Overdue Wire Invoice #98234","message_id":"<20261128101530.98234@vendor-evil.example>"}},"msgParts":[{"structureId":"1","labeledMime":"text/plain","detectedExt":"txt","sizeDecodedBytes":412,"md5":"d41d8cd98f00b204e9800998ecf8427e","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},{"structureId":"2","labeledMime":"application/pdf","labeledName":"Invoice_98234.pdf","detectedExt":"pdf","sizeDecodedBytes":34120,"md5":"5d41402abc4b2a76b9719d911017c592","sha256":"cf23df2207d99a74fbe169e3eba035e633b65d9471040e82f0eb3e1b88ba828b","urls":[{"url":"http://evil-track.example/login","domain":"evil-track.example"}]}],"filter":{"disposition":"quarantine","qid":"27PNO8ta032355","routes":["Inbound_Default"],"modules":{"spam":{"disposition":"spam","score":85},"phish":{"disposition":"phish","triggeredRule":"CredentialHarvesting_Gen","score":95},"spf":{"result":"fail","domain":"vendor-evil.example"},"dkimv":{"result":"none","domain":""},"dmarc":{"filterdResult":"reject"}},"quarantine":{"folder":"Phish","module":"phish","rule":"CredentialHarvesting_Gen"}},"pps":{"cid":"acme_hosted","agent":"m0169160.ppops.net"}}"#.to_string(),
         r#"{"guid":"bPI84ky-Ku4dY9CatgU1nubeB4cpHjJH","ts":"2026-11-28T10:18:11.004210-0500","connection":{"protocol":"smtp:smtp","ip":"198.51.100.45","host":"mail-relay.partner.example","sid":"3j6jew099k","resolveStatus":"ok","helo":"mail-relay.partner.example","country":"gb","tls":{"inbound":{"version":"TLSv1.3","cipher":"TLS_AES_256_GCM_SHA384","cipherBits":256}}},"envelope":{"from":"alice@partner.example","rcpts":["bob@acme.io","carol@acme.io"]},"msg":{"sizeBytes":4820,"header":{"from":["alice@partner.example"],"to":["bob@acme.io","carol@acme.io"],"subject":["Q4 Contract Redlines"],"message_id":["<20261128101810.redline@partner.example>"]},"normalizedHeader":{"from":"alice@partner.example","to":"bob@acme.io","subject":"Q4 Contract Redlines","message_id":"<20261128101810.redline@partner.example>"}},"msgParts":[{"structureId":"1","labeledMime":"text/html","detectedExt":"html","sizeDecodedBytes":1200,"md5":"098f6bcd4621d373cade4e832627b4f6","sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}],"filter":{"disposition":"continue","qid":"27PNO8ta032401","routes":["Inbound_Default"],"modules":{"spam":{"disposition":"notspam","score":0},"spf":{"result":"pass","domain":"partner.example"},"dkimv":{"result":"pass","domain":"partner.example"},"dmarc":{"filterdResult":"pass"}},"quarantine":{"folder":"","module":"","rule":""}},"pps":{"cid":"acme_hosted","agent":"m0169160.ppops.net"}}"#.to_string(),
@@ -786,6 +794,7 @@ async fn fixture9_proofpoint_pod_deep_email_json_passes_offline_5_gates() {
 
 #[tokio::test]
 async fn fixture10_proofpoint_dlp_itm_nested_finding_passes_offline_5_gates() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let base = vec![
         r#"{"header":{"eventId":"18f9b4c0-7e12-4a3b-91d4-8c8f5e2a1b9c","timestamp":"2026-11-28T14:32:10.123Z","tenantId":"pp-corp-9921","product":"Proofpoint Enterprise DLP","version":"v2"},"actor":{"userId":"jdoe@acme.io","username":"jdoe","domain":"CORP","endpointIp":"10.24.10.45","hostname":"CORP-LAPTOP-042"},"activity":{"action":"FILE_COPY","category":"Data Exfiltration","trigger":"it:fs:file:copy","detector":{"detectorId":"det_dlp_usb_01","detectorName":"USB File Exfiltration Detector","detectorType":"Endpoint DLP"},"policy":{"policyId":"pol_98231","policyName":"Block Sensitive Data to Removable Media","enforcementAction":"BLOCK","matchedRule":"PCI-DSS and PII Protection"}},"file":{"fileName":"Q4_Financial_Records_2026.xlsx","filePath":"C:\\Users\\jdoe\\Documents\\Finance\\Q4_Financial_Records_2026.xlsx","fileSize":2048576,"fileExtension":"xlsx","fileHash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","classification":{"labels":["Confidential","PCI-DSS"],"source":"MIP"},"destination":{"type":"Removable Media","deviceName":"Kingston DataTraveler 3.0","driveLetter":"E:\\"}},"signals":[{"kind":"it:signal:dlp","severity":"High","confidence":"Confirmed"}]}"#.to_string(),
         r#"{"header":{"eventId":"29a0c5d1-8f23-4b4c-82e5-9d906f3b2c0d","timestamp":"2026-11-28T14:35:44.456Z","tenantId":"pp-corp-9921","product":"Proofpoint Enterprise DLP","version":"v2"},"actor":{"userId":"mchen@acme.io","username":"mchen","domain":"CORP","endpointIp":"10.24.12.88","hostname":"MBP-MCHEN-019"},"activity":{"action":"CLOUD_UPLOAD","category":"Data Exfiltration","trigger":"it:web:file:upload","detector":{"detectorId":"det_dlp_web_04","detectorName":"Personal Cloud Upload Detector","detectorType":"Cloud DLP"},"policy":{"policyId":"pol_98245","policyName":"Prevent Source Code Upload to Unmanaged Cloud","enforcementAction":"ALERT","matchedRule":"Proprietary_Source_Code"}},"file":{"fileName":"core_crypto_keys.tar.gz","filePath":"/Users/mchen/src/core_crypto_keys.tar.gz","fileSize":512000,"fileExtension":"gz","fileHash":"cf23df2207d99a74fbe169e3eba035e633b65d9471040e82f0eb3e1b88ba828b","classification":{"labels":["Restricted","IP"],"source":"Proofpoint Classifier"},"destination":{"type":"Cloud Storage","url":"https://drive.google.com/upload","domain":"drive.google.com"}},"signals":[{"kind":"it:signal:dlp","severity":"Critical","confidence":"Confirmed"}]}"#.to_string(),
@@ -833,6 +842,7 @@ async fn fixture10_proofpoint_dlp_itm_nested_finding_passes_offline_5_gates() {
 
 #[tokio::test]
 async fn fixture11_o365_ual_multiplexed_kv_arrays_passes_offline_5_gates() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let base = vec![
         r#"{"CreationTime":"2026-11-28T14:32:10Z","Id":"11aa22bb-cc33-dd44-ee55-ff6677889900","Operation":"Set-Mailbox","OrganizationId":"99bb88aa-77cc-66dd-55ee-4433221100ff","RecordType":1,"ResultStatus":"Success","UserKey":"admin@contoso.com","UserType":0,"Version":1,"Workload":"Exchange","ObjectId":"contoso.com/Users/cfo","UserId":"admin@contoso.com","ClientIP":"203.0.113.50:54321","Parameters":[{"Name":"ForwardingSmtpAddress","Value":"smtp:exfil@attacker.example"},{"Name":"DeliverToMailboxAndForward","Value":"True"}],"DeviceProperties":[{"Name":"OS","Value":"Windows11"},{"Name":"BrowserType","Value":"Chrome"}],"ExtendedProperties":[{"Name":"AppId","Value":"edef2345-6789-abcd-ef01-23456789abcd"},{"Name":"IsAdminSession","Value":"True"}]}"#.to_string(),
         r#"{"CreationTime":"2026-11-28T14:35:01Z","Id":"c9281a4b-8e3f-4211-9a72-68b329f109bc","Operation":"Update user.","OrganizationId":"99bb88aa-77cc-66dd-55ee-4433221100ff","RecordType":8,"ResultStatus":"Success","UserKey":"100300008A1A2B3C","UserType":0,"Version":1,"Workload":"AzureActiveDirectory","ClientIP":"198.51.100.14","ObjectId":"target-user@contoso.com","UserId":"secadmin@contoso.com","Actor":[{"ID":"secadmin@contoso.com","Type":5},{"ID":"100300008A1A2B3C","Type":3}],"ActorIpAddress":"198.51.100.14","Target":[{"ID":"target-user@contoso.com","Type":5}],"ModifiedProperties":[{"Name":"StrongAuthenticationMethod","NewValue":"[{\"MethodType\":6,\"Default\":true}]","OldValue":"[]"},{"Name":"UserPrincipalName","NewValue":"target-user@contoso.com","OldValue":"target-user@contoso.com"}],"ExtendedProperties":[{"Name":"ClientAppId","Value":"11111111-2222-3333-4444-555555555555"}]}"#.to_string(),

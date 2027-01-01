@@ -16,8 +16,8 @@ use crate::query::compat::{
     json_value_to_canonical_string, CompatAdapter, ValueTransform,
 };
 use crate::storage::dremel::{
-    is_reserved_stripe_column, normalize_array_path, ColumnDtype, COL_ID, COL_JSON_META,
-    PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN,
+    is_reserved_stripe_column, normalize_array_path, physical_array_key, ColumnDtype, COL_ID,
+    COL_JSON_META, PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN,
 };
 use crate::storage::filter::{
     hash_trigram, is_legacy_trigram_indexed_path, StripeFilters, TRIGRAM_INDEX_VERSION_V2,
@@ -1305,6 +1305,9 @@ enum NotFusePlan {
     CompareField {
         field: String,
         plan: PruningPlan,
+        /// Used instead of `plan` when a candidate column may hold JSON text
+        /// ([`FuseRefute::RawTokensOnly`]). `AlwaysScan` when that is not provably safe.
+        json_text_plan: PruningPlan,
     },
     ArrayElemField {
         array_path: String,
@@ -2651,6 +2654,11 @@ fn array_elem_field_safe_for_fuse_refute(
     sub: &str,
 ) -> bool {
     let norm_arr = normalize_array_path(array_path);
+    let norm_arr = if s_dir.arrays.contains_key(norm_arr) {
+        norm_arr
+    } else {
+        physical_array_key(norm_arr, s_dir.arrays.keys()).unwrap_or(norm_arr)
+    };
     if norm_arr == "unmapped"
         || norm_arr.starts_with("unmapped.")
         || sub.starts_with("unmapped.")
@@ -2719,59 +2727,111 @@ fn array_elem_field_safe_for_fuse_refute(
     }
 }
 
-/// Verify against `s_dir` (and segment-wide `segment_may_have_spilled_root`) that EVERY physical
-/// candidate of `field` is a plain non-polymorphic `ColumnDtype::String` scalar (or provably
-/// absent with no child columns, arrays, spilled `unmapped_tail`, or `_json_meta`), guaranteeing
-/// 0% false-positive `BinaryFuse8`/`BinaryFuse16` refutation.
+/// Which `BinaryFuse8`/`BinaryFuse16` checks may reject a field compare in one stripe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FuseRefute {
+    /// Nothing may be concluded from a filter miss: scan.
+    Never,
+    /// A candidate is a shredded `unmapped.*` / `ext.*` string column or may be in
+    /// `unmapped_tail`. It can hold JSON text (`["system:masters"]`) whose elements are compared
+    /// one by one, so the whole value and its trigrams prove nothing, but every token of a
+    /// matching element is a token of the text.
+    RawTokensOnly,
+    /// Every candidate is a plain string column or absent: all checks are sound.
+    Full,
+}
+
+impl FuseRefute {
+    /// The plan that may be used for a field with this verdict (`None` = must scan).
+    fn select<'a>(
+        self,
+        plan: &'a PruningPlan,
+        json_text_plan: &'a PruningPlan,
+    ) -> Option<&'a PruningPlan> {
+        let chosen = match self {
+            Self::Never => return None,
+            Self::RawTokensOnly => json_text_plan,
+            Self::Full => plan,
+        };
+        (!matches!(chosen, PruningPlan::AlwaysScan)).then_some(chosen)
+    }
+}
+
+/// `true` when every fuse check is sound for `field` in this stripe.
+#[cfg(test)]
 fn compare_field_safe_for_fuse_refute(
     s_dir: &StripeDirectory,
     field: &str,
     segment_may_have_spilled_root: bool,
 ) -> bool {
+    compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root) == FuseRefute::Full
+}
+
+/// Verify against `s_dir` (and segment-wide `segment_may_have_spilled_root`) that EVERY physical
+/// candidate of `field` is a plain non-polymorphic `ColumnDtype::String` scalar (or provably
+/// absent with no child columns, arrays, spilled `unmapped_tail`, or `_json_meta`), guaranteeing
+/// 0% false-positive `BinaryFuse8`/`BinaryFuse16` refutation.
+fn compare_field_fuse_refute(
+    s_dir: &StripeDirectory,
+    field: &str,
+    segment_may_have_spilled_root: bool,
+) -> FuseRefute {
     if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-        return array_elem_field_safe_for_fuse_refute(s_dir, arr_path, sub_path);
+        return if array_elem_field_safe_for_fuse_refute(s_dir, arr_path, sub_path) {
+            FuseRefute::Full
+        } else {
+            FuseRefute::Never
+        };
     }
     if is_non_string_or_transformed_field(field) {
-        return false;
+        return FuseRefute::Never;
     }
     if field == "metadata.uid"
         && !s_dir.columns.contains_key("metadata.uid")
         && s_dir.columns.contains_key(COL_ID)
     {
-        return false;
+        return FuseRefute::Never;
     }
     if matches!(field, "source_type" | "_source_type") {
-        return s_dir
+        return if s_dir
             .columns
             .get("_source_type")
-            .is_none_or(|m| m.dtype == ColumnDtype::String && !m.is_polymorphic);
+            .is_none_or(|m| m.dtype == ColumnDtype::String && !m.is_polymorphic)
+        {
+            FuseRefute::Full
+        } else {
+            FuseRefute::Never
+        };
     }
     let (candidates, any_needs_unmapped_tail, any_transformed) = collect_compat_candidates(field);
     if any_transformed || candidates.is_empty() {
-        return false;
+        return FuseRefute::Never;
     }
     let has_unmapped_tail = stripe_col_present_and_non_all_null(s_dir, UNMAPPED_TAIL_COLUMN);
     let has_json_meta = stripe_col_present_and_non_all_null(s_dir, COL_JSON_META);
-    if any_needs_unmapped_tail && has_unmapped_tail {
-        return false;
-    }
+    // A value in `unmapped_tail` is indexed by its tokens like every other string leaf (the
+    // filters are built from the whole event), but not under a name the schema can vouch for.
+    let mut verdict = if any_needs_unmapped_tail && has_unmapped_tail {
+        FuseRefute::RawTokensOnly
+    } else {
+        FuseRefute::Full
+    };
     for p in &candidates {
         let root_key = p.split('.').next().unwrap_or(p.as_str());
         // Shredded `unmapped` / `unmapped.*` / `ext` / `ext.*` columns can hold JSON-encoded
         // primitive arrays (e.g. `unmapped.user_groups = "[\"system:masters\"]"`) whose elements
-        // are expanded during evaluation even when `unmapped_tail` is absent; never allow
-        // BinaryFuse refutation or NOT proven-true short-circuits on these paths!
-        if p == "unmapped"
-            || p.starts_with("unmapped.")
-            || p == "ext"
-            || p.starts_with("ext.")
-        {
-            return false;
+        // are expanded during evaluation even when `unmapped_tail` is absent, so only the raw
+        // tokens of such a column may refute (never its exact value or trigrams).
+        if p == "unmapped" || p == "ext" {
+            return FuseRefute::Never;
+        }
+        if p.starts_with("unmapped.") || p.starts_with("ext.") {
+            verdict = FuseRefute::RawTokensOnly;
         }
         if (is_reserved_stripe_column(p) || is_reserved_stripe_column(root_key))
             && has_unmapped_tail
         {
-            return false;
+            return FuseRefute::Never;
         }
         let p_dot = format!("{p}.");
         let p_bracket = format!("{p}[");
@@ -2780,10 +2840,10 @@ fn compare_field_safe_for_fuse_refute(
             || btree_has_prefix(&s_dir.arrays, &p_dot)
             || btree_has_prefix(&s_dir.arrays, &p_bracket)
         {
-            return false;
+            return FuseRefute::Never;
         }
         if find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix)).is_some() {
-            return false;
+            return FuseRefute::Never;
         }
         let mut matched_array_leaf = false;
         for arr_key in s_dir.arrays.keys() {
@@ -2793,17 +2853,17 @@ fn compare_field_safe_for_fuse_refute(
             {
                 matched_array_leaf = true;
                 if !array_elem_field_safe_for_fuse_refute(s_dir, arr_key, sub) {
-                    return false;
+                    return FuseRefute::Never;
                 }
             }
         }
         match s_dir.columns.get(p.as_str()) {
             Some(meta) => {
                 if meta.dtype != ColumnDtype::String || meta.is_polymorphic {
-                    return false;
+                    return FuseRefute::Never;
                 }
                 if has_json_meta && meta.null_count != Some(0) {
-                    return false;
+                    return FuseRefute::Never;
                 }
             }
             None => {
@@ -2813,12 +2873,12 @@ fn compare_field_safe_for_fuse_refute(
                         || is_reserved_stripe_column(p)
                         || is_reserved_stripe_column(root_key));
                 if !matched_array_leaf && (may_be_in_tail || has_json_meta) {
-                    return false;
+                    return FuseRefute::Never;
                 }
             }
         }
     }
-    true
+    verdict
 }
 
 impl NotFusePlan {
@@ -2841,14 +2901,13 @@ impl NotFusePlan {
         match self {
             Self::AlwaysScan => false,
             Self::Keyword(p) => !matches!(p, PruningPlan::AlwaysScan),
-            Self::CompareField { field, plan } => {
-                !matches!(plan, PruningPlan::AlwaysScan)
-                    && compare_field_safe_for_fuse_refute(
-                        s_dir,
-                        field,
-                        segment_may_have_spilled_root,
-                    )
-            }
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                .select(plan, json_text_plan)
+                .is_some(),
             Self::ArrayElemField {
                 array_path,
                 sub,
@@ -2882,11 +2941,17 @@ impl NotFusePlan {
                 &|val| filters.may_contain_value(val),
                 &|tri| filters.trigram_filter.contains_hash(hash_trigram(*tri)),
             ),
-            Self::CompareField { field, plan } => {
-                if !compare_field_safe_for_fuse_refute(s_dir, field, segment_may_have_spilled_root)
-                {
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => {
+                let Some(plan) =
+                    compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                        .select(plan, json_text_plan)
+                else {
                     return true;
-                }
+                };
                 plan.may_match_full(
                     &|tok| filters.may_contain_token(tok),
                     &|val| filters.may_contain_value(val),
@@ -2930,16 +2995,15 @@ impl NotFusePlan {
         match self {
             Self::AlwaysScan => false,
             Self::Keyword(p) => p.can_prune_with_raw_tokens_only(),
-            Self::CompareField { field, plan } => {
-                plan.can_prune_with_raw_tokens_only()
-                    && stripes.iter().all(|s_dir| {
-                        compare_field_safe_for_fuse_refute(
-                            s_dir,
-                            field,
-                            segment_may_have_spilled_root,
-                        )
-                    })
-            }
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => stripes.iter().all(|s_dir| {
+                compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                    .select(plan, json_text_plan)
+                    .is_some_and(PruningPlan::can_prune_with_raw_tokens_only)
+            }),
             Self::ArrayElemField {
                 array_path,
                 sub,
@@ -2979,14 +3043,15 @@ impl NotFusePlan {
         match self {
             Self::AlwaysScan => true,
             Self::Keyword(p) => p.may_match_full(has_token, has_exact_value, &|_| true),
-            Self::CompareField { field, plan } => {
-                if !stripes.iter().all(|s_dir| {
-                    compare_field_safe_for_fuse_refute(s_dir, field, segment_may_have_spilled_root)
-                }) {
-                    return true;
-                }
-                plan.may_match_full(has_token, has_exact_value, &|_| true)
-            }
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => stripes.iter().any(|s_dir| {
+                compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                    .select(plan, json_text_plan)
+                    .is_none_or(|p| p.may_match_full(has_token, has_exact_value, &|_| true))
+            }),
             Self::ArrayElemField {
                 array_path,
                 sub,
@@ -3092,6 +3157,12 @@ fn build_schema_pruning_plan_with_version(
                 NotFusePlan::CompareField {
                     field: field.clone(),
                     plan,
+                    // Object keys are not indexed, so only a compare with a whole value is safe
+                    // (a substring could match the keys of a container).
+                    json_text_plan: match op {
+                        CompiledOp::Eq(_) | CompiledOp::InSet(_) => build_json_text_token_plan(op),
+                        _ => PruningPlan::AlwaysScan,
+                    },
                 }
             }
         }
@@ -3203,6 +3274,8 @@ fn build_pruning_plan_for_not_proven_true(
                 NotFusePlan::CompareField {
                     field: field.clone(),
                     plan,
+                    // A NOT is never proven true from a column that may hold JSON text.
+                    json_text_plan: PruningPlan::AlwaysScan,
                 }
             }
         }
@@ -4653,16 +4726,33 @@ fn eval_node_json(
     }
 }
 
-fn op_has_json_escaped_control_chars(op: &CompiledOp) -> bool {
-    let has_ctrl = |s: &str| s.bytes().any(|b| b < 0x20);
+/// `true` when `op` may match an element of a JSON text whose raw bytes do not contain the
+/// tokens of the compared value, so a raw-token miss would be a false negative: characters that
+/// JSON writers escape. serde_json escapes only control characters, but the text comes from the
+/// vendor: Go writes `<` as `\u003c`, Python writes `é` as `\u00e9`. (Values that can equal a
+/// number, compared in parsed form, already have no plan: `is_likely_json_number_or_bool`.)
+/// `{` and `[` start the text of a container, whose object keys are not indexed.
+fn op_may_differ_from_json_text(op: &CompiledOp) -> bool {
+    let differs = |s: &str| {
+        s.bytes()
+            .any(|b| b < 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'&' | b'\'' | b'"' | b'{' | b'['))
+    };
     match op {
-        CompiledOp::Eq(v) | CompiledOp::Neq(v) => has_ctrl(v),
-        CompiledOp::InSet(set) => set.pruning_values.iter().any(|v| has_ctrl(v)),
-        CompiledOp::Contains { needle, .. } => has_ctrl(needle),
-        CompiledOp::ContainsIgnoreCase { needle_lower, .. } => has_ctrl(needle_lower),
+        CompiledOp::Eq(v) | CompiledOp::Neq(v) => differs(v),
+        CompiledOp::InSet(set) => set.pruning_values.iter().any(|v| differs(v)),
+        CompiledOp::Contains { needle, .. } => differs(needle),
+        CompiledOp::ContainsIgnoreCase { needle_lower, .. } => differs(needle_lower),
         CompiledOp::Regex(_) => true,
         _ => false,
     }
+}
+
+/// Raw-token-only plan for a column that may hold JSON text.
+fn build_json_text_token_plan(op: &CompiledOp) -> PruningPlan {
+    if op_may_differ_from_json_text(op) {
+        return PruningPlan::AlwaysScan;
+    }
+    strip_exact_values_and_trigrams(build_op_pruning_plan(op, false))
 }
 
 fn strip_exact_values_and_trigrams(plan: PruningPlan) -> PruningPlan {
@@ -4721,10 +4811,7 @@ fn build_packfile_pruning_plan(node: &CompiledFilterNode) -> PruningPlan {
                 return PruningPlan::AlwaysScan;
             }
             if packfile_field_may_live_in_json_string(&clean_field) {
-                if op_has_json_escaped_control_chars(op) {
-                    return PruningPlan::AlwaysScan;
-                }
-                return strip_exact_values_and_trigrams(build_op_pruning_plan(op, false));
+                return build_json_text_token_plan(op);
             }
             let trigram_ok = is_legacy_trigram_indexed(&clean_field);
             build_op_pruning_plan(op, trigram_ok)
@@ -4748,11 +4835,7 @@ fn build_packfile_pruning_plan(node: &CompiledFilterNode) -> PruningPlan {
                     format!("{clean_arr}.{sub}")
                 };
                 let p = if packfile_field_may_live_in_json_string(&full) {
-                    if op_has_json_escaped_control_chars(op) {
-                        PruningPlan::AlwaysScan
-                    } else {
-                        strip_exact_values_and_trigrams(build_op_pruning_plan(op, false))
-                    }
+                    build_json_text_token_plan(op)
                 } else {
                     build_op_pruning_plan(op, false)
                 };
@@ -7173,6 +7256,40 @@ mod tests {
                 .can_refute_in_stripe(&s_dir, false),
             "NOT unmapped.user_groups='system:masters' must never short-circuit to proven-true"
         );
+
+        // 2b. A normalized field with `unmapped.*` fallbacks (`auth_factor.name` in OCSF 1.x) may
+        //     be refuted by its raw tokens only: they are in the text of a JSON array too. The
+        //     whole value and its trigrams, and values a JSON writer escapes, refute nothing.
+        let auth_dir = make_zone_stripe(vec![
+            ("unmapped.factor", str_col()),
+            ("auth_factor.name", str_col()),
+            ("unmapped_tail", str_col()),
+        ]);
+        assert_eq!(
+            compare_field_fuse_refute(&auth_dir, "auth_factor.name", false),
+            FuseRefute::RawTokensOnly
+        );
+        let auth_plan = |value: &str| {
+            build_schema_pruning_plan_with_version(
+                &CompiledFilterNode::Compare {
+                    field: "auth_factor.name".to_string(),
+                    op: CompiledOp::Eq(value.to_string()),
+                },
+                TRIGRAM_INDEX_VERSION_V2,
+            )
+        };
+        let stripes = std::slice::from_ref(&auth_dir);
+        let json_array_tokens = extract_raw_tokens(r#"["OKTA_VERIFY_PUSH","sms"]"#);
+        let has_token = |t: &str| json_array_tokens.iter().any(|x| x == t);
+        let no_value = |_: &str| false;
+        let may_match = |value: &str| {
+            auth_plan(value).may_match_raw_tokens_in_segment(stripes, false, &has_token, &no_value)
+        };
+        assert!(may_match("OKTA_VERIFY_PUSH"), "an element of a JSON array must not be pruned");
+        assert!(!may_match("NO_SUCH_FACTOR_XYZ"), "an absent value must be pruned");
+        assert!(may_match("no<such"), "Go writes `<` as \\u003c: never pruned");
+        assert!(auth_plan("NO_SUCH_FACTOR_XYZ").can_refute_in_stripe(&auth_dir, false));
+        assert!(!auth_plan("no\nsuch").can_refute_in_stripe(&auth_dir, false));
 
         // 3. `packfile_pruning_plan()` omits `ExactValue` and `AllTrigrams` for `unmapped.*`,
         //    `ext.*`, bare-unmapped-eligible names, and dotted paths that may live in JSON strings,

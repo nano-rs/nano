@@ -103,8 +103,7 @@ fn saved_search_principal_owns_row_enforces_api_key_isolation() {
 #[tokio::test]
 #[ignore = "requires NANOSIEM_TEST_DATABASE_URL with migrations through 458 applied"]
 async fn api_key_saved_search_lifecycle_and_isolation_pg() {
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL")
-        .expect("NANOSIEM_TEST_DATABASE_URL must be set");
+    let url = nanosiem_test_db::require_pg_url();
     let pool = PgPool::connect(&url).await.expect("connect test pg");
     let repo = SavedSearchRepository::new(pool.clone());
 

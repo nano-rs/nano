@@ -47,6 +47,14 @@ debug = 1
 # (strip = true, and the container images build --release).
 split-debuginfo = "unpacked"
 
+# NAN-6478: any Rust debug level makes the `cc` crate compile the bundled DuckDB
+# with full C++ debug info: a 1.8 GB library, linked into every nano-spool and
+# nanosiem-search test. In the CI image one nano-spool test took 7.2 GB and 105 s
+# to link, and takes 5.0 GB and 27 s without it. The CI host had run out of memory
+# with several links at once. No backtrace of ours needs DuckDB's lines.
+[profile.dev.package.libduckdb-sys]
+debug = false
+
 [profile.test]
 debug = 1
 split-debuginfo = "unpacked"

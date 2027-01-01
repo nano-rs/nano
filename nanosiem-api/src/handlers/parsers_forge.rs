@@ -21166,15 +21166,18 @@ ocsf:
     /// started). Every pass returns (no panic, no hang past the pool's acquire timeout), leaves
     /// no forge key lock held, and the first pass after recovery converges.
     ///
-    /// Needs `R2FIX_PG_OUTAGE_URL` and `R2FIX_PG_OUTAGE_CONTAINER` (a throwaway Postgres this test
+    /// Needs `R2FIX_PG_OUTAGE_TEST_URL` and `R2FIX_PG_OUTAGE_CONTAINER` (a throwaway Postgres this test
     /// may stop and start); skipped otherwise. The Postgres outage lasts `FABLE1_OUTAGE_SECS`
     /// (default 10).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fable1_reconciler_recovers_from_ingest_and_postgres_outages() {
         let (Ok(url), Ok(container)) =
-            (std::env::var("R2FIX_PG_OUTAGE_URL"), std::env::var("R2FIX_PG_OUTAGE_CONTAINER"))
+            (
+                nanosiem_test_db::dedicated_url(nanosiem_test_db::Db::Postgres, "R2FIX_PG_OUTAGE_TEST_URL"),
+                std::env::var("R2FIX_PG_OUTAGE_CONTAINER"),
+            )
         else {
-            eprintln!("skipped: set R2FIX_PG_OUTAGE_URL and R2FIX_PG_OUTAGE_CONTAINER");
+            eprintln!("skipped: set R2FIX_PG_OUTAGE_TEST_URL and R2FIX_PG_OUTAGE_CONTAINER");
             return;
         };
         let outage = Duration::from_secs(
@@ -23556,12 +23559,14 @@ parser_vrl: |
 
     #[tokio::test]
     async fn astra_r2_pg_integration_migration_426_triggers_gdpr_cas_p1_08_and_p1_09() {
-        let Ok(pg_url) = std::env::var("ASTRA_R2_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("forge").await else {
             return;
         };
+        let pg_url = test_db.url.clone();
         let pool = sqlx::PgPool::connect(&pg_url)
             .await
-            .expect("connect ASTRA_R2_PG_URL");
+            .expect("connect test Postgres");
+        nanosiem_core::db::run_postgres_migrations(&pool).await.expect("apply open migrations");
         let store = PgForgeRegistryStore::new(&pool);
         let tenant = "tenant-pg-r2";
         let pii_email = "bob.secret@pg-victim.example";

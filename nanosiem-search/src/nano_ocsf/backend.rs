@@ -6424,6 +6424,183 @@ fn infer_provider_from_uri(uri: &str, fallback: ColdTierProvider) -> ColdTierPro
     }
 }
 
+/// Default periodic background refresh cadence (`5s`) for Single-VM `NanoOcsfBackend` so the
+/// local segment manifest and sidecar snapshots (`prevalence.snap`, `prevalence.prev`,
+/// `entity_dir.snap`) stay warm even after hours of idle time (`NAN-6496`).
+const DEFAULT_SINGLE_VM_BG_REFRESH_SECS: u64 = 5;
+
+fn parse_single_vm_bg_refresh_interval(raw: Option<&str>) -> Option<StdDuration> {
+    let Some(raw) = raw else {
+        return Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS));
+    }
+    match trimmed.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(StdDuration::from_secs(secs.clamp(1, 300))),
+        Err(_) => {
+            tracing::warn!(
+                value = %trimmed,
+                default_secs = DEFAULT_SINGLE_VM_BG_REFRESH_SECS,
+                "invalid NANO_SINGLE_VM_BG_REFRESH_SECS value; falling back to default interval"
+            );
+            Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS))
+        }
+    }
+}
+
+fn configured_single_vm_bg_refresh_interval() -> Option<StdDuration> {
+    let raw = std::env::var("NANO_SINGLE_VM_BG_REFRESH_SECS").ok();
+    parse_single_vm_bg_refresh_interval(raw.as_deref())
+}
+
+/// Lightweight periodic background refresher for Single-VM `NanoOcsfBackend` (`multi_vm.is_none()`).
+///
+/// Wrapped in `Arc` on `NanoOcsfBackend` (which derives `Clone` for per-request tenant/lane views)
+/// so clones never stop it early, and dropping the last backend handle (or calling
+/// `stop_multi_vm_background_tasks`) immediately signals `stop` and aborts the Tokio task. Holds
+/// only `Weak` references so it can never retain `LiveOcsfStore` or `QueryEngine` past drop.
+struct SingleVmBackgroundRefresher {
+    stop: Arc<AtomicBool>,
+    abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl SingleVmBackgroundRefresher {
+    fn new_inactive() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            abort_handle: Mutex::new(None),
+        }
+    }
+
+    fn start_on_handle(
+        &self,
+        handle: &tokio::runtime::Handle,
+        store: &Arc<LiveOcsfStore>,
+        engine: &Arc<QueryEngine>,
+        priority0_engine: &Arc<QueryEngine>,
+        synced_prevalence_sha: &Arc<Mutex<Option<String>>>,
+        interval: StdDuration,
+    ) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.abort_handle.lock() else {
+            return;
+        };
+        // Re-check `stop` AFTER acquiring `abort_handle` so a concurrent `stop()` cannot race
+        // between our initial check and storing the new `AbortHandle`.
+        if self.stop.load(Ordering::Acquire) || slot.is_some() {
+            return;
+        }
+        let stop_flag = Arc::clone(&self.stop);
+        let weak_store = Arc::downgrade(store);
+        let weak_engine = Arc::downgrade(engine);
+        let weak_p0 = Arc::downgrade(priority0_engine);
+        let weak_sha = Arc::downgrade(synced_prevalence_sha);
+        let join = handle.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate t=0 tick: `LiveOcsfStore::open` already refreshed synchronously.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(store_ref) = weak_store.upgrade() else {
+                    break;
+                };
+                let stop_inner = Arc::clone(&stop_flag);
+                let eng_w = weak_engine.clone();
+                let p0_w = weak_p0.clone();
+                let sha_w = weak_sha.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if stop_inner.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = store_ref.refresh_if_changed_nonblocking_sidecars();
+                    let snap = store_ref.snapshot();
+                    if let (Some(eng), Some(p0), Some(sha_lock)) =
+                        (eng_w.upgrade(), p0_w.upgrade(), sha_w.upgrade())
+                    {
+                        sync_prevalence_into_engines(&snap, &eng, &p0, &sha_lock);
+                    }
+                })
+                .await;
+            }
+        });
+        *slot = Some(join.abort_handle());
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.abort_handle.lock() {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self
+                .abort_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|h| !h.is_finished()))
+                .unwrap_or(false)
+    }
+}
+
+impl Drop for SingleVmBackgroundRefresher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn sync_prevalence_into_engines(
+    snap: &LiveStoreSnapshot,
+    engine: &QueryEngine,
+    priority0_engine: &QueryEngine,
+    synced_prevalence_sha: &Mutex<Option<String>>,
+) {
+    let mut last_sha = synced_prevalence_sha
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(ref prev) = snap.prevalence else {
+        if last_sha.is_some()
+            || engine.prevalence_snapshot().is_some()
+            || priority0_engine.prevalence_snapshot().is_some()
+        {
+            engine.clear_prevalence_snapshot();
+            priority0_engine.clear_prevalence_snapshot();
+            *last_sha = None;
+        }
+        return;
+    };
+    let disk_sig = prev
+        .active_disk_index()
+        .map(|d| format!("{}:{}", d.file_sha256(), d.erasure_generation()))
+        .unwrap_or_default();
+    let composite_key = format!("{}|{}", prev.snapshot_sha256, disk_sig);
+    let ptr_same = engine
+        .prevalence_snapshot()
+        .is_some_and(|e| Arc::ptr_eq(&e, prev))
+        && priority0_engine
+            .prevalence_snapshot()
+            .is_some_and(|p| Arc::ptr_eq(&p, prev));
+    let changed = !ptr_same || last_sha.as_deref() != Some(composite_key.as_str());
+    if changed {
+        engine.hot_swap_prevalence_snapshot(Arc::clone(prev));
+        priority0_engine.hot_swap_prevalence_snapshot(Arc::clone(prev));
+        *last_sha = Some(composite_key);
+    }
+}
+
 /// Stateless `nano-ocsf` search backend mounted onto `SearchState`.
 #[derive(Clone)]
 pub struct NanoOcsfBackend {
@@ -6443,6 +6620,8 @@ pub struct NanoOcsfBackend {
     synced_prevalence_sha: Arc<Mutex<Option<String>>>,
     cached_prevalence_index: Arc<Mutex<Option<(String, Arc<PrevalenceSnapshotIndex>)>>>,
     multi_vm: Option<Arc<MultiVmCatalogState>>,
+    /// Single-VM lightweight periodic manifest + non-blocking sidecar refresher (`NAN-6496`).
+    single_vm_refresher: Arc<SingleVmBackgroundRefresher>,
     /// Optional search-side mirrored in-memory hot tail (`NAN-6224`; shared across clones and
     /// synced with `multi_vm.hot_tail_mirror`). `None` when `NANO_HOT_TAIL_ENABLED=false` (zero
     /// RAM, zero background tasks, zero HTTP calls).
@@ -6780,6 +6959,25 @@ impl NanoOcsfBackend {
                 Some(mirror)
             });
 
+        let synced_prevalence_sha = Arc::new(Mutex::new(None));
+        let single_vm_refresher = Arc::new(SingleVmBackgroundRefresher::new_inactive());
+        let initial_rt_handle = tokio::runtime::Handle::try_current().ok();
+        if multi_vm.is_none() {
+            if let (Some(rt), Some(interval)) = (
+                initial_rt_handle.as_ref(),
+                configured_single_vm_bg_refresh_interval(),
+            ) {
+                single_vm_refresher.start_on_handle(
+                    rt,
+                    &store,
+                    &engine,
+                    &priority0_engine,
+                    &synced_prevalence_sha,
+                    interval,
+                );
+            }
+        }
+
         let backend = Self {
             store,
             scratch_dir,
@@ -6791,9 +6989,10 @@ impl NanoOcsfBackend {
             test_counts: Arc::default(),
             engine,
             priority0_engine,
-            synced_prevalence_sha: Arc::new(Mutex::new(None)),
+            synced_prevalence_sha,
             cached_prevalence_index: Arc::new(Mutex::new(None)),
             multi_vm,
+            single_vm_refresher,
             hot_tail_mirror: Arc::new(RwLock::new(initial_hot_tail_mirror)),
             lookup_provider: Arc::new(RwLock::new(None)),
             already_alerted: Arc::new(RwLock::new(None)),
@@ -6818,7 +7017,7 @@ impl NanoOcsfBackend {
                     .max_post_processing_groups as usize,
             )),
             pg_pool: Arc::new(RwLock::new(None)),
-            runtime_handle: Arc::new(RwLock::new(tokio::runtime::Handle::try_current().ok())),
+            runtime_handle: Arc::new(RwLock::new(initial_rt_handle)),
             inflight_cancels: Arc::new(Mutex::new(HashMap::new())),
             inflight_progress: Arc::new(Mutex::new(HashMap::new())),
             nano_jobs,
@@ -6989,9 +7188,10 @@ impl NanoOcsfBackend {
     }
 
     /// Stop Multi-VM background catalog refresher, auxiliary ObjectStore sync, PostgreSQL
-    /// `LISTEN/NOTIFY`, and hot-tail mirror tasks cleanly on graceful server shutdown (`NAN-6223`,
-    /// `NAN-6224`).
+    /// `LISTEN/NOTIFY`, Single-VM periodic refresher, and hot-tail mirror tasks cleanly on
+    /// graceful server shutdown (`NAN-6223`, `NAN-6224`, `NAN-6496`).
     pub fn stop_multi_vm_background_tasks(&self) {
+        self.single_vm_refresher.stop();
         if let Some(ref mvm) = self.multi_vm {
             mvm.stop_background_tasks();
         }
@@ -7159,8 +7359,21 @@ impl NanoOcsfBackend {
         self.pg_pool.read().ok().and_then(|g| g.clone())
     }
 
-    /// Record a Tokio runtime handle for sync blocking workers (`| ai`, PG lookups).
+    /// Record a Tokio runtime handle for sync blocking workers (`| ai`, PG lookups) and lazily
+    /// start the Single-VM background refresher if not already running.
     pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        if self.multi_vm.is_none() {
+            if let Some(interval) = configured_single_vm_bg_refresh_interval() {
+                self.single_vm_refresher.start_on_handle(
+                    &handle,
+                    &self.store,
+                    &self.engine,
+                    &self.priority0_engine,
+                    &self.synced_prevalence_sha,
+                    interval,
+                );
+            }
+        }
         if let Ok(mut guard) = self.runtime_handle.write() {
             *guard = Some(handle);
         }
@@ -9283,7 +9496,7 @@ impl NanoOcsfBackend {
         if ht.needs_catalog_refresh {
             mirror.record_stale_catalog_refresh();
             let active_local: Option<Arc<LiveStoreSnapshot>> = if let Some(ref mvm) = self.multi_vm {
-                let _ = self.store.refresh_if_changed();
+                let _ = self.store.refresh_if_changed_nonblocking_sidecars();
                 let refreshed = self.store.snapshot();
                 match mvm.refresh_remote_metadata_once_with_ttl(true) {
                     Ok((remote_snap, new_pinned)) => {
@@ -9310,7 +9523,7 @@ impl NanoOcsfBackend {
                     }
                 }
             } else {
-                let _ = self.store.refresh_if_changed();
+                let _ = self.store.refresh_if_changed_nonblocking_sidecars();
                 let refreshed = self.store.snapshot();
                 snap = Arc::clone(&refreshed);
                 Some(refreshed)
@@ -9359,7 +9572,7 @@ impl NanoOcsfBackend {
     pub(crate) fn force_refresh_metadata_snapshot_pinned(
         &self,
     ) -> (Arc<LiveStoreSnapshot>, Option<PinnedMultiVmCatalogView>) {
-        let _ = self.store.refresh_if_changed();
+        let _ = self.store.refresh_if_changed_nonblocking_sidecars();
         let local_snap = self.store.snapshot();
         let (snap, pinned_hot) = if let Some(ref mvm) = self.multi_vm {
             match mvm.refresh_remote_metadata_once_with_ttl(true) {
@@ -9416,15 +9629,15 @@ impl NanoOcsfBackend {
         ),
         SearchError,
     > {
-        let local_err = match self.store.refresh_if_changed() {
+        let local_err = match self.store.refresh_if_changed_nonblocking_sidecars() {
             Ok(_) => None,
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
+                    error = %format!("{err:#}"),
                     data_dir = %self.store.data_dir().display(),
                     "LiveOcsfStore refresh failed; checking last known snapshot"
                 );
-                Some(err.to_string())
+                Some(format!("{err:#}"))
             }
         };
         let local_snap = self.store.snapshot();
@@ -9490,10 +9703,11 @@ impl NanoOcsfBackend {
 
     /// Refresh ONLY lightweight catalog metadata (`list_changes_since(seq)` with `2s` TTL),
     /// cold segment refs, stats, and remote prevalence — issuing **ZERO** `.seg` object fetches
-    /// in Multi-VM mode (NEW-P0-7). Pair with [`Self::resolve_segments_for_query`] to lazily open
-    /// ONLY post-pruning `.seg` files via HTTP `Range` reads!
+    /// in Multi-VM mode (NEW-P0-7) and **ZERO** blocking sidecar reloads in Single-VM mode
+    /// (`NAN-6496`). Pair with [`Self::resolve_segments_for_query`] to lazily open ONLY
+    /// post-pruning `.seg` files via HTTP `Range` reads!
     pub(crate) fn refresh_metadata_snapshot(&self) -> Arc<LiveStoreSnapshot> {
-        if let Err(err) = self.store.refresh_if_changed() {
+        if let Err(err) = self.store.refresh_if_changed_nonblocking_sidecars() {
             tracing::warn!(
                 error = %format!("{err:#}"),
                 data_dir = %self.store.data_dir().display(),
@@ -10059,10 +10273,54 @@ impl NanoOcsfBackend {
         }
     }
 
+    /// Single-VM cold-start `None -> Some` guard for `PrevalenceSnapshot`: returns immediately
+    /// when `snap.prevalence` is already populated or in Multi-VM mode; loads synchronously ONCE
+    /// only if a query explicitly needs prevalence and `prevalence.snap` just appeared on disk
+    /// (`NAN-6496`).
+    pub(crate) fn ensure_single_vm_prevalence_if_cold(
+        &self,
+        snap: Arc<LiveStoreSnapshot>,
+    ) -> Arc<LiveStoreSnapshot> {
+        if self.multi_vm.is_some() || snap.prevalence.is_some() {
+            return snap;
+        }
+        let _ = self.store.ensure_prevalence_loaded_if_present();
+        let refreshed = self.store.snapshot();
+        if refreshed.prevalence.is_some() {
+            self.sync_prevalence(&refreshed);
+            let mut updated = (*snap).clone();
+            updated.prevalence = refreshed.prevalence.clone();
+            updated.prevalence_index = refreshed.prevalence_index.clone();
+            return Arc::new(updated);
+        }
+        snap
+    }
+
+    /// Single-VM cold-start `None -> Some` guard for `EntityDirectorySnapshot`: returns
+    /// immediately when `snap.entity_directory` is already populated or in Multi-VM mode; loads
+    /// synchronously ONCE only if a query explicitly needs identity/entity-directory resolution
+    /// and `entity_dir.snap` just appeared on disk (`NAN-6496`).
+    pub(crate) fn ensure_single_vm_entity_directory_if_cold(
+        &self,
+        snap: Arc<LiveStoreSnapshot>,
+    ) -> Arc<LiveStoreSnapshot> {
+        if self.multi_vm.is_some() || snap.entity_directory.is_some() {
+            return snap;
+        }
+        let _ = self.store.ensure_entity_directory_loaded_if_present();
+        let refreshed = self.store.snapshot();
+        if refreshed.entity_directory.is_some() {
+            let mut updated = (*snap).clone();
+            updated.entity_directory = refreshed.entity_directory.clone();
+            return Arc::new(updated);
+        }
+        snap
+    }
+
     fn refresh_and_snapshot(&self) -> Arc<LiveStoreSnapshot> {
-        if let Err(err) = self.store.refresh_if_changed() {
+        if let Err(err) = self.store.refresh_if_changed_nonblocking_sidecars() {
             tracing::warn!(
-                error = %err,
+                error = %format!("{err:#}"),
                 data_dir = %self.store.data_dir().display(),
                 "LiveOcsfStore refresh failed; serving last known snapshot"
             );
@@ -10079,26 +10337,12 @@ impl NanoOcsfBackend {
     }
 
     fn sync_prevalence(&self, snap: &LiveStoreSnapshot) {
-        let Some(ref prev) = snap.prevalence else {
-            return;
-        };
-        let disk_sig = prev
-            .disk_index
-            .as_deref()
-            .map(|d| format!("{}:{}", d.file_sha256(), d.erasure_generation()))
-            .unwrap_or_default();
-        let composite_key = format!("{}|{}", prev.snapshot_sha256, disk_sig);
-        let mut last_sha = self
-            .synced_prevalence_sha
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let changed = last_sha.as_deref() != Some(composite_key.as_str());
-        if changed {
-            self.engine.hot_swap_prevalence_snapshot(Arc::clone(prev));
-            self.priority0_engine
-                .hot_swap_prevalence_snapshot(Arc::clone(prev));
-            *last_sha = Some(composite_key);
-        }
+        sync_prevalence_into_engines(
+            snap,
+            &self.engine,
+            &self.priority0_engine,
+            &self.synced_prevalence_sha,
+        );
     }
 
     /// Execute an nPL search request on a blocking worker thread.
@@ -11215,7 +11459,7 @@ impl NanoOcsfBackend {
                     let _ = mvm.force_refresh_remote_metadata_once();
                     mvm.generation.load(Ordering::Acquire)
                 } else {
-                    let _ = self.store.refresh_if_changed();
+                    let _ = self.store.refresh_if_changed_nonblocking_sidecars();
                     self.store.snapshot().generation
                 };
                 if post_gen == pre_gen {
@@ -11514,6 +11758,13 @@ impl NanoOcsfBackend {
                 .any(|s| matches!(s, PostPipeStage::Prevalence { .. }));
         let removed_native_prevalence =
             super::adapter::enforce_native_prevalence_scope(&mut compiled, scope);
+        if has_prevalence_stage
+            && prevalence_snapshot_direct_read_allowed(scope)
+            && removed_native_prevalence == 0
+            && snap.prevalence.is_none()
+        {
+            snap = self.ensure_single_vm_prevalence_if_cold(snap);
+        }
         if has_prevalence_stage {
             if !prevalence_snapshot_direct_read_allowed(scope) || removed_native_prevalence > 0 {
                 response_warnings.push(QueryWarningOutput {
@@ -18664,7 +18915,7 @@ impl NanoOcsfBackend {
                 return Err(SearchError::Cancelled);
             }
             let query_cancel_ctx = make_query_cancel_ctx(Some(cancel_worker.as_ref()));
-            let snap = this.refresh_metadata_snapshot();
+            let snap = this.ensure_single_vm_prevalence_if_cold(this.refresh_metadata_snapshot());
             let now = Utc::now();
             let now_ms = now.timestamp_millis();
             let mut rbac = this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
@@ -19017,7 +19268,7 @@ impl NanoOcsfBackend {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
-            let snap = this.refresh_metadata_snapshot();
+            let snap = this.ensure_single_vm_prevalence_if_cold(this.refresh_metadata_snapshot());
             let now = Utc::now();
             let window_start = now - Duration::hours(window.hours());
             let cutoff_ms = window_start.timestamp_millis();
@@ -19243,7 +19494,7 @@ impl NanoOcsfBackend {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
-            let snap = this.refresh_metadata_snapshot();
+            let snap = this.ensure_single_vm_prevalence_if_cold(this.refresh_metadata_snapshot());
             let now = Utc::now();
             let window_start = now - Duration::hours(window.hours());
             let cutoff_ms = window_start.timestamp_millis();
@@ -19479,7 +19730,7 @@ impl NanoOcsfBackend {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
-            let snap = this.refresh_metadata_snapshot();
+            let snap = this.ensure_single_vm_prevalence_if_cold(this.refresh_metadata_snapshot());
             let now = Utc::now();
             let window_start = since.unwrap_or_else(|| now - Duration::hours(window.hours()));
             let cutoff_ms = window_start.timestamp_millis();
@@ -22068,6 +22319,14 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
             }
             Ok(any)
         })
+    }
+
+    fn max_concurrent_queries(&self) -> Option<usize> {
+        Some(
+            nano_spool::query::gear2_duckdb::global_duckdb_concurrency_gate()
+                .max_concurrent()
+                .max(1),
+        )
     }
 }
 
@@ -27699,6 +27958,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn p0_7_readonly_data_dir_boots_without_otel_panic_and_uses_scratch_dir() {
+        #[cfg(unix)]
+        if nanosiem_test_db::reran_as_unprivileged_user(
+            "nano_ocsf::backend::tests::p0_7_readonly_data_dir_boots_without_otel_panic_and_uses_scratch_dir",
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -30828,6 +31093,12 @@ mod tests {
 
     #[tokio::test]
     async fn nan_6099_ro_data_dir_fallback_to_scratch_search_jobs_and_ttl_reaper() {
+        #[cfg(unix)]
+        if nanosiem_test_db::reran_as_unprivileged_user(
+            "nano_ocsf::backend::tests::nan_6099_ro_data_dir_fallback_to_scratch_search_jobs_and_ttl_reaper",
+        ) {
+            return;
+        }
         use serde_json::json;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -43799,5 +44070,639 @@ mod ws3_multivm_cold_tier_tests {
 
         backend.stop_multi_vm_background_tasks();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn nan_6496_single_vm_cold_start_nonblocking_refresh_and_clean_refresher_lifecycle() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use nano_spool::storage::live_store::{
+            save_prevalence_snapshot, write_segment_atomic_with_sidecar, ManifestCoordinator,
+            ManifestSegmentEntry, PREVALENCE_SNAPSHOT_FILE_NAME, TIER_L0,
+        };
+        use nano_spool::storage::WriterConfig;
+        use nano_spool::types::{
+            mint_uuidv8, OcsfRecord, OcsfVersion, PrevalenceEntityKind, PrevalenceRecord,
+            PrevalenceSnapshot,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "nan_6496_single_vm_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Cold boot on empty dir: Single-VM background refresher starts cleanly inside Tokio.
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        assert!(
+            backend.single_vm_refresher.is_running(),
+            "Single-VM backend inside Tokio runtime must start lightweight background refresher"
+        );
+        // Request-scoped clones must NOT stop the refresher when dropped!
+        {
+            let scoped_clone = backend.for_tenant(Some("default".to_string()));
+            drop(scoped_clone);
+        }
+        assert!(
+            backend.single_vm_refresher.is_running(),
+            "dropping a per-request backend clone must not stop the shared refresher"
+        );
+
+        // 2. Write seg1 + v1 sidecars AFTER construction (cold `None -> Some` scenario).
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let fw_id = deterministic_source_type_id("firewall");
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let payload1 = json!({
+            "class_uid": 4003,
+            "message": "cold-dns-1",
+            "src_endpoint": { "ip": "10.99.0.10" },
+            "query": { "hostname": "rare-cold.example.test" }
+        });
+        let wb1 = serde_json::to_vec(&payload1).unwrap().len();
+        let (meta1, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg1.seg"),
+            vec![OcsfRecord {
+                id: mint_uuidv8(now_ms - 10_000, 4003, 1, 1),
+                event_time_ms: now_ms - 10_000,
+                ingest_time_ms: now_ms,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: fw_id,
+                source_type: "firewall".to_string(),
+                payload: payload1,
+                wire_bytes: wb1,
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "seg1".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ed_b1 = EntityDirectoryBuilder::new(90);
+        ed_b1.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.99.0.10".parse().unwrap(),
+                hostname: Some("ws-cold-v1".to_string()),
+                user: Some("alice".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        save_entity_directory_snapshot(&dir, &ed_b1.build_snapshot(now_ms, 0, "ed-v1".into()))
+            .unwrap();
+
+        let mut prev_entries_v1 = HashMap::new();
+        prev_entries_v1.insert(
+            (
+                "default".to_string(),
+                PrevalenceEntityKind::Domain,
+                "rare-cold.example.test".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 1,
+                is_exact: true,
+                first_seen_ms: now_ms - 30_000,
+                last_seen_ms: now_ms,
+                event_count: 1,
+            },
+        );
+        save_prevalence_snapshot(
+            &dir,
+            &PrevalenceSnapshot {
+                snapshot_sha256: "sha-v1".to_string(),
+                revision: "prev-v1".to_string(),
+                built_at_ms: now_ms,
+                window_days: 30,
+                entries: HashMap::new(),
+                tenant_entries: prev_entries_v1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta1, "seg1.seg".into(), TIER_L0),
+                Some(PREVALENCE_SNAPSHOT_FILE_NAME.to_string()),
+            )
+            .unwrap();
+
+        // Cold-start `None -> Some` guards must immediately resolve BOTH identity and prevalence!
+        let scope = ScopeSet::unrestricted();
+        let obs = backend
+            .resolve_identity_ip_for_tenant_sync(
+                "10.99.0.10",
+                DateTime::<Utc>::from_timestamp_millis(now_ms - 5_000).unwrap(),
+                &scope,
+                None,
+            )
+            .unwrap()
+            .expect("cold-start entity_dir guard must populate identity immediately");
+        assert_eq!(obs.hostname.as_deref(), Some("ws-cold-v1"));
+
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(now_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+        );
+        let prev_req = SearchRequest {
+            query: "* | prevalence domain_prevalence < 5".to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let prev_resp = backend.execute_search(&prev_req, &scope).await.unwrap();
+        assert_eq!(prev_resp.results.len(), 1);
+        assert!(
+            !prev_resp
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "PREVALENCE_UNAVAILABLE"),
+            "cold-start prevalence guard must load prevalence.snap before running | prevalence"
+        );
+
+        // 3. Now sidecars are warm (`Some -> Some`): rewrite sidecars to v2 and flush seg2.
+        //    `preflight_cost_check()` and interactive search MUST mount seg2 immediately and
+        //    refresh v2 sidecars asynchronously without blocking!
+        let payload2 = json!({
+            "class_uid": 4003,
+            "message": "warm-dns-2",
+            "src_endpoint": { "ip": "10.99.0.10" },
+            "query": { "hostname": "warm-v2.example.test" }
+        });
+        let wb2 = serde_json::to_vec(&payload2).unwrap().len();
+        let (meta2, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg2.seg"),
+            vec![OcsfRecord {
+                id: mint_uuidv8(now_ms - 4_000, 4003, 1, 2),
+                event_time_ms: now_ms - 4_000,
+                ingest_time_ms: now_ms,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: fw_id,
+                source_type: "firewall".to_string(),
+                payload: payload2,
+                wire_bytes: wb2,
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "seg2".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ed_b2 = EntityDirectoryBuilder::new(90);
+        ed_b2.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.99.0.10".parse().unwrap(),
+                hostname: Some("ws-warm-v2".to_string()),
+                user: Some("bob".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        save_entity_directory_snapshot(&dir, &ed_b2.build_snapshot(now_ms, 0, "ed-v2".into()))
+            .unwrap();
+        let mut prev_entries_v2 = HashMap::new();
+        prev_entries_v2.insert(
+            (
+                "default".to_string(),
+                PrevalenceEntityKind::Domain,
+                "warm-v2.example.test".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 2,
+                is_exact: true,
+                first_seen_ms: now_ms - 30_000,
+                last_seen_ms: now_ms,
+                event_count: 4,
+            },
+        );
+        save_prevalence_snapshot(
+            &dir,
+            &PrevalenceSnapshot {
+                snapshot_sha256: "sha-v2".to_string(),
+                revision: "prev-v2".to_string(),
+                built_at_ms: now_ms,
+                window_days: 30,
+                entries: HashMap::new(),
+                tenant_entries: prev_entries_v2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta2, "seg2.seg".into(), TIER_L0),
+                None,
+            )
+            .unwrap();
+
+        let plain_req = SearchRequest {
+            query: "class_uid=4003".to_string(),
+            time_range: tr,
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let est = backend
+            .preflight_cost_check(&plain_req, &scope, None)
+            .expect("preflight estimate for logs query");
+        assert_eq!(
+            est.surviving_hot_segs, 2,
+            "preflight_cost_check must immediately mount freshly flushed seg2"
+        );
+        let resp = backend.execute_search(&plain_req, &scope).await.unwrap();
+        assert_eq!(resp.results.len(), 2);
+
+        // Background worker publishes v2 sidecars asynchronously.
+        let deadline = Instant::now() + StdDuration::from_secs(5);
+        while Instant::now() < deadline {
+            let snap = backend.store().snapshot();
+            if snap.prevalence.as_deref().map(|p| p.revision.as_str()) == Some("prev-v2")
+                && snap.entity_directory.as_deref().map(|e| e.revision()) == Some("ed-v2")
+            {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert_eq!(
+            backend
+                .store()
+                .snapshot()
+                .prevalence
+                .as_deref()
+                .map(|p| p.revision.as_str()),
+            Some("prev-v2")
+        );
+        assert_eq!(
+            backend
+                .store()
+                .snapshot()
+                .entity_directory
+                .as_deref()
+                .map(|e| e.revision()),
+            Some("ed-v2")
+        );
+
+        backend.stop_multi_vm_background_tasks();
+        assert!(
+            !backend.single_vm_refresher.is_running(),
+            "stop_multi_vm_background_tasks must stop the Single-VM background refresher cleanly"
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nan_6496_sync_prevalence_engines_and_single_vm_refresher_edges() {
+        use nano_spool::storage::prevalence_disk::{
+            PrevalenceDiskCompactor, PrevalenceSpillDir, PREVALENCE_DISK_FILE_NAME,
+        };
+        use nano_spool::storage::{save_prevalence_snapshot, PREVALENCE_SNAPSHOT_FILE_NAME};
+        use nano_spool::types::{
+            prevalence_disk_key_hash, PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot,
+            PrevalenceSpillDayBucket, PrevalenceSpillHostSketch, PrevalenceSpillRecord,
+        };
+        const TENANT: &str = "default";
+
+        // 1. Edge values for `parse_single_vm_bg_refresh_interval`.
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(None),
+            Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS))
+        );
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(Some("")),
+            Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS))
+        );
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(Some("auto")),
+            Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS))
+        );
+        assert_eq!(parse_single_vm_bg_refresh_interval(Some("0")), None);
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(Some("1")),
+            Some(StdDuration::from_secs(1))
+        );
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(Some("999")),
+            Some(StdDuration::from_secs(300))
+        );
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(Some("-5")),
+            Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS))
+        );
+        assert_eq!(
+            parse_single_vm_bg_refresh_interval(Some("not-a-number")),
+            Some(StdDuration::from_secs(DEFAULT_SINGLE_VM_BG_REFRESH_SECS))
+        );
+
+        let write_prev_disk = |dir: &Path, subdir: &str, domain: &str, hosts: Vec<u64>, ts: i64| {
+            let spill_dir = PrevalenceSpillDir::new(dir.join(subdir)).unwrap();
+            let prev_path = dir.join(PREVALENCE_DISK_FILE_NAME);
+            let day = (ts / 86_400_000) as i32;
+            let sec = (ts / 1_000) as u32;
+            let rec = PrevalenceSpillRecord {
+                key_hash: prevalence_disk_key_hash(TENANT, PrevalenceEntityKind::Domain, domain),
+                kind: PrevalenceEntityKind::Domain,
+                days: vec![PrevalenceSpillDayBucket {
+                    day,
+                    first_seen_secs: sec,
+                    last_seen_secs: sec,
+                    event_count: 5,
+                    hosts: PrevalenceSpillHostSketch::Exact(hosts),
+                }],
+            };
+            PrevalenceDiskCompactor::compact_to_disk_index(
+                &spill_dir,
+                vec![rec],
+                &prev_path,
+                30,
+                ts,
+                ts,
+                0,
+            )
+            .unwrap();
+        };
+
+        // 2. `sync_prevalence_into_engines` updates BOTH `engine` and `priority0_engine` on:
+        //    initial load, `.prev`-only replacement, inline `.prev` deletion detach, and
+        //    `prevalence.snap` `Some -> None` deletion.
+        let dir = std::env::temp_dir().join(format!(
+            "nan_6496_sync_engines_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                TENANT.to_string(),
+                PrevalenceEntityKind::Domain,
+                "hot-sync.example".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 3,
+                is_exact: true,
+                first_seen_ms: now_ms - 60_000,
+                last_seen_ms: now_ms,
+                event_count: 5,
+            },
+        );
+        save_prevalence_snapshot(
+            &dir,
+            &PrevalenceSnapshot {
+                snapshot_sha256: "sha-sync-v1".to_string(),
+                revision: "sync-v1".to_string(),
+                built_at_ms: now_ms,
+                window_days: 30,
+                entries: HashMap::new(),
+                tenant_entries,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_prev_disk(&dir, "spill_sync_1", "disk-sync-v1.example", vec![1, 2], now_ms);
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let e1 = backend.engine.prevalence_snapshot().expect("engine loaded");
+        let p1 = backend
+            .priority0_engine
+            .prevalence_snapshot()
+            .expect("priority0_engine loaded");
+        let sha1 = e1
+            .active_disk_index()
+            .expect("v1 disk attached on engine")
+            .file_sha256()
+            .to_string();
+        assert_eq!(
+            p1.active_disk_index()
+                .expect("v1 disk attached on p0")
+                .file_sha256(),
+            sha1
+        );
+        assert!(e1
+            .lookup_record_for_tenant(
+                TENANT,
+                PrevalenceEntityKind::Domain,
+                "disk-sync-v1.example"
+            )
+            .is_some());
+
+        // Replace ONLY `prevalence.prev` while `prevalence.snap` stays identical!
+        write_prev_disk(
+            &dir,
+            "spill_sync_2",
+            "disk-sync-v2.example",
+            vec![10, 20, 30],
+            now_ms,
+        );
+        assert!(backend.store().refresh_if_changed().unwrap());
+        backend.sync_prevalence(&backend.store().snapshot());
+        let e2 = backend.engine.prevalence_snapshot().unwrap();
+        let p2 = backend.priority0_engine.prevalence_snapshot().unwrap();
+        let sha2 = e2
+            .active_disk_index()
+            .expect("v2 disk attached on engine")
+            .file_sha256()
+            .to_string();
+        assert_ne!(sha2, sha1, "new prevalence.prev must have distinct file_sha256");
+        assert_eq!(
+            p2.active_disk_index()
+                .expect("v2 disk attached on p0")
+                .file_sha256(),
+            sha2
+        );
+        assert!(e2
+            .lookup_record_for_tenant(
+                TENANT,
+                PrevalenceEntityKind::Domain,
+                "disk-sync-v2.example"
+            )
+            .is_some());
+        assert!(p2
+            .lookup_record_for_tenant(
+                TENANT,
+                PrevalenceEntityKind::Domain,
+                "disk-sync-v2.example"
+            )
+            .is_some());
+
+        // Inline `.prev` detach (without intervening `sync_prevalence`) followed by recreating
+        // byte-identical `.prev` (new `SharedPrevalenceDiskSlot`, same `composite_key`!):
+        // `Arc::ptr_eq` MUST detect the new `Arc<PrevalenceSnapshot>` and restore `.prev` on both
+        // engines instead of skipping on unchanged `last_sha`!
+        let prev_v2_bytes = std::fs::read(dir.join(PREVALENCE_DISK_FILE_NAME)).unwrap();
+        std::fs::remove_file(dir.join(PREVALENCE_DISK_FILE_NAME)).unwrap();
+        assert!(backend.store().refresh_if_changed_nonblocking_sidecars().unwrap());
+        assert!(
+            backend
+                .engine
+                .prevalence_snapshot()
+                .unwrap()
+                .active_disk_index()
+                .is_none(),
+            "inline slot detach must be visible on engine before sync_prevalence"
+        );
+        assert!(
+            backend
+                .priority0_engine
+                .prevalence_snapshot()
+                .unwrap()
+                .active_disk_index()
+                .is_none(),
+            "inline slot detach must be visible on priority0_engine before sync_prevalence"
+        );
+        std::fs::write(dir.join(PREVALENCE_DISK_FILE_NAME), &prev_v2_bytes).unwrap();
+        assert!(backend.store().refresh_if_changed().unwrap());
+        backend.sync_prevalence(&backend.store().snapshot());
+        assert_eq!(
+            backend
+                .engine
+                .prevalence_snapshot()
+                .unwrap()
+                .active_disk_index()
+                .expect("recreated identical .prev must be restored on engine")
+                .file_sha256(),
+            sha2
+        );
+        assert_eq!(
+            backend
+                .priority0_engine
+                .prevalence_snapshot()
+                .unwrap()
+                .active_disk_index()
+                .expect("recreated identical .prev must be restored on priority0_engine")
+                .file_sha256(),
+            sha2
+        );
+
+        // Delete ONLY `prevalence.prev` -> inline O(1) detach + engine sync updates both engines!
+        std::fs::remove_file(dir.join(PREVALENCE_DISK_FILE_NAME)).unwrap();
+        assert!(backend.store().refresh_if_changed_nonblocking_sidecars().unwrap());
+        backend.sync_prevalence(&backend.store().snapshot());
+        assert!(
+            backend
+                .engine
+                .prevalence_snapshot()
+                .unwrap()
+                .active_disk_index()
+                .is_none(),
+            "engine must observe detached prevalence.prev immediately"
+        );
+        assert!(
+            backend
+                .priority0_engine
+                .prevalence_snapshot()
+                .unwrap()
+                .active_disk_index()
+                .is_none(),
+            "priority0_engine must observe detached prevalence.prev immediately"
+        );
+
+        // Delete `prevalence.snap` (`Some -> None`) -> BOTH engines MUST clear cached snapshot!
+        std::fs::remove_file(dir.join(PREVALENCE_SNAPSHOT_FILE_NAME)).unwrap();
+        assert!(backend.store().refresh_if_changed_nonblocking_sidecars().unwrap());
+        backend.sync_prevalence(&backend.store().snapshot());
+        assert!(
+            backend.engine.prevalence_snapshot().is_none(),
+            "engine must clear prevalence snapshot on Some -> None deletion"
+        );
+        assert!(
+            backend.priority0_engine.prevalence_snapshot().is_none(),
+            "priority0_engine must clear prevalence snapshot on Some -> None deletion"
+        );
+        backend.stop_multi_vm_background_tasks();
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Multi-VM backend MUST NOT start `SingleVmBackgroundRefresher`.
+        let mv_dir = std::env::temp_dir().join(format!(
+            "nan_6496_mv_refresher_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&mv_dir).unwrap();
+        let mv_backend = NanoOcsfBackend::open_with_multi_vm(
+            &mv_dir,
+            Arc::new(InMemorySegmentCatalog::new()),
+            Arc::new(InMemoryObjectStore::new()),
+            ColdTierConfig::default(),
+        )
+        .unwrap();
+        assert!(mv_backend.is_multi_vm());
+        assert!(
+            !mv_backend.single_vm_refresher.is_running(),
+            "Multi-VM backend must never start SingleVmBackgroundRefresher"
+        );
+        mv_backend.set_runtime_handle(tokio::runtime::Handle::current());
+        assert!(
+            !mv_backend.single_vm_refresher.is_running(),
+            "set_runtime_handle on Multi-VM backend must still keep SingleVmBackgroundRefresher inactive"
+        );
+        mv_backend.stop_multi_vm_background_tasks();
+        drop(mv_backend);
+        let _ = std::fs::remove_dir_all(&mv_dir);
+
+        // 4. Sync construction outside Tokio + lazy `set_runtime_handle` start + idempotent stop.
+        let sync_dir = std::env::temp_dir().join(format!(
+            "nan_6496_sync_refresher_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let sync_path = sync_dir.clone();
+        let sync_backend = std::thread::spawn(move || NanoOcsfBackend::open(&sync_path).unwrap())
+            .join()
+            .unwrap();
+        assert!(
+            !sync_backend.single_vm_refresher.is_running(),
+            "opening outside a Tokio runtime must stay inactive until set_runtime_handle"
+        );
+        sync_backend.set_runtime_handle(tokio::runtime::Handle::current());
+        assert!(
+            sync_backend.single_vm_refresher.is_running(),
+            "set_runtime_handle must start SingleVmBackgroundRefresher for Single-VM backend"
+        );
+        sync_backend.stop_multi_vm_background_tasks();
+        assert!(!sync_backend.single_vm_refresher.is_running());
+        // Late `set_runtime_handle` after `stop()` MUST NOT restart the stopped refresher!
+        sync_backend.set_runtime_handle(tokio::runtime::Handle::current());
+        assert!(
+            !sync_backend.single_vm_refresher.is_running(),
+            "stopped SingleVmBackgroundRefresher must never restart on late set_runtime_handle"
+        );
+        drop(sync_backend);
+        let _ = std::fs::remove_dir_all(&sync_dir);
     }
 }

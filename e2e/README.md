@@ -785,7 +785,7 @@ scripts/e2e.sh run soar ui --fresh --edition enterprise --keep -- -k test_deep_
 |---|---|
 | `test_deep_alert_triage.py` | list search / severity / status filters and the Sev sort == API; detail tabs; acknowledge, bulk acknowledge, assign (notification), close as false positive with each refusal; Add to case; a rule's next alert grouped into its first alert's case; a risk notable's RBA breakdown |
 | `test_deep_cases_team.py` | New investigation, assign / reassign (bell, Mine), a note, v2.0.34 tags, case search, every pending kind and Resume, close (False positive, Inconclusive) and reopen, tier 1 refused close, escalation, a bounced handoff (API: no UI), workflow events and the audit trail |
-| `test_deep_hunts.py` | template -> floor, duplicate window (invalid refused), charter v1/v2 and restore, schedule, enable, Run now; seeded findings: manual ruling, dismiss with expiry, promote -> case close -> case_close ruling that follows a reclose; Main / My team / Private queues, held promote / dismiss, Mark wrong from the case |
+| `test_deep_hunts.py` | template -> floor, duplicate window (invalid refused), charter v1/v2 and restore, schedule, enable, Run now; seeded findings: manual ruling, dismiss with expiry, promote -> case close -> case_close ruling that follows a reclose; Main / My team / Private queues, held promote / dismiss, False positive from the case |
 | `test_deep_soar.py` | a live alert flow (case steps around an approval) on a real detection: requester and tier 1 refused, tier 2 approves on the case, Automation pane, run trace; breaker banner and audited resume; live save bumps vN; pack browsing and install |
 
 Open bugs are pinned with `known_bug` on the failing step. The steps for

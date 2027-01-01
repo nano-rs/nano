@@ -29,7 +29,8 @@ use crate::udm::UdmField;
 use super::config::{SearchBackend, SearchConfig};
 use super::evaluator::helpers::{escape_like_pattern, escape_sql_string};
 use super::execution::{
-    escape_question_marks_in_strings, validate_sql_query, ClickHouseExecutor, SqlExecutor,
+    escape_question_marks_in_strings, validate_duckdb_sql_query, validate_sql_query,
+    ClickHouseExecutor, SqlExecutor,
 };
 use super::processing::{
     apply_inputlookup_enrichment, apply_lookup_enrichment, apply_post_prevalence_commands,
@@ -61,7 +62,10 @@ pub(super) use super::jobs;
 
 mod ai_pipe_guard;
 mod asset;
-pub use asset::{DimensionFirst, EntityActivityBucket};
+pub use asset::{
+    host_matches_family, is_builtin_service_account, is_non_routable_asset_ip,
+    is_placeholder_asset_value, user_matches_principal, DimensionFirst, EntityActivityBucket,
+};
 mod baseline;
 pub mod asset_dossier;
 mod cloud;
@@ -1566,6 +1570,15 @@ impl SearchService {
     /// `false` on legacy ClickHouse deployments).
     pub fn supports_deviations_dataset(&self) -> bool {
         self.has_external_executor()
+    }
+
+    /// Maximum parallel sub-queries recommended by the attached external search
+    /// executor (`Some(max_concurrent_duckdb)` on `nano/spool`, `None` on ClickHouse
+    /// or executors without a narrow slot cap).
+    pub fn external_max_concurrent_queries(&self) -> Option<usize> {
+        self.external_executor
+            .as_ref()
+            .and_then(|executor| executor.max_concurrent_queries())
     }
 
     /// Resolve native window source-type provenance from an attached segment-indexed

@@ -12,6 +12,14 @@ use uuid::Uuid;
 
 use nanosiem_core::models::AiTriageHints;
 
+/// Fail-closed caller tenant-scope authority verified under the `FOR UPDATE`
+/// lock on `detection_rules` during proposal applications and exception-lease mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleScopeGuard {
+    pub caller_tenant: Option<String>,
+    pub is_unscoped_system_admin: bool,
+}
+
 /// Status of a baseline: provisional (early data) vs established (full confidence)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -493,6 +501,20 @@ pub struct TuningValidationProof {
     pub counts_exact: bool,
     pub true_positives_preserved: bool,
     pub identity_mode: String,
+    /// Number of rule canary attack fixtures replayed during validation (NAN-6444).
+    #[serde(default)]
+    pub canary_count: u64,
+    /// Whether all attached canary attack fixtures continued firing (defaults true for legacy
+    /// pre-NAN-6444 proofs with `canary_count == 0`).
+    #[serde(default = "default_canaries_preserved")]
+    pub canaries_preserved: bool,
+    /// Canonical SHA-256 digest of the replayed canary fixtures when `canary_count > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_events_sha256: Option<String>,
+}
+
+fn default_canaries_preserved() -> bool {
+    true
 }
 
 /// Test results for a tuning proposal
@@ -517,6 +539,9 @@ pub struct TestResults {
     /// Exact durable proof required for autonomous application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_proof: Option<TuningValidationProof>,
+    /// Deterministic in-memory canary attack fixture replay results (NAN-6444).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_results: Option<nanosiem_core::CanaryReplaySummary>,
 }
 
 /// Detection rule version
@@ -1149,6 +1174,7 @@ mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let actor = Uuid::now_v7();
@@ -1269,6 +1295,7 @@ mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let snap = metadata_snapshot_from_rule(&rule);

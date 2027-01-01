@@ -229,7 +229,7 @@ function EpisodeSummaryCard({
         />
         <InspectorField
           hidden={!episode.decisionAiProvenance}
-          label="Decision AI"
+          label="Decision pivt"
           valueTestId="episode-inspector-decision-ai"
           value={
             <DecisionAiBadge

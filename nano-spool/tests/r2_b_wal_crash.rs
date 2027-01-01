@@ -248,11 +248,30 @@ fn r2_bug_a1_2_bitrot_in_last_wal_frame_is_not_silently_deleted() {
 /// A1.6: the data dir becomes unwritable (EACCES stands in for EIO / ENOSPC) while the WAL dir
 /// stays writable. Correct: the failure is visible (health + metric), and once the fault clears
 /// the rows become queryable WITHOUT a restart, with no loss and no duplicates.
+///
+/// Root may write to a 0555 directory, so there is no fault for root: run as root (CI), the test
+/// runs itself again as an unprivileged user.
 #[cfg(unix)]
 #[test]
 fn r2_bug_a1_6_flush_failure_heals_without_restart() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
     let tmp = tempfile::tempdir().unwrap();
+    // A new directory belongs to the effective user.
+    if fs::metadata(tmp.path()).unwrap().uid() == 0 {
+        const NOBODY: u32 = 65_534;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "r2_bug_a1_6_flush_failure_heals_without_restart", "--nocapture"])
+            .uid(NOBODY)
+            .gid(NOBODY)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "the test failed as uid {NOBODY}: {}", out.status);
+        assert!(stdout.contains("1 passed"), "the test did not run as uid {NOBODY}");
+        return;
+    }
     let dir = tmp.path().join("data");
     fs::create_dir_all(&dir).unwrap();
     let mut cfg = cfg_for(&dir, 20);
@@ -269,6 +288,7 @@ fn r2_bug_a1_6_flush_failure_heals_without_restart() {
 
     // Fault: data dir read+execute only. wal/ is a subdirectory and stays writable.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(fs::write(dir.join("probe"), b"x").is_err(), "the fault must block writes");
     let r = sink((20..40).map(|i| mk_rec(ts + i as i64, i)).collect());
     println!("sink during fault -> {r:?}");
     let t0 = Instant::now();

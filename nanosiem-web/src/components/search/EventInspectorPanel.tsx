@@ -3,12 +3,12 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { X, Copy, Check, ChevronLeft, ChevronRight, GripVertical, ScanEye, GitBranch } from 'lucide-react';
+import { X, Copy, Check, ChevronLeft, ChevronRight, GripVertical, ScanEye, GitBranch, WrapText } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatUTCShort } from '@/lib/date-utils';
-import { isClickHouseDefault } from '@/lib/utils';
+import { cn, isClickHouseDefault } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { api } from '@/lib/api';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
@@ -148,6 +148,7 @@ export function EventInspectorPanel({
   const [activeTab, setActiveTab] = useState<InspectorTab>('fields');
   const [expandedValues, setExpandedValues] = useState<Set<string>>(new Set());
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [wrapRaw, setWrapRaw] = useState(true);
   const [width, setWidth] = useState(getStoredWidth);
 
   // Active schema profile's field universe (OCSF Phase 7, NAN-1241). Used to
@@ -179,22 +180,7 @@ export function EventInspectorPanel({
   const chipSpecs = React.useMemo(() => keyChipSpecs(schemaMap), [schemaMap]);
   const widthRef = useRef(width);
   widthRef.current = width;
-  const panelRef = useRef<HTMLDivElement>(null);
   const isResizing = useRef(false);
-
-  // Measure the panel's actual top offset to compute an accurate height
-  const [_panelTopOffset, setPanelTopOffset] = useState(96); // fallback ~6rem
-  useEffect(() => {
-    if (!panelRef.current) return;
-    const measure = () => {
-      const rect = panelRef.current?.getBoundingClientRect();
-      if (rect) setPanelTopOffset(Math.max(rect.top, 48));
-    };
-    measure();
-    // Re-measure on resize (browser chrome changes, etc.)
-    window.addEventListener('resize', measure);
-    return () => window.removeEventListener('resize', measure);
-  }, [event.id]); // re-measure when switching events
 
   // Merge query fields with full log data
   const displayFields = fullLogData
@@ -343,7 +329,6 @@ export function EventInspectorPanel({
   return (
     <div data-testid="event-inspector" className="flex-shrink-0 sticky top-[var(--search-sticky-top,0px)] border border-border rounded-r-lg overflow-hidden" style={{ width }}>
     <div
-      ref={panelRef}
       className="search-workspace-section relative max-h-[calc(100dvh-var(--search-sticky-top,2.5rem)-5.5rem)] overflow-y-auto"
       style={{ background: 'var(--card)' }}
     >
@@ -652,7 +637,26 @@ export function EventInspectorPanel({
 
         {activeTab === 'raw' && (
           <div className="p-4">
-            <div className="flex justify-end mb-2">
+            <div className="flex items-center justify-end gap-1 mb-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-label="Wrap long lines"
+                aria-pressed={wrapRaw}
+                data-testid="inspector-wrap-raw"
+                title={wrapRaw ? 'Disable line wrap' : 'Wrap long lines'}
+                className={cn(
+                  'text-xs font-normal',
+                  wrapRaw
+                    ? 'bg-muted/60 text-foreground hover:bg-muted'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+                onClick={() => setWrapRaw((prev) => !prev)}
+              >
+                <WrapText className="w-3 h-3" aria-hidden="true" />
+                <span>{wrapRaw ? 'Wrap' : 'No wrap'}</span>
+              </Button>
               <Button
                 variant="ghost"
                 size="sm"
@@ -672,7 +676,15 @@ export function EventInspectorPanel({
                 Structured record from <Term id="otlp">OTLP</Term>. It has no raw text.
               </div>
             )}
-            <pre className="text-xs font-mono text-foreground whitespace-pre-wrap break-all bg-muted/30 rounded-lg p-3 border border-border/30">
+            <pre
+              data-testid="inspector-raw"
+              className={cn(
+                'text-xs font-mono text-foreground bg-muted/30 rounded-md p-3 border border-border/30',
+                wrapRaw
+                  ? 'whitespace-pre-wrap [overflow-wrap:anywhere]'
+                  : 'whitespace-pre overflow-x-auto',
+              )}
+            >
               {rawMessage || syntheticRaw || <span className="text-muted-foreground italic">No raw message available</span>}
             </pre>
           </div>

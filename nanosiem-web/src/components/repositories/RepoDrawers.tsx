@@ -40,7 +40,7 @@ import {
 } from '@/components/ui/select';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
-import { api } from '@/lib/api';
+import { ruleRepositoriesApi } from '@/lib/api/rule-repositories';
 import type { RuleRepository } from '@/lib/api/rule-repositories';
 import { useToast } from '@/hooks/use-toast';
 import { Chk, StatusChip } from './chips';
@@ -806,7 +806,7 @@ export function FolderSelectionDrawer({
     queryKey: ['rule-repository-folders', repository?.id],
     queryFn: () =>
       repository
-        ? api.ruleRepositories.listFolders(repository.id)
+        ? ruleRepositoriesApi.listFolders(repository.id)
         : Promise.resolve({ folders: [] }),
     enabled: open && !!repository,
   });
@@ -829,7 +829,7 @@ export function FolderSelectionDrawer({
   const updateMutation = useMutation({
     mutationFn: (paths: string[] | null) =>
       repository
-        ? api.ruleRepositories.updateRepository(repository.id, {
+        ? ruleRepositoriesApi.updateRepository(repository.id, {
             selected_paths: paths ?? undefined,
           })
         : Promise.reject(new Error('No repository')),
@@ -844,7 +844,7 @@ export function FolderSelectionDrawer({
 
   const syncMutation = useMutation({
     mutationFn: () =>
-      repository ? api.ruleRepositories.syncRepository(repository.id) : Promise.reject(),
+      repository ? ruleRepositoriesApi.syncRepository(repository.id) : Promise.reject(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
       toast({ title: 'Sync started', description: 'Rules are syncing in the background.' });

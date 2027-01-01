@@ -421,6 +421,7 @@ export function SearchQueryEditor({
       });
 
       viewRef.current = view;
+      prevShowLineNumbersRef.current = showLineNumbers;
       const scrollDom = view.scrollDOM;
       scrollDom.addEventListener('scroll', syncGhostGutter, { passive: true });
 
@@ -439,8 +440,13 @@ export function SearchQueryEditor({
       };
     }, []); // Only on mount
 
-    // Handle showLineNumbers changes (e.g. toggling Natural Language mode)
+    // Handle showLineNumbers changes (e.g. toggling Natural Language mode).
+    // Skip no-op mount/rerun dispatches so CodeMirror doesn't tear down and recreate
+    // the gutter DOM when showLineNumbers hasn't actually changed.
+    const prevShowLineNumbersRef = useRef(showLineNumbers);
     useEffect(() => {
+      if (prevShowLineNumbersRef.current === showLineNumbers) return;
+      prevShowLineNumbersRef.current = showLineNumbers;
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({

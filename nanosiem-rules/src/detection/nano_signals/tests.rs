@@ -96,6 +96,7 @@ pub(crate) fn sample_rule(mode: RuleMode, alert_mode: AlertMode, detection_mode:
         failing_since: None,
         last_error: None,
         last_error_at: None,
+        canary_events: sqlx::types::Json(vec![]),
     }
 }
 

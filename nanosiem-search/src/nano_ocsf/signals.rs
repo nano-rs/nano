@@ -628,7 +628,7 @@ pub async fn list_nano_ioc_feed_names(
         if worker_cancel.is_cancelled() {
             return Err(anyhow!("list_nano_ioc_feed_names cancelled"));
         }
-        let _ = this.store().refresh_if_changed();
+        let _ = this.store().refresh_if_changed_nonblocking_sidecars();
         let snap = this.store().snapshot();
         if snap.segments.is_empty() {
             return Ok(Vec::new());
@@ -973,6 +973,7 @@ mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         }
     }
 
@@ -1750,10 +1751,11 @@ mod tests {
 
     #[tokio::test]
     async fn r2_p1_3_quiet_drain_persists_through_time_without_seq_change() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-            eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("signals").await else {
+            eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect(&url)
@@ -1786,10 +1788,11 @@ mod tests {
     #[tokio::test]
     async fn r2_a4_3_findings_outbox_survives_processor_restart() {
         use axum::{extract::State, http::StatusCode, routing::post, Router};
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-            eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("signals").await else {
+            eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect(&url)
@@ -2292,9 +2295,10 @@ mod tests {
 
     #[tokio::test]
     async fn astra_p1_05_p1_06_p0_09_pg_end_to_end_crash_recovery_gap_and_gdpr_fence() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("signals").await else {
             return;
         };
+        let url = test_db.url.clone();
         use axum::{extract::State, http::StatusCode, routing::post, Router};
 
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -2652,9 +2656,10 @@ mod tests {
 
     #[tokio::test]
     async fn r2_pg_track5_migration427_receipts_hooks_archived_rule_corrupt_signal_and_gdpr_retry() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("signals").await else {
             return;
         };
+        let url = test_db.url.clone();
         use axum::{extract::State, http::{HeaderMap, StatusCode}, routing::post, Router};
         use nanosiem_core::extensions::{
             AlertCasePermissions, AlertGrouped, CaseGroupingHook, ExtensionError,
@@ -3239,9 +3244,10 @@ mod tests {
         use std::pin::Pin;
         use std::sync::atomic::AtomicUsize;
 
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("signals").await else {
             return;
         };
+        let url = test_db.url.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(8)
             .connect(&url)

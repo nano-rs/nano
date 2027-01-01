@@ -299,35 +299,229 @@ export function formatDate(iso: string | null | undefined): string {
 // same shape; converge fixes here so both surfaces stay in sync.
 // ---------------------------------------------------------------------------
 
-interface AssetIdentityRecordLike {
+export interface AssetIdentityRecordLike {
   ip?: string | null;
   hostname?: string | null;
   user?: string | null;
+  identity_source?: string | null;
+  reassignment_suspected?: boolean;
 }
 
+export function isPlaceholderAssetValue(value?: string | null): boolean {
+  const t = (value ?? '').trim().toLowerCase();
+  return t === '' || t === '-' || t === 'unknown' || t === 'n/a' || t === 'none' || t === 'null';
+}
+
+export function isNonRoutableAssetIp(ip?: string | null): boolean {
+  if (isPlaceholderAssetValue(ip)) return true;
+  const t = (ip ?? '').trim().toLowerCase();
+  return (
+    t === '0.0.0.0' ||
+    t === '::' ||
+    t === '::1' ||
+    t === '0:0:0:0:0:0:0:0' ||
+    t === '0:0:0:0:0:0:0:1' ||
+    t === '::ffff:0.0.0.0' ||
+    t.startsWith('127.') ||
+    t.startsWith('::ffff:127.')
+  );
+}
+
+const BUILTIN_SERVICE_ACCOUNTS = new Set([
+  'system',
+  'local service',
+  'localservice',
+  'network service',
+  'networkservice',
+  'anonymous logon',
+  'anonymous',
+  'localsystem',
+  'local system',
+  's-1-5-18',
+  's-1-5-19',
+  's-1-5-20',
+  's-1-5-7',
+]);
+
+export function isBuiltinServiceAccount(user?: string | null): boolean {
+  if (isPlaceholderAssetValue(user)) return true;
+  const lower = (user ?? '').trim().toLowerCase();
+  if (lower.startsWith('nt authority\\')) return true;
+  const slashIdx = lower.lastIndexOf('\\');
+  const leaf = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
+  return BUILTIN_SERVICE_ACCOUNTS.has(leaf);
+}
+
+export function hostMatchesAssetFamily(candidate: string, target: string): boolean {
+  const c = candidate.trim().replace(/\.+$/, '');
+  const t = target.trim().replace(/\.+$/, '');
+  if (isPlaceholderAssetValue(c) || isPlaceholderAssetValue(t)) return false;
+  const cl = c.toLowerCase();
+  const tl = t.toLowerCase();
+  if (cl === tl) return true;
+  if (cl.length > tl.length && cl.startsWith(`${tl}.`)) return true;
+  if (tl.length > cl.length && tl.startsWith(`${cl}.`)) return true;
+  return false;
+}
+
+function splitUserPrincipal(raw: string): { ntDomain?: string; local: string; mailDomain?: string } {
+  const t = raw.trim();
+  const slashIdx = t.indexOf('\\');
+  let ntDomain: string | undefined;
+  let rest = t;
+  if (slashIdx >= 0) {
+    ntDomain = t.slice(0, slashIdx);
+    rest = t.slice(slashIdx + 1);
+  }
+  const atIdx = rest.indexOf('@');
+  if (atIdx >= 0) {
+    return { ntDomain, local: rest.slice(0, atIdx), mailDomain: rest.slice(atIdx + 1) };
+  }
+  return { ntDomain, local: rest };
+}
+
+export function userMatchesPrincipal(candidate: string, target: string): boolean {
+  const c = candidate.trim();
+  const t = target.trim();
+  if (isPlaceholderAssetValue(c) || isPlaceholderAssetValue(t)) return false;
+  if (c.toLowerCase() === t.toLowerCase()) return true;
+  if (isBuiltinServiceAccount(c) || isBuiltinServiceAccount(t)) return false;
+  const cp = splitUserPrincipal(c);
+  const tp = splitUserPrincipal(t);
+  if (!cp.local || !tp.local || cp.local.toLowerCase() !== tp.local.toLowerCase()) return false;
+  if (cp.ntDomain && tp.ntDomain && cp.ntDomain.toLowerCase() !== tp.ntDomain.toLowerCase()) {
+    return false;
+  }
+  if (
+    cp.mailDomain &&
+    tp.mailDomain &&
+    cp.mailDomain.toLowerCase() !== tp.mailDomain.toLowerCase()
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function looksLikeIpLiteral(val: string): boolean {
+  const t = val.trim();
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(t) || t.includes(':');
+}
 
 export function buildIdentityClause(
   identities: AssetIdentityRecordLike[] | undefined,
   profile: SchemaProfileId,
+  primary?: { field: string; value: string } | null,
 ): string | null {
   const ips = new Set<string>();
+  const ipsSeen = new Set<string>();
   const hostnames = new Set<string>();
+  const hostsSeen = new Set<string>();
   const users = new Set<string>();
-  for (const id of identities ?? []) {
-    const ip = id.ip?.trim();
-    const hostname = id.hostname?.trim();
-    const user = id.user?.trim();
-    if (ip) ips.add(ip);
-    if (hostname) hostnames.add(hostname);
-    if (user) users.add(user);
+  const usersSeen = new Set<string>();
+
+  const addIp = (v: string) => {
+    const trimmed = v.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed && !ipsSeen.has(key)) {
+      ipsSeen.add(key);
+      ips.add(trimmed);
+    }
+  };
+  const addHost = (v: string) => {
+    const trimmed = v.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed && !hostsSeen.has(key)) {
+      hostsSeen.add(key);
+      hostnames.add(trimmed);
+    }
+  };
+  const addUser = (v: string) => {
+    const trimmed = v.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed && !usersSeen.has(key)) {
+      usersSeen.add(key);
+      users.add(trimmed);
+    }
+  };
+
+  const target = primary?.value?.trim() ?? '';
+  const targetLower = target.toLowerCase();
+  const explicitKind = primary?.field ? primaryIdentityKind(primary.field) : null;
+  const kind: 'hostname' | 'ip' | 'user' | null =
+    explicitKind ??
+    (target
+      ? looksLikeIpLiteral(target)
+        ? 'ip'
+        : target.includes('@')
+          ? 'user'
+          : 'hostname'
+      : null);
+
+  if (target) {
+    if (kind === 'hostname') addHost(target);
+    else if (kind === 'ip') addIp(target);
+    else if (kind === 'user') addUser(target);
   }
+
+  const seedIpRoutable = target !== '' && !isNonRoutableAssetIp(target);
+
+  for (const id of identities ?? []) {
+    const reassignmentSuspected = Boolean(id.reassignment_suspected);
+    const isNetworkObserved =
+      typeof id.identity_source === 'string' &&
+      id.identity_source.trim().toLowerCase() === 'network_observed';
+    const rawHost = (id.hostname ?? '').trim();
+    const validHost = !isPlaceholderAssetValue(rawHost) ? rawHost : '';
+    const rawIp = (id.ip ?? '').trim();
+    const validIp = !isNonRoutableAssetIp(rawIp) ? rawIp : '';
+    const rawUser = (id.user ?? '').trim();
+    const validUser = !isPlaceholderAssetValue(rawUser) ? rawUser : '';
+
+    if (kind === 'hostname') {
+      const hostMatches = Boolean(validHost && targetLower && hostMatchesAssetFamily(validHost, targetLower));
+      if (hostMatches) {
+        addHost(validHost);
+        if (validIp && !reassignmentSuspected && !isNetworkObserved) {
+          addIp(validIp);
+        }
+      }
+    } else if (kind === 'user') {
+      if (
+        validUser &&
+        targetLower &&
+        !isBuiltinServiceAccount(validUser) &&
+        userMatchesPrincipal(validUser, targetLower)
+      ) {
+        addUser(validUser);
+      }
+    } else if (kind === 'ip') {
+      if (!seedIpRoutable) continue;
+      const ipMatches = Boolean(validIp && validIp.toLowerCase() === targetLower);
+      if (ipMatches) {
+        addIp(validIp);
+        if (validHost && !reassignmentSuspected && !isNetworkObserved) {
+          addHost(validHost);
+        }
+      }
+    } else {
+      // Unscoped fallback (no primary supplied): still exclude placeholders,
+      // non-routable/reassigned/network_observed IPs, and built-in service accounts.
+      if (validHost) addHost(validHost);
+      if (validIp && !reassignmentSuspected && !isNetworkObserved) addIp(validIp);
+      if (validUser && !isBuiltinServiceAccount(validUser)) addUser(validUser);
+    }
+  }
+
   // Columns per concept follow the active profile (NAN-4903); class-dependent
   // OCSF concepts (host, user) contribute every candidate column.
   const cols = (key: SemanticField) => schemaFieldCandidates(profile, key);
   const hostCols = [...new Set([...cols('srcHost'), ...cols('destHost'), ...cols('host')])];
+  const ipCols =
+    profile === 'ocsf'
+      ? [...new Set([...cols('srcIp'), ...cols('destIp'), ...cols('deviceIp')])]
+      : [...new Set([...cols('srcIp'), ...cols('destIp')])];
   const clauses: string[] = [];
-  for (const col of cols('srcIp')) for (const ip of ips) clauses.push(nplExactEquals(col, ip));
-  for (const col of cols('destIp')) for (const ip of ips) clauses.push(nplExactEquals(col, ip));
+  for (const col of ipCols) for (const ip of ips) clauses.push(nplExactEquals(col, ip));
   for (const col of hostCols) for (const h of hostnames) clauses.push(nplExactEquals(col, h));
   for (const col of cols('user')) for (const u of users) clauses.push(nplExactEquals(col, u));
   if (clauses.length === 0) return null;
@@ -371,13 +565,11 @@ export function withAssetIdentity(
   profile: SchemaProfileId,
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...filters };
-  // NAN-5312: the related identities can carry only the short hostname
-  // (`ir-wks-01`) while events carry the FQDN the asset was opened on, so the
-  // primary identifier always joins the clause.
-  const kind = primary?.field && primary.value ? primaryIdentityKind(primary.field) : null;
-  const withPrimary =
-    kind && primary ? [...(identities ?? []), { [kind]: primary.value }] : identities;
-  const clause = buildIdentityClause(withPrimary, profile);
+  // NAN-5312 / NAN-6507: always seed the primary identifier and scope related
+  // identities strictly to the primary entity kind so host drilldowns never OR
+  // shared users (`SYSTEM`) or foreign/reassigned IPs and user drilldowns never
+  // expand to whole hosts/IPs.
+  const clause = buildIdentityClause(identities, profile, primary);
   if (clause) {
     merged._identityClause = clause;
   } else if (primary?.field && primary.value) {

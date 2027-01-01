@@ -23,6 +23,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { useSelfHostedFlags } from '@/lib/update-banner';
 import { useRecentAuditChanges } from '@/hooks/use-api';
 import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
 import {
@@ -282,14 +283,29 @@ export function SettingsLanding() {
   useDocumentTitle('Settings');
   const { hasPermission, hasAnyPermission, isDemoUser } = useAuth();
   const { capabilities, edition } = useCapabilities();
-  // NAN-5724: any signed-in user may read the air-gap flag; a settings:system
-  // role without settings:view still gets the Air-Gap Import section.
-  const deploymentFlags = useDeploymentFlags();
-  const isAirGap = deploymentFlags.airGap === true;
-  const storageEngine = deploymentFlags.storageEngine;
+  const {
+    isAirGap,
+    storageEngine,
+    isManaged,
+    isMsspEnclave,
+    isHostedOperator,
+    isSelfUpgradeCallerEligible: callerEligible,
+  } = useSelfHostedFlags(useDeploymentFlags());
 
   const visibleSections = useMemo(() => {
-    const ctx = { capabilities, edition, isDemoUser, isAirGap, storageEngine, hasPermission, hasAnyPermission };
+    const ctx = {
+      capabilities,
+      edition,
+      isDemoUser,
+      isAirGap,
+      storageEngine,
+      isManaged,
+      isMsspEnclave,
+      isHostedOperator,
+      isSelfUpgradeCallerEligible: callerEligible,
+      hasPermission,
+      hasAnyPermission,
+    };
     return SETTINGS_SECTIONS
       .map((s): SettingsSection | null => {
         if (!isSectionVisible(s, ctx)) return null;
@@ -298,8 +314,7 @@ export function SettingsLanding() {
         return { ...s, children };
       })
       .filter((s): s is SettingsSection => s !== null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasPermission, hasAnyPermission, isDemoUser, capabilities, edition, isAirGap, storageEngine]);
+  }, [hasPermission, hasAnyPermission, isDemoUser, capabilities, edition, isAirGap, storageEngine, isManaged, isMsspEnclave, isHostedOperator, callerEligible]);
 
   usePivtPage({
     icon: 'Info',

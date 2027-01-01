@@ -12,6 +12,7 @@ import {
   InspectorField,
   MasterDetailLayout,
 } from './inspector-card';
+import { Popover, PopoverContent, PopoverTrigger } from './popover';
 
 afterEach(cleanup);
 
@@ -192,6 +193,127 @@ describe('InspectorCard and MasterDetailLayout', () => {
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByTestId('fact-host').textContent).toBe('ws-eng-001');
+  });
+
+  it('ignores Escape and arrows while a Radix dialog or alertdialog is open without aria-modal, but allows closed dialogs and non-modal Radix popovers', () => {
+    globalThis.ResizeObserver ??= class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    const { rerender } = render(
+      <div>
+        <div role="dialog" data-state="open">Radix dialog</div>
+        <Harness initialSelected="row-1" />
+      </div>,
+    );
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('fact-host').textContent).toBe('ws-eng-001');
+
+    rerender(
+      <div>
+        <div role="alertdialog" data-state="open">Radix alertdialog</div>
+        <Harness initialSelected="row-1" />
+      </div>,
+    );
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('fact-host').textContent).toBe('ws-eng-001');
+
+    // Closed Radix dialogs and alertdialogs must NOT block ArrowDown or Escape.
+    rerender(
+      <div>
+        <div role="dialog" data-state="closed">Closed dialog</div>
+        <div role="alertdialog" data-state="closed">Closed alertdialog</div>
+        <Harness initialSelected="row-1" />
+      </div>,
+    );
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(screen.getByTestId('fact-host').textContent).toBe('ws-eng-002');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('test-inspector')).toBeNull();
+
+    // An open non-modal Radix Popover (e.g. hover-triggered <Term> glossary preview inside
+    // [data-radix-popper-content-wrapper]) must NOT block ArrowDown/ArrowUp.
+    cleanup();
+    render(
+      <div>
+        <Popover open>
+          <PopoverTrigger asChild>
+            <button type="button">Glossary term</button>
+          </PopoverTrigger>
+          <PopoverContent>Glossary preview</PopoverContent>
+        </Popover>
+        <Harness initialSelected="row-1" />
+      </div>,
+    );
+
+    const popoverDialog = screen.getByRole('dialog');
+    expect(popoverDialog.getAttribute('data-state')).toBe('open');
+    expect(popoverDialog.closest('[data-radix-popper-content-wrapper]')).not.toBeNull();
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(screen.getByTestId('fact-host').textContent).toBe('ws-eng-002');
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(screen.getByTestId('fact-host').textContent).toBe('ws-eng-001');
+  });
+
+  it('lets ArrowDown and ArrowUp scroll natively inside an overflowing region within data-master-detail-drawer while Escape still closes', () => {
+    function DrawerHarness() {
+      const [selectedId, setSelectedId] = useState<string | null>('row-1');
+      return (
+        <MasterDetailLayout
+          itemIds={ITEMS.map((i) => i.id)}
+          selectedId={selectedId}
+          onSelectId={setSelectedId}
+          onCloseInspector={() => setSelectedId(null)}
+          inspector={
+            selectedId ? (
+              <InspectorCard title={selectedId} onClose={() => setSelectedId(null)} data-testid="drawer-inspector" />
+            ) : null
+          }
+        >
+          <div data-master-detail-drawer="">
+            <div data-testid="drawer-scroller" tabIndex={0}>
+              <a href="#inner" data-testid="drawer-inner-link">Inner link</a>
+            </div>
+          </div>
+        </MasterDetailLayout>
+      );
+    }
+
+    render(<DrawerHarness />);
+    const scroller = screen.getByTestId('drawer-scroller');
+    const link = screen.getByTestId('drawer-inner-link');
+    scroller.style.overflowY = 'auto';
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 600 });
+
+    const downOnLink = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    fireEvent(link, downOnLink);
+    expect(downOnLink.defaultPrevented).toBe(false);
+    expect(screen.getByTestId('drawer-inspector').textContent).toContain('row-1');
+
+    const upOnScroller = new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true });
+    fireEvent(scroller, upOnScroller);
+    expect(upOnScroller.defaultPrevented).toBe(false);
+    expect(screen.getByTestId('drawer-inspector').textContent).toContain('row-1');
+
+    // Non-overflowing drawer region allows ArrowDown stepping.
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 200 });
+    fireEvent.keyDown(scroller, { key: 'ArrowDown' });
+    expect(screen.getByTestId('drawer-inspector').textContent).toContain('row-2');
+
+    // Escape still closes even when overflowing.
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 600 });
+    fireEvent.keyDown(scroller, { key: 'Escape' });
+    expect(screen.queryByTestId('drawer-inspector')).toBeNull();
   });
 
   it('lets ArrowDown and ArrowUp scroll natively inside an overflowing inspector body while Escape still closes, and steps rows when not overflowing', () => {

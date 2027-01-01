@@ -90,7 +90,7 @@ impl LookupMutationGuard {
         }
     }
 
-    fn noop() -> Self {
+    pub(crate) fn noop() -> Self {
         Self { _transaction: None }
     }
 }
@@ -269,6 +269,11 @@ pub trait LookupStore: Send + Sync {
         self.drop_dynamic_table(physical_name).await
     }
     async fn truncate_dynamic_table(&self, table_name: &str) -> Result<(), LookupRepositoryError>;
+    /// Clear all per-row allowlist TTL metadata for `table_id` when the table's
+    /// rows are truncated or replaced. Guarded by `to_regclass` for N-1 safety.
+    async fn clear_table_row_ttls(&self, _table_id: Uuid) -> Result<u64, LookupRepositoryError> {
+        Ok(0)
+    }
     #[allow(clippy::too_many_arguments)]
     async fn swap_staged_table(
         &self,

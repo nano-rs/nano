@@ -42,6 +42,7 @@ pub mod test_engine;
 #[cfg(feature = "enterprise")]
 pub mod threshold;
 
+pub mod exception_leases;
 pub mod rollup;
 pub mod scope;
 pub mod types;
@@ -49,6 +50,7 @@ pub mod versions;
 
 // The deployment AI-tuning mode, which core settings read.
 pub use nanosiem_core::tuning::*;
+pub use exception_leases::*;
 pub use rollup::*;
 pub use scope::*;
 pub use types::*;

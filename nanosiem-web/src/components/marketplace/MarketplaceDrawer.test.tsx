@@ -52,20 +52,27 @@ vi.mock('./PreviewModal', () => ({
   PreviewModal: () => null,
 }));
 
+vi.mock('@/lib/api/marketplace', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    marketplaceApi: {
+      getCatalogEntry: mocks.getCatalogEntry,
+      configureEnrichment: mocks.configureEnrichment,
+      uninstallEnrichment: mocks.uninstallEnrichment,
+      syncEnrichment: mocks.syncEnrichment,
+      updateEnrichment: mocks.updateEnrichment,
+      exportEnrichment: mocks.exportEnrichment,
+    },
+  };
+});
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     api: {
       getPlatformFeeds: mocks.getPlatformFeeds,
-      marketplace: {
-        getCatalogEntry: mocks.getCatalogEntry,
-        configureEnrichment: mocks.configureEnrichment,
-        uninstallEnrichment: mocks.uninstallEnrichment,
-        syncEnrichment: mocks.syncEnrichment,
-        updateEnrichment: mocks.updateEnrichment,
-        exportEnrichment: mocks.exportEnrichment,
-      },
       integrations: {
         listInstances: vi.fn().mockResolvedValue({ instances: [] }),
         deleteCustomCollector: vi.fn(),

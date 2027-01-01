@@ -11,6 +11,7 @@
 // Types
 // =============================================================================
 
+import { api } from './index';
 import { pathSegment } from './path-segment';
 export interface MarketplaceCatalogEntry {
   id: string;
@@ -483,3 +484,8 @@ export class MarketplaceApi {
     return response.entries;
   }
 }
+
+/** Lazy-only singleton (kept out of eager `src/lib/api/index.ts` for bundle budget). */
+export const marketplaceApi = new MarketplaceApi((endpoint, options) =>
+  api.callJson(endpoint, options),
+);

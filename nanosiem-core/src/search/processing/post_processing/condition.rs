@@ -27,6 +27,19 @@ fn row_ip(value: Option<&serde_json::Value>) -> Option<std::net::IpAddr> {
     value?.as_str()?.trim().parse().ok()
 }
 
+/// Compare a scalar JSON value against a parsed `Value::Ip` literal (supports canonical
+/// `IpAddr` equality, e.g. compressed vs expanded IPv6, with ASCII case-insensitive fallback).
+fn ip_scalar_matches(scalar: &serde_json::Value, target: &std::net::IpAddr) -> bool {
+    let Some(raw) = scalar.as_str() else {
+        return false;
+    };
+    let raw_trimmed = raw.trim();
+    if let Ok(lhs) = raw_trimmed.parse::<std::net::IpAddr>() {
+        return lhs == *target;
+    }
+    raw_trimmed.eq_ignore_ascii_case(&target.to_string())
+}
+
 // ============================================================================
 // Condition Evaluation
 // ============================================================================
@@ -87,7 +100,7 @@ pub(super) fn compile_case_sensitive_regex(pattern: &str) -> Option<regex::Regex
 
 /// Match ClickHouse's case-insensitive, dot-all RE2 defaults. Cache bounded compiled patterns (including errors)
 /// because this predicate is called for every row in a post-processing page.
-fn compile_predicate_regex(pattern: &str) -> Option<regex::Regex> {
+pub(crate) fn compile_predicate_regex(pattern: &str) -> Option<regex::Regex> {
     use std::{collections::VecDeque, sync::{Mutex, OnceLock}};
     type Cache = VecDeque<(String, Option<regex::Regex>)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -207,7 +220,7 @@ pub fn validate_post_stage_expression(expr: &EvalExpression) -> Result<(), crate
     })
 }
 
-pub(super) fn sql_like(haystack: &str, pattern: &str) -> bool {
+pub(crate) fn sql_like_to_regex_pattern(pattern: &str) -> String {
     let mut regex = String::from("(?-i)^(?:");
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
@@ -218,6 +231,11 @@ pub(super) fn sql_like(haystack: &str, pattern: &str) -> bool {
         }
     }
     regex.push_str(")$");
+    regex
+}
+
+pub(super) fn sql_like(haystack: &str, pattern: &str) -> bool {
+    let regex = sql_like_to_regex_pattern(pattern);
     compile_predicate_regex(&regex).is_some_and(|compiled| compiled.is_match(haystack))
 }
 
@@ -269,6 +287,26 @@ fn compare_json_to_value(result: &serde_json::Value, op: &Comparator, value: &Va
                 Comparator::EndsWith => ls.ends_with(&lt),
                 Comparator::NotEndsWith => !ls.ends_with(&lt),
                 Comparator::Like => sql_like(&ls, &lt), Comparator::NotLike => !sql_like(&ls, &lt),
+                _ => false,
+            }
+        }
+        (serde_json::Value::String(s), Value::Ip(t)) => {
+            let t_str = t.to_string();
+            match op {
+                Comparator::Eq => ip_scalar_matches(result, t),
+                Comparator::Ne => !ip_scalar_matches(result, t),
+                Comparator::Lt => s.as_str() < t_str.as_str(),
+                Comparator::Lte => s.as_str() <= t_str.as_str(),
+                Comparator::Gt => s.as_str() > t_str.as_str(),
+                Comparator::Gte => s.as_str() >= t_str.as_str(),
+                Comparator::Contains
+                | Comparator::NotContains
+                | Comparator::StartsWith
+                | Comparator::NotStartsWith
+                | Comparator::EndsWith
+                | Comparator::NotEndsWith => ascii_fold_string_compare(s, op, &t_str),
+                Comparator::Like => sql_like(&s.to_ascii_lowercase(), &t_str.to_ascii_lowercase()),
+                Comparator::NotLike => !sql_like(&s.to_ascii_lowercase(), &t_str.to_ascii_lowercase()),
                 _ => false,
             }
         }
@@ -423,12 +461,25 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                 return if *op == Comparator::Eq { present } else { !present };
             }
 
-            // NAN-4285: `ip=10.0.0.0/8` / `ip!=…` is network membership, as
-            // the SQL path emits; `!=` only matches a row carrying an IP.
+            // NAN-4285: `ip=10.0.0.0/8` / `ip!=…` is network membership, as the SQL
+            // path emits; `!=` only matches a row carrying an IP.
             if let (Value::String(cidr), Comparator::Eq | Comparator::Ne) = (value, op) {
                 if is_cidr_literal(cidr) {
+                    if let Some(serde_json::Value::Array(items)) = row_value {
+                        let any_ip = items.iter().any(|item| row_ip(Some(item)).is_some());
+                        if !any_ip {
+                            return false;
+                        }
+                        let hit = items.iter().any(|item| {
+                            row_ip(Some(item))
+                                .and_then(|ip| ip_in_cidr(ip, cidr.trim()))
+                                .unwrap_or(false)
+                        });
+                        return if *op == Comparator::Eq { hit } else { !hit };
+                    }
                     if let Some(ip) = row_ip(row_value) {
-                        return ip_in_cidr(ip, cidr.trim()).is_some_and(|hit| hit == (*op == Comparator::Eq));
+                        return ip_in_cidr(ip, cidr.trim())
+                            .is_some_and(|hit| hit == (*op == Comparator::Eq));
                     }
                 }
             }
@@ -689,6 +740,55 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                     let b_str = if *b { "true" } else { "false" };
                     ascii_fold_string_compare(b_str, op, target)
                 }
+                (Some(serde_json::Value::String(s)), Value::Ip(target)) => {
+                    let target_str = target.to_string();
+                    match op {
+                        Comparator::Eq => ip_scalar_matches(row_value.unwrap(), target),
+                        Comparator::Ne => !ip_scalar_matches(row_value.unwrap(), target),
+                        Comparator::Contains
+                        | Comparator::NotContains
+                        | Comparator::StartsWith
+                        | Comparator::NotStartsWith
+                        | Comparator::EndsWith
+                        | Comparator::NotEndsWith => ascii_fold_string_compare(s, op, &target_str),
+                        Comparator::Like => {
+                            sql_like(&s.to_ascii_lowercase(), &target_str.to_ascii_lowercase())
+                        }
+                        Comparator::NotLike => {
+                            !sql_like(&s.to_ascii_lowercase(), &target_str.to_ascii_lowercase())
+                        }
+                        Comparator::Lt => s.as_str() < target_str.as_str(),
+                        Comparator::Lte => s.as_str() <= target_str.as_str(),
+                        Comparator::Gt => s.as_str() > target_str.as_str(),
+                        Comparator::Gte => s.as_str() >= target_str.as_str(),
+                        _ => false,
+                    }
+                }
+                (Some(serde_json::Value::Array(items)), Value::Ip(target)) => match op {
+                    Comparator::Eq => items.iter().any(|item| ip_scalar_matches(item, target)),
+                    Comparator::Ne => !items.iter().any(|item| ip_scalar_matches(item, target)),
+                    Comparator::Contains
+                    | Comparator::NotContains
+                    | Comparator::StartsWith
+                    | Comparator::NotStartsWith
+                    | Comparator::EndsWith
+                    | Comparator::NotEndsWith => {
+                        let target_str = target.to_string();
+                        let positive = match op {
+                            Comparator::NotContains => Comparator::Contains,
+                            Comparator::NotStartsWith => Comparator::StartsWith,
+                            Comparator::NotEndsWith => Comparator::EndsWith,
+                            other => *other,
+                        };
+                        let hit = items.iter().any(|item| {
+                            super::eval::json_scalar_string(item).is_some_and(|text| {
+                                ascii_fold_string_compare(&text, &positive, &target_str)
+                            })
+                        });
+                        if positive == *op { hit } else { !hit }
+                    }
+                    _ => false,
+                },
                 (Some(serde_json::Value::String(s)), Value::Bool(target)) => {
                     let target_str = if *target { "true" } else { "false" };
                     match op {
@@ -852,13 +952,15 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
             // operand; `NOT IN` with one only matches a row carrying the
             // field, as the SQL path does. Anything else -- a URL or path
             // literal, or a non-IP value -- keeps exact IN / NOT IN.
-            let has_cidr = values.iter().any(|v| matches!(v, Value::String(t) if is_cidr_literal(t)));
+            let has_cidr = values
+                .iter()
+                .any(|v| matches!(v, Value::String(t) if is_cidr_literal(t)));
             if has_cidr && *negated && row_value.and_then(|v| v.as_str()).is_none_or(str::is_empty) {
                 return false;
             }
             let ip = has_cidr.then(|| row_ip(row_value)).flatten();
             // NAN-4943 + P0-2: unified scalar/array membership with symmetric ASCII-fold string,
-            // boolean, numeric-string, and CIDR semantics so scalars and array elements behave
+            // boolean, numeric-string, IP, and CIDR semantics so scalars and array elements behave
             // identically for both `IN` and `NOT IN`.
             let scalar_matches = |scalar: &serde_json::Value, scalar_ip: Option<std::net::IpAddr>| {
                 values.iter().any(|v| match (scalar, v) {
@@ -866,6 +968,9 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                         if scalar_ip.is_some() && is_cidr_literal(target) =>
                     {
                         scalar_ip.is_some_and(|ip| ip_in_cidr(ip, target.trim()) == Some(true))
+                    }
+                    (serde_json::Value::String(_), Value::Ip(target)) => {
+                        ip_scalar_matches(scalar, target)
                     }
                     (serde_json::Value::String(s), Value::String(target)) => {
                         s.eq_ignore_ascii_case(target)

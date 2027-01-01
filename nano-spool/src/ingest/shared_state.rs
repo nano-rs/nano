@@ -1490,14 +1490,14 @@ mod tests {
         assert!((w - 0.75).abs() < 1e-9);
     }
 
-    /// Runs against a real Postgres when `R2FIX_PG_URL` is set.
+    /// Runs in its own throwaway database when a test Postgres is configured.
     #[test]
     fn postgres_backend_shares_keys_and_quota() {
-        let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-            eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create_blocking("shared_state") else {
+            eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
             return;
         };
-        let s = PgSharedIngestState::connect(&url).unwrap();
+        let s = PgSharedIngestState::connect(&test_db.url).unwrap();
         let tag = format!("t{}", now_ms());
         let ttl = Duration::from_secs(60);
         assert_eq!(s.idem_claim(&tag, "k", "h1", ttl).unwrap(), IdemClaim::Fresh);

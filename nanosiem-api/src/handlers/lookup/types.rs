@@ -2,6 +2,7 @@
 
 //! Request/response types for lookup table API handlers.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::{IntoParams, ToSchema};
@@ -149,6 +150,12 @@ pub struct RowListParams {
 pub struct AddRowsRequest {
     /// Rows to insert (each row is a map of column name to value)
     pub rows: Vec<HashMap<String, serde_json::Value>>,
+    /// Optional batch TTL in days (`1..=365`) for allowlist rows (NAN-6447)
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
+    /// Optional explicit UTC expiration timestamp for inserted rows (NAN-6447)
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Response for adding rows
@@ -168,6 +175,12 @@ pub struct AddRowsResponse {
 pub struct UpdateRowRequest {
     /// Updated field values
     pub fields: HashMap<String, serde_json::Value>,
+    /// Optional TTL in days (`1..=365`) for allowlist row expiry (NAN-6447)
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
+    /// Optional explicit UTC expiration timestamp for the row (NAN-6447)
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Request body for bulk row deletion

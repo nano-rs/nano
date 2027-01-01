@@ -7,6 +7,7 @@ import { copyText } from '@/lib/clipboard';
 import type { CloudDossierStreamEvent } from '@/lib/api/types';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import type { SchemaFieldMap, SchemaProfileId } from '@/lib/schema-fields';
+import { formatCloudTime, isMultiDayTimestamps } from '../cloud-overview/shared';
 
 interface StreamProps {
   events: CloudDossierStreamEvent[];
@@ -67,15 +68,58 @@ const CLOUD_ACCENT_KEYS = new Set([
   'role',
 ]);
 
+const BENIGN_STATUS_CODES = new Set([
+  'ok',
+  'success',
+  'succeeded',
+  'allow',
+  'allowed',
+  'none',
+  'unknown',
+  '0',
+]);
+
+function isBenignErrorCode(code: string): boolean {
+  const trimmed = code.trim();
+  if (!trimmed) return true;
+  if (BENIGN_STATUS_CODES.has(trimmed.toLowerCase())) return true;
+  if (/^\d{3}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return n >= 100 && n < 400;
+  }
+  return false;
+}
+
+/**
+ * Return the actionable error code for a stream event, or `null` when the
+ * event succeeded (e.g. HTTP 2xx / `status_detail="200"` with `failed=false`
+ * and `status="Success"`).
+ */
+export function effectiveStreamErrorCode(ev: CloudDossierStreamEvent): string | null {
+  const raw = ev.error_code?.trim();
+  if (!raw) return null;
+  if (isBenignErrorCode(raw)) return null;
+  if (ev.summary && ev.summary.failed === false) {
+    const status =
+      typeof ev.summary.status === 'string' ? ev.summary.status.trim().toLowerCase() : '';
+    if (BENIGN_STATUS_CODES.has(status)) return null;
+  }
+  return raw;
+}
+
 function typeColor(t: string): string {
-  switch (t) {
+  switch (t.toUpperCase()) {
     case 'AUTH':
       return 'oklch(70% 0.15 50)';
     case 'READ':
       return 'oklch(66% 0.14 240)';
     case 'WRITE':
+    case 'CREATE':
+    case 'UPDATE':
+    case 'DELETE':
       return 'oklch(70% 0.13 170)';
     case 'PERM':
+    case 'PERMISSION_CHANGE':
       return 'oklch(68% 0.18 28)';
     default:
       return 'oklch(65% 0.05 250)';
@@ -139,13 +183,16 @@ export function Stream({ events, totalEvents, onPivotField }: StreamProps) {
     };
   }, [events]);
 
+  const multiDay = useMemo(() => isMultiDayTimestamps(events.map((e) => e.ts)), [events]);
+  const timeColWidth = multiDay ? 'w-[116px]' : 'w-[68px]';
+
   const filtered = useMemo(() => {
     const qq = q.trim().toLowerCase();
     return events.filter((ev) => {
       if (selType && ev.type !== selType) return false;
       if (selService && ev.service !== selService) return false;
       if (selUser && ev.user !== selUser) return false;
-      if (showErrors && !ev.error_code) return false;
+      if (showErrors && !effectiveStreamErrorCode(ev)) return false;
       if (qq) {
         const hay = JSON.stringify(ev).toLowerCase();
         if (!hay.includes(qq)) return false;
@@ -266,13 +313,13 @@ export function Stream({ events, totalEvents, onPivotField }: StreamProps) {
 
       {/* Column headers */}
       <div className="px-3 h-[22px] flex items-center gap-2 border-b border-border text-[9.5px] font-mono uppercase tracking-[0.08em] text-muted-foreground/70">
-        <span className="w-[9px]" />
-        <span className="w-[60px]">time</span>
-        <span className="w-[68px]">type</span>
-        <span className="w-[96px]">service</span>
-        <span className="w-[160px]">action</span>
-        <span>|</span>
-        <span className="flex-1">summary</span>
+        <span className="w-[9px] shrink-0" />
+        <span className={cn(timeColWidth, 'shrink-0 whitespace-nowrap')}>time</span>
+        <span className="w-[136px] shrink-0 whitespace-nowrap">type</span>
+        <span className="w-[110px] shrink-0 whitespace-nowrap">service</span>
+        <span className="w-[160px] shrink-0 whitespace-nowrap">action</span>
+        <span className="shrink-0">|</span>
+        <span className="flex-1 min-w-0">summary</span>
       </div>
 
       {/* Rows */}
@@ -292,6 +339,8 @@ export function Stream({ events, totalEvents, onPivotField }: StreamProps) {
             <EventRow
               key={ev.id}
               ev={ev}
+              multiDay={multiDay}
+              timeColWidth={timeColWidth}
               expanded={expanded.has(ev.id)}
               onToggle={() => toggleExpanded(ev.id)}
               onPivotField={onPivotField}
@@ -340,11 +389,15 @@ function FacetChip({
 
 function EventRow({
   ev,
+  multiDay,
+  timeColWidth,
   expanded,
   onToggle,
   onPivotField,
 }: {
   ev: CloudDossierStreamEvent;
+  multiDay: boolean;
+  timeColWidth: string;
   expanded: boolean;
   onToggle: () => void;
   onPivotField?: (field: string, value: string) => void;
@@ -352,6 +405,8 @@ function EventRow({
   const [copied, setCopied] = useState<string | null>(null);
   const fieldMap = useSchemaFieldMap();
   const pivotFields = useMemo(() => streamFieldMap(fieldMap), [fieldMap]);
+  const errCode = effectiveStreamErrorCode(ev);
+  const { display: tsDisplay, full: tsFull } = formatCloudTime(ev.ts, { includeDate: multiDay });
   const rawJson = JSON.stringify(
     {
       ts: ev.ts,
@@ -362,7 +417,7 @@ function EventRow({
       region: ev.region,
       sourceIP: ev.source_ip,
       resource: ev.resource,
-      errorCode: ev.error_code,
+      errorCode: errCode,
       ...ev.detail,
     },
     null,
@@ -386,7 +441,7 @@ function EventRow({
         className={cn(
           'group flex items-center gap-2 px-3 h-[28px] text-[11.5px] font-mono cursor-pointer border-b border-border/40 hover:bg-foreground/[0.03]',
           expanded && 'bg-foreground/[0.04]',
-          ev.error_code && 'bg-[oklch(62%_0.18_28/0.04)]'
+          errCode && 'bg-[oklch(62%_0.18_28/0.04)]'
         )}
       >
         <svg
@@ -399,24 +454,43 @@ function EventRow({
         >
           <path d="M3 1.5l4 3.5-4 3.5z" />
         </svg>
-        <span className="w-[60px] text-muted-foreground/80 tabular-nums shrink-0">
-          {ev.ts}
+        <span
+          className={cn(
+            timeColWidth,
+            'text-muted-foreground/80 tabular-nums shrink-0 whitespace-nowrap'
+          )}
+          title={tsFull || undefined}
+        >
+          {tsDisplay}
         </span>
-        <span className="w-[68px] shrink-0 inline-flex items-center gap-1 uppercase tracking-[0.06em] text-[10px]">
+        <span
+          className="w-[136px] shrink-0 min-w-0 overflow-hidden inline-flex items-center gap-1.5 uppercase tracking-[0.06em] text-[10px]"
+          title={ev.type}
+        >
           <span
-            className="w-1.5 h-1.5 rounded-sm"
+            className="w-1.5 h-1.5 rounded-sm shrink-0"
             style={{ background: typeColor(ev.type) }}
           />
-          <span className="text-muted-foreground/90">{ev.type.toLowerCase()}</span>
+          <span className="text-muted-foreground/90 truncate whitespace-nowrap">
+            {ev.type.toLowerCase()}
+          </span>
         </span>
-        <span className="w-[96px] shrink-0 flex items-center gap-1.5 truncate">
+        <span
+          className="w-[110px] shrink-0 min-w-0 overflow-hidden flex items-center gap-1.5"
+          title={ev.service}
+        >
           <span
             className="w-1 h-2.5 rounded-sm shrink-0"
             style={{ background: serviceAccent(ev.service) }}
           />
-          <span className="text-muted-foreground/90 truncate">{ev.service}</span>
+          <span className="text-muted-foreground/90 truncate whitespace-nowrap">{ev.service}</span>
         </span>
-        <span className="w-[160px] shrink-0 truncate text-primary">{ev.event_name}</span>
+        <span
+          className="w-[160px] shrink-0 min-w-0 truncate whitespace-nowrap text-primary"
+          title={ev.event_name}
+        >
+          {ev.event_name}
+        </span>
         <span className="text-muted-foreground/70 shrink-0">|</span>
         <div className="flex-1 min-w-0 flex items-center gap-x-3 overflow-hidden whitespace-nowrap">
           {summaryEntries.slice(0, 4).map(([k, v]) => {
@@ -459,9 +533,9 @@ function EventRow({
             </span>
           )}
         </div>
-        {ev.error_code && (
-          <span className="text-[10px] font-mono px-1 rounded-sm bg-[oklch(62%_0.18_28/0.15)] text-[oklch(72%_0.17_28)] shrink-0">
-            {ev.error_code}
+        {errCode && (
+          <span className="text-[10px] font-mono px-1 rounded-sm bg-[oklch(62%_0.18_28/0.15)] text-[oklch(72%_0.17_28)] shrink-0 whitespace-nowrap">
+            {errCode}
           </span>
         )}
         {ev.interesting && (

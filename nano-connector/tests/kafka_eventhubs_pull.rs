@@ -268,6 +268,9 @@ async fn start_mock_broker(
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((tcp, _)) = accepted else { break };
+                    // As a real broker does. The length and the body are two writes, so without
+                    // this Nagle holds the body until the client's delayed ACK (40 ms on Linux).
+                    tcp.set_nodelay(true).unwrap();
                     let st = state_bg.clone();
                     let acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {

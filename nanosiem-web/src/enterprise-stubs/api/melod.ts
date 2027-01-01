@@ -19,6 +19,7 @@ import type {
   FetchUrlForDetectionResponse,
   GenerateDetectionHintsRequest,
   AiAvailability,
+  DecisionAiAuditPrecision,
   DecisionAiSettings,
   UpdateDecisionAiSettingsRequest,
   TestDecisionAiRequest,
@@ -215,6 +216,10 @@ export class MelodApi {
     request?: TestDecisionAiRequest,
   ): Promise<TestDecisionAiResponse> {
     void request;
+    return ENTERPRISE_ONLY();
+  }
+  getDecisionAiAuditPrecision(windowDays?: number): Promise<DecisionAiAuditPrecision> {
+    void windowDays;
     return ENTERPRISE_ONLY();
   }
 }

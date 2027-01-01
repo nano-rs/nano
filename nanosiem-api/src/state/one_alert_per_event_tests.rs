@@ -994,7 +994,7 @@ fn nan_6345_normal_and_late_runs_give_one_alert_per_event() {
 #[ignore = "requires NANOSIEM_TEST_DATABASE_URL (a throwaway migrated Postgres)"]
 async fn nan_6345_an_upgrade_does_not_alert_again() {
     use nanosiem_search::nano_ocsf::signals::{NanoSignalProcessor, NanoSignalProcessorConfig};
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let id = uuid::Uuid::now_v7();
     let mut detection =
@@ -1073,7 +1073,7 @@ async fn nan_6345_an_upgrade_does_not_alert_again() {
 async fn nan_6345_two_merges_add_no_alert_finding_or_risk() {
     use nano_spool::detection::Tier0IngestClient;
     use nanosiem_search::nano_ocsf::signals::{NanoSignalProcessor, NanoSignalProcessorConfig};
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let id = uuid::Uuid::now_v7();
     let mut detection =
@@ -1140,7 +1140,7 @@ async fn nan_6345_two_merges_add_no_alert_finding_or_risk() {
 async fn nan_6345_a_changed_or_restarted_rule_does_not_alert_again() {
     use nanosiem_core::models::DetectionMode;
     use nanosiem_search::nano_ocsf::signals::{NanoSignalProcessor, NanoSignalProcessorConfig};
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let now = now_ms();
     let mut store = NanoTestStore::new("default");
@@ -1316,7 +1316,7 @@ fn group(rule: uuid::Uuid, hash: &str, ids: &[&str], count: u64, late: bool) -> 
 #[ignore = "requires NANOSIEM_TEST_DATABASE_URL (a throwaway migrated Postgres)"]
 async fn nan_6345_a_group_with_anything_new_still_alerts() {
     use nanosiem_rules::detection::nano_signals::find_alerted;
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let (mine, other) = (insert_rule(&pool).await, insert_rule(&pool).await);
     let run = mine.to_string();
@@ -1347,7 +1347,7 @@ async fn nan_6345_a_group_with_anything_new_still_alerts() {
 #[ignore = "requires NANOSIEM_TEST_DATABASE_URL (a throwaway migrated Postgres); writes 1M rows"]
 async fn nan_6345_measure_the_lookup_with_a_million_alerts() {
     use nanosiem_rules::detection::nano_signals::find_alerted;
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let busy = insert_rule(&pool).await;
     let rest = insert_rule(&pool).await;
@@ -1434,7 +1434,7 @@ async fn nan_6345_the_database_key_alone_stops_a_repeat_in_any_order() {
         LateCheck,
     }
     const RISK: &str = "| risk score=25 entity=user.name";
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let (ingest, received, server) = finding_receiver().await;
     let kinds = [
@@ -1553,7 +1553,7 @@ async fn nan_6345_runs_after_merges_and_restarts_send_each_finding_once() {
     use nanosiem_core::models::RuleMode;
     use nanosiem_search::nano_ocsf::signals::{NanoSignalProcessor, NanoSignalProcessorConfig};
     use std::collections::HashMap;
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let (ingest, received, server) = finding_receiver().await;
 
@@ -1927,7 +1927,7 @@ async fn day_of_the_late_check(pool: &sqlx::PgPool) -> (usize, i64, i64) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires NANOSIEM_TEST_DATABASE_URL (a throwaway migrated Postgres)"]
 async fn nan_6345_waiting_segments_leave_no_rows_behind() {
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let (most, end, expired) = day_of_the_late_check(&pool).await;
     let waiting: i64 = sqlx::query_scalar(
@@ -1949,7 +1949,7 @@ async fn nan_6345_waiting_segments_leave_no_rows_behind() {
 async fn nan_6345_a_lookup_that_always_times_out_does_not_hold_alerts_forever() {
     use nanosiem_core::models::RuleMode;
     use nanosiem_search::nano_ocsf::signals::{NanoSignalProcessor, NanoSignalProcessorConfig};
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let id = insert_rule(&pool).await;
     let known = group(id, &format!("known-{id}"), &["a"], 1, true);
@@ -1985,7 +1985,7 @@ async fn nan_6345_measure_the_lookup_with_large_alerts() {
     use nanosiem_rules::detection::nano_signals::find_alerted;
     use nanosiem_search::nano_ocsf::signals::{NanoSignalProcessor, NanoSignalProcessorConfig};
     use std::time::Instant;
-    let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").unwrap();
+    let url = nanosiem_test_db::require_pg_url();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let id = insert_rule(&pool).await;
     // The text of an event differs inside an alert, so PostgreSQL cannot shrink it much.

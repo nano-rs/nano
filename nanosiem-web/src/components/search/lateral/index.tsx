@@ -345,7 +345,7 @@ export function LateralView({
     // the page. Tall enough for a 4-hop graph plus an open method dropdown
     // without clipping; larger graphs get in-canvas scroll via `overflow-
     // auto` in LateralGraph.
-    <div className="flex flex-col h-[680px] min-w-0 overflow-hidden">
+    <div className="flex flex-col min-h-[620px] h-[calc(100vh-220px)] max-h-[860px] min-w-0 overflow-hidden">
       {progress && (
         <div className="px-4 py-1 border-b border-border text-[10.5px] font-mono text-muted-foreground" role="status">{progress}</div>
       )}

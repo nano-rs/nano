@@ -82,6 +82,8 @@ impl Drop for TempDirGuard {
 
 /// Minimal HTTP/1.1 client over real `tokio::net::TcpStream` (no extra crate deps).
 /// Handles both `Content-Length` and `Transfer-Encoding: chunked` (used by SSE & streaming).
+const INTERNAL_TOKEN: &str = "nano-ocsf-e2e-internal";
+
 async fn tcp_http_request(
     addr: SocketAddr,
     method: &str,
@@ -360,6 +362,7 @@ async fn full_stack_zero_clickhouse_http_ui_e2e() {
             enricher: Some(Arc::clone(&enricher)),
             enrichment_grant: grant,
             allow_unauthenticated_ingest: true,
+            internal_control_token: Some(INTERNAL_TOKEN.to_string()),
             ..IngestServerConfig::default()
         },
     )
@@ -638,15 +641,28 @@ async fn full_stack_zero_clickhouse_http_ui_e2e() {
         sysmon_net_google_2,
         sysmon_net_cf,
         cloudtrail_1,
-        cloudtrail_2,
-        hr_payroll_1,
-        hr_payroll_2
+        cloudtrail_2
     ]);
     let (st1, r1_val) = http_post_json(ingest_addr, "/ingest", &vector_batch).await;
     assert_eq!(st1, 200);
     let r1: IngestResponse = serde_json::from_value(r1_val).expect("IngestResponse");
-    assert_eq!(r1.accepted, 10);
+    assert_eq!(r1.accepted, 8);
     assert_eq!(r1.unknown_quarantined, 0);
+
+    // Ready-made OCSF is only taken from a caller with the internal token.
+    let (st_hr, _, hr_body) = tcp_http_request(
+        ingest_addr,
+        "POST",
+        "/ingest",
+        Some("application/json"),
+        &[("x-nano-internal-token", INTERNAL_TOKEN)],
+        &serde_json::to_vec(&json!([hr_payroll_1, hr_payroll_2])).unwrap(),
+    )
+    .await;
+    assert_eq!(st_hr, 200);
+    let r_hr: IngestResponse = serde_json::from_slice(&hr_body).expect("IngestResponse");
+    assert_eq!(r_hr.accepted, 2);
+    assert_eq!(r_hr.unknown_quarantined, 0);
 
     // (b) Real Apache Combined access logs sent via Splunk HEC (`POST /services/collector/event`)
     let apache_1 = format!(
@@ -1069,7 +1085,7 @@ async fn full_stack_zero_clickhouse_http_ui_e2e() {
         "live prevalence-artifacts should include 8.8.8.8 from sidecar fold: {scatter}"
     );
 
-    // 3f. Gear-2 DuckDB: `* | eventstats count by device.hostname`
+    // 3f. `* | eventstats count by device.hostname`
     let (st, res) = http_post_json(
         search_addr,
         "/api/search",
@@ -1084,8 +1100,8 @@ async fn full_stack_zero_clickhouse_http_ui_e2e() {
     assert!(
         res["generated_sql"]
             .as_str()
-            .is_some_and(|s| s.contains("executed_gear=gear2-duckdb")),
-        "expected gear2-duckdb for eventstats: {res}"
+            .is_some_and(|s| s.contains("executed_gear=gear1-rust")),
+        "expected gear1-rust for eventstats: {res}"
     );
     assert!(
         res["results"].as_array().is_some_and(|r| !r.is_empty()),
@@ -1098,7 +1114,8 @@ async fn full_stack_zero_clickhouse_http_ui_e2e() {
     for (query, expected_gear) in [
         ("* | stats count by class_uid", "header-only"),
         ("* | top 5 process.name", "gear1-rust"),
-        ("* | eventstats count by device.hostname", "gear2-duckdb"),
+        ("* | eventstats count by device.hostname", "gear1-rust"),
+        ("* | sort -device.hostname | head 10001", "gear2-duckdb"),
     ] {
         let (st, exp) = http_post_json(
             search_addr,

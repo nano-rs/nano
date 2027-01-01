@@ -41,7 +41,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.7.7"
+version = "2.7.9"
 edition = "2021"
 authors = ["NanoSIEM Team"]
 license = "AGPL-3.0-or-later"
@@ -78,7 +78,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 nom = "8.0"
 
 # SQL parsing
-sqlparser = "0.64"
+sqlparser = { version = "0.64", features = ["visitor"] }
 
 # Web framework (for API)
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }

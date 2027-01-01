@@ -110,31 +110,13 @@ fn term_regex(lowered: &str) -> Option<String> {
     Some(term_regex)
 }
 
-/// NAN-4943: the post-stage (Nano-side) twin of [`keyword_predicate`] for ONE
-/// body value: the same token search for a bare keyword (`hasAllTokens` over
-/// `splitByNonAlpha`), the same whole-value substring for `*kw*`, and the same
-/// term regex for one-sided / inner wildcards — all on the ClickHouse-`lower()`
-/// (ASCII-only) folded text.
+/// Return the bounded-compilable regex pattern for a wildcard keyword (`*` or `?`),
+/// matching [`keyword_matches`] on ASCII-lowercased text, or `None` when `kw` contains no wildcards.
 #[doc(hidden)]
-pub fn keyword_matches(kw: &str, text: &str) -> bool {
+pub fn wildcard_keyword_regex_pattern(kw: &str) -> Option<String> {
     let lowered = ch_lower(kw);
-    let text = ch_lower(text);
     if !lowered.contains(['*', '?']) {
-        // `splitByNonAlpha`: ASCII non-alphanumerics separate tokens;
-        // non-ASCII characters stay inside a token.
-        let tokens = |s: &str| -> Vec<String> {
-            s.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        let needle = tokens(&lowered);
-        if needle.is_empty() {
-            // All-separator needle: the substring fallback.
-            return text.contains(&lowered);
-        }
-        let have = tokens(&text);
-        return needle.iter().all(|t| have.contains(t));
+        return None;
     }
     let pattern = match term_regex(&lowered) {
         // RE2 `\S` is ASCII whitespace only; spell it out for the Rust engine.
@@ -152,5 +134,38 @@ pub fn keyword_matches(kw: &str, text: &str) -> bool {
             whole
         }
     };
-    regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(&text))
+    Some(pattern)
+}
+
+/// NAN-4943: the post-stage (Nano-side) twin of [`keyword_predicate`] for ONE
+/// body value: the same token search for a bare keyword (`hasAllTokens` over
+/// `splitByNonAlpha`), the same whole-value substring for `*kw*`, and the same
+/// term regex for one-sided / inner wildcards — all on the ClickHouse-`lower()`
+/// (ASCII-only) folded text.
+#[doc(hidden)]
+pub fn keyword_matches(kw: &str, text: &str) -> bool {
+    let lowered = ch_lower(kw);
+    let text = ch_lower(text);
+    let Some(pattern) = wildcard_keyword_regex_pattern(kw) else {
+        // `splitByNonAlpha`: ASCII non-alphanumerics separate tokens;
+        // non-ASCII characters stay inside a token.
+        let tokens = |s: &str| -> Vec<String> {
+            s.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let needle = tokens(&lowered);
+        if needle.is_empty() {
+            // All-separator needle: the substring fallback.
+            return text.contains(&lowered);
+        }
+        let have = tokens(&text);
+        return needle.iter().all(|t| have.contains(t));
+    };
+    regex::RegexBuilder::new(&pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .is_ok_and(|re| re.is_match(&text))
 }

@@ -380,6 +380,8 @@ pub async fn create_detection(
         rule.id,
     );
 
+    append_canary_save_warnings(&mut warning, &rule.query, &rule.canary_events.0);
+
     tracing::info!(
         "Returning detection response for '{}' with warning: {:?}",
         rule.name,
@@ -387,6 +389,31 @@ pub async fn create_detection(
     );
 
     Ok(Json(DetectionResponse { rule: RuleForCaller::new(&auth, rule), warning }))
+}
+
+/// Append non-blocking canary regression or OCSF 1.10 fixture notices to a rule save response (NAN-6444).
+fn append_canary_save_warnings(
+    warning: &mut Option<String>,
+    query: &str,
+    canaries: &[nanosiem_core::CanaryEventFixture],
+) {
+    if canaries.is_empty() {
+        return;
+    }
+    let mut notices = Vec::new();
+    let replay = nanosiem_core::evaluate_canary_events(query, canaries);
+    if !replay.all_passed {
+        notices.push(replay.safety_check_details());
+    }
+    notices.extend(nanosiem_core::canary_ocsf_warnings(canaries));
+    if notices.is_empty() {
+        return;
+    }
+    let joined = notices.join(" ");
+    *warning = Some(match warning.take() {
+        Some(existing) if !existing.is_empty() => format!("{existing} {joined}"),
+        _ => joined,
+    });
 }
 
 /// Update a detection rule
@@ -762,6 +789,17 @@ pub async fn update_detection(
             serde_json::json!({"from": old_rule.folder, "to": rule.folder}),
         );
     }
+    if old_rule.canary_events.0 != rule.canary_events.0 {
+        changes.insert(
+            "canary_events".into(),
+            serde_json::json!({
+                "from_count": old_rule.canary_events.0.len(),
+                "to_count": rule.canary_events.0.len(),
+            }),
+        );
+    }
+
+    append_canary_save_warnings(&mut warning, &rule.query, &rule.canary_events.0);
 
     // Emit audit event with diff
     state.emit_audit(
@@ -1260,6 +1298,7 @@ mod tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         }
     }
 
@@ -1580,6 +1619,7 @@ mod tests {
             source_repo_url: None,
             alert_cooldown_minutes: None,
             baseline_version: None,
+            canary_events: None,
         }
     }
 

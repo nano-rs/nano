@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 sqlx.workspace = true
 clickhouse.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 # Strict URL parsing for the safety check and redaction.
 url = "2.5"

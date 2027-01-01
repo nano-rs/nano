@@ -2536,6 +2536,17 @@ impl ErasureGaps {
     }
 }
 
+#[cfg(feature = "enterprise")]
+const OTHER_TENANTS_CASES_CHECK: Option<(&str, &str)> = Some((
+    "public.cases",
+    "SELECT EXISTS (SELECT 1 FROM public.cases WHERE baseline_packet_json IS NOT NULL \
+        AND lower(btrim(COALESCE(baseline_packet_json->>'tenant_id', ''))) \
+            <> ALL($1 || ARRAY['default', '']))",
+));
+
+#[cfg(not(feature = "enterprise"))]
+const OTHER_TENANTS_CASES_CHECK: Option<(&str, &str)> = None;
+
 /// Whether the installation has data or roles of a tenant that is not one of `deployment`. Rows
 /// named `default` do not count: an installation that got its name later still has them.
 ///
@@ -2568,13 +2579,6 @@ pub(crate) async fn other_tenants_exist(pool: &PgPool, deployment: &[String]) ->
             "SELECT EXISTS (SELECT 1 FROM public.nanostore_gdpr_erase_jobs \
               WHERE lower(btrim(tenant_id)) <> ALL($1 || ARRAY['default', '']))",
         ),
-        #[cfg(feature = "enterprise")]
-        (
-            "public.cases",
-            "SELECT EXISTS (SELECT 1 FROM public.cases WHERE baseline_packet_json IS NOT NULL \
-                AND lower(btrim(COALESCE(baseline_packet_json->>'tenant_id', ''))) \
-                    <> ALL($1 || ARRAY['default', '']))",
-        ),
     ];
     // nano-spool makes this table itself, and only when it keeps its catalog in PostgreSQL. A
     // single node has no such table, so a missing one says nothing.
@@ -2585,7 +2589,7 @@ pub(crate) async fn other_tenants_exist(pool: &PgPool, deployment: &[String]) ->
             .fetch_one(pool)
             .await;
     let segments = (!matches!(segments, Ok(false))).then_some(("public.nanostore_segments", SEGMENTS));
-    for (table, sql) in CHECKS.iter().copied().chain(segments) {
+    for (table, sql) in CHECKS.iter().copied().chain(OTHER_TENANTS_CASES_CHECK).chain(segments) {
         match sqlx::query_scalar::<_, bool>(sql).bind(deployment).fetch_one(pool).await {
             Ok(false) => {}
             Ok(true) => return true,

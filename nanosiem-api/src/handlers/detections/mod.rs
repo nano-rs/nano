@@ -97,6 +97,7 @@ impl utoipa::OpenApi for DetectionsApiDoc {
                 resume_detection,
                 reset_detection_circuit_breaker,
                 test_detection,
+                test_rule_canaries,
                 test_query,
                 promote_detection,
                 demote_detection,
@@ -127,6 +128,10 @@ impl utoipa::OpenApi for DetectionsApiDoc {
             ),
             components(schemas(
                 TestRuleRequest,
+                TestCanariesRequest,
+                nanosiem_core::CanaryEventFixture,
+                nanosiem_core::CanaryReplayItem,
+                nanosiem_core::CanaryReplaySummary,
                 TimeRangeRequest,
                 ImportRulesRequest,
                 RuleTransferFormat,

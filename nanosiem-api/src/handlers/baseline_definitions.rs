@@ -147,7 +147,7 @@ impl IntoResponse for BaselineDefinitionsApiError {
 }
 
 fn state_supports_deviations(state: &AppState) -> bool {
-    state.nano_ocsf.is_some() || state.search_service.supports_deviations_dataset()
+    state.nano_ocsf.is_some() || state.event_search_service().supports_deviations_dataset()
 }
 
 pub(crate) fn check_list_permissions(auth: &AuthContext) -> Result<(), BaselineDefinitionsApiError> {

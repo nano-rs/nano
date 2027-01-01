@@ -10,6 +10,161 @@ use uuid::Uuid;
 use crate::detection::risk::RiskModifier;
 use crate::typeid;
 
+/// Maximum number of canary attack fixtures allowed on a single detection rule (NAN-6444).
+pub const MAX_CANARY_EVENTS_PER_RULE: usize = 10;
+
+/// Maximum serialized JSON byte size for a single canary attack fixture (32 KiB; NAN-6444).
+pub const MAX_CANARY_EVENT_BYTES: usize = 32 * 1024;
+
+/// Maximum total serialized JSON byte size across all canary fixtures on one rule (128 KiB; NAN-6444).
+pub const MAX_CANARY_EVENTS_TOTAL_BYTES: usize = 128 * 1024;
+
+/// Maximum character length of a canary fixture's short display name.
+pub const MAX_CANARY_NAME_LEN: usize = 160;
+
+/// Maximum character length of a canary fixture's optional description.
+pub const MAX_CANARY_DESCRIPTION_LEN: usize = 1024;
+
+/// Maximum character length of a canary fixture's optional stable ID.
+pub const MAX_CANARY_ID_LEN: usize = 64;
+
+/// Positive synthetic OCSF 1.10 attack event fixture attached to a detection rule (NAN-6444).
+///
+/// Replayed deterministically in-memory against rule edits and tuning proposals so any change
+/// that stops catching a known attack fails closed before applying.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
+pub struct CanaryEventFixture {
+    /// Optional stable fixture identifier (preserved across edits and Git sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Short human-readable label (e.g., "Encoded PowerShell cradle").
+    pub name: String,
+    /// Optional explanation of the attack behavior exercised by this fixture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Synthetic OCSF 1.10 JSON event object (must be a non-empty JSON object).
+    pub event: serde_json::Value,
+}
+
+/// Validate a bounded slice of [`CanaryEventFixture`] records against NAN-6444 limits:
+/// - at most [`MAX_CANARY_EVENTS_PER_RULE`] (10) fixtures
+/// - non-empty `name` (<= 160 chars, no control characters)
+/// - optional unique `id` (<= 64 chars, no control characters)
+/// - optional `description` (<= 1024 chars)
+/// - `event` must be a non-empty JSON object; if `class_uid` is present it must be a positive integer
+/// - each serialized fixture <= [`MAX_CANARY_EVENT_BYTES`] (32 KiB)
+/// - serialized fixture array <= [`MAX_CANARY_EVENTS_TOTAL_BYTES`] (128 KiB)
+pub fn validate_canary_events(fixtures: &[CanaryEventFixture]) -> Result<(), String> {
+    if fixtures.len() > MAX_CANARY_EVENTS_PER_RULE {
+        return Err(format!(
+            "Too many canary fixtures ({}): maximum is {} per rule",
+            fixtures.len(),
+            MAX_CANARY_EVENTS_PER_RULE
+        ));
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    for (idx, fixture) in fixtures.iter().enumerate() {
+        let label = format!("canary fixture #{}", idx + 1);
+        let name = fixture.name.trim();
+        if name.is_empty() {
+            return Err(format!("{label}: name must not be empty"));
+        }
+        if name.chars().count() > MAX_CANARY_NAME_LEN {
+            return Err(format!(
+                "{label}: name exceeds maximum length of {MAX_CANARY_NAME_LEN} characters"
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(format!("{label}: name must not contain control characters"));
+        }
+
+        if let Some(ref raw_id) = fixture.id {
+            let trimmed_id = raw_id.trim();
+            if trimmed_id.is_empty() {
+                return Err(format!("{label}: id must not be blank when provided"));
+            }
+            if trimmed_id.chars().count() > MAX_CANARY_ID_LEN {
+                return Err(format!(
+                    "{label}: id exceeds maximum length of {MAX_CANARY_ID_LEN} characters"
+                ));
+            }
+            if trimmed_id.chars().any(char::is_control) {
+                return Err(format!("{label}: id must not contain control characters"));
+            }
+            if !seen_ids.insert(trimmed_id.to_ascii_lowercase()) {
+                return Err(format!("{label}: duplicate canary id '{trimmed_id}'"));
+            }
+        }
+
+        if let Some(ref desc) = fixture.description {
+            if desc.chars().count() > MAX_CANARY_DESCRIPTION_LEN {
+                return Err(format!(
+                    "{label}: description exceeds maximum length of {MAX_CANARY_DESCRIPTION_LEN} characters"
+                ));
+            }
+        }
+
+        let Some(obj) = fixture.event.as_object() else {
+            return Err(format!(
+                "{label} ('{name}'): event must be a JSON object (OCSF 1.10 event)"
+            ));
+        };
+        if obj.is_empty() {
+            return Err(format!(
+                "{label} ('{name}'): event JSON object must not be empty"
+            ));
+        }
+        if let Some(class_uid) = obj.get("class_uid") {
+            let valid_uid = class_uid
+                .as_u64()
+                .is_some_and(|uid| (1..=9_999_999).contains(&uid));
+            if !valid_uid {
+                return Err(format!(
+                    "{label} ('{name}'): event.class_uid must be a positive OCSF class_uid integer (e.g., 1007 or 3002)"
+                ));
+            }
+        }
+
+        let fixture_bytes = serde_json::to_vec(fixture)
+            .map_err(|e| format!("{label} ('{name}'): failed to serialize fixture: {e}"))?
+            .len();
+        if fixture_bytes > MAX_CANARY_EVENT_BYTES {
+            return Err(format!(
+                "{label} ('{name}'): serialized size ({fixture_bytes} bytes) exceeds maximum of {MAX_CANARY_EVENT_BYTES} bytes (32 KiB)"
+            ));
+        }
+    }
+
+    let total_bytes = serde_json::to_vec(fixtures)
+        .map_err(|e| format!("Failed to serialize canary fixtures: {e}"))?
+        .len();
+    if total_bytes > MAX_CANARY_EVENTS_TOTAL_BYTES {
+        return Err(format!(
+            "Total canary fixtures size ({total_bytes} bytes) exceeds maximum of {MAX_CANARY_EVENTS_TOTAL_BYTES} bytes (128 KiB)"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Non-fatal OCSF 1.10 hygiene warnings for canary fixtures (e.g. missing `class_uid`).
+pub fn canary_ocsf_warnings(fixtures: &[CanaryEventFixture]) -> Vec<String> {
+    let missing: Vec<&str> = fixtures
+        .iter()
+        .filter(|f| f.event.as_object().is_some_and(|o| !o.contains_key("class_uid")))
+        .map(|f| f.name.trim())
+        .collect();
+    if missing.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "Canary fixture(s) missing OCSF 1.10 `class_uid` (recommended for class-scoped rules): {}",
+            missing.join(", ")
+        )]
+    }
+}
+
 /// AI triage hints for guiding automated alert analysis
 ///
 /// These hints help the AI understand what's normal vs suspicious
@@ -181,6 +336,11 @@ pub struct DetectionRule {
     #[sqlx(default)]
     #[schema(value_type = AiTriageHints)]
     pub ai_triage_hints: sqlx::types::Json<AiTriageHints>,
+    /// Synthetic OCSF 1.10 attack event fixtures that MUST continue matching this rule (NAN-6444).
+    #[sqlx(default)]
+    #[serde(default)]
+    #[schema(value_type = Vec<CanaryEventFixture>)]
+    pub canary_events: sqlx::types::Json<Vec<CanaryEventFixture>>,
     /// Custom lookback period in minutes for scheduled execution
     /// If None, uses the default from scheduler config (typically 15 minutes)
     /// Useful for prevalence-based detections that need longer lookback windows
@@ -355,6 +515,9 @@ pub struct NewDetectionRule {
     pub auto_tuning_critical: Option<bool>,
     /// AI triage hints for guiding automated alert analysis
     pub ai_triage_hints: Option<AiTriageHints>,
+    /// Synthetic OCSF 1.10 attack event fixtures (max 10, 32 KiB each, 128 KiB total; NAN-6444).
+    #[serde(default)]
+    pub canary_events: Option<Vec<CanaryEventFixture>>,
     /// Folder for organizing rules (network, identity, endpoint, cloud, stash, or custom)
     pub folder: Option<String>,
     /// Visibility for cases created by this rule ('public', 'group', 'private')
@@ -445,6 +608,10 @@ pub struct UpdateDetectionRule {
     pub auto_tuning_critical: Option<bool>,
     /// AI triage hints for guiding automated alert analysis
     pub ai_triage_hints: Option<AiTriageHints>,
+    /// Synthetic OCSF 1.10 attack event fixtures (max 10, 32 KiB each, 128 KiB total; NAN-6444).
+    /// `None` preserves existing fixtures; `Some(vec![])` clears them.
+    #[serde(default)]
+    pub canary_events: Option<Vec<CanaryEventFixture>>,
     /// Folder for organizing rules (network, identity, endpoint, cloud, stash, or custom)
     pub folder: Option<String>,
     /// Visibility for cases created by this rule ('public', 'group', 'private')
@@ -518,6 +685,8 @@ pub enum FieldValidationError {
     InvalidDataset(String),
     /// alert_cooldown_minutes is out of valid range (0 = off, max 10080 = 7 days)
     AlertCooldownOutOfBounds(i32),
+    /// canary_events failed bounds or schema validation (NAN-6444)
+    InvalidCanaryEvents(String),
 }
 
 impl std::fmt::Display for RiskValidationError {
@@ -612,6 +781,9 @@ impl std::fmt::Display for FieldValidationError {
                     "alert_cooldown_minutes {} is out of bounds (must be 0-{}; 0 disables the cooldown)",
                     minutes, MAX_ALERT_COOLDOWN_MINUTES
                 )
+            }
+            FieldValidationError::InvalidCanaryEvents(reason) => {
+                write!(f, "Invalid canary_events: {}", reason)
             }
         }
     }
@@ -771,6 +943,11 @@ impl NewDetectionRule {
             }
         }
 
+        // Validate canary_events bounds and shape (NAN-6444).
+        if let Some(ref fixtures) = self.canary_events {
+            validate_canary_events(fixtures).map_err(FieldValidationError::InvalidCanaryEvents)?;
+        }
+
         Ok(())
     }
 }
@@ -907,6 +1084,11 @@ impl UpdateDetectionRule {
             }
         }
 
+        // Validate canary_events bounds and shape (NAN-6444) if set in this patch.
+        if let Some(ref fixtures) = self.canary_events {
+            validate_canary_events(fixtures).map_err(FieldValidationError::InvalidCanaryEvents)?;
+        }
+
         Ok(())
     }
 }
@@ -971,6 +1153,7 @@ mod tests {
             auto_tuning_min_confidence: confidence,
             auto_tuning_critical: None,
             ai_triage_hints: None,
+            canary_events: None,
             folder: None,
             case_visibility: None,
             case_group_ids: None,
@@ -1119,5 +1302,103 @@ mod tests {
                 Err(FieldValidationError::AlertCooldownOutOfBounds(_))
             ));
         }
+    }
+
+    #[test]
+    fn canary_events_strict_bounds_and_validation_enforced() {
+        let valid_fixture = |idx: usize| CanaryEventFixture {
+            id: Some(format!("c-{idx}")),
+            name: format!("Encoded PowerShell cradle {idx}"),
+            description: Some("Synthetic OCSF 1.10 process event".to_string()),
+            event: serde_json::json!({
+                "class_uid": 1007,
+                "activity_id": 1,
+                "process": { "name": "powershell.exe", "cmd_line": "powershell -enc SQBFAFgA" },
+                "actor": { "user": { "name": "jdoe" } },
+            }),
+        };
+
+        // 10 fixtures accepted; 11 rejected.
+        let ten: Vec<_> = (0..MAX_CANARY_EVENTS_PER_RULE).map(valid_fixture).collect();
+        assert!(validate_canary_events(&ten).is_ok());
+
+        let eleven: Vec<_> = (0..=MAX_CANARY_EVENTS_PER_RULE).map(valid_fixture).collect();
+        assert!(validate_canary_events(&eleven).is_err());
+
+        // Single fixture > 32 KiB rejected.
+        let mut oversized = valid_fixture(1);
+        oversized.event["process"]["cmd_line"] =
+            serde_json::Value::String("A".repeat(MAX_CANARY_EVENT_BYTES));
+        assert!(validate_canary_events(&[oversized]).is_err());
+
+        // Total > 128 KiB across <= 10 fixtures rejected even when each fixture is < 32 KiB.
+        let chunky: Vec<_> = (0..6)
+            .map(|i| CanaryEventFixture {
+                id: Some(format!("big-{i}")),
+                name: format!("Chunky canary {i}"),
+                description: None,
+                event: serde_json::json!({
+                    "class_uid": 1007,
+                    "process": { "cmd_line": "B".repeat(24 * 1024) },
+                }),
+            })
+            .collect();
+        assert!(validate_canary_events(&chunky).is_err());
+
+        // Non-object event rejected; empty object rejected; invalid class_uid rejected.
+        let non_object = CanaryEventFixture {
+            id: None,
+            name: "Bad payload".to_string(),
+            description: None,
+            event: serde_json::json!(["not", "an", "object"]),
+        };
+        assert!(validate_canary_events(&[non_object]).is_err());
+
+        let empty_obj = CanaryEventFixture {
+            id: None,
+            name: "Empty payload".to_string(),
+            description: None,
+            event: serde_json::json!({}),
+        };
+        assert!(validate_canary_events(&[empty_obj]).is_err());
+
+        let bad_class_uid = CanaryEventFixture {
+            id: None,
+            name: "Bad class_uid".to_string(),
+            description: None,
+            event: serde_json::json!({ "class_uid": "1007" }),
+        };
+        assert!(validate_canary_events(&[bad_class_uid]).is_err());
+
+        // Duplicate fixture ids rejected.
+        let dup_a = valid_fixture(1);
+        let dup_b = valid_fixture(1);
+        assert!(validate_canary_events(&[dup_a, dup_b]).is_err());
+
+        // Missing class_uid is accepted with a hygiene warning.
+        let no_class_uid = CanaryEventFixture {
+            id: None,
+            name: "Minimal process event".to_string(),
+            description: None,
+            event: serde_json::json!({ "process": { "name": "powershell.exe" } }),
+        };
+        assert!(validate_canary_events(&[no_class_uid.clone()]).is_ok());
+        assert_eq!(canary_ocsf_warnings(&[no_class_uid]).len(), 1);
+
+        // Wired through NewDetectionRule & UpdateDetectionRule validate_fields().
+        let mut rule = new_rule_with_confidence(None);
+        rule.canary_events = Some(eleven.clone());
+        assert!(matches!(
+            rule.validate_fields(),
+            Err(FieldValidationError::InvalidCanaryEvents(_))
+        ));
+        let update = UpdateDetectionRule {
+            canary_events: Some(eleven),
+            ..Default::default()
+        };
+        assert!(matches!(
+            update.validate_fields(),
+            Err(FieldValidationError::InvalidCanaryEvents(_))
+        ));
     }
 }

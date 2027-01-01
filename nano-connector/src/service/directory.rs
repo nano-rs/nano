@@ -209,7 +209,7 @@ mod tests {
     #[tokio::test]
     async fn pg_directories_rejects_non_identity_connector_before_db() {
         let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1:5432/nanosiem")
+            .connect_lazy("postgres://127.0.0.1:1/nanosiem")
             .expect("lazy pool");
         let repo = IdentityRepository::new_with_encryption(
             pool,

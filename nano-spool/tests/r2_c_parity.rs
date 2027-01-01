@@ -449,7 +449,11 @@ fn short(x: &str, max: usize) -> String {
 // ------------------------------------------------------------------------------------------
 
 fn num_canon(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 {
+    if x.abs() >= 1e14 {
+        // The last digits of a sum of floats depend on the order of its rows: Gear-1 has
+        // 900719925474367.8 and Gear-2 900719925474368.0 for one group. Compare 12 digits.
+        format!("{x:.11e}")
+    } else if x.fract() == 0.0 {
         format!("{}", x as i64)
     } else {
         format!("{:.6e}", x)
@@ -902,7 +906,9 @@ fn query_table() -> Vec<Q> {
 
     // ---- sort / head / tail / dedup (ord) ----
     for q in [
-        "* | sort -bytes | head 5 | table metadata.uid, bytes",
+        // More than five rows have the largest value and nPL gives ties no order, so only the
+        // keys are specified. The next query has a tie-breaker and compares the rows.
+        "* | sort -bytes | head 5 | table bytes",
         "* | sort -bytes, metadata.uid | head 5 | table metadata.uid, bytes",
         "* | sort bytes, metadata.uid | table metadata.uid, bytes",
         "* | sort bytes, metadata.uid | head 100 | table metadata.uid, bytes",

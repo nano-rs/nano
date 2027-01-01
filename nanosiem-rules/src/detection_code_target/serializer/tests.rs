@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{serialize_rule_to_npl, splice_query};
+use super::{
+    serialize_rule_to_npl, serialize_rule_to_npl_with_exception_expires, splice_query,
+    splice_query_with_exception_expires,
+};
 use nanosiem_core::models::detection_rule::{
-    AlertMode, DetectionMode, DetectionRule, RuleMode, Severity,
+    AlertMode, CanaryEventFixture, DetectionMode, DetectionRule, RuleMode, Severity,
 };
 use nanosiem_core::npl_parser::parse_npl;
 use chrono::Utc;
@@ -39,6 +42,7 @@ fn sample_rule() -> DetectionRule {
         archived: false,
         folder: None,
         ai_triage_hints: sqlx::types::Json(Default::default()),
+        canary_events: sqlx::types::Json(vec![]),
         lookback_minutes: None,
         dataset: None,
         auto_tuning_enabled: true,
@@ -158,4 +162,99 @@ fn splice_rejects_non_frontmatter_input() {
     assert!(splice_query("just a query, no frontmatter", "q").is_none());
     // Opening delimiter but no closing one.
     assert!(splice_query("---\ntitle: x\nno closing delimiter", "q").is_none());
+}
+
+#[test]
+fn serialize_and_splice_preserve_exception_expires_at_frontmatter_roundtrip() {
+    use chrono::TimeZone;
+
+    let rule = sample_rule();
+    let exp = Utc.with_ymd_and_hms(2027, 2, 15, 18, 30, 0).unwrap();
+
+    // 1. Fresh serialization emits `exception_expires_at` and round-trips via `parse_npl`.
+    let out = serialize_rule_to_npl_with_exception_expires(
+        &rule,
+        "class_uid=3002 user.name!=\"svc-health\"",
+        Some(exp),
+    )
+    .expect("serialize with expiry should succeed");
+    assert!(
+        out.contains("exception_expires_at:"),
+        "missing exception_expires_at in serialized YAML:\n{out}"
+    );
+    let parsed = parse_npl(&out).expect("serialized rule with expiry must re-parse");
+    assert_eq!(
+        parsed.exception_expires_at.as_deref(),
+        Some("2027-02-15T18:30:00+00:00")
+    );
+
+    // 2. Splicing onto an existing customer file inserts `exception_expires_at` while keeping custom fields.
+    let spliced = splice_query_with_exception_expires(
+        EXISTING,
+        "class_uid=3002 user.name!=\"svc-health\"",
+        Some(exp),
+    )
+    .expect("splice with expiry should succeed");
+    assert!(spliced.contains("custom_field: keepme"));
+    let parsed_spliced = parse_npl(&spliced).expect("spliced rule with expiry must re-parse");
+    assert_eq!(
+        parsed_spliced.exception_expires_at.as_deref(),
+        Some("2027-02-15T18:30:00+00:00")
+    );
+
+    // 3. Re-splicing updates existing `exception_expires_at` in place without duplicating keys.
+    let renewed = Utc.with_ymd_and_hms(2027, 5, 15, 18, 30, 0).unwrap();
+    let respliced = splice_query_with_exception_expires(
+        &spliced,
+        "class_uid=3002 user.name!=\"svc-health\"",
+        Some(renewed),
+    )
+    .expect("resplice with renewed expiry should succeed");
+    assert_eq!(respliced.matches("exception_expires_at:").count(), 1);
+    let parsed_renewed = parse_npl(&respliced).expect("re-spliced rule must re-parse");
+    assert_eq!(
+        parsed_renewed.exception_expires_at.as_deref(),
+        Some("2027-05-15T18:30:00+00:00")
+    );
+}
+
+#[test]
+fn serialize_and_splice_roundtrip_canary_events_in_frontmatter() {
+    let mut rule = sample_rule();
+    rule.query = r#"class_uid=1007 AND process.name="powershell.exe""#.to_string();
+    rule.canary_events = sqlx::types::Json(vec![CanaryEventFixture {
+        id: Some("canary-ps-1".to_string()),
+        name: "Encoded PowerShell cradle".to_string(),
+        description: Some("Positive OCSF 1.10 attack fixture".to_string()),
+        event: serde_json::json!({
+            "class_uid": 1007,
+            "activity_id": 1,
+            "process": {
+                "name": "powershell.exe",
+                "cmd_line": "powershell.exe -enc SQBFAFgA"
+            },
+            "actor": { "user": { "name": "jdoe" } }
+        }),
+    }]);
+
+    let serialized = serialize_rule_to_npl(&rule, &rule.query).expect("serialize with canaries");
+    assert!(
+        serialized.contains("canary_events:"),
+        "frontmatter should emit canary_events:\n{serialized}"
+    );
+    let parsed = parse_npl(&serialized).expect("reparse serialized rule with canaries");
+    assert_eq!(
+        parsed.canary_events.as_deref(),
+        Some(rule.canary_events.0.as_slice())
+    );
+
+    // Splicing a tuned query keeps canary_events intact byte-for-byte.
+    let tuned = r#"(class_uid=1007 AND process.name="powershell.exe") AND NOT (actor.user.name="svc-health")"#;
+    let spliced = splice_query(&serialized, tuned).expect("splice query");
+    let reparsed = parse_npl(&spliced).expect("reparse spliced rule");
+    assert_eq!(
+        reparsed.canary_events.as_deref(),
+        Some(rule.canary_events.0.as_slice())
+    );
+    assert_eq!(reparsed.query, tuned);
 }

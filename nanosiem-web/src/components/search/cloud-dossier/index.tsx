@@ -326,7 +326,7 @@ export function CloudPrincipalDossier({
                 activeFilters={{ ...filters, provider: selectedProvider }}
               />
 
-              <div className="grid grid-cols-[1.15fr_1fr] gap-3">
+              <div className="grid grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-3">
                 <TimelineLanes timeline={dossier.timeline} timeRange={timeRange} />
                 <AssumeRoleChain
                   chain={dossier.assume_chain}
@@ -336,7 +336,7 @@ export function CloudPrincipalDossier({
                 />
               </div>
 
-              <div className="grid grid-cols-[1.15fr_1fr] gap-3">
+              <div className="grid grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-3">
                 <RegionsStrip
                   regions={dossier.regions}
                   identity={dossier.identity}
@@ -349,7 +349,7 @@ export function CloudPrincipalDossier({
                 />
               </div>
 
-              <div className="grid grid-cols-[1fr_1fr] gap-3">
+              <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">
                 <AuthPosture
                   posture={dossier.auth_posture}
                   onPivotPrincipal={handlePivotPrincipal}

@@ -66,6 +66,7 @@ fn rule(name: &str, mode: RuleMode) -> NewDetectionRule {
         source_repo_url: None,
         alert_cooldown_minutes: None,
         baseline_version: None,
+        canary_events: None,
     }
 }
 

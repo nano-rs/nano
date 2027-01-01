@@ -28,6 +28,7 @@ fn has_code(report: &ocsf_forge::VerificationReport, code: &str) -> bool {
 
 #[tokio::test]
 async fn r3_5_injected_dead_branch_and_wrong_class_are_refused() {
+    ocsf_forge::vrl_sandbox::permit_in_process_for_test_harness();
     let samples = corpus_samples("01_syslog_rfc3164_sshd.json");
     let engine = ForgeEngine::offline(ForgeConfig::default());
     let art = engine.forge(&samples, None).await.expect("forge sshd");

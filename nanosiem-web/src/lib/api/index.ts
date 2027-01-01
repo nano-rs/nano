@@ -58,12 +58,10 @@ import { LookupTablesApi } from './lookup-tables';
 import { AuditApi } from './audit';
 import { AiTuningApi } from './ai-tuning';
 import { ContextApi } from './context';
-import { RuleRepositoriesApi } from './rule-repositories';
 import { DetectionCodeTargetsApi } from './detection-code-targets';
 import { ParserRepositoriesApi } from './parser-repositories';
 import { LogSourceBackparseApi, ParsersForgeApi } from './parsers-forge';
 import { WebhooksApi } from './webhooks';
-import { MarketplaceApi } from './marketplace';
 import { IntegrationsApi } from './integrations';
 import { GdprApi } from './gdpr';
 import { TierApi } from './tier';
@@ -109,16 +107,6 @@ export type {
   RouteBaselineView,
   HostRoutesBaselineSummary,
 } from './baselines';
-
-/** NAN-5114: `GET /api/license/update` (enterprise, `settings:system`). */
-export interface UpdateStatusResponse {
-  current_version: string;
-  update_available: boolean;
-  latest_version: string | null;
-  security_release: boolean;
-  release_notes_url: string | null;
-  upgrade_url: string | null;
-}
 
 /** NAN-5170: one completed UTC day of total ingest, decimal GB rounded to 0.1. */
 export interface UsageDay {
@@ -423,13 +411,11 @@ class ApiClient {
   private _audit: AuditApi;
   private _aiTuning: AiTuningApi;
   private _context: ContextApi;
-  private _ruleRepositories: RuleRepositoriesApi;
   private _detectionCodeTargets: DetectionCodeTargetsApi;
   private _parserRepositories: ParserRepositoriesApi;
   private _parsersForge: ParsersForgeApi;
   private _logSourceBackparse: LogSourceBackparseApi;
   private _webhooks: WebhooksApi;
-  private _marketplace: MarketplaceApi;
   private _integrations: IntegrationsApi;
   private _gdpr: GdprApi;
   private _tier: TierApi;
@@ -525,13 +511,11 @@ class ApiClient {
     this._audit = new AuditApi(this.request.bind(this), this.requestRaw.bind(this));
     this._aiTuning = new AiTuningApi(this.request.bind(this));
     this._context = new ContextApi(this.request.bind(this));
-    this._ruleRepositories = new RuleRepositoriesApi(this.request.bind(this));
     this._detectionCodeTargets = new DetectionCodeTargetsApi(this.request.bind(this));
     this._parserRepositories = new ParserRepositoriesApi(this.request.bind(this));
     this._parsersForge = new ParsersForgeApi(this.request.bind(this));
     this._logSourceBackparse = new LogSourceBackparseApi(this.request.bind(this));
     this._webhooks = new WebhooksApi(this.request.bind(this));
-    this._marketplace = new MarketplaceApi(this.request.bind(this));
     this._integrations = new IntegrationsApi(this.request.bind(this));
     this._gdpr = new GdprApi(this.request.bind(this));
     this._tier = new TierApi(this.request.bind(this));
@@ -642,10 +626,6 @@ class ApiClient {
     return this._notebooks;
   }
 
-  get ruleRepositories(): RuleRepositoriesApi {
-    return this._ruleRepositories;
-  }
-
   get detectionCodeTargets(): DetectionCodeTargetsApi {
     return this._detectionCodeTargets;
   }
@@ -666,10 +646,6 @@ class ApiClient {
 
   get webhooks(): WebhooksApi {
     return this._webhooks;
-  }
-
-  get marketplace(): MarketplaceApi {
-    return this._marketplace;
   }
 
   /** Integration collectors (NAN-2189) — instances of collector-category
@@ -767,6 +743,11 @@ class ApiClient {
   setRefreshCallback(callback: (() => Promise<boolean>) | null): void {
     this.refreshCallback = callback;
     sessionCredentials.configure(this.refreshCallback, this.authFailureCallback);
+  }
+
+  /** Internal JSON transport hook for lazy-only sub-API modules kept out of first-load JS. */
+  callJson<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+    return this.request<T>(endpoint, options);
   }
 
   private async request<T>(
@@ -1255,9 +1236,16 @@ class ApiClient {
 
   async testDetection(
     id: string,
-    options?: { days?: number; timeRange?: import('./types').TimeRange },
+    options?: Parameters<DetectionsApi['testDetection']>[1],
   ): Promise<import('./types').TestDetectionResult> {
     return this._detections.testDetection(id, options);
+  }
+
+  async testRuleCanaries(
+    id: string,
+    options?: Parameters<DetectionsApi['testRuleCanaries']>[1],
+  ): Promise<import('./types').CanaryReplaySummary> {
+    return this._detections.testRuleCanaries(id, options);
   }
 
   async testQuery(query: string, options?: Parameters<DetectionsApi['testQuery']>[1]): Promise<import('./types').TestDetectionResult> {
@@ -1613,6 +1601,12 @@ class ApiClient {
     return this._melod.testDecisionAiConnection(request);
   }
 
+  async getDecisionAiAuditPrecision(
+    windowDays = 30,
+  ): Promise<import('./types').DecisionAiAuditPrecision> {
+    return this._melod.getDecisionAiAuditPrecision(windowDays);
+  }
+
   // Agent Model Configuration
   async listAgentModelConfigs(): Promise<import('./types').AgentModelConfig[]> {
     return this._melod.listAgentModelConfigs();
@@ -1716,7 +1710,7 @@ class ApiClient {
 
   async approveTuningProposal(
     id: string,
-    opts?: { comment?: string; modified_query?: string },
+    opts?: import('@/enterprise/api/tuning').ApproveProposalOptions,
   ): Promise<import('@/enterprise/api/tuning').ApprovalResponse> {
     return this._tuning.approveProposal(id, opts);
   }
@@ -1726,6 +1720,12 @@ class ApiClient {
     reason: string,
   ): Promise<import('@/enterprise/api/tuning').RejectionResponse> {
     return this._tuning.rejectProposal(id, reason);
+  }
+
+  async getTuningScorecard(
+    windowDays: 30 | 90 = 30,
+  ): Promise<import('@/enterprise/api/tuning').CrystallizationScorecard> {
+    return this._tuning.getScorecard(windowDays);
   }
 
   // Cases
@@ -3244,11 +3244,6 @@ class ApiClient {
   // License status
   async getLicenseStatus(): Promise<LicenseStatusResponse> {
     return this.request('/api/license');
-  }
-
-  // NAN-5114: whether a newer nano release is available (last license check-in)
-  async getUpdateStatus(): Promise<UpdateStatusResponse> {
-    return this.request('/api/license/update');
   }
 
   // NAN-5170: what this deployment reported to nano + its local daily record

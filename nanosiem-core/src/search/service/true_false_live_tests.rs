@@ -67,7 +67,7 @@ fn events(source: &str) -> Vec<Value> {
 #[tokio::test]
 #[ignore = "needs a disposable ClickHouse with the nano schema: CLICKHOUSE_TEST_URL"]
 async fn true_and_false_filters_on_a_real_clickhouse() {
-    let url = nanosiem_test_db::ch_url().expect("CLICKHOUSE_TEST_URL");
+    let url = nanosiem_test_db::require_ch_url();
     let run_id = uuid::Uuid::new_v4().simple().to_string();
     let rows: Vec<String> =
         events(&run_id).into_iter().map(|e| json!({ "event": e }).to_string()).collect();

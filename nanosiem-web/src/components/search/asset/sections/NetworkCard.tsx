@@ -8,6 +8,27 @@ import { formatBytes, formatCompact } from '../helpers';
 
 export type NetworkStatKey = 'UNIQ_DSTS' | 'NEW_DOMAINS' | 'RARE_COUNTRY';
 
+/** Matches the rare-TLD suffix set in `nanosiem-core/src/search/service/asset_dossier.rs`. */
+const RARE_TLD_SUFFIXES = ['.ru', '.cn', '.tk', '.top', '.xyz', '.ro'] as const;
+
+export function hasRareTld(host: string): boolean {
+  const trimmed = host.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 46 /* '.' */) {
+    end -= 1;
+  }
+  const normalized = trimmed.slice(0, end).toLowerCase();
+  const dot = normalized.lastIndexOf('.');
+  if (dot <= 0 || normalized[dot - 1] === '.') return false;
+  const suffix = normalized.slice(dot);
+  return RARE_TLD_SUFFIXES.includes(suffix as (typeof RARE_TLD_SUFFIXES)[number]);
+}
+
+export function destinationReputationBadge(host: string, rep: string): string | null {
+  if (rep !== 'new-domain') return null;
+  return hasRareTld(host) ? 'rare-tld + new' : 'new';
+}
+
 interface NetworkCardProps {
   network: AssetDossierNetwork;
   onOpenTopDestinations?: () => void;
@@ -81,44 +102,47 @@ export function NetworkCard({ network, onOpenTopDestinations, onStatClick }: Net
               Top destinations by bytes
             </div>
             <ul className="space-y-1.5">
-              {top_dsts.slice(0, 6).map((d) => (
-                <li key={d.host} className="flex items-center gap-2 text-[12px]">
-                  <span
-                    className={cn(
-                      'text-[10px] font-mono w-6 shrink-0',
-                      d.rep === 'new-domain' || d.rep === 'suspicious'
-                        ? 'text-[oklch(62%_0.18_28)]'
-                        : 'text-muted-foreground/70'
-                    )}
-                  >
-                    {d.country ?? '—'}
-                  </span>
-                  <span
-                    className={cn(
-                      'font-mono truncate max-w-[180px]',
-                      d.rep === 'new-domain' || d.rep === 'suspicious'
-                        ? 'text-[oklch(62%_0.18_28)]'
-                        : 'text-foreground'
-                    )}
-                  >
-                    {d.host}
-                  </span>
-                  {d.rep === 'new-domain' && (
-                    <span className="text-[9.5px] font-mono uppercase tracking-[0.08em] px-1 py-0.5 rounded bg-[oklch(72%_0.14_80/0.12)] text-[oklch(72%_0.14_80)]">
-                      rare-tld + new
+              {top_dsts.slice(0, 6).map((d) => {
+                const badge = destinationReputationBadge(d.host, d.rep);
+                return (
+                  <li key={d.host} className="flex items-center gap-2 text-[12px]">
+                    <span
+                      className={cn(
+                        'text-[10px] font-mono w-6 shrink-0',
+                        d.rep === 'new-domain' || d.rep === 'suspicious'
+                          ? 'text-[oklch(62%_0.18_28)]'
+                          : 'text-muted-foreground/70'
+                      )}
+                    >
+                      {d.country ?? '—'}
                     </span>
-                  )}
-                  <div className="flex-1 h-1.5 rounded-full bg-foreground/6 overflow-hidden min-w-[40px]">
-                    <div
-                      className="h-full rounded-full bg-primary/50"
-                      style={{ width: `${(d.bytes / maxBytes) * 100}%` }}
-                    />
-                  </div>
-                  <span className="text-[11px] font-mono tabular-nums text-muted-foreground/70 w-14 text-right shrink-0">
-                    {formatBytes(d.bytes)}
-                  </span>
-                </li>
-              ))}
+                    <span
+                      className={cn(
+                        'font-mono truncate max-w-[180px]',
+                        d.rep === 'new-domain' || d.rep === 'suspicious'
+                          ? 'text-[oklch(62%_0.18_28)]'
+                          : 'text-foreground'
+                      )}
+                    >
+                      {d.host}
+                    </span>
+                    {badge && (
+                      <span className="text-[9.5px] font-mono uppercase tracking-[0.08em] px-1 py-0.5 rounded bg-[oklch(72%_0.14_80/0.12)] text-[oklch(72%_0.14_80)]">
+                        {badge}
+                      </span>
+                    )}
+                    <div className="flex-1 h-1.5 rounded-full bg-foreground/6 overflow-hidden min-w-[40px]">
+                      <div
+                        className="h-full rounded-full bg-primary/50"
+                        style={{ width: `${(d.bytes / maxBytes) * 100}%` }}
+                      />
+                    </div>
+                    <span className="text-[11px] font-mono tabular-nums text-muted-foreground/70 w-14 text-right shrink-0">
+                      {formatBytes(d.bytes)}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}

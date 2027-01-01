@@ -36,6 +36,8 @@ const BLOCKED_PREFIXES: &[&str] = &[
     "/api/vector-native",
     "/api/ingest-tokens",
     "/api/airgap",
+    // Unified Customer Git / GitHub SIEM Integration (NAN-6442)
+    "/api/git",
 ];
 
 /// Specific paths blocked for demo users (write methods only).
@@ -62,9 +64,10 @@ const BLOCKED_WRITE_PATHS: &[&str] = &[
     // NAN-5676: deployment-wide settings that live outside /api/settings.
     // GETs stay open (the rule editor reads the AI tuning mode to explain a
     // disabled Tune action).
-    "/api/melod/settings",  // AI tuning mode
-    "/api/tuning/settings", // Per-rule auto-tuning / auto-apply flags
-    "/api/folder-settings", // Shared rule-folder icons
+    "/api/melod/settings",    // AI tuning mode
+    "/api/tuning/exceptions", // Rule exception lease renewals / removals (NAN-6447)
+    "/api/tuning/settings",   // Per-rule auto-tuning / auto-apply flags
+    "/api/folder-settings",   // Shared rule-folder icons
 ];
 
 /// Read-only `POST` query endpoints inside `BLOCKED_WRITE_PATHS` that demo users
@@ -223,6 +226,13 @@ mod tests {
             .route("/api/settings/search", get(|| async { "ok" }))
             .route("/api/system/deployment", get(|| async { "ok" }).post(|| async { "ok" }))
             .route("/api/system/config", get(|| async { "ok" }))
+            .route("/api/system/updates/status", get(|| async { "ok" }))
+            .route("/api/system/updates/preflight", post(|| async { "ok" }))
+            .route("/api/system/updates/start", post(|| async { "ok" }))
+            .route("/api/system/updates/runs", get(|| async { "ok" }))
+            .route("/api/system/updates/runs/{id}", get(|| async { "ok" }))
+            .route("/api/system/updates/runs/{id}/rollback", post(|| async { "ok" }))
+            .route("/api/system/updates/runs/{id}/resume", post(|| async { "ok" }))
             .route("/api/admin/storage-migration/status", get(|| async { "ok" }))
             .route("/api/admin/storage-migration/start", post(|| async { "ok" }))
             .route("/api/admin/storage-migration/dismiss", post(|| async { "ok" }))
@@ -232,12 +242,20 @@ mod tests {
                 get(|| async { "ok" }).put(|| async { "ok" }),
             )
             .route("/api/tuning/settings/{rule_id}", get(|| async { "ok" }).put(|| async { "ok" }))
+            .route("/api/tuning/exceptions", get(|| async { "ok" }))
+            .route("/api/tuning/exceptions/{id}/renew", post(|| async { "ok" }))
+            .route("/api/tuning/exceptions/{id}/keep-permanent", post(|| async { "ok" }))
+            .route("/api/tuning/exceptions/{id}/remove", post(|| async { "ok" }))
             .route("/api/folder-settings/{name}", put(|| async { "ok" }))
             .route("/api/folder-settings", get(|| async { "ok" }))
             .route("/api/vector-native/status", get(|| async { "ok" }))
             .route("/api/vector-native/certs", get(|| async { "ok" }).post(|| async { "ok" }))
             .route("/api/ingest-tokens", get(|| async { "ok" }).post(|| async { "ok" }))
             .route("/api/airgap/parsers/import", post(|| async { "ok" }))
+            .route(
+                "/api/git/integrations",
+                get(|| async { "ok" }).post(|| async { "ok" }),
+            )
             .route("/api/parsers/forge/status", get(|| async { "ok" }))
             .route("/api/parsers/forge/promote", post(|| async { "ok" }))
             .route("/api/pipelines", get(|| async { "ok" }).post(|| async { "ok" }))
@@ -295,6 +313,9 @@ mod tests {
         for (method, uri) in [
             (Method::PUT, "/api/melod/settings/ai-tuning"),
             (Method::PUT, "/api/tuning/settings/rule-1"),
+            (Method::POST, "/api/tuning/exceptions/lease-1/renew"),
+            (Method::POST, "/api/tuning/exceptions/lease-1/keep-permanent"),
+            (Method::POST, "/api/tuning/exceptions/lease-1/remove"),
             (Method::PUT, "/api/folder-settings/Windows"),
         ] {
             assert_eq!(demo_status(method.clone(), uri).await, StatusCode::FORBIDDEN, "{method} {uri}");
@@ -302,6 +323,7 @@ mod tests {
         for uri in [
             "/api/melod/settings/ai-tuning",
             "/api/tuning/settings/rule-1",
+            "/api/tuning/exceptions",
             "/api/folder-settings",
         ] {
             assert_eq!(demo_status(Method::GET, uri).await, StatusCode::OK, "GET {uri}");
@@ -316,6 +338,21 @@ mod tests {
         assert_eq!(demo_status(Method::GET, "/api/system/deployment").await, StatusCode::OK);
         assert_eq!(demo_status(Method::POST, "/api/system/deployment").await, StatusCode::FORBIDDEN);
         assert_eq!(demo_status(Method::GET, "/api/system/config").await, StatusCode::FORBIDDEN);
+        for (method, uri) in [
+            (Method::GET, "/api/system/updates/status"),
+            (Method::POST, "/api/system/updates/preflight"),
+            (Method::POST, "/api/system/updates/start"),
+            (Method::GET, "/api/system/updates/runs"),
+            (Method::GET, "/api/system/updates/runs/upg_1"),
+            (Method::POST, "/api/system/updates/runs/upg_1/rollback"),
+            (Method::POST, "/api/system/updates/runs/upg_1/resume"),
+        ] {
+            assert_eq!(
+                demo_status(method.clone(), uri).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must be blocked in demo mode"
+            );
+        }
         assert!(!is_allowed_safe_path("/api/system/deployment/x", &Method::GET));
     }
 
@@ -397,6 +434,8 @@ mod tests {
             (Method::GET, "/api/ingest-tokens"),
             (Method::POST, "/api/ingest-tokens"),
             (Method::POST, "/api/airgap/parsers/import"),
+            (Method::GET, "/api/git/integrations"),
+            (Method::POST, "/api/git/integrations"),
             // Write-blocked mounted routes (lookup-tables, enrichment, content/channels,
             // source-configurations, connector-feeds, log-sources, onboarding, parsers, etc.)
             (Method::POST, "/api/lookup-tables"),

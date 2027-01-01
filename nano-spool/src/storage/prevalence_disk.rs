@@ -878,6 +878,13 @@ impl PrevalenceDiskIndex {
     /// the full-file streaming `xxh3_128` checksum and SHA-256 digest in 1 MiB chunks before
     /// `mmap`, and loads/validates the sparse page fence array.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(path.as_ref(), None).map(|(idx, _)| idx)
+    }
+
+    /// Open and validate an immutable `.prev` file fail-closed, also returning the exact opened
+    /// file descriptor's [`std::fs::Metadata`] so callers avoid stat-before-open TOCTOU races
+    /// (`NAN-6496`).
+    pub(crate) fn open_with_metadata(path: impl AsRef<Path>) -> Result<(Self, std::fs::Metadata)> {
         Self::open_internal(path.as_ref(), None)
     }
 
@@ -888,16 +895,19 @@ impl PrevalenceDiskIndex {
         expected_sha256: &str,
     ) -> Result<Self> {
         let norm_expected = validate_sha256_hex(expected_sha256)?;
-        Self::open_internal(path.as_ref(), Some(&norm_expected))
+        Self::open_internal(path.as_ref(), Some(&norm_expected)).map(|(idx, _)| idx)
     }
 
-    fn open_internal(path: &Path, expected_sha256: Option<&str>) -> Result<Self> {
+    fn open_internal(
+        path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<(Self, std::fs::Metadata)> {
         let mut file = File::open(path)
             .with_context(|| format!("open prevalence disk index {}", path.display()))?;
-        let file_len = file
+        let file_meta = file
             .metadata()
-            .with_context(|| format!("stat prevalence disk index {}", path.display()))?
-            .len();
+            .with_context(|| format!("stat prevalence disk index {}", path.display()))?;
+        let file_len = file_meta.len();
         let min_len = (PREVALENCE_DISK_HEADER_LEN + PREVALENCE_DISK_FOOTER_LEN) as u64;
         if file_len < min_len {
             bail!(
@@ -1077,15 +1087,18 @@ impl PrevalenceDiskIndex {
             0
         };
 
-        Ok(Self {
-            mmap,
-            header,
-            fence_keys,
-            max_key,
-            file_bytes: file_len,
-            file_sha256,
-            lookup_cache: crate::types::PrevalenceHashCache::new(),
-        })
+        Ok((
+            Self {
+                mmap,
+                header,
+                fence_keys,
+                max_key,
+                file_bytes: file_len,
+                file_sha256,
+                lookup_cache: crate::types::PrevalenceHashCache::new(),
+            },
+            file_meta,
+        ))
     }
 
     /// Override the bounded lookup cache sizing (primarily for tight-cap scale-boundary tests).

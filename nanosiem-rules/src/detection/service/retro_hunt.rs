@@ -503,6 +503,7 @@ impl DetectionService {
             source_repo_url: None,
             alert_cooldown_minutes: None,
             baseline_version: None,
+            canary_events: None,
         };
 
         let rule = self.rule_repo.create(&new_rule).await?;

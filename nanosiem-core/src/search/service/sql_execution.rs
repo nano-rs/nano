@@ -637,9 +637,15 @@ impl SearchService {
         Ok((results?, total_count?))
     }
 
-    /// Validate that SQL is a SELECT statement only
+    /// Validate that SQL is a single SELECT statement using the active backend's
+    /// SQL dialect (`DuckDbDialect` for `nano/spool` external executors,
+    /// `ClickHouseDialect` otherwise).
     fn validate_sql(&self, sql: &str) -> Result<(), SearchError> {
-        validate_sql_query(sql)
+        if self.external_executor.is_some() {
+            validate_duckdb_sql_query(sql)
+        } else {
+            validate_sql_query(sql)
+        }
     }
 }
 

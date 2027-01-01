@@ -349,6 +349,8 @@ pub struct AppState {
     pub sovereign_license: Arc<nanosiem_enterprise::sovereign_license::StatefulLicenseAuthority>,
     /// Encryption service for MFA secrets and other sensitive data
     pub encryption_service: Arc<nanosiem_core::crypto::EncryptionService>,
+    /// Shared Git credential provider with cached 1h rotating GitHub App installation tokens (NAN-6442)
+    pub git_credentials: Arc<nanosiem_core::git_integration::GitCredentialProvider>,
     /// Broadcast sender for real-time case change events (SSE).
     /// Phase 3.2 (NAN-744): cases lifted to enterprise — field only present
     /// when the enterprise feature is enabled.
@@ -448,6 +450,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The search service for event reads on behalf of a caller (reports, hunt
+    /// agent queries, query validation). On ClickHouse it runs as the restricted
+    /// search identity, never as the app user (NAN-5470). nano/spool has no
+    /// database users; its internal service keeps `priority: "analytics"` work in
+    /// the background lane, which allows the larger report row cap.
+    pub fn event_search_service(&self) -> &SearchService {
+        if self.nano_ocsf.is_some() {
+            &self.search_service
+        } else {
+            &self.user_search_service
+        }
+    }
+
     /// Initialize authentication services (optionally overriding env-based auth/JWT
     /// settings for deterministic unit tests without mutating process env vars).
     fn init_auth_services_with_override(
@@ -1674,5 +1689,60 @@ impl nanosiem_enterprise::handlers::notebooks::NotebooksAppState for AppState {
     }
     fn detection_service(&self) -> &nanosiem_rules::detection::DetectionService {
         &self.detection_service
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl nanosiem_enterprise::handlers::system_updates::SystemUpdatesAppState for AppState {
+    fn updates_pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    fn updates_user_repo(&self) -> &UserRepository {
+        &self.user_repo
+    }
+
+    fn updates_encryption_service(&self) -> &Arc<nanosiem_core::crypto::EncryptionService> {
+        &self.encryption_service
+    }
+
+    fn updates_deployment_mode(&self) -> nanosiem_enterprise::system_updates::DeploymentEnvMode {
+        match self.config.deployment_mode {
+            crate::config::DeploymentMode::Managed => {
+                nanosiem_enterprise::system_updates::DeploymentEnvMode::Managed
+            }
+            crate::config::DeploymentMode::Demo => {
+                nanosiem_enterprise::system_updates::DeploymentEnvMode::Demo
+            }
+            crate::config::DeploymentMode::SelfHosted => {
+                nanosiem_enterprise::system_updates::DeploymentEnvMode::SelfHosted
+            }
+        }
+    }
+
+    fn updates_airgap(&self) -> bool {
+        self.config.airgap
+    }
+
+    fn updates_is_online_license(&self) -> bool {
+        self.config.is_license_enabled()
+    }
+
+    fn updates_mssp_enclave_active(&self) -> bool {
+        self.mssp_enclave.is_some()
+    }
+
+    fn updates_storage_engine(&self) -> &'static str {
+        if self.nano_ocsf.is_some() || self.search_service.has_external_executor() {
+            "nanostore"
+        } else {
+            "clickhouse"
+        }
+    }
+
+    fn updates_license_status(
+        &self,
+    ) -> Arc<RwLock<nanosiem_core::license::LicenseStatus>> {
+        self.license_status.clone()
     }
 }

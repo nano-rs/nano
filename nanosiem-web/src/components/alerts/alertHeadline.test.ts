@@ -13,6 +13,11 @@ import {
   formatRuleSchedule,
   groupAndFoldAlerts,
   humanizeRuleName,
+  isExactIpLiteral,
+  isExactIpv6Literal,
+  isHiddenInternalKey,
+  isHuntFindingAlert,
+  resolveHuntLeadId,
   severityLabel,
   severityTextClass,
 } from './alertHeadline';
@@ -143,6 +148,113 @@ describe('deriveAlertHeadline', () => {
     );
     expect(h).toBe('S3 bucket public read enabled');
   });
+
+  it('derives meaningful hunt-finding headlines without falling back to Detection alert', () => {
+    // Enriched hunt title + entity value
+    expect(
+      deriveAlertHeadline({
+        kind: 'hunt_finding',
+        source_id: 'lead_01abc',
+        rule_name: undefined,
+        hunt_title: 'Webshell to PowerShell execution',
+        entity_value: '10.10.1.20',
+        matched_events: [],
+      }),
+    ).toBe('Webshell to PowerShell execution (10.10.1.20)');
+
+    // Stub evidence rows with bare IP + PowerShell message (no hunt_title yet)
+    const stubHeadline = deriveAlertHeadline({
+      kind: 'hunt_finding',
+      source_id: 'lead_01abc',
+      rule_name: undefined,
+      matched_events: [
+        {
+          id: '01a2cb4c-82f8-8bba-8003-b45962f77f81',
+          message: '10.10.1.20',
+          source_type: 'mizan2_windows',
+          timestamp: '2026-12-31T08:51:58.840Z',
+          _hunt_event_ref: { idx: 0 },
+        },
+        {
+          id: '01a2cb4c-5fbe-83ef-8008-5d0717475638',
+          message: 'w3wp.exe -> "powershell.exe" -NonInteractive -ExecutionPolicy Bypass',
+          source_type: 'mizan2_windows',
+          timestamp: '2026-12-31T08:51:49.822Z',
+        },
+      ],
+    });
+    expect(stubHeadline).toBe(
+      'Hunt finding: w3wp.exe -> "powershell.exe" -NonInteractive -ExecutionPolicy Bypass',
+    );
+    expect(stubHeadline).not.toBe('Detection alert');
+
+    // Bare IP message only
+    expect(
+      deriveAlertHeadline({
+        kind: 'hunt_finding',
+        source_id: 'lead_01abc',
+        rule_name: undefined,
+        matched_events: [{ id: '01a2cb4c-82f8-8bba-8003-b45962f77f81', message: '10.10.1.20', source_type: 'mizan2_windows' }],
+      }),
+    ).toBe('Hunt finding on 10.10.1.20');
+
+    // Source type only
+    expect(
+      deriveAlertHeadline({
+        kind: 'hunt_finding',
+        source_id: 'lead_01abc',
+        rule_name: undefined,
+        matched_events: [{ id: '01a2cb4c-82f8-8bba-8003-b45962f77f81', source_type: 'mizan2_windows' }],
+      }),
+    ).toBe('Hunt finding in mizan2_windows');
+
+    // Empty hunt finding still says Hunt finding, never Detection alert
+    expect(
+      deriveAlertHeadline({
+        kind: 'hunt_finding',
+        source_id: 'lead_01abc',
+        rule_name: undefined,
+        matched_events: [],
+      }),
+    ).toBe('Hunt finding');
+  });
+
+  it('uses message or source_type before falling back to Detection alert on deleted-rule alerts', () => {
+    expect(
+      deriveAlertHeadline({
+        kind: 'detection',
+        rule_name: undefined,
+        matched_events: [{ message: 'Unexpected service install on dc01', source_type: 'windows' }],
+      }),
+    ).toBe('Unexpected service install on dc01');
+
+    expect(
+      deriveAlertHeadline({
+        kind: 'detection',
+        rule_name: undefined,
+        source_types: ['mizan2_windows'],
+        matched_events: [],
+      }),
+    ).toBe('Alert in mizan2_windows');
+  });
+});
+
+describe('hunt finding detection and safe lead ID resolution', () => {
+  it('validates safe lead_* IDs and rejects path traversal or query injection', () => {
+    expect(isHuntFindingAlert({ kind: 'hunt_finding', source_id: 'lead_01abc' })).toBe(true);
+    expect(isHuntFindingAlert({ kind: 'detection', source_id: 'lead_01abc' })).toBe(true);
+    expect(resolveHuntLeadId({ kind: 'hunt_finding', source_id: 'lead_01abc' })).toBe('lead_01abc');
+    expect(resolveHuntLeadId({ kind: 'hunt_finding', source_id: 'lead_../admin' })).toBeNull();
+    expect(resolveHuntLeadId({ kind: 'hunt_finding', source_id: 'lead_abc?foo=1' })).toBeNull();
+    expect(resolveHuntLeadId({ kind: 'hunt_finding', source_id: 'rule_01abc' })).toBeNull();
+    expect(
+      resolveHuntLeadId({
+        kind: 'hunt_finding',
+        source_id: undefined,
+        matched_events: [{ _hunt_lead_id: 'lead_02xyz' }],
+      }),
+    ).toBe('lead_02xyz');
+  });
 });
 
 describe('alertSecondaryRuleLabel', () => {
@@ -219,6 +331,120 @@ describe('extractAlertFacts', () => {
     expect(facts.map((f) => f.label)).toContain('From');
     expect(facts.map((f) => f.label)).toContain('Error');
     expect(facts.map((f) => f.label)).toContain('Denied count');
+  });
+
+  it('never emits bare event UUID Id or _hunt_/_match_/_nano_ keys as facts, and surfaces Source', () => {
+    const facts = extractAlertFacts([
+      {
+        id: '01a2cb4c-82f8-8bba-8003-b45962f77f81',
+        event_id: '01a2cb4c-82f8-8bba-8003-b45962f77f81',
+        message: '10.10.1.20',
+        source_type: 'mizan2_windows',
+        timestamp: '2026-12-31T08:51:58.840Z',
+        _hunt_event_ref: { table: 'ocsf_logs' },
+        _match_kind: 'raw',
+        _nano_detected_at: '2026-12-31T08:52:00Z',
+      },
+    ]);
+    expect(facts.some((f) => f.label.toLowerCase() === 'id')).toBe(false);
+    expect(facts.some((f) => f.value.includes('01a2cb4c-82f8'))).toBe(false);
+    expect(facts.some((f) => f.field?.startsWith('_'))).toBe(false);
+    expect(facts).toContainEqual(expect.objectContaining({ label: 'Source', value: 'mizan2_windows' }));
+  });
+
+  it('hides _hunt_*, _match_*, _nano_* at root and nested paths in flattenEventFields', () => {
+    expect(isHiddenInternalKey('_hunt_event_ref')).toBe(true);
+    expect(isHiddenInternalKey('_match_entity')).toBe(true);
+    expect(isHiddenInternalKey('_nano_late_event_ms')).toBe(true);
+    expect(isHiddenInternalKey('unmapped._hunt_trace')).toBe(true);
+    expect(isHiddenInternalKey('device.hostname')).toBe(false);
+
+    const flat = flattenEventFields({
+      id: 'ev-1',
+      source_type: 'mizan2_windows',
+      _hunt_event_ref: 'ref-1',
+      _match_kind: 'raw',
+      _nano_detected_at: '2026-12-31T08:52:00Z',
+      unmapped: {
+        _hunt_internal: 'secret',
+        vendor_code: '4688',
+      },
+    });
+    const keys = flat.map(([k]) => k);
+    expect(keys).toContain('source_type');
+    expect(keys).toContain('unmapped.vendor_code');
+    expect(keys).not.toContain('_hunt_event_ref');
+    expect(keys).not.toContain('_match_kind');
+    expect(keys).not.toContain('_nano_detected_at');
+    expect(keys).not.toContain('unmapped._hunt_internal');
+  });
+
+  it('brackets IPv6 targets with ports and strictly validates IPv6 literals', () => {
+    // Strict IPv6 validation
+    expect(isExactIpv6Literal('2001:db8::1')).toBe(true);
+    expect(isExactIpv6Literal('::1')).toBe(true);
+    expect(isExactIpv6Literal('::')).toBe(true);
+    expect(isExactIpv6Literal('::ffff:10.10.1.20')).toBe(true);
+    expect(isExactIpv6Literal('2001:0db8:85a3:0000:0000:8a2e:0370:7334')).toBe(true);
+
+    // Must reject wall-clock times, MAC addresses, malformed compressions, bad IPv4 tails
+    expect(isExactIpv6Literal('12:34:56')).toBe(false);
+    expect(isExactIpv6Literal('aa:bb:cc:dd:ee:ff')).toBe(false);
+    expect(isExactIpv6Literal(':::')).toBe(false);
+    expect(isExactIpv6Literal('1::2::3')).toBe(false);
+    expect(isExactIpv6Literal('::ffff:999.1.1.1')).toBe(false);
+    expect(isExactIpLiteral('12:34:56')).toBe(false);
+    expect(isExactIpLiteral('aa:bb:cc:dd:ee:ff')).toBe(false);
+    expect(isExactIpLiteral('10.10.1.20')).toBe(true);
+    expect(isExactIpLiteral('2001:db8::1')).toBe(true);
+
+    const v6Facts = extractAlertFacts([
+      { 'dst_endpoint.ip': '2001:db8::1', 'dst_endpoint.port': 443 },
+    ]);
+    expect(v6Facts).toContainEqual(
+      expect.objectContaining({ label: 'Target', value: '[2001:db8::1]:443', entityType: 'ip' }),
+    );
+
+    const v4Facts = extractAlertFacts([
+      { 'dst_endpoint.ip': '10.1.2.3', 'dst_endpoint.port': 443 },
+    ]);
+    expect(v4Facts).toContainEqual(
+      expect.objectContaining({ label: 'Target', value: '10.1.2.3:443', entityType: 'ip' }),
+    );
+  });
+
+  it('safely flattens depth-6 nested objects, null inputs, and circular array elements', () => {
+    expect(flattenEventFields(null as unknown as Record<string, unknown>)).toEqual([]);
+
+    const deep = { a: { b: { c: { d: { e: { f: { leaf: 'deep-ok' } } } } } } };
+    expect(flattenEventFields(deep)).toContainEqual(['a.b.c.d.e.f.leaf', 'deep-ok']);
+
+    const circular: Record<string, unknown> = { name: 'loop' };
+    circular.self = circular;
+    const flatCircular = flattenEventFields({ items: [circular] });
+    expect(flatCircular).toHaveLength(1);
+    expect(flatCircular[0][0]).toBe('items');
+
+    // Deduplicates mixed flat dotted + nested keys so React never sees duplicate keys.
+    const mixed = flattenEventFields({
+      'device.hostname': 'web-01',
+      device: { hostname: 'web-01-nested', ip: '10.0.0.5' },
+    });
+    expect(mixed.filter(([k]) => k === 'device.hostname')).toHaveLength(1);
+    expect(mixed).toContainEqual(['device.hostname', 'web-01']);
+    expect(mixed).toContainEqual(['device.ip', '10.0.0.5']);
+
+    // http_request.url.hostname is extracted as Domain (not URL).
+    const httpHostFacts = extractAlertFacts([
+      { 'http_request.url.hostname': 'beacon.evil.example' },
+    ]);
+    expect(httpHostFacts).toContainEqual(
+      expect.objectContaining({
+        label: 'Domain',
+        value: 'beacon.evil.example',
+        entityType: 'domain',
+      }),
+    );
   });
 });
 

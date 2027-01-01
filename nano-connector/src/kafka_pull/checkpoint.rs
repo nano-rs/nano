@@ -457,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn pg_checkpoint_store_new_vs_new_fenced_tracks_owner_node() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/unused")
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
             .expect("lazy pool");
         let unfenced = PgCheckpointStore::new(pool.clone());
         assert_eq!(unfenced.owner_node(), None);

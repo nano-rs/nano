@@ -157,4 +157,37 @@ describe('StatsView cell formatting (NAN-6140)', () => {
     const ascLabels = screen.getAllByRole('row').slice(1).map((tr) => (tr.textContent ?? '').match(/api|edge|auth/)?.[0]);
     expect(ascLabels).toEqual(['edge', 'auth', 'api']);
   });
+
+  it('prevents break-all column crushing on by-columns and keeps column headers on a single line (NAN-6509)', () => {
+    const results = [
+      {
+        fields: {
+          'process.name': 'Certify.exe',
+          'process.cmd_line': 'Certify.exe find /vulnerable /quiet /domain:corp.example.local',
+          count: 12,
+        },
+      },
+    ];
+    render(
+      <StatsView
+        results={results}
+        query="* | stats count by process.name, process.cmd_line"
+        columnOrder={['process.name', 'process.cmd_line', 'count']}
+      />,
+    );
+
+    for (const th of screen.getAllByRole('columnheader')) {
+      expect(th.className).toContain('whitespace-nowrap');
+    }
+
+    const rowCells = screen.getAllByRole('row')[1].querySelectorAll('td');
+    for (const ci of [0, 1]) {
+      const cls = rowCells[ci].className;
+      expect(cls).toContain('px-3');
+      expect(cls).toContain('min-w-[140px]');
+      expect(cls).toContain('break-words');
+      expect(cls).toContain('[overflow-wrap:anywhere]');
+      expect(cls).not.toContain('break-all');
+    }
+  });
 });

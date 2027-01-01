@@ -140,7 +140,7 @@ pub(crate) const SSO_AVAILABLE: bool = ENTERPRISE;
 )]
 pub async fn get_capabilities(State(state): State<AppState>) -> Json<CapabilitiesResponse> {
     let continuous_baselines =
-        state.nano_ocsf.is_some() || state.search_service.supports_deviations_dataset();
+        state.nano_ocsf.is_some() || state.event_search_service().supports_deviations_dataset();
 
     #[cfg(feature = "enterprise")]
     let licensed = crate::license_admission::licensed_features_available(

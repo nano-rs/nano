@@ -3,7 +3,7 @@
 import { User as UserIcon, Shield } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { CloudDossierAuthPosture, CloudRiskBand } from '@/lib/api/types';
-import { CloudCard, cloudSevTone } from '../cloud-overview/shared';
+import { CloudCard, cloudSevTone, formatCloudTime } from '../cloud-overview/shared';
 
 interface AuthPostureProps {
   posture: CloudDossierAuthPosture;
@@ -72,6 +72,9 @@ export function AuthPosture({ posture, onPivotPrincipal }: AuthPostureProps) {
               {posture.principals.map((p) => {
                 const Icon = p.is_role ? Shield : UserIcon;
                 const clickable = !!onPivotPrincipal && !p.anomaly;
+                const { display: lastCallDisplay, full: lastCallFull } = formatCloudTime(
+                  p.last_call
+                );
                 return (
                   <button
                     key={p.name}
@@ -117,8 +120,11 @@ export function AuthPosture({ posture, onPivotPrincipal }: AuthPostureProps) {
                     <span className="text-right tabular-nums text-muted-foreground/80">
                       {p.key_age_days == null ? '—' : `${p.key_age_days}d`}
                     </span>
-                    <span className="text-right tabular-nums text-muted-foreground/80 text-[10.5px]">
-                      {p.last_call ?? '—'}
+                    <span
+                      className="text-right tabular-nums text-muted-foreground/80 text-[10.5px] whitespace-nowrap"
+                      title={lastCallFull || undefined}
+                    >
+                      {lastCallDisplay}
                     </span>
                   </button>
                 );

@@ -330,6 +330,7 @@ fn resolve_shadow_search_max_concurrent(
 struct SemaphoreBoundedSearchExecutor {
     inner: Arc<dyn nanosiem_core::search::ExternalSearchExecutor>,
     permits: Arc<tokio::sync::Semaphore>,
+    max_concurrent: usize,
 }
 
 #[cfg(feature = "enterprise")]
@@ -338,9 +339,11 @@ impl SemaphoreBoundedSearchExecutor {
         inner: Arc<dyn nanosiem_core::search::ExternalSearchExecutor>,
         max_concurrent: usize,
     ) -> Self {
+        let max_concurrent = max_concurrent.max(1);
         Self {
             inner,
-            permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+            permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            max_concurrent,
         }
     }
 
@@ -470,6 +473,15 @@ impl nanosiem_core::search::ExternalSearchExecutor for SemaphoreBoundedSearchExe
         self.inner
             .resolve_window_source_types_from_metadata(query, time_range, scope)
             .await
+    }
+
+    fn max_concurrent_queries(&self) -> Option<usize> {
+        let cap = self.max_concurrent.max(1);
+        Some(
+            self.inner
+                .max_concurrent_queries()
+                .map_or(cap, |n| n.min(cap).max(1)),
+        )
     }
 }
 
@@ -1379,6 +1391,7 @@ impl AppState {
             None
         };
 
+        let git_airgap = config.airgap;
         Self {
             // Services using DualPool for ClickHouse log queries
             search_service,
@@ -1491,6 +1504,9 @@ impl AppState {
             #[cfg(feature = "enterprise")]
             sovereign_license,
             encryption_service: Arc::new(nanosiem_core::crypto::EncryptionService::from_env()),
+            git_credentials: Arc::new(
+                nanosiem_core::git_integration::GitCredentialProvider::new(git_airgap),
+            ),
             #[cfg(feature = "enterprise")]
             case_events_tx,
             #[cfg(feature = "enterprise")]
@@ -2662,11 +2678,24 @@ mod license_witness_dir_tests {
         raw_handle.await.expect("raw join").expect("raw sql ok");
         assert_eq!(bounded.permits.available_permits(), 2);
 
-        // Verify zero-clamping constructor floor of 1.
+        // Verify zero-clamping constructor floor of 1 and `max_concurrent_queries()` propagation.
+        assert_eq!(bounded.max_concurrent_queries(), Some(2));
         let floor_one = super::SemaphoreBoundedSearchExecutor::new(
             Arc::clone(&stub) as Arc<dyn ExternalSearchExecutor>,
             0,
         );
         assert_eq!(floor_one.permits.available_permits(), 1);
+        assert_eq!(floor_one.max_concurrent_queries(), Some(1));
+
+        // Verify `max_concurrent_queries()` takes `min(inner, semaphore_cap)` when inner reports a narrower gate.
+        let inner_one = Arc::new(super::SemaphoreBoundedSearchExecutor::new(
+            Arc::clone(&stub) as Arc<dyn ExternalSearchExecutor>,
+            1,
+        ));
+        let outer_four = super::SemaphoreBoundedSearchExecutor::new(
+            inner_one as Arc<dyn ExternalSearchExecutor>,
+            4,
+        );
+        assert_eq!(outer_four.max_concurrent_queries(), Some(1));
     }
 }

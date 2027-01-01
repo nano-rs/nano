@@ -11,6 +11,7 @@
 import { useEffect, useState, type RefObject } from 'react';
 import {
   ChevronRight,
+  FlaskConical,
   PanelRight,
   Shield,
   History,
@@ -18,13 +19,20 @@ import {
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { cn } from '@/lib/utils';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import type { AiTriageHints, CaseVisibility, RuleVersionResponse } from '@/lib/api/types';
+import type {
+  AiTriageHints,
+  CanaryEventFixture,
+  CaseVisibility,
+  RuleVersionResponse,
+} from '@/lib/api/types';
 import { AiTriageHintsEditor } from '@/enterprise/components/detection/editor/AiTriageHintsEditor';
 import { InspectorCasesTab } from '@/enterprise/components/rule-editor/InspectorCasesTab';
+import { InspectorCanariesTab } from './InspectorCanariesTab';
 import { InspectorVersionsTab } from './InspectorVersionsTab';
 
-type TabId = 'ai' | 'cases' | 'versions';
+type TabId = 'ai' | 'cases' | 'canaries' | 'versions';
 
 interface InspectorDrawerProps {
   collapsed: boolean;
@@ -46,6 +54,10 @@ interface InspectorDrawerProps {
   onCaseVisibilityChange: (visibility: CaseVisibility) => void;
   onCaseGroupIdsChange: (groupIds: string[]) => void;
   onCaseAssignedGroupChange: (groupId: string | null) => void;
+
+  // Canaries tab (NAN-6444)
+  canaryEvents?: CanaryEventFixture[];
+  onCanaryEventsChange?: (next: CanaryEventFixture[]) => void;
 
   // Versions tab
   versions?: RuleVersionResponse[] | null;
@@ -162,6 +174,22 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
             <Shield className="w-4 h-4" strokeWidth={1.5} />
           </button>
         )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={() => {
+            if (disabled) return;
+            setTab('canaries');
+            onToggle();
+          }}
+          disabled={disabled}
+          title="Canary attack fixtures"
+          aria-label="Canary attack fixtures"
+          className="text-muted-foreground hover:text-foreground"
+        >
+          <FlaskConical className="w-4 h-4" strokeWidth={1.5} />
+        </Button>
         <button
           type="button"
           onClick={() => {
@@ -184,6 +212,15 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
       <div className="h-10 border-b border-border flex items-center gap-0.5 px-1.5 shrink-0">
         {showAiTab && <TabButton active={tab === 'ai'} onClick={() => setTab('ai')} label="pivt" />}
         {showCasesTab && <TabButton active={tab === 'cases'} onClick={() => setTab('cases')} label="Cases" />}
+        <TabButton
+          active={tab === 'canaries'}
+          onClick={() => setTab('canaries')}
+          label={
+            props.canaryEvents && props.canaryEvents.length > 0
+              ? `Canaries (${props.canaryEvents.length})`
+              : 'Canaries'
+          }
+        />
         <TabButton active={tab === 'versions'} onClick={() => setTab('versions')} label="Versions" />
         <button
           type="button"
@@ -205,6 +242,16 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
           onGroupIdsChange={props.onCaseGroupIdsChange}
           onAssignedGroupChange={props.onCaseAssignedGroupChange}
           disabled={props.readOnly || props.disabled}
+        />
+      )}
+      {tab === 'canaries' && (
+        <InspectorCanariesTab
+          ruleId={props.ruleId}
+          query={props.ruleMeta.query}
+          canaries={props.canaryEvents ?? []}
+          onChange={props.onCanaryEventsChange ?? (() => {})}
+          readOnly={props.readOnly}
+          disabled={props.disabled}
         />
       )}
       {tab === 'versions' && (

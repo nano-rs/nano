@@ -2078,6 +2078,7 @@ mod nano_trigger_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         // 1. Scheduled dataset rule evaluation MUST admit immediately on Priority 0!
@@ -2179,6 +2180,7 @@ mod nano_trigger_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let start_ms = (now - chrono::Duration::minutes(10)).timestamp_millis();
@@ -2556,6 +2558,7 @@ mod matches_page_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let r1 = evaluate_nano_dataset_rule_with_default_lookback(
@@ -2789,6 +2792,7 @@ mod matches_page_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         let r1 = evaluate_nano_dataset_rule_with_threshold_and_lane(

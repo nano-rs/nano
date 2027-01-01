@@ -400,6 +400,7 @@ async fn create_nano_retro_hunt_rule(
         source_repo_url: None,
         alert_cooldown_minutes: None,
         baseline_version: None,
+        canary_events: None,
     };
 
     let rule_repo = DetectionRuleRepository::new(state.pool.clone());
@@ -2619,6 +2620,7 @@ mod nano_retro_hunt_tests {
             failing_since: None,
             last_error: None,
             last_error_at: None,
+            canary_events: sqlx::types::Json(vec![]),
         };
 
         // 1. Untagged scheduled rule MUST fail closed to deployment tenant (never empty / cross-tenant).

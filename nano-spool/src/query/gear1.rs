@@ -64,8 +64,8 @@ use crate::query::npl::{
 #[cfg(test)]
 use crate::query::npl::{with_gear1_max_groups_for_test, GEAR1_MAX_GROUPS};
 use crate::storage::dremel::{
-    format_ipv4_buf, normalize_array_path, ArrayStructStripe, ColumnData, ColumnDtype,
-    ColumnValues, PresenceBitmap, StripeBatch, COL_CLASS_UID, COL_EVENT_TIME_MS, COL_ID,
+    format_ipv4_buf, normalize_array_path, physical_array_key, ArrayStructStripe, ColumnData,
+    ColumnDtype, ColumnValues, PresenceBitmap, StripeBatch, COL_CLASS_UID, COL_EVENT_TIME_MS, COL_ID,
     COL_INGEST_TIME_MS, COL_JSON_META, COL_OCSF_VERSION, COL_SOURCE_TYPE, COL_SOURCE_TYPE_ID,
     JTYPE_JSON, PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
 };
@@ -312,6 +312,7 @@ static QUERY_IO_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         .num_threads(threads)
         .stack_size(2 * 1024 * 1024)
         .thread_name(|i| format!("ocsf-query-io-{i}"))
+        .start_handler(|_| crate::storage::reader::mark_io_fanout_worker())
         .build()
         .expect("failed to build QUERY_IO_POOL")
 });
@@ -2349,6 +2350,12 @@ impl QueryEngine {
         self.prevalence.store(Arc::new(Some(snap)));
     }
 
+    /// Atomically clear the active `PrevalenceSnapshot` via lock-free `ArcSwap` (`< 1 µs`,
+    /// fail-closed when `prevalence.snap` is removed or cleared, `NAN-6496`).
+    pub fn clear_prevalence_snapshot(&self) {
+        self.prevalence.store(Arc::new(None));
+    }
+
     /// Load the currently active immutable `PrevalenceSnapshot` (if any).
     pub fn prevalence_snapshot(&self) -> Option<Arc<PrevalenceSnapshot>> {
         self.prevalence.load().as_ref().clone()
@@ -3533,8 +3540,8 @@ impl QueryEngine {
 
     /// Execute an nPL query across Monthly `PackfileReader`s (e.g. 12 packfiles = 365 days on S3!).
     ///
-    /// 1. Enforces fail-closed tenant RBAC and prunes ALL packfiles in parallel on bounded `QUERY_CPU_POOL`.
-    /// 2. Opens ONLY surviving segments in parallel on `QUERY_CPU_POOL`.
+    /// 1. Enforces fail-closed tenant RBAC and prunes ALL packfiles in parallel on the bounded remote-open pool.
+    /// 2. Opens ONLY surviving segments in parallel on the same pool.
     /// 3. Scans ONLY surviving `CandidateStripe`s (streaming bounded waves directly into DuckDB on Gear-2!).
     pub fn execute_npl_over_packfiles<F>(
         &self,
@@ -3599,26 +3606,22 @@ impl QueryEngine {
         stats.segments_considered = total_pack_segments;
         stats.stripes_considered = total_pack_stripes;
 
-        // 2. Prune all tenant-authorized monthly packfiles in parallel on bounded QUERY_CPU_POOL!
-        let per_month_results: Vec<Result<Vec<CandidateStripe>>> = QUERY_CPU_POOL.install(|| {
-            packfiles
-                .par_iter()
-                .map(|pf| -> Result<Vec<CandidateStripe>> {
-                    if !rbac.allows_tenant(&pf.header().tenant_id) {
-                        return Ok(Vec::new());
+        // 2. Prune all tenant-authorized monthly packfiles in parallel. Pruning reads ranges from the
+        //    object store, so it runs on the remote-open pool: on `QUERY_CPU_POOL` a 4-core host had
+        //    4 GETs in flight and a 12-month hunt waited for three times as many round trips.
+        let per_month_results: Vec<Result<Vec<CandidateStripe>>> =
+            crate::storage::reader::remote_open_pool_par_map(packfiles, |pf| {
+                if !rbac.allows_tenant(&pf.header().tenant_id) {
+                    return Ok(Vec::new());
+                }
+                let mut dedup: BTreeMap<(String, u32), CandidateStripe> = BTreeMap::new();
+                for q in &prune_queries {
+                    for cand in pf.prune_stripes(q)? {
+                        dedup.entry((cand.segment_path.clone(), cand.stripe_idx)).or_insert(cand);
                     }
-                    let mut dedup: BTreeMap<(String, u32), CandidateStripe> = BTreeMap::new();
-                    for q in &prune_queries {
-                        for cand in pf.prune_stripes(q)? {
-                            dedup
-                                .entry((cand.segment_path.clone(), cand.stripe_idx))
-                                .or_insert(cand);
-                        }
-                    }
-                    Ok(dedup.into_values().collect())
-                })
-                .collect()
-        });
+                }
+                Ok(dedup.into_values().collect())
+            });
 
         // Group surviving stripes by `segment_path`.
         let mut stripes_by_path: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -3658,14 +3661,10 @@ impl QueryEngine {
             ));
         }
 
-        // 3. Open only surviving segments in parallel on bounded QUERY_CPU_POOL!
+        // 3. Open only surviving segments, in parallel on the same pool.
         let seg_paths: Vec<String> = stripes_by_path.keys().cloned().collect();
-        let opened: Vec<Result<Arc<SegmentReader>>> = QUERY_CPU_POOL.install(|| {
-            seg_paths
-                .par_iter()
-                .map(|path| open_segment(path))
-                .collect()
-        });
+        let opened: Vec<Result<Arc<SegmentReader>>> =
+            crate::storage::reader::remote_open_pool_par_map(&seg_paths, |path| open_segment(path));
 
         let mut segments = Vec::with_capacity(opened.len());
         let mut allowed_stripes: HashMap<String, HashSet<u32>> = HashMap::new();
@@ -7147,11 +7146,12 @@ impl<'a> SegmentStripeView<'a> {
                 }
                 return Value::String(String::new());
             } else {
-                return self
-                    .arrays
-                    .get(arr_path)
-                    .map(|a| a.reconstruct_row(row_idx))
-                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                // A missing, null or empty array is "" like every other missing field, and like
+                // the Gear-2 cell of the same column.
+                return match self.arrays.get(arr_path).map(|a| a.reconstruct_row(row_idx)) {
+                    Some(Value::Array(items)) if !items.is_empty() => Value::Array(items),
+                    _ => Value::String(String::new()),
+                };
             }
         }
         if let Some((vals, _)) = self.resolve_json_or_unmapped_multi_values(field, row_idx) {
@@ -8124,12 +8124,19 @@ impl<'a> SegmentStripeView<'a> {
         }
         leaves
     }
+    #[inline]
+    fn loaded_array(&self, norm: &str) -> Option<&ArrayStructStripe> {
+        self.arrays
+            .get(norm)
+            .or_else(|| self.arrays.get(physical_array_key(norm, self.arrays.keys())?))
+    }
+
     /// Resolve an array container path (supporting Dremel arrays, bare `unmapped.*` arrays,
     /// direct JSON-encoded array strings, arrays nested inside JSON-encoded parent objects, and
     /// `unmapped_tail`) into a canonical JSON array string for Gear-2 post-where helper columns.
     fn resolve_array_json_str(&self, array_path: &str, row_idx: usize) -> String {
         let norm = normalize_array_path(array_path);
-        if let Some(a) = self.arrays.get(norm) {
+        if let Some(a) = self.loaded_array(norm) {
             if !a.row_leaf_range(row_idx).is_empty() {
                 return serde_json::to_string(&a.reconstruct_row(row_idx))
                     .unwrap_or_else(|_| "[]".into());
@@ -8257,7 +8264,7 @@ impl StripeColumnView for SegmentStripeView<'_> {
 
     fn array_len(&self, array_path: &str, row_idx: usize) -> usize {
         let norm = normalize_array_path(array_path);
-        if let Some(a) = self.arrays.get(norm) {
+        if let Some(a) = self.loaded_array(norm) {
             let len = a.row_leaf_range(row_idx).len();
             if len > 0 {
                 return len;
@@ -8327,8 +8334,7 @@ impl StripeColumnView for SegmentStripeView<'_> {
     ) -> String {
         let norm = normalize_array_path(array_path);
         let arr_opt = self
-            .arrays
-            .get(norm)
+            .loaded_array(norm)
             .filter(|a| !a.row_leaf_range(row_idx).is_empty())
             .or_else(|| {
                 CompatAdapter::is_bare_unmapped_fallback_eligible(norm)
@@ -8548,22 +8554,25 @@ impl StripeColumnView for SegmentStripeView<'_> {
             if range.is_empty() {
                 return Some(eval_compiled_op_ci_cidr(field, op, ""));
             }
-            if matches!(op, CompiledOp::Neq(_)) {
-                for abs in range {
-                    let v = arr.get_value_as_string(child, abs);
-                    if !eval_compiled_op_ci_cidr(field, op, &v) {
-                        return Some(false);
-                    }
-                }
-                return Some(true);
-            }
+            // The values of a dotted path are its non-empty leaves, and "" when there is none, as
+            // in projections and in Tier-0. An empty leaf next to `Execution` must not make
+            // `attacks.tactics.name=*` miss the event.
+            let all_must_match = matches!(op, CompiledOp::Neq(_));
+            let mut saw_value = false;
             for abs in range {
                 let v = arr.get_value_as_string(child, abs);
-                if eval_compiled_op_ci_cidr(field, op, &v) {
-                    return Some(true);
+                if v.is_empty() {
+                    continue;
+                }
+                saw_value = true;
+                if eval_compiled_op_ci_cidr(field, op, &v) != all_must_match {
+                    return Some(!all_must_match);
                 }
             }
-            return Some(false);
+            if !saw_value {
+                return Some(eval_compiled_op_ci_cidr(field, op, ""));
+            }
+            return Some(all_must_match);
         }
         let (vals, raw_opt) = self.resolve_json_or_unmapped_multi_values(field, row_idx)?;
         if vals.is_empty() {
@@ -8647,25 +8656,23 @@ impl CiStripeColumnView for SegmentStripeView<'_> {
             let child = child_opt.as_deref()?;
             let arr = self.arrays.get(arr_path)?;
             let range = arr.row_leaf_range(row_idx);
-            if range.is_empty() {
-                return Some(op.eval_str(""));
-            }
-            if op.is_negated_neq() {
-                for abs in range {
-                    let v = arr.get_value_as_string(child, abs);
-                    if !op.eval_str(&v) {
-                        return Some(false);
-                    }
-                }
-                return Some(true);
-            }
+            // Non-empty leaves only, as in `StripeColumnView::eval_array_leaf_compare` above.
+            let all_must_match = op.is_negated_neq();
+            let mut saw_value = false;
             for abs in range {
                 let v = arr.get_value_as_string(child, abs);
-                if op.eval_str(&v) {
-                    return Some(true);
+                if v.is_empty() {
+                    continue;
+                }
+                saw_value = true;
+                if op.eval_str(&v) != all_must_match {
+                    return Some(!all_must_match);
                 }
             }
-            return Some(false);
+            if !saw_value {
+                return Some(op.eval_str(""));
+            }
+            return Some(all_must_match);
         }
         let (vals, raw_opt) = self.resolve_json_or_unmapped_multi_values(field, row_idx)?;
         if vals.is_empty() {
@@ -9791,7 +9798,7 @@ fn scan_segments_gear1_inner(
                     let val = view.resolve_projected_value(col, r);
                     if plan.select_all_fields
                         && s_dir.arrays.contains_key(col.as_str())
-                        && matches!(&val, Value::Array(items) if items.is_empty())
+                        && matches!(&val, Value::String(v) if v.is_empty())
                     {
                         continue;
                     }
@@ -14250,6 +14257,8 @@ fn load_filter_phase(
             let norm = normalize_array_path(p).to_string();
             if s_dir.arrays.contains_key(&norm) {
                 explicit_norms.insert(norm.clone());
+            } else if let Some(key) = physical_array_key(&norm, s_dir.arrays.keys()) {
+                explicit_norms.insert(key.to_string());
             }
             if s_dir.columns.contains_key(&norm) {
                 phys_cols.insert(norm.clone());
@@ -14343,6 +14352,8 @@ fn load_filter_phase(
             }
             let resolved_norm = if s_dir.arrays.contains_key(&norm) {
                 Some(norm.clone())
+            } else if let Some(key) = physical_array_key(&norm, s_dir.arrays.keys()) {
+                Some(key.to_string())
             } else if CompatAdapter::is_bare_unmapped_fallback_eligible(&norm) {
                 let u = format!("unmapped.{norm}");
                 if s_dir.columns.contains_key(&u) {
@@ -16109,6 +16120,8 @@ fn load_and_eval_filter_tier(
                 let norm = normalize_array_path(&raw_path).to_string();
                 let resolved_norm = if s_dir.arrays.contains_key(&norm) {
                     Some(norm.clone())
+                } else if let Some(key) = physical_array_key(&norm, s_dir.arrays.keys()) {
+                    Some(key.to_string())
                 } else if CompatAdapter::is_bare_unmapped_fallback_eligible(&norm) {
                     let u = format!("unmapped.{norm}");
                     if s_dir.arrays.contains_key(&u) {
@@ -17495,6 +17508,9 @@ fn ci_node_needs_json_eval(
         }
         CiFilterNode::ArrayElemMatch { array_path, .. } => {
             let norm = normalize_array_path(array_path);
+            let norm = physical_array_key(norm, s_dir.arrays.keys())
+                .filter(|_| !s_dir.arrays.contains_key(norm))
+                .unwrap_or(norm);
             let nested = format!("{norm}[].");
             s_dir.has_arrays_as_json() || s_dir.arrays.keys().any(|k| k.starts_with(&nested))
         }

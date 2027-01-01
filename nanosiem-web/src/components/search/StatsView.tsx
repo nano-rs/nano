@@ -492,7 +492,7 @@ export function StatsView({
                 : String(gi);
               return (
                 <tr key={rowKey} className="group border-b border-border/50 transition-colors hover:bg-foreground/[0.03]">
-                  {byCols.map((col, ci) => {
+                  {byCols.map((col) => {
                     const cellValue = row[col];
                     const cellDisplay = formatCell(cellValue, col);
                     const cellCopyKey = `${rowKey}::${col}`;
@@ -500,10 +500,7 @@ export function StatsView({
                     return (
                       <td
                         key={col}
-                        className={cn(
-                          'group/cell py-1.5 pr-3 align-top text-foreground break-all',
-                          ci === 0 ? 'pl-3' : '',
-                        )}
+                        className="group/cell py-1.5 px-3 align-top text-foreground min-w-[140px] break-words [overflow-wrap:anywhere]"
                       >
                         <div className="flex items-start gap-1.5">
                           <span className="min-w-0 flex-1">
@@ -654,7 +651,7 @@ function StatsHeaderCell({
   return (
     <th
       className={cn(
-        'py-2 px-3 text-left select-none cursor-pointer',
+        'py-2 px-3 text-left select-none cursor-pointer whitespace-nowrap',
         'font-mono text-[10px] tracking-[0.12em] uppercase font-semibold',
         active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
       )}

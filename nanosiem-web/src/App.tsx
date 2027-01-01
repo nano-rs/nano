@@ -232,10 +232,12 @@ const BrandingSettings = lazyWithRetryNamed(() => import('@/pages/Settings/Brand
 const NotificationSettings = lazyWithRetryNamed(() => import('@/pages/Settings/NotificationSettings'), 'NotificationSettings');
 const SearchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/SearchSettings'), 'SearchSettings');
 const EtchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/EtchSettings'), 'EtchSettings');
+const GitIntegrationSettings = lazyWithRetryNamed(() => import('@/pages/Settings/GitIntegrationSettings'), 'GitIntegrationSettings');
 const SourceScopes = lazyWithRetryNamed(() => import('@/pages/Settings/SourceScopes'), 'SourceScopes');
 const LookupUrls = lazyWithRetryNamed(() => import('@/pages/Settings/LookupUrls'), 'LookupUrls');
 const GdprAnonymization = lazyWithRetryNamed(() => import('@/pages/Settings/GdprAnonymization'), 'GdprAnonymizationPage');
 const LicenseSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/License'), 'LicenseSettings');
+const SystemUpdates = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/SystemUpdates'), 'SystemUpdates');
 const EvidencePack = lazyWithRetryNamed(() => import('@/enterprise/pages/EvidencePack'), 'EvidencePack');
 
 // Pages worth fetching before the click: the rails' links and what they lead to.
@@ -1323,6 +1325,15 @@ function ProtectedAppRoutes() {
               </LoadingIconScope>
             } />
           } />
+          <Route path="/settings/git" element={
+            <PermissionRoute permission="settings:system" element={
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <GitIntegrationSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
+            } />
+          } />
           {/* Per-source RBAC scoping — source-visibility registry + grants (NAN-1802). */}
           <Route path="/settings/source-scopes" element={
             <PermissionRoute permission="source_scopes:view" element={
@@ -1396,6 +1407,15 @@ function ProtectedAppRoutes() {
               <LoadingIconScope variant="stripes">
                 <Suspense fallback={<SettingsLoadingFallback />}>
                   <LicenseSettings key={resetKey} />
+                </Suspense>
+              </LoadingIconScope>
+            } />
+          } />
+          <Route path="/settings/updates" element={
+            <PermissionRoute permission="settings:system" element={
+              <LoadingIconScope variant="stripes">
+                <Suspense fallback={<SettingsLoadingFallback />}>
+                  <SystemUpdates key={resetKey} />
                 </Suspense>
               </LoadingIconScope>
             } />

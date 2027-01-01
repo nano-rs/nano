@@ -6,10 +6,11 @@ const P: &str = GDPR_REDACTED_PLACEHOLDER;
 
 #[tokio::test]
 async fn unclear_matches_are_counted_and_shown_on_the_request() {
-    let Ok(url) = std::env::var("R2FIX_PG_URL") else {
-        eprintln!("skipped: set R2FIX_PG_URL to a throwaway Postgres");
+    let Ok(test_db) = nanosiem_test_db::PgDatabase::create("gdpr").await else {
+        eprintln!("skipped: set NANOSIEM_TEST_DATABASE_URL");
         return;
     };
+    let url = test_db.url.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(3)
         .connect(&url)

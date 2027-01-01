@@ -109,13 +109,62 @@ enum StreamDownloadOutcome {
     ErrorBody(Vec<u8>),
 }
 
+/// One failed attempt of a streaming `GET`.
+struct StreamGetError {
+    retryable: bool,
+    /// The body was arriving when the attempt broke (e.g. a reset mid-download). Only such an
+    /// attempt may be retried under the long download deadline; an endpoint that never answered or
+    /// went silent stays under the normal request deadline (NAN-6479).
+    broke_mid_stream: bool,
+    err: StorageError,
+}
+
+impl StreamGetError {
+    fn new(retryable: bool, err: StorageError) -> Self {
+        Self { retryable, broke_mid_stream: false, err }
+    }
+}
+
+/// Send a streaming `GET` and wait at most `stall_timeout` for its response headers.
+///
+/// The request itself carries the long whole-download timeout ([`LARGE_UPLOAD_MIN_TIMEOUT`]), so
+/// without this bound an endpoint that accepts the connection and never answers held the caller
+/// for 300s instead of the configured per-request timeout (NAN-6479).
+async fn send_streaming_get(
+    req: reqwest::RequestBuilder,
+    stall_timeout: Duration,
+    backend: &'static str,
+    what: &str,
+) -> std::result::Result<reqwest::Response, StreamGetError> {
+    match tokio::time::timeout(stall_timeout, req.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(StreamGetError::new(
+            is_retryable_reqwest_error(&e),
+            StorageError::ObjectStore {
+                backend,
+                detail: format!("{what} failed: {}", e.without_url()),
+            },
+        )),
+        Err(_) => Err(StreamGetError::new(
+            true,
+            StorageError::ObjectStore {
+                backend,
+                detail: format!("{what} failed: no response within {stall_timeout:?}"),
+            },
+        )),
+    }
+}
+
+/// Stream `resp` to `dest`. Each wait for the next body chunk is bounded by `stall_timeout`, so a
+/// connection that goes silent mid-body fails promptly while a slow but moving download may use
+/// the request's whole-download timeout.
 async fn stream_reqwest_response_to_path(
     mut resp: reqwest::Response,
     dest: &Path,
     backend: &'static str,
     err_target: &str,
-) -> std::result::Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome), (bool, StorageError)>
-{
+    stall_timeout: Duration,
+) -> std::result::Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome), StreamGetError> {
     use tokio::io::AsyncWriteExt;
 
     let status = resp.status().as_u16();
@@ -123,16 +172,15 @@ async fn stream_reqwest_response_to_path(
     if !(200..=299).contains(&status) {
         let mut err_body = Vec::new();
         while err_body.len() < STREAM_ERROR_BODY_CAP_BYTES {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
+            match tokio::time::timeout(stall_timeout, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     let take = (STREAM_ERROR_BODY_CAP_BYTES - err_body.len()).min(chunk.len());
                     err_body.extend_from_slice(&chunk[..take]);
                     if take < chunk.len() {
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
             }
         }
         return Ok((status, headers, StreamDownloadOutcome::ErrorBody(err_body)));
@@ -141,27 +189,43 @@ async fn stream_reqwest_response_to_path(
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                return Err((false, StorageError::Io(e)));
+                return Err(StreamGetError::new(false, StorageError::Io(e)));
             }
         }
     }
     let file = match tokio::fs::File::create(dest).await {
         Ok(f) => f,
-        Err(e) => return Err((false, StorageError::Io(e))),
+        Err(e) => return Err(StreamGetError::new(false, StorageError::Io(e))),
     };
     let mut writer = tokio::io::BufWriter::with_capacity(STREAM_DOWNLOAD_CHUNK_BYTES, file);
     let mut hasher = Sha256Hasher::new();
     let mut total_written = 0u64;
 
     loop {
-        match resp.chunk().await {
+        let next = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
+            Ok(next) => next,
+            Err(_) => {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(StreamGetError::new(
+                    true,
+                    StorageError::ObjectStore {
+                        backend,
+                        detail: format!(
+                            "failed streaming HTTP response body{err_target}: no data within {stall_timeout:?} after {total_written} bytes"
+                        ),
+                    },
+                ));
+            }
+        };
+        match next {
             Ok(Some(chunk)) => {
                 if chunk.is_empty() {
                     continue;
                 }
                 if let Err(e) = writer.write_all(&chunk).await {
                     let _ = tokio::fs::remove_file(dest).await;
-                    return Err((false, StorageError::Io(e)));
+                    return Err(StreamGetError::new(false, StorageError::Io(e)));
                 }
                 hasher.update(&chunk);
                 total_written = total_written.saturating_add(chunk.len() as u64);
@@ -170,22 +234,23 @@ async fn stream_reqwest_response_to_path(
             Err(e) => {
                 let _ = tokio::fs::remove_file(dest).await;
                 let retryable = is_retryable_reqwest_error(&e);
-                return Err((
+                return Err(StreamGetError {
                     retryable,
-                    StorageError::ObjectStore {
+                    broke_mid_stream: total_written > 0,
+                    err: StorageError::ObjectStore {
                         backend,
                         detail: format!(
                             "failed streaming HTTP response body{err_target}: {}",
                             e.without_url()
                         ),
                     },
-                ));
+                });
             }
         }
     }
     if let Err(e) = writer.flush().await {
         let _ = tokio::fs::remove_file(dest).await;
-        return Err((false, StorageError::Io(e)));
+        return Err(StreamGetError::new(false, StorageError::Io(e)));
     }
     let sha = hex_encode(&hasher.finalize());
     Ok((
@@ -7306,11 +7371,14 @@ impl S3CompatObjectStore {
         let (host_header, canonical_uri, _) = self.build_request_target(Some(object_full_key), "");
         let max_attempts = self.config.max_attempts.max(1);
         let retry_seed = object_full_key;
-        let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
+        let download_timeout = self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT);
+        let stall_timeout = self.config.timeout;
 
         let is_probe = self.circuit_breaker.allow_request("S3CompatObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
-        let op_deadline = operation_retry_deadline(self.config.timeout, timeout_override);
+        let op_deadline = operation_retry_deadline(self.config.timeout, None);
+        let download_deadline =
+            operation_retry_deadline(self.config.timeout, Some(download_timeout));
 
         let is_dynamic_creds =
             !matches!(self.config.credentials_provider, S3CredentialsProvider::Static);
@@ -7367,29 +7435,24 @@ impl S3CompatObjectStore {
                     .header("x-amz-content-sha256", payload_hash_cl)
                     .header("x-amz-date", amz_date)
                     .header("authorization", sig.authorization);
-                if let Some(t) = timeout_override {
-                    req = req.timeout(t);
-                }
+                req = req.timeout(download_timeout);
                 if let Some(tok) = session_token {
                     req = req.header("x-amz-security-token", tok);
                 }
                 for (k, v) in extra_owned {
                     req = req.header(k, v);
                 }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let retryable = is_retryable_reqwest_error(&e);
-                        return Err((
-                            retryable,
-                            StorageError::ObjectStore {
-                                backend: "S3CompatObjectStore",
-                                detail: format!("HTTP request failed: {}", e.without_url()),
-                            },
-                        ));
-                    }
-                };
-                stream_reqwest_response_to_path(resp, &dest_owned, "S3CompatObjectStore", "").await
+                let resp =
+                    send_streaming_get(req, stall_timeout, "S3CompatObjectStore", "HTTP request")
+                        .await?;
+                stream_reqwest_response_to_path(
+                    resp,
+                    &dest_owned,
+                    "S3CompatObjectStore",
+                    "",
+                    stall_timeout,
+                )
+                .await
             });
 
             match send_res {
@@ -7456,10 +7519,12 @@ impl S3CompatObjectStore {
                     }
                     return Ok((status, headers, outcome));
                 }
-                Err((retryable, err)) => {
+                Err(StreamGetError { retryable, broke_mid_stream, err }) => {
+                    let retry_deadline =
+                        if broke_mid_stream { download_deadline } else { op_deadline };
                     if attempt + 1 < max_attempts
                         && retryable
-                        && std::time::Instant::now() < op_deadline
+                        && std::time::Instant::now() < retry_deadline
                     {
                         let delay = compute_retry_backoff(
                             attempt,
@@ -7468,7 +7533,7 @@ impl S3CompatObjectStore {
                             None,
                         );
                         let remaining =
-                            op_deadline.saturating_duration_since(std::time::Instant::now());
+                            retry_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -9865,11 +9930,14 @@ impl GcsObjectStore {
         dest: &Path,
     ) -> Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome)> {
         let max_attempts = self.config.max_attempts.max(1);
-        let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
+        let download_timeout = self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT);
+        let stall_timeout = self.config.timeout;
 
         let is_probe = self.circuit_breaker.allow_request("GcsObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
-        let op_deadline = operation_retry_deadline(self.config.timeout, timeout_override);
+        let op_deadline = operation_retry_deadline(self.config.timeout, None);
+        let download_deadline =
+            operation_retry_deadline(self.config.timeout, Some(download_timeout));
 
         let is_refreshable = !matches!(self.config.auth, GcsAuth::BearerToken(_));
         let mut auth_refreshed = false;
@@ -9886,23 +9954,18 @@ impl GcsObjectStore {
                 let mut req = client
                     .request(reqwest::Method::GET, &url_cl)
                     .header("authorization", auth_hdr);
-                if let Some(t) = timeout_override {
-                    req = req.timeout(t);
-                }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let retryable = is_retryable_reqwest_error(&e);
-                        return Err((
-                            retryable,
-                            StorageError::ObjectStore {
-                                backend: "GcsObjectStore",
-                                detail: format!("GCS HTTP request failed: {}", e.without_url()),
-                            },
-                        ));
-                    }
-                };
-                stream_reqwest_response_to_path(resp, &dest_owned, "GcsObjectStore", "").await
+                req = req.timeout(download_timeout);
+                let resp =
+                    send_streaming_get(req, stall_timeout, "GcsObjectStore", "GCS HTTP request")
+                        .await?;
+                stream_reqwest_response_to_path(
+                    resp,
+                    &dest_owned,
+                    "GcsObjectStore",
+                    "",
+                    stall_timeout,
+                )
+                .await
             });
 
             match send_res {
@@ -9959,10 +10022,12 @@ impl GcsObjectStore {
                     }
                     return Ok((status, headers, outcome));
                 }
-                Err((retryable, err)) => {
+                Err(StreamGetError { retryable, broke_mid_stream, err }) => {
+                    let retry_deadline =
+                        if broke_mid_stream { download_deadline } else { op_deadline };
                     if attempt + 1 < max_attempts
                         && retryable
-                        && std::time::Instant::now() < op_deadline
+                        && std::time::Instant::now() < retry_deadline
                     {
                         let delay = compute_retry_backoff(
                             attempt,
@@ -9971,7 +10036,7 @@ impl GcsObjectStore {
                             None,
                         );
                         let remaining =
-                            op_deadline.saturating_duration_since(std::time::Instant::now());
+                            retry_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -11790,10 +11855,13 @@ impl AzureBlobObjectStore {
         let (canonical_path, full_url) = self.build_target(Some(blob_full_key), &[]);
         let max_attempts = self.config.max_attempts.max(1);
         let throttle_max_attempts = max_attempts.max(AZURE_THROTTLE_MIN_ATTEMPTS);
-        let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
+        let download_timeout = self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT);
+        let stall_timeout = self.config.timeout;
         let is_probe = self.circuit_breaker.allow_request("AzureBlobObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
-        let op_deadline = operation_retry_deadline(self.config.timeout, timeout_override);
+        let op_deadline = operation_retry_deadline(self.config.timeout, None);
+        let download_deadline =
+            operation_retry_deadline(self.config.timeout, Some(download_timeout));
         let is_refreshable = matches!(
             self.config.auth,
             AzureAuth::ManagedIdentity { .. } | AzureAuth::WorkloadIdentity { .. }
@@ -11863,37 +11931,23 @@ impl AzureBlobObjectStore {
 
             let send_res = run_s3_async(async move {
                 let mut req = client.request(reqwest::Method::GET, &full_url_cl);
-                if let Some(t) = timeout_override {
-                    req = req.timeout(t);
-                }
+                req = req.timeout(download_timeout);
                 if let Some(auth) = auth_header {
                     req = req.header("authorization", auth);
                 }
                 for (k, v) in xms_owned {
                     req = req.header(k, v);
                 }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let retryable = is_retryable_reqwest_error(&e);
-                        return Err((
-                            retryable,
-                            StorageError::ObjectStore {
-                                backend: "AzureBlobObjectStore",
-                                detail: format!(
-                                    "Azure Blob HTTP request to {safe_path_for_err} failed: {}",
-                                    e.without_url()
-                                ),
-                            },
-                        ));
-                    }
-                };
+                let resp =
+                    send_streaming_get(req, stall_timeout, "AzureBlobObjectStore", &format!("Azure Blob HTTP request to {safe_path_for_err}"))
+                        .await?;
                 let err_suffix = format!(" for {safe_path_for_err}");
                 stream_reqwest_response_to_path(
                     resp,
                     &dest_owned,
                     "AzureBlobObjectStore",
                     &err_suffix,
+                    stall_timeout,
                 )
                 .await
             });
@@ -11966,10 +12020,12 @@ impl AzureBlobObjectStore {
                     }
                     return Ok((status, headers, outcome));
                 }
-                Err((retryable, err)) => {
+                Err(StreamGetError { retryable, broke_mid_stream, err }) => {
+                    let retry_deadline =
+                        if broke_mid_stream { download_deadline } else { op_deadline };
                     if attempt + 1 < max_attempts
                         && retryable
-                        && std::time::Instant::now() < op_deadline
+                        && std::time::Instant::now() < retry_deadline
                     {
                         let delay = compute_retry_backoff(
                             attempt,
@@ -11978,7 +12034,7 @@ impl AzureBlobObjectStore {
                             None,
                         );
                         let remaining =
-                            op_deadline.saturating_duration_since(std::time::Instant::now());
+                            retry_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -21268,6 +21324,70 @@ mod tests {
         assert_eq!(sha_s3, expected_sha);
         assert_eq!(fs::read(&dest_s3).unwrap(), payload);
         let _ = shutdown_tx.send(());
+    }
+
+    /// NAN-6479: a streaming download gives up after the request timeout when the endpoint is
+    /// silent, before the headers or in the middle of the body, but a body that keeps arriving may
+    /// take longer than that timeout.
+    #[test]
+    fn streaming_download_bounds_silence_not_the_whole_transfer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CHUNKS: usize = 8;
+        let (addr, _server) = run_s3_async(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut req = vec![0u8; 8 * 1024];
+                        let n = tcp.read(&mut req).await.unwrap_or(0);
+                        let line = String::from_utf8_lossy(&req[..n]).to_string();
+                        if line.contains("/mute") {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            return;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            CHUNKS * 1024
+                        );
+                        let _ = tcp.write_all(head.as_bytes()).await;
+                        for i in 0..CHUNKS {
+                            if line.contains("/stall") && i == 2 {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                return;
+                            }
+                            let _ = tcp.write_all(&[7u8; 1024]).await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                    });
+                }
+            });
+            (addr, server)
+        });
+
+        let mut cfg = S3Config::new(format!("http://{addr}"), "b", "us-east-1", "AK", "SK")
+            .with_path_style(true);
+        cfg.timeout = Duration::from_millis(1_500);
+        cfg.max_attempts = 1;
+        let s3 = S3CompatObjectStore::new(cfg).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 8 chunks, one each 300 ms: 2.4 s in all, longer than the timeout.
+        let slow = tmp.path().join("slow.seg");
+        let t0 = std::time::Instant::now();
+        let (n, _) = s3.download_to_path("slow.seg", &slow).unwrap();
+        assert_eq!(n, (CHUNKS * 1024) as u64);
+        assert!(t0.elapsed() > Duration::from_millis(1_500), "the body must outlast the timeout");
+
+        for key in ["mute.seg", "stall.seg"] {
+            let dest = tmp.path().join(key);
+            let t0 = std::time::Instant::now();
+            let err = s3.download_to_path(key, &dest).unwrap_err();
+            assert!(t0.elapsed() < Duration::from_secs(30), "{key} held the caller {:?}", t0.elapsed());
+            assert!(err.to_string().contains("within 1.5s"), "{key}: {err}");
+            assert!(!dest.exists(), "{key}: a partial file was left behind");
+        }
     }
 
     #[test]

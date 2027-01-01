@@ -2122,7 +2122,7 @@ impl NanoOcsfBackend {
                 }
             }
 
-            let _ = this.store().refresh_if_changed();
+            let _ = this.store().refresh_if_changed_nonblocking_sidecars();
             let hot_rows_deleted = hot_report.rows_evicted;
             Ok(NanoRetentionRunReport {
                 rows_deleted: hot_rows_deleted.saturating_add(cold_rows_deleted),

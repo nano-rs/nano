@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Fragment } from 'react';
+import { Fragment, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 import type { LateralSummary } from './types';
+
+export const MAX_INLINE_CRITICAL_PATH = 6;
 
 interface LateralReasoningBandProps {
   summary: LateralSummary;
@@ -14,12 +18,23 @@ export function LateralReasoningBand({
   criticalPath,
   onPivotNode,
 }: LateralReasoningBandProps) {
+  const pathKey = criticalPath.join('\0');
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const expanded = expandedKey === pathKey;
+
   const seedLabel = summary.seed.id;
   const reachCritical = summary.reachCritical;
   const reachCrown = summary.reachCrown;
   const deadEnds = summary.deadEnds;
   const hops = summary.hops;
   const windowDuration = summary.windowLabel.split('·')[1]?.trim() ?? summary.windowLabel;
+
+  const isOverflowing = criticalPath.length > MAX_INLINE_CRITICAL_PATH;
+  const visiblePath =
+    isOverflowing && !expanded
+      ? criticalPath.slice(0, MAX_INLINE_CRITICAL_PATH)
+      : criticalPath;
+  const hiddenCount = criticalPath.length - visiblePath.length;
 
   return (
     <div className="px-3 py-2 border-b border-border shrink-0 bg-background/40">
@@ -71,9 +86,14 @@ export function LateralReasoningBand({
           </div>
 
           {criticalPath.length > 1 && (
-            <div className="mt-1.5 flex items-center gap-1 font-mono text-[10px] text-muted-foreground/70 flex-wrap">
+            <div
+              className={cn(
+                'mt-1.5 flex items-center gap-1 font-mono text-[10px] text-muted-foreground/70 flex-wrap',
+                expanded && 'max-h-24 overflow-y-auto pr-1'
+              )}
+            >
               <span className="text-muted-foreground/80">critical path:</span>
-              {criticalPath.map((id, i) => (
+              {visiblePath.map((id, i) => (
                 <Fragment key={`${id}-${i}`}>
                   <button
                     onClick={() => onPivotNode(id)}
@@ -81,11 +101,38 @@ export function LateralReasoningBand({
                   >
                     {id}
                   </button>
-                  {i < criticalPath.length - 1 && (
+                  {i < visiblePath.length - 1 && (
                     <span className="text-muted-foreground/70">→</span>
                   )}
                 </Fragment>
               ))}
+              {isOverflowing && !expanded && (
+                <>
+                  <span className="text-muted-foreground/70">→</span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="inline"
+                    aria-expanded={false}
+                    onClick={() => setExpandedKey(pathKey)}
+                    className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border border-border text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04]"
+                  >
+                    +{hiddenCount} more
+                  </Button>
+                </>
+              )}
+              {isOverflowing && expanded && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="inline"
+                  aria-expanded={true}
+                  onClick={() => setExpandedKey(null)}
+                  className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border border-border text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] ml-1"
+                >
+                  show less
+                </Button>
+              )}
             </div>
           )}
         </div>

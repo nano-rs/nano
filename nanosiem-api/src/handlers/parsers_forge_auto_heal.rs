@@ -3658,6 +3658,104 @@ pub(crate) enum GatedDriftRepairDispatchOutcome {
     },
 }
 
+/// Outcome of checking the deployment's active customer Git integration before
+/// auto-promoting an etch repair (NAN-6442 P0-3 + R2-P2-1 fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActiveGitSyncCheck {
+    /// Active customer Git integration has `sync_mode == strict`.
+    Strict,
+    /// Active integration is in `auto` mode, or no customer Git integration is enabled.
+    AutoOrNone,
+    /// Lookup of `git_integrations` failed — MUST fail closed (stage for review,
+    /// NEVER live-promote unattended when strict-mode state cannot be proven).
+    LookupError(String),
+}
+
+/// Enforce `strict` customer Git integration mode (and fail closed on DB lookup
+/// error) before auto-promoting an etch repair (NAN-6442 P0-3, R2-P2-1).
+///
+/// When an enabled customer Git integration is in `GitSyncMode::Strict` OR when
+/// querying `git_integrations` fails, any auto-promote decision
+/// (`ProceedAutoPromote` / `ReadyPivtAutoPromote`) is converted into
+/// `StagedForReview` so `execute_gated_drift_repair_decision` NEVER promotes live
+/// in Postgres.
+pub(crate) fn apply_git_strict_mode_gate(
+    decision: AutoHealGateDecision,
+    check: ActiveGitSyncCheck,
+) -> (AutoHealGateDecision, bool) {
+    let reason = match check {
+        ActiveGitSyncCheck::AutoOrNone => return (decision, false),
+        ActiveGitSyncCheck::Strict => {
+            "Customer Git integration is in strict mode: staged for GitHub PR review on nano/sync/etch instead of live promotion."
+                .to_string()
+        }
+        ActiveGitSyncCheck::LookupError(err) => format!(
+            "Failed to verify customer Git integration sync_mode ({err}); failing closed to pending_review instead of live promotion."
+        ),
+    };
+    match decision {
+        AutoHealGateDecision::ProceedAutoPromote { proposal_id, .. }
+        | AutoHealGateDecision::ReadyPivtAutoPromote { proposal_id, .. } => (
+            AutoHealGateDecision::StagedForReview {
+                proposal_id,
+                breaking_count: 0,
+                failed_migrations: 0,
+                reason,
+            },
+            true,
+        ),
+        already_staged @ AutoHealGateDecision::StagedForReview { .. } => (already_staged, false),
+    }
+}
+
+/// Best-effort push of a 5-Gate-verified `nano/etch` drift repair into the
+/// customer's rolling `nano/sync/etch` PR when a unified Git integration is active (NAN-6442).
+///
+/// When `breaking_impact_count > 0`, `build_etch_repair_pr_request` attaches
+/// `SafetyBoundaryKind::BreakingEtchImpact` so PR review is required even in `auto` mode.
+async fn sync_etch_repair_to_git_best_effort(
+    state: &AppState,
+    parser_name: &str,
+    repaired_yaml: &str,
+    breaking_impact_count: usize,
+    summary: &str,
+) {
+    let airgap = state.config.airgap || nanosiem_core::ai_provider::airgap_mode_enabled();
+    if airgap {
+        return;
+    }
+    let engine = crate::git_sync::GitSyncEngine::with_credentials(
+        state.pool.clone(),
+        (*state.encryption_service).clone(),
+        (*state.git_credentials).clone(),
+    );
+    let Ok(Some(integration)) = engine.repository().find_active().await else {
+        return;
+    };
+    let pr_req = crate::git_sync::parsers_etch_adapter::build_etch_repair_pr_request(
+        &integration,
+        parser_name,
+        repaired_yaml,
+        Vec::new(),
+        breaking_impact_count,
+        summary,
+    );
+    match engine.pr_service().push_changes(&integration, &pr_req).await {
+        Ok(_) => tracing::info!(
+            integration_id = %integration.id,
+            parser_name,
+            breaking_impact_count,
+            "Synced nano/etch repair to rolling GitHub PR"
+        ),
+        Err(err) => tracing::warn!(
+            integration_id = %integration.id,
+            parser_name,
+            error = %err,
+            "Failed to sync nano/etch repair to rolling GitHub PR"
+        ),
+    }
+}
+
 /// Dispatch a two-tier [`AutoHealGateDecision`] strictly fail-closed:
 /// - `StagedForReview` NEVER invokes `promote_fn`, `apply_migrations_fn`, or `finalize_*`.
 /// - `ProceedAutoPromote` promotes first and finalizes `promoted_auto` only on success.
@@ -4870,6 +4968,70 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                     }
                 };
 
+                // NAN-6442 P0-3 + R2-P2-1: Check active customer Git integration BEFORE auto-promoting.
+                // Fail closed on DB error OR `sync_mode == strict`: NEVER live-promote,
+                // force `StagedForReview`, downgrade the persisted proposal to `pending_review`,
+                // and (when strict) open/update the rolling `nano/sync/etch` PR.
+                let active_git_check = match nanosiem_core::git_integration::GitIntegrationRepository::with_crypto(
+                    state.pool.clone(),
+                    (*state.encryption_service).clone(),
+                )
+                .find_active()
+                .await
+                {
+                    Ok(Some(int))
+                        if int.sync_mode == nanosiem_core::git_integration::GitSyncMode::Strict =>
+                    {
+                        ActiveGitSyncCheck::Strict
+                    }
+                    Ok(_) => ActiveGitSyncCheck::AutoOrNone,
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            error = %err,
+                            "Failed to load active customer Git integration before etch auto-promote; failing closed to StagedForReview"
+                        );
+                        ActiveGitSyncCheck::LookupError(err.to_string())
+                    }
+                };
+                let (decision, forced_strict_review) =
+                    apply_git_strict_mode_gate(decision, active_git_check);
+                if forced_strict_review {
+                    if let AutoHealGateDecision::StagedForReview {
+                        proposal_id,
+                        ref reason,
+                        ..
+                    } = decision
+                    {
+                        if let Err(err) = etch_impact::repo::cas_update_proposal_status(
+                            &state.pool,
+                            &tenant_id,
+                            proposal_id,
+                            &["auto_migrating"],
+                            "pending_review",
+                            None,
+                            false,
+                            None,
+                            Some(reason),
+                            None,
+                            false,
+                            false,
+                            false,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                tenant_id = %tenant_id,
+                                parser_name = %snap.parser_name,
+                                proposal_id = %proposal_id,
+                                error = %err,
+                                "Failed to downgrade etch proposal from auto_migrating to pending_review under strict Git mode gate"
+                            );
+                        }
+                    }
+                }
+
                 // Step 3: Execute gate decision (promote ONLY on ProceedAutoPromote / ReadyPivtAutoPromote).
                 let dispatch_res = execute_gated_drift_repair_decision(
                     decision,
@@ -5131,6 +5293,14 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                             added_fields,
                             "nano/etch auto-heal repaired and promoted drifted parser"
                         );
+                        sync_etch_repair_to_git_best_effort(
+                            state,
+                            &snap.parser_name,
+                            &candidate_yaml,
+                            0,
+                            &format!("auto-promoted rev {rev} ({added_fields} added fields)"),
+                        )
+                        .await;
                     }
                     Ok(GatedDriftRepairDispatchOutcome::PromotedPivtAuto {
                         proposal_id,
@@ -5198,6 +5368,14 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                             pivt_auto_migrated = migrated_count,
                             "nano/etch auto-heal promoted drifted parser and applied verified pivt migrations"
                         );
+                        sync_etch_repair_to_git_best_effort(
+                            state,
+                            &snap.parser_name,
+                            &candidate_yaml,
+                            0,
+                            &format!("auto-promoted rev {rev} with {migrated_count} pivt migrations"),
+                        )
+                        .await;
                     }
                     Ok(GatedDriftRepairDispatchOutcome::StagedForReview {
                         proposal_id,
@@ -5206,6 +5384,18 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                         reason,
                     }) => {
                         report.drift_staged_for_review += 1;
+                        sync_etch_repair_to_git_best_effort(
+                            state,
+                            &snap.parser_name,
+                            &candidate_yaml,
+                            if forced_strict_review {
+                                breaking_count
+                            } else {
+                                breaking_count.max(1)
+                            },
+                            &reason,
+                        )
+                        .await;
                         report.last_action = Some(format!(
                             "Auto-heal staged proposal {} for {} ({} breaking item(s); review required)",
                             proposal_id, snap.parser_name, breaking_count
@@ -8453,10 +8643,12 @@ mod tests {
         assert!(!is_pg_undefined_table(&sqlx::Error::PoolClosed));
         assert!(!is_pg_undefined_table(&sqlx::Error::RowNotFound));
 
-        let Ok(pg_url) = std::env::var("ASTRA_R2_PG_URL") else {
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("heal").await else {
             return;
         };
-        let pool = sqlx::PgPool::connect(&pg_url).await.expect("connect ASTRA_R2_PG_URL");
+        let pg_url = test_db.url.clone();
+        let pool = sqlx::PgPool::connect(&pg_url).await.expect("connect test Postgres");
+        nanosiem_core::db::run_postgres_migrations(&pool).await.expect("apply open migrations");
         let tenant = "tenant-lease-test";
         let target_key = format!("drift:{}:lease_test_ocsf", tenant);
 
@@ -11845,7 +12037,7 @@ if err == null && p.kind == "http" {
     #[tokio::test]
     #[ignore = "requires a live Postgres (NANOSIEM_TEST_DATABASE_URL); run with --ignored"]
     async fn nan6317_todays_targets_are_read_from_the_leases() {
-        let url = std::env::var("NANOSIEM_TEST_DATABASE_URL").expect("NANOSIEM_TEST_DATABASE_URL");
+        let url = nanosiem_test_db::require_pg_url();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)

@@ -75,6 +75,7 @@ pub mod feedback;
 pub mod fields;
 pub mod folder_settings;
 pub mod gdpr;
+pub mod git_integrations;
 // NAN-2121: the privilege-grant validator lives in nanosiem-api-lib so the
 // enterprise crate (OIDC group-mapping handler) can enforce the same invariant.
 // Re-exported here so in-crate call sites keep using `crate::handlers::grant_authz`.

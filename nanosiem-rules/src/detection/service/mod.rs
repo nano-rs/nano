@@ -185,6 +185,10 @@ pub struct HistoricalAnalysisResult {
     /// snapshot anchoring semantics on nano/spool or ClickHouse, NAN-6428).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Deterministic in-memory canary attack fixture replay summary when the
+    /// tested rule or request carries canary fixtures (NAN-6444).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_results: Option<nanosiem_core::CanaryReplaySummary>,
 }
 
 /// Daily match count for trend analysis
