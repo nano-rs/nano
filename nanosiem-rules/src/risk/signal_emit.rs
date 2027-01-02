@@ -2482,6 +2482,7 @@ pub async fn lookup_live_entity_risk_context_checked(
         async_mode: false,
         priority: Some("background".to_string()),
         dataset: Some("risk".to_string()),
+        deep_scan: None,
     };
     let build_scope = || {
         let base = match denied_sources {
@@ -2549,6 +2550,7 @@ pub async fn lookup_live_entity_risk_context_checked(
         async_mode: false,
         priority: Some("background".to_string()),
         dataset: Some("signals".to_string()),
+        deep_scan: None,
     };
     let sig_scope = build_scope();
     let sig_resp = match tokio::time::timeout(

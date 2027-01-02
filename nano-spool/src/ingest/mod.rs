@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Auto-OCSF Front Door (`nano-ingest`):
-//! - Embedded `vrl 0.38` registry loading all 64 `../parsers/parsers-ocsf/*/parser.yaml`
+//! - Embedded `vrl 0.38` registry loading all 64 `deploy/parsers-ocsf/*/parser.yaml`
 //! - Microsecond structural fingerprinter (auto-routing raw logs without headers)
 //! - Zero-drop unknown/drifted source quarantine (`class_uid = 0` + sample collector)
 //! - Day-1 `IngestEnricher`: IPinfo Lite (`maxminddb::Reader<Mmap>` / `CidrTable`) + `BinaryFuse8` IOC

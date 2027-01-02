@@ -22,6 +22,12 @@ export interface SearchRequest {
   request_id?: string;
   /** Run query asynchronously - returns job_id for polling */
   async_mode?: boolean;
+  /**
+   * Opt-in bounded deep scan for async background jobs on interactive views
+   * (`| asset`, `| baseline`, `| lateral`, `| retro`, `| cloud`). Rejected on
+   * synchronous / SSE requests. (NAN-6510)
+   */
+  deep_scan?: boolean;
   /** Query priority for admission control: "interactive" (default) or "analytics" (long-running) */
   priority?: 'interactive' | 'analytics';
   /**
@@ -277,6 +283,8 @@ export interface SearchStreamMetadata {
   display_type?: DisplayType;
   column_order?: string[];
   generated_sql?: string;
+  /** True when the result was produced by an opt-in async deep_scan job (NAN-6510). */
+  deep_scan?: boolean;
 }
 
 export interface RawSqlRequest {
@@ -437,6 +445,8 @@ export interface RetroResponse {
   rows_truncated?: boolean;
   partial?: boolean;
   warnings?: RetroWarning[];
+  /** True when this retro rollup ran under opt-in async deep-scan caps (NAN-6510). */
+  deep_scan?: boolean;
 }
 
 // ============================================================================
@@ -764,6 +774,8 @@ export interface SearchResponse {
   column_order?: string[];
   /** True when results were truncated at the server/agent-lane row cap. */
   truncated?: boolean;
+  /** True when results were produced by an opt-in async deep_scan job (NAN-6510). */
+  deep_scan?: boolean;
 }
 
 export interface FieldInfo {
@@ -6107,6 +6119,63 @@ export interface RecordShadowAiRulingRequest {
   notes?: string;
 }
 
+// NAN-6533: Case Wall NRT Entity Fusion Chain Timeline (`GET /api/cases/{id}/fusion-timeline`).
+export interface CaseFusionStageItem {
+  family: string;
+  domain: string;
+  first_event_time: string;
+  last_event_time: string;
+  observation_count: number;
+  max_severity: number;
+  sensor_id: string | null;
+  is_critical_tripwire: boolean;
+  evidence_count: number;
+}
+
+export interface CaseFusionGateSummary {
+  decision: string;
+  confidence: number;
+  question: string;
+  rationale: string;
+  blind_audit_sampled: boolean;
+  decided_at: string;
+}
+
+export interface CaseFusionWakeSummary {
+  id: string;
+  trigger_kind: string;
+  status: string;
+  verdict: string | null;
+  question: string;
+  summary: string | null;
+  cited_event_count: number;
+  turns_used: number;
+  tool_calls_used: number;
+  tokens_used: number;
+  queued_at: string;
+  completed_at: string | null;
+}
+
+export interface CaseFusionEntityChain {
+  entity_type: string;
+  entity_key: string;
+  status: string;
+  delivery_mode: string;
+  domains: string[];
+  stages: CaseFusionStageItem[];
+  first_event_time: string;
+  last_event_time: string;
+  wakes_count_24h: number;
+  latest_gate_decision: CaseFusionGateSummary | null;
+  latest_wake: CaseFusionWakeSummary | null;
+}
+
+export interface CaseFusionTimelineResponse {
+  case_id: string;
+  has_fusion_data: boolean;
+  entities: CaseFusionEntityChain[];
+}
+
 export interface RecordShadowAiRulingResponse {
   ruling: ShadowVerdictRulingRecord;
   model_calibration: ShadowModelCalibration;
@@ -8465,6 +8534,8 @@ export interface CloudOverviewRequest {
   provider?: string | null;
   /** Optional account scope (AWS account id or gcp project id) — omit for all */
   account?: string | null;
+  /** Optional base nPL search filter before `| cloud` (e.g. `metadata.log_source="mizan_cloud"`) */
+  query?: string | null;
   /** Time window for all aggregates */
   time_range: TimeRange;
 }
@@ -8629,6 +8700,8 @@ export interface CloudDossierRequest {
   account?: string | null;
   /** Optional provider scope ("aws", "gcp", "azure") */
   provider?: string | null;
+  /** Optional base nPL search filter before `| cloud` (e.g. `metadata.log_source="mizan_cloud"`) */
+  query?: string | null;
   /** Additional facet filters — applied to every subquery. Empty arrays (or
    * omitted) mean "no filter". Clicking a facet chip in the dossier toggles
    * entries in these arrays so all sections re-aggregate in lockstep. */

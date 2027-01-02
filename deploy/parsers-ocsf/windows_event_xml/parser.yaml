@@ -544,6 +544,80 @@ parser_vrl: |
           if logon_id != "" { ocsf.session = { "uid": logon_id } }
           ocsf.status_id = 1
           ocsf.status = "Success"
+      } else if eid == 4886 || eid == 4887 {
+          # ---- Entity Management 3004 (AD CS Certificate Services 4886/4887) ----
+          req_id = to_string(get(ed, ["RequestId"]) ?? null) ?? ""
+          requester = string(ed.Requester) ?? ""
+          req_domain = ""
+          req_user = downcase(requester)
+          if contains(req_user, "\\") {
+              parts = split(req_user, "\\", limit: 2)
+              req_domain = string(parts[0]) ?? ""
+              req_user = string(parts[1]) ?? req_user
+          }
+          if req_user == "" { req_user = subj_user; req_domain = subj_domain }
+          attrs = string(ed.Attributes) ?? ""
+          subject_name = string(ed.SubjectName) ?? ""
+          disposition = to_string(get(ed, ["Disposition"]) ?? null) ?? ""
+          disposition_msg = string(ed.DispositionMessage) ?? ""
+
+          cert_template = ""
+          tm, tmerr = parse_regex(attrs, r'(?i)CertificateTemplate:(?P<t>[^\r\n]+)')
+          if tmerr == null { cert_template = strip_whitespace(to_string(tm.t)) }
+          cert_san = ""
+          sm, smerr = parse_regex(attrs, r'(?i)SAN:(?P<s>[^\r\n]+)')
+          if smerr == null { cert_san = strip_whitespace(to_string(sm.s)) }
+
+          ent_name = cert_template
+          if ent_name == "" { ent_name = subject_name }
+          if ent_name == "" { ent_name = "adcs_certificate_request" }
+
+          status_id = 1
+          status_str = "Success"
+          disp_l = strip_whitespace(downcase(disposition))
+          disp_msg_l = strip_whitespace(downcase(disposition_msg))
+          if disp_l == "30" || disp_l == "31" || contains(disp_l, "denied") || contains(disp_l, "fail") || contains(disp_l, "error") || contains(disp_l, "revok") || contains(disp_msg_l, "denied") || contains(disp_msg_l, "fail") || contains(disp_msg_l, "error") || contains(disp_msg_l, "revok") {
+              status_id = 2
+              status_str = "Failure"
+          }
+          severity_id = 2
+          severity = "Low"
+          if cert_san != "" { severity_id = 4; severity = "High" }
+
+          ocsf.class_uid = 3004
+          ocsf.class_name = "Entity Management"
+          ocsf.category_uid = 3
+          ocsf.category_name = "Identity & Access Management"
+          ocsf.activity_id = 1
+          ocsf.activity_name = "Create"
+          ocsf.status_id = status_id
+          ocsf.status = status_str
+          req_actor = { "name": req_user, "domain": req_domain, "uid": subj_sid }
+          ocsf.actor = { "user": req_actor }
+          ocsf.entity = {
+              "type": "Certificate",
+              "name": ent_name,
+              "uid": req_id,
+              "user": req_actor,
+              "data": {
+                  "request_id": req_id,
+                  "requester": requester,
+                  "certificate_template": cert_template,
+                  "san": cert_san,
+                  "subject_name": subject_name,
+                  "disposition": disposition,
+                  "disposition_message": disposition_msg,
+                  "attributes": attrs
+              }
+          }
+          ocsf.device = device
+          if req_id != "" { um = set!(um, ["adcs_request_id"], req_id) }
+          if requester != "" { um = set!(um, ["adcs_requester"], downcase(requester)) }
+          if cert_template != "" { um = set!(um, ["adcs_template"], cert_template) }
+          if cert_san != "" { um = set!(um, ["adcs_san"], cert_san) }
+          if subject_name != "" { um = set!(um, ["adcs_subject_name"], subject_name) }
+          if disposition != "" { um = set!(um, ["adcs_disposition"], disposition) }
+          if disposition_msg != "" { um = set!(um, ["adcs_disposition_message"], disposition_msg) }
       } else {
           # ---- everything else: Base Event 0, nothing invented ----
           # Base Event defines no `device`/`actor`; host stays in unmapped.
@@ -653,3 +727,14 @@ samples:
       class_uid: 0
       status_id: 1
       severity_id: 1
+  # NAN-6532: Windows AD CS 4886 (certificate request) and 4887 (certificate issued)
+  - raw: '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-CertificationAuthority"/><EventID>4886</EventID><Level>4</Level><TimeCreated SystemTime="2026-08-18T12:10:00Z"/><EventRecordID>701</EventRecordID><Channel>Security</Channel><Computer>CA01.corp.example</Computer></System><EventData><Data Name="RequestId">42</Data><Data Name="Requester">CORP\alice</Data><Data Name="Attributes">CertificateTemplate:ESC1-User&#10;SAN:upn=administrator@corp.example</Data></EventData></Event>'
+    expect:
+      class_uid: 3004
+      activity_id: 1
+      status_id: 1
+  - raw: '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-CertificationAuthority"/><EventID>4887</EventID><Level>4</Level><TimeCreated SystemTime="2026-08-18T12:10:05Z"/><EventRecordID>702</EventRecordID><Channel>Security</Channel><Computer>CA01.corp.example</Computer></System><EventData><Data Name="RequestId">42</Data><Data Name="Requester">CORP\alice</Data><Data Name="SubjectName">CN=administrator, DC=corp, DC=example</Data><Data Name="Disposition">Issued</Data><Data Name="Attributes">CertificateTemplate:ESC1-User&#10;SAN:upn=administrator@corp.example</Data></EventData></Event>'
+    expect:
+      class_uid: 3004
+      activity_id: 1
+      status_id: 1

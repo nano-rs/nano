@@ -78,6 +78,7 @@ pub use field_queries::{
     DynamicFieldInventory, FieldStatsOutcome, InventoryGap,
 };
 mod funnel_view;
+pub mod deep_scan;
 
 /// NAN-1506: row cap for the bulk field-stats scan (shared by the standalone
 /// `/api/search/field-stats` companion and the inline parallel companion in
@@ -1129,6 +1130,11 @@ pub struct SearchService {
     /// also suppresses the interactive count companion when the caller does
     /// not consume `total_count`.
     active_execution_limits: Option<super::types::SearchExecutionLimits>,
+    /// Internal opt-in flag set ONLY by `search_background_attempt` when a
+    /// durable background search job requests `deep_scan: Some(true)` (NAN-6510).
+    /// Synchronous paths leave this `false`, ensuring interactive caps can never
+    /// be lifted on sync HTTP/SSE calls.
+    allow_deep_scan: bool,
     /// AI client for inline LLM classification in queries (`| ai` pipe).
     /// Open-core builds wire `NoopAiClient`; enterprise builds inject the
     /// `AiPipeAgent`-backed implementation via `set_ai_client`.
@@ -1426,6 +1432,7 @@ impl SearchService {
             // NAN-4957: explicit env ceiling, else a share of the server limit.
             query_memory_ceiling_bytes: dual_pool.query_memory_ceiling_bytes(),
             active_execution_limits: None,
+            allow_deep_scan: false,
             ai_client: std::sync::Arc::new(NoopAiClient),
             cloud_risk: std::sync::Arc::new(NoopCloudRiskProvider),
             table_names: dual_pool.table_names(),
@@ -1514,6 +1521,7 @@ impl SearchService {
             // NAN-4957: explicit env ceiling, else a share of the server limit.
             query_memory_ceiling_bytes: dual_pool.query_memory_ceiling_bytes(),
             active_execution_limits: None,
+            allow_deep_scan: false,
             ai_client: std::sync::Arc::new(NoopAiClient),
             cloud_risk: std::sync::Arc::new(NoopCloudRiskProvider),
             table_names: dual_pool.table_names(),

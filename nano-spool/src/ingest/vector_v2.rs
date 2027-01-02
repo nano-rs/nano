@@ -964,7 +964,7 @@ impl VectorV2Config {
             spiffe_allowed_tenants: resolve_spiffe_allowed_tenants_from_lookup(|k| {
                 std::env::var(k).ok()
             }),
-            shard_id: 0,
+            shard_id: crate::types::resolve_ingest_shard_id(),
             max_connections: configured_max_vector_native_conns(),
             handshake_timeout: DEFAULT_VECTOR_NATIVE_HANDSHAKE_TIMEOUT,
             max_frame_bytes: MAX_VECTOR_V2_FRAME_BYTES,

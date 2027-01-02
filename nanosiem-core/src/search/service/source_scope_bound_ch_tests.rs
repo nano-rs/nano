@@ -279,11 +279,12 @@ async fn every_converted_search_read_excludes_denied_sources() {
         fx::SHARED_USER,
         None,
         None,
+        None,
         &super::cloud_dossier::CloudDossierFacetFilters::default(),
         &tr,
         scope
     ));
-    both!("cloud overview", true, |scope| svc.query_cloud_overview(None, None, &tr, scope));
+    both!("cloud overview", true, |scope| svc.query_cloud_overview(None, None, None, &tr, scope));
     both!("cloud events (paginated, nPL CTE)", true, |scope| svc
         .query_cloud_events_paginated("*", &tr, 0, 50, None, scope));
     both!("cloud events (fallback CTE)", true, |scope| svc

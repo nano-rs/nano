@@ -55,6 +55,7 @@ impl SearchService {
                 async_mode: false,
                 priority: None,
                 dataset: ds_str,
+                deep_scan: None,
             };
             let resp = external_executor.execute_search(req, &scope).await?;
             return Ok(resp.histogram.unwrap_or_default());

@@ -1172,6 +1172,7 @@ pub(crate) async fn evaluate_nano_dataset_rule_with_threshold_and_lane(
         async_mode: false,
         priority,
         dataset: resolved_dataset.map(str::to_owned),
+        deep_scan: None,
     };
     // Carbon-33 P0-1: scope nano/spool dataset evaluation to the caller's tenant.
     let resp = nano

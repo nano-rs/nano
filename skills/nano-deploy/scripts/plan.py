@@ -1321,7 +1321,7 @@ def host_id(cluster: str, name: str) -> str:
 
 
 # --- Storage tiering ---------------------------------------------------------------
-TIER_PROVIDERS = ("s3", "s3-compatible", "gcs", "azure")
+TIER_PROVIDERS = ("s3", "s3-compatible", "gcs", "azure", "oci")
 TIER_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
 TIER_SIMPLE_RE = re.compile(r"^[A-Za-z0-9._:/\[\]-]{1,256}$")
 TIER_MOVE_RE = re.compile(r"^(?:0|1)(?:\.[0-9]{1,3})?$")
@@ -1357,7 +1357,15 @@ def tiering_plan(a: argparse.Namespace) -> dict | None:
             raise PlanError("--tiering-provider s3 needs --tiering-region")
         if provider == "s3-compatible" and not a.tiering_endpoint:
             raise PlanError("--tiering-provider s3-compatible needs --tiering-endpoint (https://host[:port])")
-        if a.tiering_use_environment_credentials and provider == "s3-compatible":
+        if provider == "oci":
+            if not a.tiering_oci_namespace or not a.tiering_region:
+                raise PlanError("--tiering-provider oci needs --tiering-oci-namespace (oci os ns get) and --tiering-region")
+            if a.tiering_endpoint:
+                raise PlanError("--tiering-provider oci builds the endpoint; drop --tiering-endpoint")
+            block["oci_namespace"] = a.tiering_oci_namespace
+        elif a.tiering_oci_namespace:
+            raise PlanError("--tiering-oci-namespace applies to --tiering-provider oci only")
+        if a.tiering_use_environment_credentials and provider in ("s3-compatible", "oci"):
             raise PlanError("--tiering-use-environment-credentials applies to s3 and gcs only")
         if a.tiering_region:
             block["region"] = a.tiering_region
@@ -2384,6 +2392,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--tiering-provider", choices=TIER_PROVIDERS,
                    help="enable ClickHouse cold-tier object storage: writes the inventory tiering: block")
     p.add_argument("--tiering-bucket")
+    p.add_argument("--tiering-oci-namespace", help="Oracle Cloud Object Storage namespace (oci os ns get)")
     p.add_argument("--tiering-region")
     p.add_argument("--tiering-endpoint", help="https://host[:port]; required for s3-compatible")
     p.add_argument("--tiering-prefix", default="nano")

@@ -26,6 +26,9 @@ pub struct CloudDossierRequest {
     /// Optional provider scope ("aws", "gcp", "azure")
     #[serde(default)]
     pub provider: Option<String>,
+    /// Optional base nPL search filter (before `| cloud`, e.g. `metadata.log_source="mizan_cloud"`)
+    #[serde(default)]
+    pub query: Option<String>,
     /// Optional facet filters — applied to every subquery so all sections
     /// narrow in lockstep when the user toggles a facet chip in the UI.
     #[serde(default)]
@@ -76,16 +79,41 @@ pub async fn get_cloud_dossier(
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
 
-    // NAN-1593: the cloud principal dossier fires on every load / shared-link
-    // follow and runs many parallel aggregates — cache it through the same
-    // Valkey layer. Every narrowing facet vec + tenant is folded into the key.
+    let (stage_provider, stage_account) =
+        nanosiem_core::search::service::cloud_overview::extract_cloud_stage_scope(
+            request.query.as_deref(),
+        );
+    let effective_provider = request
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(stage_provider);
+    let effective_account = request
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(stage_account);
+    let normalized_query =
+        nanosiem_core::search::service::cloud_overview::normalize_cloud_base_query(
+            request.query.as_deref(),
+        );
+
+    // NAN-1593 / NAN-6524: the cloud principal dossier fires on every load /
+    // shared-link follow and runs many parallel aggregates — cache it through
+    // the same Valkey layer. Every narrowing facet vec, normalized base query,
+    // and tenant is folded into the key.
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "cdossier",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.principal.as_bytes(),
-            request.account.as_deref().unwrap_or("").as_bytes(),
-            request.provider.as_deref().unwrap_or("").as_bytes(),
+            effective_account.as_deref().unwrap_or("").as_bytes(),
+            effective_provider.as_deref().unwrap_or("").as_bytes(),
+            normalized_query.as_deref().unwrap_or("").as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
             serde_json::to_string(&request.services)
@@ -134,8 +162,9 @@ pub async fn get_cloud_dossier(
         let result = nano
             .cloud_dossier_for_tenant(
                 &request.principal,
-                request.account.as_deref(),
-                request.provider.as_deref(),
+                effective_account.as_deref(),
+                effective_provider.as_deref(),
+                normalized_query.as_deref(),
                 &facets,
                 &request.time_range,
                 &scope,
@@ -169,8 +198,9 @@ pub async fn get_cloud_dossier(
         .search
         .query_cloud_dossier(
             &request.principal,
-            request.account.as_deref(),
-            request.provider.as_deref(),
+            effective_account.as_deref(),
+            effective_provider.as_deref(),
+            normalized_query.as_deref(),
             &nanosiem_core::search::CloudDossierFacetFilters {
                 services: request.services,
                 regions: request.regions,
@@ -186,9 +216,20 @@ pub async fn get_cloud_dossier(
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("cloud_dossier", duration_ms, result.is_ok());
 
-    let mut response = result.map_err(|e| {
-        tracing::error!(error = %e, "Cloud dossier query failed");
-        SearchError::QueryError("Failed to fetch cloud dossier".to_string())
+    let mut response = result.map_err(|e| match e {
+        // NAN-3282 / NAN-6524: preserve memory-bound (413/503), authz (403), and
+        // query-validation (400) errors instead of collapsing them to generic QueryError.
+        e @ (nanosiem_core::SearchError::ViewTooLarge { .. }
+        | nanosiem_core::SearchError::ViewMemoryBusy { .. }
+        | nanosiem_core::SearchError::Forbidden(_)
+        | nanosiem_core::SearchError::ParseError(_)
+        | nanosiem_core::SearchError::StructuredParseError { .. }
+        | nanosiem_core::SearchError::FieldNotFound { .. }
+        | nanosiem_core::SearchError::SqlValidationError(_)) => SearchError::from(e),
+        e => {
+            tracing::error!(error = ?e, "Cloud dossier query failed");
+            SearchError::QueryError("Failed to fetch cloud dossier".to_string())
+        }
     })?;
     crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
 

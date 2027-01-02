@@ -921,6 +921,26 @@ pub async fn search(
     // NAN-2028: gate on search:execute (matching every sibling handler) before
     // any work — an under-scoped API key must not run piped searches.
     require_search_execute(&auth)?;
+    // NAN-6510: `deep_scan: true` is strictly opt-in for durable async background
+    // search jobs — never permitted for Agent API keys or synchronous HTTP calls.
+    if request.deep_scan == Some(true) {
+        if auth.agent_credential {
+            return Err(SearchError::agent_endpoint_restricted(
+                "Agent API keys cannot use deep_scan mode because deep scans require durable background search jobs.",
+            ));
+        }
+        if !request.async_mode {
+            return Err(SearchError::BadRequest(
+                "deep_scan is only supported for async background search jobs (set async_mode=true or submit via POST /api/search/jobs)".to_string(),
+            ));
+        }
+        if !parsed_query.handoff_eligible() {
+            return Err(SearchError::BadRequest(
+                "`| ai` searches cannot use deep_scan background mode".to_string(),
+            ));
+        }
+    }
+    request.deep_scan = request.deep_scan.filter(|&v| v);
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access_parsed(
         &auth,
@@ -2131,6 +2151,7 @@ pub async fn search_sql(
             display_type: None,
             column_order: (!sql_resp.columns.is_empty()).then_some(sql_resp.columns),
             truncated,
+            deep_scan: None,
         };
         nanosiem_core::search::external_executor::redact_search_response_for_tenant(
             &mut response,
@@ -3666,6 +3687,7 @@ mod effective_scope_split_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scope = ScopeSet::unrestricted();
 
@@ -4066,6 +4088,7 @@ mod effective_scope_split_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. REST `/api/search` with `accept_async = true` (`x-nano-accept-async: 1`) MUST
@@ -4696,6 +4719,7 @@ mod effective_scope_split_tests {
             display_type: None,
             column_order: None,
             truncated: false,
+            deep_scan: None,
         };
 
         // 1. Agent header with explicit limit & more total rows than returned -> truncated=true
@@ -4714,6 +4738,7 @@ mod effective_scope_split_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let mut agent_headers = axum::http::HeaderMap::new();
         agent_headers.insert(

@@ -291,6 +291,7 @@ async fn capture_nanostore_tap(
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let response = nano.execute_search(&search_req, scope).await.map_err(|e| {

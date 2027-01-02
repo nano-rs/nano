@@ -395,6 +395,66 @@ fn test_cloud_principal_unquoted_with_dot_and_hyphen() {
     }
 }
 
+// NAN-6524: `| cloud provider=...` must parse cleanly in any argument order
+// and survive `PrettyPrint` round-trips (used by `enforce_viewer_scope`).
+#[test]
+fn test_cloud_provider_parse_and_pretty_print_round_trip() {
+    use crate::query::PrettyPrint;
+
+    let cases: &[(&str, Option<&str>, Option<&str>, Option<&str>)] = &[
+        (
+            r#"metadata.log_source="mizan_cloud" | cloud provider=azure"#,
+            Some("azure"),
+            None,
+            None,
+        ),
+        (
+            r#"metadata.log_source="mizan_cloud" | cloud provider=azure account="sub-1""#,
+            Some("azure"),
+            Some("sub-1"),
+            None,
+        ),
+        (
+            r#"metadata.log_source="mizan_cloud" | cloud account="sub-1" provider=azure"#,
+            Some("azure"),
+            Some("sub-1"),
+            None,
+        ),
+        (
+            r#"* | cloud provider="aws" account=234567890123 principal="alice@corp.example""#,
+            Some("aws"),
+            Some("234567890123"),
+            Some("alice@corp.example"),
+        ),
+    ];
+
+    for &(input, want_provider, want_account, want_principal) in cases {
+        let parsed = parse_query(input).unwrap_or_else(|e| panic!("failed to parse {input}: {e}"));
+        let printed = parsed.pretty_print();
+        let reparsed = parse_query(&printed)
+            .unwrap_or_else(|e| panic!("failed to reparse pretty-printed {printed}: {e}"));
+        for ast in [&parsed, &reparsed] {
+            match ast {
+                Query::Piped {
+                    command:
+                        Command::Cloud {
+                            provider,
+                            account,
+                            principal,
+                            ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(provider.as_deref(), want_provider, "provider for {input}");
+                    assert_eq!(account.as_deref(), want_account, "account for {input}");
+                    assert_eq!(principal.as_deref(), want_principal, "principal for {input}");
+                }
+                other => panic!("Expected Cloud command for {input}, got {other:?}"),
+            }
+        }
+    }
+}
+
 // ── Command-page directives (NAN-1560) ────────────────────────────────────
 
 #[test]

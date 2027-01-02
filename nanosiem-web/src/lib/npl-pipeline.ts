@@ -506,22 +506,87 @@ export function addSearchFilter(q: string, clause: string): string {
   return `${search}${endsWithLineComment(search) ? '\n' : ' '}${pipeline}`;
 }
 
+export interface ParsedCloudQuery {
+  /** Base nPL search expression before the first top-level pipe (`null` for empty / `*`). */
+  baseQuery: string | null;
+  /** `provider=` arg on the `| cloud` stage, if present. */
+  provider: string | null;
+  /** `account=` arg on the `| cloud` stage, if present. */
+  account: string | null;
+  /** `principal=` arg on the `| cloud` stage, if present. */
+  principal: string | null;
+}
+
+function unquoteCloudArgValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).replace(/\\\\/g, '\\').trim();
+  }
+  return trimmed;
+}
+
 /**
- * Set `principal=` / `account=` on the query's `| cloud` stage and keep every
- * other argument and stage as written. `null` when there is no `| cloud` stage.
- * Principals and accounts come from log data, so they are always emitted as one
- * nPL literal (or a plain token).
+ * Extract the base nPL search filter and `provider=` / `account=` / `principal=`
+ * arguments from a `... | cloud ...` query so cloud companion endpoints
+ * (`/api/search/cloud-overview`, `/api/search/cloud-dossier`) honor the full
+ * analyst query scope (NAN-6524).
+ */
+export function parseCloudQuery(query: string | undefined): ParsedCloudQuery {
+  if (!query || !query.trim()) {
+    return { baseQuery: null, provider: null, account: null, principal: null };
+  }
+  const stage = findStage(query, 'cloud');
+  // Slice everything before `| cloud` (not just before the first pipe) so pre-cloud
+  // `| where ...` filters are preserved alongside search terms (NAN-6524 P2-2).
+  const rawBase = (stage ? query.slice(0, stage.start) : query).trim();
+  const baseQuery =
+    rawBase && rawBase !== '*' && rawBase.toLowerCase() !== 'search *' ? rawBase : null;
+
+  if (!stage) {
+    return { baseQuery, provider: null, account: null, principal: null };
+  }
+
+  let provider: string | null = null;
+  let account: string | null = null;
+  let principal: string | null = null;
+  const tokens =
+    stage.args.match(/\/\/[^\r\n]*|\w+\s*=\s*(?:"[^"]*"|'[^']*'|\S+)|"[^"]*"|'[^']*'|\S+/g) ?? [];
+  for (const token of tokens) {
+    if (token.startsWith('//')) continue;
+    const m = /^(\w+)\s*=\s*([\s\S]+)$/.exec(token);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    const val = unquoteCloudArgValue(m[2]);
+    if (!val) continue;
+    if (key === 'provider') provider = val;
+    else if (key === 'account') account = val;
+    else if (key === 'principal') principal = val;
+  }
+
+  return { baseQuery, provider, account, principal };
+}
+
+/**
+ * Set or clear `principal=` / `account=` / `provider=` on the query's `| cloud`
+ * stage and keep every other argument and stage as written. `null` or `""`
+ * removes the argument; `undefined` leaves it untouched. Returns `null` when
+ * there is no `| cloud` stage. Principals and accounts come from log data, so
+ * they are always emitted as one nPL literal (or a plain token).
  */
 export function setCloudArgs(
   query: string | undefined,
-  args: { principal?: string; account?: string }
+  args: { principal?: string | null; account?: string | null; provider?: string | null }
 ): string | null {
   if (!query) return null;
   const stage = findStage(query, 'cloud');
   if (!stage) return null;
 
-  const pending = new Map(
-    Object.entries(args).filter((entry): entry is [string, string] => entry[1] !== undefined)
+  const pending = new Map<string, string | null>(
+    Object.entries(args).filter((entry): entry is [string, string | null] => entry[1] !== undefined)
   );
   const replaced = new Set(pending.keys());
   const emit = (key: string): string[] => {

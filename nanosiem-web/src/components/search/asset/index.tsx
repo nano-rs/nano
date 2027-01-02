@@ -9,13 +9,17 @@ import { useIsLiveRun } from '@/components/search/live-run-context';
 import type {
   AssetDossierIdentity,
   AssetDossierResponse,
+  AssetEventsResponse,
   EntityContextResponse,
   IdentityCandidateDto,
   IdentityConfidenceLevel,
   IdentitySourceProvenance,
+  QueryWarning,
   TimeRange,
 } from '@/lib/api/types';
 import { CachedNotice } from '@/components/search/CachedNotice';
+import { InteractiveViewTruncationBanner } from '@/components/search/InteractiveTruncationBanner';
+import type { DeepScanController } from '@/components/search/deep-scan';
 import { AssetTopStrip } from './AssetTopStrip';
 import { AssetIdentityHeader } from './AssetIdentityHeader';
 import { AssetActivityTimeline } from './AssetActivityTimeline';
@@ -340,13 +344,25 @@ export interface AssetViewProps {
   fieldsCollapsedCount?: number;
   /** Callback to expand the Fields panel */
   onExpandFields?: () => void;
+  warnings?: QueryWarning[];
+  deepScan?: DeepScanController;
+  deepScanned?: boolean;
 }
 
 // ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
 
-export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFields, onDrilldown }: AssetViewProps) {
+export function AssetView({
+  results,
+  timeRange,
+  fieldsCollapsedCount,
+  onExpandFields,
+  onDrilldown,
+  warnings,
+  deepScan,
+  deepScanned = false,
+}: AssetViewProps) {
   // Pull the asset profile out of the first result (set by `| asset` command)
   const assetProfile = useMemo<AssetProfile | null>(() => {
     if (!results.length) return null;
@@ -465,14 +481,52 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
   // badge); later window/entity changes read cache. No-op outside the search page.
   const liveOnceRef = useRef(useIsLiveRun());
 
-  // Reset + load whenever the request (entity / window / identities) changes.
+  // Pre-computed deep-scan payloads embedded by an opt-in async job (NAN-6510).
+  const embeddedDossier = useMemo<AssetDossierResponse | null>(() => {
+    const raw = results[0]?.fields?._asset_dossier;
+    return raw && typeof raw === 'object' ? (raw as AssetDossierResponse) : null;
+  }, [results]);
+  const embeddedEvents = useMemo<Record<string, unknown>[] | null>(() => {
+    const raw = results[0]?.fields?._asset_events;
+    return Array.isArray(raw) ? (raw as Record<string, unknown>[]) : null;
+  }, [results]);
+  const embeddedPagination = useMemo<{
+    total_count: number;
+    offset: number;
+    limit: number;
+    has_more: boolean;
+    facets?: AssetEventsResponse['facets'];
+  } | null>(() => {
+    const raw = results[0]?.fields?._asset_pagination;
+    return raw && typeof raw === 'object'
+      ? (raw as {
+          total_count: number;
+          offset: number;
+          limit: number;
+          has_more: boolean;
+          facets?: AssetEventsResponse['facets'];
+        })
+      : null;
+  }, [results]);
+
+  // Reset + load whenever the request (entity / window / identities) changes,
+  // or hydrate directly from an async `deep_scan` embedded dossier (NAN-6510).
   useEffect(() => {
+    if (embeddedDossier) {
+      requestAbort.current?.abort();
+      ++reqSeq.current;
+      setDossier(embeddedDossier);
+      setDossierError(null);
+      setCacheMeta(null);
+      setDossierLoading(false);
+      return;
+    }
     setDossier(null);
     const bypass = liveOnceRef.current;
     liveOnceRef.current = false;
     loadDossier(bypass);
     return () => { requestAbort.current?.abort(); ++reqSeq.current; };
-  }, [loadDossier]);
+  }, [loadDossier, embeddedDossier]);
 
   // NAN-1595: force a live re-fetch of the dossier, bypassing the server cache.
   const refresh = useCallback(() => {
@@ -619,8 +673,16 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
 
   if (!primary) {
     return (
-      <div className="p-8 text-center text-[12px] text-muted-foreground/70 font-mono">
-        Asset view requires an | asset command with a resolved identifier.
+      <div className="flex flex-col min-h-0 min-w-0">
+        <InteractiveViewTruncationBanner
+          view="asset"
+          warnings={warnings}
+          deepScan={deepScan}
+          deepScanned={deepScanned || embeddedDossier != null}
+        />
+        <div className="p-8 text-center text-[12px] text-muted-foreground/70 font-mono">
+          Asset view requires an | asset command with a resolved identifier.
+        </div>
       </div>
     );
   }
@@ -649,6 +711,13 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
         cachedNotice={
           <CachedNotice meta={cacheMeta} onRefresh={refresh} refreshing={dossierLoading} />
         }
+      />
+
+      <InteractiveViewTruncationBanner
+        view="asset"
+        warnings={warnings}
+        deepScan={deepScan}
+        deepScanned={deepScanned || embeddedDossier != null}
       />
 
       <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden">
@@ -795,6 +864,9 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
             identifierValue={identifierValue}
             identities={identities}
             timeRange={effectiveTimeRange}
+            initialEvents={embeddedEvents}
+            initialPagination={embeddedPagination}
+            preferInitial={deepScanned || embeddedDossier != null}
           />
 
           {dossierLoading && !dossier && !dossierError && (

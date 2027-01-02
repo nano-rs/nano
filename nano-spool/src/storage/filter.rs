@@ -28,12 +28,21 @@ const MAX_EXACT_VALUE_LEN: usize = 128;
 /// (guarantees 0% FP, 0% FN, and avoids tiny-set fuse overhead).
 const SMALL_SET_THRESHOLD: usize = 16;
 
-/// Current `SegmentFooter::trigram_index_version` written by this build:
+/// `SegmentFooter::trigram_index_version` schema versions:
 /// - `0` (legacy pre-rc.17 segments): only the 13 `LEGACY_TRIGRAM_HUNT_PATHS` were indexed.
-/// - `2`: ALL string leaf values (including extended `TRIGRAM_HUNT_PATHS`, `raw_data`, `message`,
-///   `unmapped`, nested array strings, `source_type`, and bool literals) are trigram-indexed, with
-///   a bounded per-stripe deduped cap (`MAX_STRIPE_TRIGRAM_KEYS`) that safely falls back to
-///   `FuseFilter::MatchAll` on overflow (0% false negatives).
+/// - `1` (`TRIGRAM_INDEX_VERSION_V1`, NAN-6526 L2/cold filter diet): ONLY the 19 extended OCSF
+///   `TRIGRAM_HUNT_PATHS` (a strict superset of `LEGACY_TRIGRAM_HUNT_PATHS`, plus their OCSF 2.0
+///   / compat aliases `url.hostname`, `network.src.hostname`, `network.dst.hostname`) are
+///   trigram-indexed. N-1 `v2.7.9` readers check `trigram_index_version >= 2`, so `1 < 2` safely
+///   falls back to pruning ONLY the 13 legacy paths with **0% false negatives**!
+///   **CRITICAL N-1 RULE:** NEVER assign a version `>= 3` to narrower trigrams because deployed
+///   `v2.7.9` readers evaluate `version >= 2` and would silently misclassify it as full-JSON v2!
+/// - `2` (`TRIGRAM_INDEX_VERSION_V2`, default on hot L0/L1 segments): ALL string leaf values
+///   (including extended `TRIGRAM_HUNT_PATHS`, `raw_data`, `message`, `unmapped`, nested array
+///   strings, `source_type`, `ocsf_version`, object keys, numbers, and bool literals) are
+///   trigram-indexed, with a bounded per-stripe deduped cap (`MAX_STRIPE_TRIGRAM_KEYS`) that
+///   safely falls back to `FuseFilter::MatchAll` on overflow (0% false negatives).
+pub const TRIGRAM_INDEX_VERSION_V1: u8 = 1;
 pub const TRIGRAM_INDEX_VERSION_V2: u8 = 2;
 
 /// Maximum deduplicated 3-byte trigram hashes per stripe before falling back to
@@ -99,6 +108,20 @@ pub fn is_legacy_trigram_indexed_path(path: &str) -> bool {
 #[inline]
 pub fn is_trigram_indexed_path(path: &str) -> bool {
     TRIGRAM_HUNT_PATHS.contains(&path)
+}
+
+/// Returns `true` if `path` is trigram-indexed on `trigram_index_version == 1` (`L2/cold`)
+/// segments: all 19 OCSF hunt paths in [`TRIGRAM_HUNT_PATHS`] (strict superset of all 13
+/// [`LEGACY_TRIGRAM_HUNT_PATHS`], excluding the internal `"__unmapped_json"` promotion marker)
+/// plus their OCSF 2.0 / compat physical aliases (`"url.hostname"`, `"network.src.hostname"`,
+/// `"network.dst.hostname"`) so cross-version `CompatAdapter` queries have 0% false negatives.
+#[inline]
+pub fn is_v1_trigram_indexed_path(path: &str) -> bool {
+    (path != "__unmapped_json" && TRIGRAM_HUNT_PATHS.contains(&path))
+        || matches!(
+            path,
+            "url.hostname" | "network.src.hostname" | "network.dst.hostname"
+        )
 }
 
 /// Hash a single alphanumeric raw token (ASCII-lowercased, NO length cap — 64B SHA-256s/ARNs intact).
@@ -662,6 +685,163 @@ fn index_json_value(
     }
 }
 
+/// Full-JSON v2 walk skipping ONLY `metadata.uid` when it matches `canon_uid` (`uid_eq_id`).
+fn index_json_value_v2_skip_uid(
+    val: &Value,
+    canon_uid: &str,
+    depth: usize,
+    in_metadata: bool,
+    raw_keys: &mut RawKeyCollector,
+    trigrams: &mut TrigramCollector,
+    skipped_any: &mut bool,
+) {
+    match val {
+        Value::String(s) => {
+            raw_keys.push_str(s);
+            trigrams.push_str(s);
+        }
+        Value::Bool(b) => {
+            trigrams.push_str(if *b { "true" } else { "false" });
+        }
+        Value::Number(n) => {
+            push_number_trigrams(n, trigrams);
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                trigrams.push_str(k);
+                if (in_metadata && depth == 1 && k == "uid") || (depth == 0 && k == "metadata.uid")
+                {
+                    if let Value::String(s) = v {
+                        if s.len() == uuid::fmt::Hyphenated::LENGTH && s.as_str() == canon_uid {
+                            // Skip high-cardinality UUID tokens from `raw_token_filter`, while
+                            // preserving `v2` trigram coverage so `v2`'s "all strings trigram-indexed"
+                            // invariant stays 100% sound (including for `parent_struct_contains`).
+                            *skipped_any = true;
+                            trigrams.push_str(s);
+                            continue;
+                        }
+                    }
+                }
+                let child_in_metadata = depth == 0 && k == "metadata";
+                index_json_value_v2_skip_uid(
+                    v,
+                    canon_uid,
+                    depth + 1,
+                    child_in_metadata,
+                    raw_keys,
+                    trigrams,
+                    skipped_any,
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                index_json_value_v2_skip_uid(
+                    item,
+                    canon_uid,
+                    depth + 1,
+                    false,
+                    raw_keys,
+                    trigrams,
+                    skipped_any,
+                );
+            }
+        }
+        Value::Null => {}
+    }
+}
+
+#[inline]
+fn trigram_path_matches_version(path: &str, trigram_index_version: u8) -> bool {
+    if trigram_index_version >= TRIGRAM_INDEX_VERSION_V1 {
+        is_v1_trigram_indexed_path(path)
+    } else {
+        is_legacy_trigram_indexed_path(path)
+    }
+}
+
+/// Path-aware walk for `trigram_index_version == 1` (19 `TRIGRAM_HUNT_PATHS` + compat aliases)
+/// and `trigram_index_version == 0` (13 `LEGACY_TRIGRAM_HUNT_PATHS`).
+///
+/// Populates `raw_keys` across ALL string leaves (except `metadata.uid` when `canon_uid_opt` is
+/// `Some` and the string equals `canon_uid`), while populating `trigrams` ONLY for hunt paths
+/// covered by `trigram_index_version`.
+fn index_json_value_targeted_trigrams(
+    val: &Value,
+    path_buf: &mut String,
+    trigram_index_version: u8,
+    canon_uid_opt: Option<&str>,
+    in_hunt_path: bool,
+    raw_keys: &mut RawKeyCollector,
+    trigrams: &mut TrigramCollector,
+    skipped_any: &mut bool,
+) {
+    match val {
+        Value::String(s) => {
+            let skip_uid = canon_uid_opt.is_some_and(|canon| {
+                path_buf == "metadata.uid"
+                    && s.len() == uuid::fmt::Hyphenated::LENGTH
+                    && s.as_str() == canon
+            });
+            if skip_uid {
+                *skipped_any = true;
+            } else {
+                raw_keys.push_str(s);
+            }
+            if in_hunt_path {
+                trigrams.push_str(s);
+            }
+        }
+        Value::Bool(b) => {
+            if in_hunt_path {
+                trigrams.push_str(if *b { "true" } else { "false" });
+            }
+        }
+        Value::Number(n) => {
+            if in_hunt_path {
+                push_number_trigrams(n, trigrams);
+            }
+        }
+        Value::Object(map) => {
+            let prev_len = path_buf.len();
+            for (k, v) in map {
+                if prev_len > 0 {
+                    path_buf.push('.');
+                }
+                path_buf.push_str(k);
+                let child_hunt =
+                    in_hunt_path || trigram_path_matches_version(path_buf.as_str(), trigram_index_version);
+                index_json_value_targeted_trigrams(
+                    v,
+                    path_buf,
+                    trigram_index_version,
+                    canon_uid_opt,
+                    child_hunt,
+                    raw_keys,
+                    trigrams,
+                    skipped_any,
+                );
+                path_buf.truncate(prev_len);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                index_json_value_targeted_trigrams(
+                    item,
+                    path_buf,
+                    trigram_index_version,
+                    canon_uid_opt,
+                    in_hunt_path,
+                    raw_keys,
+                    trigrams,
+                    skipped_any,
+                );
+            }
+        }
+        Value::Null => {}
+    }
+}
+
 /// Recursively walk a JSON value extracting ONLY raw-token & exact-value hashes (used by
 /// `PackfileBuilder` to synthesize segment-level `BinaryFuse16` summaries without storing
 /// duplicate `BinaryFuse16` bytes inside `.ocsf` segment files!).
@@ -1200,13 +1380,45 @@ impl<'a> FuseFilterRef<'a> {
     }
 }
 
+/// Options controlling how [`StripeFilters`] builds raw-token and trigram filters for a stripe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripeFilterBuildOptions {
+    /// Target `SegmentFooter::trigram_index_version`:
+    /// - `0`: 13 `LEGACY_TRIGRAM_HUNT_PATHS` only
+    /// - `1`: 19 `TRIGRAM_HUNT_PATHS` (+ compat aliases `url.hostname`, `network.src.hostname`,
+    ///   `network.dst.hostname`) — safe N-1 L2/cold filter diet
+    /// - `2`: full-JSON v2 (all string/number/bool leaves, object keys, `source_type`, `ocsf_version`)
+    pub trigram_index_version: u8,
+    /// When `true`, skip indexing `metadata.uid` into `raw_token_filter` ONLY on rows where
+    /// `metadata.uid` equals canonical lowercase hyphenated `UUIDv8(rec.id)` (`v2` trigrams are
+    /// preserved so `v2`'s "all strings trigram-indexed" invariant stays intact; `v1`/`v0` do not
+    /// trigram-index `metadata.uid`). Non-equal vendor `metadata.uid` strings are ALWAYS still
+    /// indexed!
+    pub skip_uid_eq_id_tokens: bool,
+    pub max_raw_token_keys: usize,
+    pub max_trigram_keys: usize,
+}
+
+impl Default for StripeFilterBuildOptions {
+    fn default() -> Self {
+        Self {
+            trigram_index_version: TRIGRAM_INDEX_VERSION_V2,
+            skip_uid_eq_id_tokens: false,
+            max_raw_token_keys: MAX_STRIPE_RAW_TOKEN_KEYS,
+            max_trigram_keys: MAX_STRIPE_TRIGRAM_KEYS,
+        }
+    }
+}
+
 /// Dual per-stripe `BinaryFuse8` filters stored in `OCSF-Seg v1` and Monthly Packfiles.
 #[derive(Debug, Clone)]
 pub struct StripeFilters {
     /// Field-agnostic raw-token (+ exact short scalar value) filter across ALL string fields
     /// (including nested arrays and `unmapped`), with 0% drop on `>40B` tokens.
     pub raw_token_filter: FuseFilter,
-    /// Targeted 3-byte ASCII-lowercased trigram filter strictly on `TRIGRAM_HUNT_PATHS`.
+    /// Targeted 3-byte ASCII-lowercased trigram filter (scope determined by
+    /// `SegmentFooter::trigram_index_version`: v0 = 13 legacy paths, v1 = 19 `TRIGRAM_HUNT_PATHS`,
+    /// v2 = full-JSON).
     pub trigram_filter: FuseFilter,
 }
 
@@ -1259,17 +1471,101 @@ impl StripeFilters {
         max_trigram_keys: usize,
         return_raw_keys: bool,
     ) -> (Self, Vec<u64>) {
-        let mut raw_keys =
-            RawKeyCollector::new(records.len().saturating_mul(16), max_raw_token_keys);
-        let mut trigrams = TrigramCollector::new(max_trigram_keys);
+        Self::build_from_records_with_options(
+            records,
+            StripeFilterBuildOptions {
+                trigram_index_version: TRIGRAM_INDEX_VERSION_V2,
+                skip_uid_eq_id_tokens: false,
+                max_raw_token_keys,
+                max_trigram_keys,
+            },
+            return_raw_keys,
+        )
+    }
 
-        for rec in records {
-            if !rec.source_type.is_empty() {
-                raw_keys.push_str(&rec.source_type);
-                trigrams.push_str(&rec.source_type);
+    /// Build dual filters for a stripe using explicit [`StripeFilterBuildOptions`] (supporting
+    /// `trigram_index_version` v0/v1/v2 and safe `uid_eq_id` token elision).
+    pub fn build_from_records_with_options(
+        records: &[&OcsfRecord],
+        opts: StripeFilterBuildOptions,
+        return_raw_keys: bool,
+    ) -> (Self, Vec<u64>) {
+        let (filters, raw_keys, _skipped_any) =
+            Self::build_from_records_with_options_tracking(records, opts, return_raw_keys);
+        (filters, raw_keys)
+    }
+
+    /// Like [`Self::build_from_records_with_options`], also returning `any_uid_tokens_skipped`:
+    /// `true` iff at least one row omitted its `uid_eq_id` `metadata.uid` tokens from
+    /// `raw_token_filter` (so writers bump `min_reader_revision` to protect N-1 `v2.7.9` readers
+    /// that still probe `raw_token_filter` for `metadata.uid`).
+    pub fn build_from_records_with_options_tracking(
+        records: &[&OcsfRecord],
+        opts: StripeFilterBuildOptions,
+        return_raw_keys: bool,
+    ) -> (Self, Vec<u64>, bool) {
+        let mut raw_keys =
+            RawKeyCollector::new(records.len().saturating_mul(16), opts.max_raw_token_keys);
+        let mut trigrams = TrigramCollector::new(opts.max_trigram_keys);
+        let mut skipped_any_uid_tokens = false;
+
+        if opts.trigram_index_version >= TRIGRAM_INDEX_VERSION_V2 {
+            if !opts.skip_uid_eq_id_tokens {
+                for rec in records {
+                    if !rec.source_type.is_empty() {
+                        raw_keys.push_str(&rec.source_type);
+                        trigrams.push_str(&rec.source_type);
+                    }
+                    trigrams.push_str(rec.ocsf_version.as_str());
+                    index_json_value(&rec.payload, &mut raw_keys, &mut trigrams);
+                }
+            } else {
+                let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                for rec in records {
+                    if !rec.source_type.is_empty() {
+                        raw_keys.push_str(&rec.source_type);
+                        trigrams.push_str(&rec.source_type);
+                    }
+                    trigrams.push_str(rec.ocsf_version.as_str());
+                    let canon = uuid::Uuid::from_bytes(rec.id)
+                        .hyphenated()
+                        .encode_lower(&mut uuid_buf);
+                    index_json_value_v2_skip_uid(
+                        &rec.payload,
+                        canon,
+                        0,
+                        false,
+                        &mut raw_keys,
+                        &mut trigrams,
+                        &mut skipped_any_uid_tokens,
+                    );
+                }
             }
-            trigrams.push_str(rec.ocsf_version.as_str());
-            index_json_value(&rec.payload, &mut raw_keys, &mut trigrams);
+        } else {
+            let mut path_buf = String::with_capacity(64);
+            let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+            for rec in records {
+                if !rec.source_type.is_empty() {
+                    raw_keys.push_str(&rec.source_type);
+                }
+                let canon_opt = opts.skip_uid_eq_id_tokens.then(|| {
+                    uuid::Uuid::from_bytes(rec.id)
+                        .hyphenated()
+                        .encode_lower(&mut uuid_buf)
+                        as &str
+                });
+                path_buf.clear();
+                index_json_value_targeted_trigrams(
+                    &rec.payload,
+                    &mut path_buf,
+                    opts.trigram_index_version,
+                    canon_opt,
+                    false,
+                    &mut raw_keys,
+                    &mut trigrams,
+                    &mut skipped_any_uid_tokens,
+                );
+            }
         }
 
         let (raw_token_filter, returned_raw_keys) = raw_keys.into_filter_and_keys(return_raw_keys);
@@ -1281,6 +1577,7 @@ impl StripeFilters {
                 trigram_filter,
             },
             returned_raw_keys,
+            skipped_any_uid_tokens,
         )
     }
 
@@ -1936,5 +2233,203 @@ mod determinism_tests {
         got.sort_unstable();
         keys.sort_unstable();
         assert_eq!(got, keys);
+    }
+
+    /// NAN-6526: `LEGACY_TRIGRAM_HUNT_PATHS` (13 paths) MUST be a strict subset of
+    /// `TRIGRAM_HUNT_PATHS` (19 OCSF hunt paths, excluding internal `"__unmapped_json"`), AND
+    /// every `CompatAdapter` physical candidate for every v1-indexed path across OCSF 1.x/2.0 &
+    /// classes MUST also satisfy `is_v1_trigram_indexed_path` (0% FN on N-1 v2.7.9 & v2.7.10!).
+    #[test]
+    fn nan_6526_legacy_trigram_paths_strict_subset_of_v1_hunt_paths_and_compat_closed() {
+        use crate::query::compat::CompatAdapter;
+        use crate::types::OcsfVersion;
+        use std::collections::BTreeSet;
+
+        let legacy_set: BTreeSet<&str> = LEGACY_TRIGRAM_HUNT_PATHS.iter().copied().collect();
+        let v1_hunt_set: BTreeSet<&str> = TRIGRAM_HUNT_PATHS
+            .iter()
+            .copied()
+            .filter(|&p| p != "__unmapped_json")
+            .collect();
+
+        assert_eq!(legacy_set.len(), 13, "expected 13 legacy trigram hunt paths");
+        assert_eq!(v1_hunt_set.len(), 19, "expected 19 extended v1 OCSF trigram hunt paths");
+        assert!(
+            legacy_set.is_subset(&v1_hunt_set),
+            "LEGACY_TRIGRAM_HUNT_PATHS must be a subset of TRIGRAM_HUNT_PATHS"
+        );
+        assert!(
+            legacy_set.len() < v1_hunt_set.len(),
+            "LEGACY_TRIGRAM_HUNT_PATHS must be a STRICT subset of TRIGRAM_HUNT_PATHS"
+        );
+        for &p in &legacy_set {
+            assert!(
+                is_v1_trigram_indexed_path(p),
+                "legacy path {p} must satisfy is_v1_trigram_indexed_path"
+            );
+        }
+        assert!(
+            !is_v1_trigram_indexed_path("__unmapped_json"),
+            "internal __unmapped_json marker must not be treated as a v1 trigram path"
+        );
+
+        // Verify CompatAdapter closure: every physical candidate produced for any non-unmapped-fallback
+        // v1 hunt path across OCSF 1.9/1.10/2.0 and all relevant class_uids MUST also be indexed by
+        // v1 writers (paths where `is_bare_unmapped_fallback_eligible` is true — e.g.
+        // `dns.query.hostname` — intentionally fall back to `AlwaysScan` in `filter_eval.rs` so
+        // `unmapped.*` candidates can never false-negative).
+        let mut all_v1_paths: Vec<&str> = v1_hunt_set.iter().copied().collect();
+        all_v1_paths.extend(["url.hostname", "network.src.hostname", "network.dst.hostname"]);
+        for logical in all_v1_paths {
+            assert!(is_v1_trigram_indexed_path(logical));
+            if CompatAdapter::is_bare_unmapped_fallback_eligible(logical) {
+                continue;
+            }
+            for ver in [OcsfVersion::V1_9, OcsfVersion::V1_10, OcsfVersion::V2_0] {
+                for class_uid in [0u32, 1001, 1007, 4001, 4002, 4003] {
+                    let rf = CompatAdapter::resolve_field(logical, ver, class_uid, None);
+                    for cand in &rf.candidates {
+                        assert!(
+                            is_v1_trigram_indexed_path(&cand.physical_path),
+                            "CompatAdapter({logical}, {ver:?}, {class_uid}) resolved to {} which is missing from is_v1_trigram_indexed_path",
+                            cand.physical_path
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// NAN-6526: v1 trigram filter indexes ONLY the 19 extended hunt paths + compat aliases while
+    /// keeping full `raw_token_filter` coverage on all non-`uid_eq_id` strings (including non-equal
+    /// vendor `metadata.uid` values!).
+    #[test]
+    fn nan_6526_v1_trigram_and_skip_uid_filter_tokens_behavior() {
+        use crate::types::OcsfVersion;
+        use serde_json::json;
+
+        let id_eq: [u8; 16] = [
+            0x01, 0x95, 0x11, 0x22, 0x33, 0x44, 0x80, 0x55, 0x8a, 0xbc, 0xde, 0xf0, 0x12, 0x34,
+            0x56, 0x78,
+        ];
+        let canon_eq = uuid::Uuid::from_bytes(id_eq).to_string();
+        let id_vendor: [u8; 16] = [
+            0x01, 0x95, 0x99, 0x88, 0x77, 0x66, 0x80, 0x11, 0x8a, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        let vendor_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let id_vendor_str: [u8; 16] = [
+            0x01, 0x95, 0xaa, 0xbb, 0xcc, 0xdd, 0x80, 0x22, 0x8b, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07,
+        ];
+
+        let r0 = OcsfRecord {
+            id: id_eq,
+            event_time_ms: 1_775_000_000_000,
+            ingest_time_ms: 1_775_000_001_000,
+            class_uid: 4002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "nginx_access".into(),
+            wire_bytes: 256,
+            payload: json!({
+                "class_uid": 4002,
+                "metadata": { "uid": canon_eq },
+                "http_request": {
+                    "url": { "path": "/secret/admin_v1_hunt", "hostname": "edge-hunt.example" },
+                    "user_agent": "CobaltBeaconAgent/9.1"
+                },
+                "dst_endpoint": { "hostname": "c2-node.evil.example" },
+                "message": "zqxj_only_in_non_hunt_message_body",
+                "unmapped": { "blob": "vkwp_only_in_unmapped" }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let r1 = OcsfRecord {
+            id: id_vendor,
+            event_time_ms: 1_775_000_002_000,
+            ingest_time_ms: 1_775_000_003_000,
+            class_uid: 4002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "nginx_access".into(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 4002,
+                "metadata": { "uid": vendor_uuid }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let r2 = OcsfRecord {
+            id: id_vendor_str,
+            event_time_ms: 1_775_000_004_000,
+            ingest_time_ms: 1_775_000_005_000,
+            class_uid: 4002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "nginx_access".into(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 4002,
+                "metadata": { "uid": "okta-vendor-uid-991" }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+
+        let refs = vec![&r0, &r1, &r2];
+        let (v1_skip, _) = StripeFilters::build_from_records_with_options(
+            &refs,
+            StripeFilterBuildOptions {
+                trigram_index_version: TRIGRAM_INDEX_VERSION_V1,
+                skip_uid_eq_id_tokens: true,
+                ..StripeFilterBuildOptions::default()
+            },
+            true,
+        );
+        let (v2_keep, _) = StripeFilters::build_from_records_with_options(
+            &refs,
+            StripeFilterBuildOptions {
+                trigram_index_version: TRIGRAM_INDEX_VERSION_V2,
+                skip_uid_eq_id_tokens: false,
+                ..StripeFilterBuildOptions::default()
+            },
+            true,
+        );
+
+        // 19 hunt paths ARE trigram-indexed in v1!
+        for tri in [*b"adm", *b"bea", *b"c2-", *b"edg"] {
+            assert!(
+                v1_skip.trigram_filter.contains_hash(hash_trigram(tri)),
+                "v1 must index hunt path trigram {:?}",
+                std::str::from_utf8(&tri)
+            );
+        }
+        // Non-hunt paths (`message`, `unmapped.*`) are NOT trigram-indexed in v1 (but ARE in v2!),
+        // while their raw tokens ARE still indexed in both!
+        assert!(v2_keep.trigram_filter.contains_hash(hash_trigram(*b"zqx")));
+        assert!(v2_keep.trigram_filter.contains_hash(hash_trigram(*b"vkw")));
+        assert!(
+            !v1_skip.trigram_filter.contains_hash(hash_trigram(*b"zqx")),
+            "v1 must not index non-hunt message trigrams"
+        );
+        assert!(
+            !v1_skip.trigram_filter.contains_hash(hash_trigram(*b"vkw")),
+            "v1 must not index non-hunt unmapped trigrams"
+        );
+        assert!(v1_skip.may_contain_token("zqxj"));
+        assert!(v1_skip.may_contain_token("vkwp"));
+
+        // `uid_eq_id` row's UUID exact value + unique hex tokens are omitted from `raw_token_filter`
+        // when `skip_uid_eq_id_tokens == true`, whereas non-equal vendor `metadata.uid` values
+        // (both distinct UUID and non-UUID string) remain indexed!
+        assert!(v2_keep.may_contain_value(&canon_eq));
+        assert!(
+            !v1_skip.may_contain_value(&canon_eq),
+            "elided uid_eq_id value must be omitted from raw_token_filter when skip_uid_eq_id_tokens=true"
+        );
+        assert!(v1_skip.may_contain_value(vendor_uuid));
+        assert!(v1_skip.may_contain_token("aaaaaaaa"));
+        assert!(v1_skip.may_contain_value("okta-vendor-uid-991"));
+        assert!(v1_skip.may_contain_token("okta"));
     }
 }

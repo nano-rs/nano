@@ -4066,11 +4066,11 @@ impl AppState {
 
         let pool = self.pool.clone();
         let dual_pool = self.dual_pool.clone();
-        // NAN-6196: Use `user_search_service` (`allow_priority0 = false`) instead of the
+        // NAN-6196 + NAN-6531: Use `user_search_service` (`allow_priority0 = false`) instead of the
         // `HeavyLongHaul` internal spine (`self.search_service`), so `priority: "background"`
-        // correlator queries route to `(QueryLane::Background, SearchLane::Interactive)` with
-        // bounded admission wait and Interactive execution deadlines rather than unbounded
-        // `timeout = None` HeavyLongHaul queues.
+        // correlator queries route to `(QueryLane::Background, SearchLane::Background)` with
+        // bounded admission wait and isolated background DuckDB permits rather than unbounded
+        // `timeout = None` HeavyLongHaul queues or Interactive DuckDB permits.
         let search_service = self.user_search_service.clone();
         let nano_ocsf = self.nano_ocsf.clone();
         let has_nano_ocsf = nano_ocsf.is_some();
@@ -5314,6 +5314,7 @@ async fn run_tenant_correlator_tick(
                         async_mode: false,
                         priority: Some("background".to_string()),
                         dataset: Some("deviations".to_string()),
+                        deep_scan: None,
                     };
                     let rows = search_for_tenant(search_service, tenant_id, req)
                         .await
@@ -5488,6 +5489,7 @@ async fn run_tenant_correlator_tick(
             async_mode: false,
             priority: Some("background".to_string()),
             dataset: Some("deviations".to_string()),
+            deep_scan: None,
         };
 
         let rows = search_for_tenant(search_service, tenant_id, req)
@@ -5675,6 +5677,7 @@ async fn run_tenant_correlator_tick(
                     async_mode: false,
                     priority: Some("background".to_string()),
                     dataset: Some("deviations".to_string()),
+                    deep_scan: None,
                 };
                 let Ok(rows) = search_for_tenant(search_service, &lag_tenant, req).await else {
                     continue;
@@ -6211,6 +6214,7 @@ async fn search_weak_detection_signals(
         // Leave `dataset: None` so unrestricted correlator search covers BOTH internal
         // nano `class_uid=2004` signals AND external vendor `class_uid=2004` findings!
         dataset: None,
+        deep_scan: None,
     };
     match search_for_tenant_paced(
         search_service,
@@ -7520,6 +7524,7 @@ fn build_background_logs_search_request(
         async_mode: false,
         priority: Some("background".to_string()),
         dataset: Some("logs".to_string()),
+        deep_scan: None,
     }
 }
 
@@ -8227,6 +8232,7 @@ async fn check_tenured_peer_rollout(
             async_mode: false,
             priority: Some("background".to_string()),
             dataset: Some("deviations".to_string()),
+            deep_scan: None,
         };
         let Ok(rows) = search_for_tenant_paced(
             search_service,
@@ -10216,6 +10222,7 @@ mod tests {
             async_mode: false,
             priority: Some("background".to_string()),
             dataset: Some("deviations".to_string()),
+            deep_scan: None,
         };
 
         // 2. Unbound search collapses to default tenant and sees 0 rows from alpha/beta.
@@ -10266,6 +10273,7 @@ mod tests {
             async_mode: false,
             priority: Some("background".to_string()),
             dataset: Some("deviations".to_string()),
+            deep_scan: None,
         };
         let overlap_rows = search_for_tenant(&search_service, "tenant-alpha", overlap_req)
             .await

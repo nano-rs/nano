@@ -10,6 +10,7 @@
 
 pub use nanosiem_query::detections_source;
 pub mod canary;
+pub mod circuit_breaker;
 pub mod error;
 pub mod event_envelope;
 pub mod health;

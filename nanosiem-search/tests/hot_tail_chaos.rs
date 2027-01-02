@@ -171,6 +171,7 @@ fn stats_count_request(query: &str, start_ms: i64, end_ms: i64) -> SearchRequest
         async_mode: false,
         priority: None,
         dataset: None,
+        deep_scan: None,
     }
 }
 

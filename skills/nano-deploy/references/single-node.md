@@ -169,7 +169,7 @@ Enterprise edition only (the open edition refuses `NANO_TIERING=on`). Off by
 default. Only if the operator wants older data in object storage (intake
 question 9). An interactive install asks `Enable cold storage tiering? [y/N]`
 itself; for an unattended Step 8, generate the flags with `plan.py ...
---tiering-provider <s3|s3-compatible|gcs|azure> --tiering-bucket ...` (its
+--tiering-provider <s3|s3-compatible|gcs|azure|oci> --tiering-bucket ...` (its
 `tiering.install_flags` and `tiering.secret_env`) or write them by hand;
 [operate.md](operate.md#storage-tiering) lists the keys. If the operator
 declines, pass `--tiering off` so the prompt is not shown.

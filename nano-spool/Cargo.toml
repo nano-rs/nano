@@ -13,7 +13,7 @@ duckdb = { version = "1.20001.0", features = ["bundled", "vtab-arrow", "appender
 # Native Pure-Rust Cold-Tier Parquet reader (T3.3 — matches workspace arrow 60.2.0, zero DuckDB spin-up)
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "flate2", "flate2-zlib-rs", "lz4"] }
 
-# Native VRL compiler/runtime (matches nanosiem-core v2.0.36 for 100% parity with ../parsers/parsers-ocsf)
+# Native VRL compiler/runtime (matches nanosiem-core v2.0.36 for 100% parity with deploy/parsers-ocsf)
 vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
 convert_case = "0.12"
 

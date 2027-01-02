@@ -11,8 +11,8 @@ use nano_spool::storage::live_store::{
 use nano_spool::storage::{
     MemoryByteReader, SegV3Directory, SegmentReader, StorageError, WriterConfig,
     SEG3_MIN_READER_REVISION, SEG3_READER_REVISION, SEG3_WRITER_REVISION,
-    SEGMENT_FORMAT_VERSION_V3, SEGMENT_MAX_SUPPORTED_FORMAT_VERSION, SEGMENT_MIN_READER_REVISION,
-    SEGMENT_READER_REVISION, SEGMENT_WRITER_REVISION,
+    SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION_V3, SEGMENT_MAX_SUPPORTED_FORMAT_VERSION,
+    SEGMENT_MIN_READER_REVISION, SEGMENT_READER_REVISION, SEGMENT_WRITER_REVISION,
 };
 use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
 use serde_json::{json, Value};
@@ -38,11 +38,12 @@ fn records(n: u64) -> Vec<OcsfRecord> {
         .collect()
 }
 
-fn write_seg(path: &Path, id: &str) -> Vec<u8> {
+fn write_seg_v2(path: &Path, id: &str) -> Vec<u8> {
     write_segment_atomic_with_sidecar(
         path,
         records(32),
-        WriterConfig { segment_id: id.into(), ..WriterConfig::default() },
+        WriterConfig { segment_id: id.into(), ..WriterConfig::default() }
+            .with_format_version(SEGMENT_FORMAT_VERSION),
     )
     .unwrap();
     std::fs::read(path).unwrap()
@@ -74,8 +75,9 @@ fn open(bytes: Vec<u8>) -> Result<SegmentReader, StorageError> {
 #[test]
 fn r3_11_segment_footer_records_revisions_and_newer_files_fail_loudly() {
     let tmp = tempfile::tempdir().unwrap();
-    let bytes = write_seg(&tmp.path().join("a.seg"), "a");
+    let bytes = write_seg_v2(&tmp.path().join("a.seg"), "a");
     let rd = open(bytes.clone()).unwrap();
+    assert_eq!(rd.footer().format_version, SEGMENT_FORMAT_VERSION);
     assert_eq!(rd.footer().writer_revision, SEGMENT_WRITER_REVISION);
     assert_eq!(rd.footer().min_reader_revision, SEGMENT_MIN_READER_REVISION);
     let mut footer = serde_json::to_value(rd.footer()).unwrap();
@@ -117,13 +119,12 @@ fn r3_11_segment_footer_records_revisions_and_newer_files_fail_loudly() {
     let rd = open(with_footer(&bytes, &compatible)).expect("forward-compatible footer reads");
     assert_eq!(rd.footer().meta.row_count, 32);
 
-    // SEG3 binary envelope format_version & min_reader_revision checks (R2 E3-2 + T3.1).
+    // Default writer emits SEG3 binary envelope (`format_version == 3`, `min_reader_revision == 1`).
     let v3_path = tmp.path().join("a_v3.seg");
     write_segment_atomic_with_sidecar(
         &v3_path,
         records(32),
-        WriterConfig { segment_id: "a_v3".into(), ..WriterConfig::default() }
-            .with_format_version(SEGMENT_FORMAT_VERSION_V3),
+        WriterConfig { segment_id: "a_v3".into(), ..WriterConfig::default() },
     )
     .unwrap();
     let v3_bytes = std::fs::read(&v3_path).unwrap();

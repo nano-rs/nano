@@ -82,6 +82,13 @@ pub async fn search_stream(
             "Agent API keys cannot use POST /api/search/stream because SSE streaming bypasses Agent Lane QPM, concurrency, and row caps. Use POST /api/search, POST /api/search/sql, or /api/agentlane/{npl,sql,schema} instead.",
         ));
     }
+    // NAN-6510: deep_scan is strictly restricted to durable async background search jobs.
+    if request.deep_scan == Some(true) {
+        return Err(SearchError::BadRequest(
+            "deep_scan is only supported for async background search jobs (POST /api/search with async_mode=true or POST /api/search/jobs)".to_string(),
+        ));
+    }
+    request.deep_scan = None;
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access_parsed(
         &auth,
@@ -1505,6 +1512,7 @@ fn build_stream_cache_response(
         display_type,
         column_order,
         truncated,
+        deep_scan: None,
     })
 }
 
@@ -1617,6 +1625,7 @@ mod tests {
             use_cache: true,
             request_id: None,
             dataset: None,
+            deep_scan: None,
         }
     }
 
@@ -2127,6 +2136,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Authorized streaming caller (`enrichments:view`) receives resolved hostname + user!

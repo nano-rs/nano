@@ -52,10 +52,11 @@ use nanosiem_core::search::service::cloud_dossier::{
     CloudDossierTimelineLane, CloudDossierTimelineMarker, CloudDossierUserAgent,
 };
 use nanosiem_core::search::service::cloud_overview::{
-    CloudOverviewAccount, CloudOverviewAnomaly, CloudOverviewChange, CloudOverviewHeader,
-    CloudOverviewOpenAlerts, CloudOverviewPrincipal, CloudOverviewProviderBreakdown,
-    CloudOverviewServiceHealth, CloudOverviewTimeline, CloudOverviewTimelineLane,
-    CloudOverviewTimelineMarker,
+    extract_cloud_stage_scope, extract_explicit_source_filters, normalize_cloud_base_query,
+    query_explicitly_targets_audit, CloudOverviewAccount, CloudOverviewAnomaly,
+    CloudOverviewChange, CloudOverviewHeader, CloudOverviewOpenAlerts, CloudOverviewPrincipal,
+    CloudOverviewProviderBreakdown, CloudOverviewServiceHealth, CloudOverviewTimeline,
+    CloudOverviewTimelineLane, CloudOverviewTimelineMarker,
 };
 use nanosiem_core::{SearchRequest, TimeRangeInput};
 use serde::{Deserialize, Serialize};
@@ -63,10 +64,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::adapter::{
-    compile_core_query, filter_2004_segments_for_scope, filter_2004_segments_with_masks,
-    finding_origin_visible_row, prevalence_snapshot_direct_read_allowed, resolve_time_range_ms,
+    compile_core_query, extract_row_origin_source_types_map, filter_2004_segments_for_scope,
+    filter_2004_segments_with_masks, finding_origin_visible_row, is_detection_finding_source_name,
+    prevalence_snapshot_direct_read_allowed, resolve_time_range_ms,
 };
 use super::backend::NanoOcsfBackend;
+use super::duckdb_pushdown::SearchLane;
 use super::fields::{format_epoch_ms_rfc3339, format_ocsf_row_for_ui};
 use super::prevalence_extract::{
     extract_first_public_xff_value, is_web_flat_row, OCSF_PARENT_PROCESS_COLUMNS,
@@ -182,7 +185,7 @@ fn effective_retro_scan_max_indicators() -> usize {
     RETRO_SCAN_MAX_INDICATORS
 }
 
-fn effective_retro_view_row_budget() -> usize {
+fn effective_retro_view_row_budget_with_mode(deep_scan: bool) -> usize {
     #[cfg(test)]
     {
         let cap = TEST_RETRO_VIEW_ROW_BUDGET_OVERRIDE.load(Ordering::Relaxed);
@@ -190,7 +193,11 @@ fn effective_retro_view_row_budget() -> usize {
             return cap;
         }
     }
-    RETRO_VIEW_ROW_BUDGET
+    if deep_scan {
+        nanosiem_core::search::service::deep_scan::DEEP_NANO_RETRO_VIEW_ROW_BUDGET
+    } else {
+        RETRO_VIEW_ROW_BUDGET
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +236,33 @@ fn interactive_view_scan_cap(base: usize, multi_vm_cap: usize, is_multi_vm: bool
         base.min(multi_vm_cap).min(max_gear1_cap)
     } else {
         scaled_view_cap(base).min(max_gear1_cap)
+    }
+}
+
+/// Returns `true` ONLY when the request explicitly opted into `deep_scan` AND the
+/// execution is running on `SearchLane::HeavyLongHaul` (durable background job).
+#[inline]
+fn is_deep_scan_active(req: &SearchRequest, lane: SearchLane) -> bool {
+    nanosiem_core::search::service::deep_scan::deep_scan_active(
+        req.deep_scan,
+        lane == SearchLane::HeavyLongHaul,
+    )
+}
+
+/// Select bounded view scan cap: interactive cap on normal requests, or the
+/// explicit finite `deep_cap` on opt-in background `deep_scan` jobs.
+#[inline]
+fn effective_view_scan_cap(
+    base: usize,
+    multi_vm_cap: usize,
+    deep_cap: usize,
+    is_multi_vm: bool,
+    deep_scan: bool,
+) -> usize {
+    if deep_scan {
+        deep_cap
+    } else {
+        interactive_view_scan_cap(base, multi_vm_cap, is_multi_vm)
     }
 }
 
@@ -737,6 +771,29 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         tenant_id: Option<&str>,
     ) -> Result<AssetDossier, SearchError> {
+        self.asset_dossier_for_tenant_with_cap(
+            identifier_field,
+            identifier_value,
+            identities,
+            time_range,
+            scope,
+            tenant_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn asset_dossier_for_tenant_with_cap(
+        self: &Arc<Self>,
+        identifier_field: &str,
+        identifier_value: &str,
+        identities: &[Value],
+        time_range: &TimeRangeInput,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        cap_override: Option<usize>,
+    ) -> Result<AssetDossier, SearchError> {
         time_range.validate().map_err(SearchError::from)?;
         let identifier_field = identifier_field.to_string();
         let identifier_value = identifier_value.to_string();
@@ -764,11 +821,13 @@ impl NanoOcsfBackend {
             let start_ms = time_range.start.timestamp_millis();
             let end_ms = time_range.end.timestamp_millis();
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
-            let dossier_cap = interactive_view_scan_cap(
-                ASSET_DOSSIER_SCAN_CAP,
-                ASSET_DOSSIER_MULTI_VM_SCAN_CAP,
-                this.is_multi_vm(),
-            );
+            let dossier_cap = cap_override.unwrap_or_else(|| {
+                interactive_view_scan_cap(
+                    ASSET_DOSSIER_SCAN_CAP,
+                    ASSET_DOSSIER_MULTI_VM_SCAN_CAP,
+                    this.is_multi_vm(),
+                )
+            });
             let pre_open_filter = CiCompiledFilter::compile(&search).ok();
             let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
                 .as_ref()
@@ -890,11 +949,42 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         tenant_id: Option<&str>,
     ) -> Result<(Vec<Value>, u64, AssetFacets), SearchError> {
+        self.asset_events_paginated_for_tenant_with_caps(
+            identifier_field,
+            identifier_value,
+            identities,
+            time_range,
+            offset,
+            limit,
+            filters,
+            scope,
+            tenant_id,
+            MAX_ASSET_VIEW_HOURS,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn asset_events_paginated_for_tenant_with_caps(
+        self: &Arc<Self>,
+        identifier_field: &str,
+        identifier_value: &str,
+        identities: &[Value],
+        time_range: &TimeRangeInput,
+        offset: usize,
+        limit: usize,
+        filters: Option<&AssetEventFilters>,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        max_hours: i64,
+        cap_override: Option<usize>,
+    ) -> Result<(Vec<Value>, u64, AssetFacets), SearchError> {
         time_range.validate().map_err(SearchError::from)?;
         let identifier_field = identifier_field.to_string();
         let identifier_value = identifier_value.to_string();
         let identities = identities.to_vec();
-        let time_range = clamp_asset_time_range(time_range);
+        let time_range = clamp_asset_time_range_hours(time_range, max_hours);
         let filters = filters.cloned();
         let scope = without_findings(scope);
         let tenant_owned = tenant_id
@@ -917,11 +1007,13 @@ impl NanoOcsfBackend {
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
 
             let capped_limit = limit.min(5_000);
-            let asset_cap = interactive_view_scan_cap(
-                ASSET_EVENTS_SCAN_CAP,
-                ASSET_EVENTS_MULTI_VM_SCAN_CAP,
-                this.is_multi_vm(),
-            );
+            let asset_cap = cap_override.unwrap_or_else(|| {
+                interactive_view_scan_cap(
+                    ASSET_EVENTS_SCAN_CAP,
+                    ASSET_EVENTS_MULTI_VM_SCAN_CAP,
+                    this.is_multi_vm(),
+                )
+            });
             let pre_open_filter = CiCompiledFilter::compile(&search).ok();
             let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
                 .as_ref()
@@ -3973,6 +4065,7 @@ impl NanoOcsfBackend {
             async_mode: false,
             priority: None,
             dataset: dataset.map(str::to_string),
+            deep_scan: None,
         };
         self.execute_search_sync_with_depth_and_pinned(
             &win_req,
@@ -4032,23 +4125,37 @@ impl NanoOcsfBackend {
 
         const ASSET_EVENT_PAGE_SIZE: usize = 200;
         let started = Instant::now();
+        let deep_scan = is_deep_scan_active(req, self.default_search_lane());
+        let max_asset_hours =
+            nanosiem_core::search::service::deep_scan::asset_view_max_hours(deep_scan);
+        let asset_events_cap = effective_view_scan_cap(
+            ASSET_EVENTS_SCAN_CAP,
+            ASSET_EVENTS_MULTI_VM_SCAN_CAP,
+            nanosiem_core::search::service::deep_scan::DEEP_NANO_ASSET_EVENTS_SCAN_CAP,
+            self.is_multi_vm(),
+            deep_scan,
+        );
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
         let requested_secs = (req.time_range.end - req.time_range.start).num_seconds();
-        let clamped_range = clamp_asset_time_range(&req.time_range);
-        let window_clamp_warning = if requested_secs > MAX_ASSET_VIEW_HOURS * 3600 {
+        let clamped_range = clamp_asset_time_range_hours(&req.time_range, max_asset_hours);
+        let window_clamp_warning = if requested_secs > max_asset_hours * 3600 {
+            let message = if deep_scan {
+                format!(
+                    "Asset view full scan reached the {max_asset_hours}h safety ceiling; showing the most recent {max_asset_hours}h"
+                )
+            } else {
+                format!("Asset view window clamped to the most recent {max_asset_hours}h")
+            };
             Some(QueryWarningOutput {
                 severity: "warning".to_string(),
                 code: "WINDOW_CLAMPED".to_string(),
-                message: format!(
-                    "Asset view window clamped to the most recent {}h",
-                    MAX_ASSET_VIEW_HOURS
-                ),
+                message,
                 suggestion: Some("Narrow the time picker to focus on an earlier window".to_string()),
-                impact: Some("Only the most recent 6 hours are shown".to_string()),
+                impact: Some(format!("Only the most recent {max_asset_hours} hours are shown")),
             })
         } else {
             None
@@ -4183,6 +4290,7 @@ impl NanoOcsfBackend {
                 display_type: Some(DisplayType::Asset),
                 column_order: None,
                 truncated,
+                deep_scan: deep_scan.then_some(true),
             });
         };
 
@@ -4190,7 +4298,7 @@ impl NanoOcsfBackend {
 
         // Step 2: Fetch first page + facets (and re-anchor to last seen if requested window is empty).
         let (mut paginated_events, mut total_count, mut facets) = self
-            .asset_events_paginated_for_tenant(
+            .asset_events_paginated_for_tenant_with_caps(
                 &identifier_field,
                 &identifier_value,
                 &initial_identities,
@@ -4200,6 +4308,8 @@ impl NanoOcsfBackend {
                 None,
                 scope,
                 tenant_owned.as_deref(),
+                max_asset_hours,
+                deep_scan.then_some(asset_events_cap),
             )
             .await?;
 
@@ -4219,11 +4329,11 @@ impl NanoOcsfBackend {
                     let ls_utc = ls.with_timezone(&Utc);
                     if ls_utc < clamped_range.start || ls_utc > clamped_range.end {
                         let anchored = TimeRangeInput {
-                            start: ls_utc - Duration::hours(MAX_ASSET_VIEW_HOURS),
+                            start: ls_utc - Duration::hours(max_asset_hours),
                             end: ls_utc,
                         };
                         let (ev, tc, fc) = self
-                            .asset_events_paginated_for_tenant(
+                            .asset_events_paginated_for_tenant_with_caps(
                                 &identifier_field,
                                 &identifier_value,
                                 &initial_identities,
@@ -4233,6 +4343,8 @@ impl NanoOcsfBackend {
                                 None,
                                 scope,
                                 tenant_owned.as_deref(),
+                                max_asset_hours,
+                                deep_scan.then_some(asset_events_cap),
                             )
                             .await?;
                         paginated_events = ev;
@@ -4428,7 +4540,7 @@ impl NanoOcsfBackend {
             .collect();
 
         let has_more = asset_events.len() < total_count as usize;
-        let asset_view = json!({
+        let mut asset_view = json!({
             "_display_type": "asset",
             "_asset_profile": {
                 "primary_identifier": {
@@ -4454,22 +4566,47 @@ impl NanoOcsfBackend {
             }
         });
 
+        // NAN-6510: on opt-in async deep_scan jobs, pre-compute and embed the asset
+        // dossier at the lifted deep-scan cap & window so the UI hydrates immediately
+        // without falling back to the interactively capped `/api/search/asset-dossier`.
+        // Propagate errors (including `ViewTooLarge`, `QueryTimeout`, `Cancelled`) so
+        // the job never returns `deep_scan: true` with a silently missing dossier.
+        if deep_scan {
+            let dossier_range = effective_range.as_ref().unwrap_or(&clamped_range);
+            let dossier = self
+                .asset_dossier_for_tenant_with_cap(
+                    &identifier_field,
+                    &identifier_value,
+                    &identities,
+                    dossier_range,
+                    scope,
+                    tenant_owned.as_deref(),
+                    Some(nanosiem_core::search::service::deep_scan::DEEP_NANO_ASSET_DOSSIER_SCAN_CAP),
+                )
+                .await?;
+            asset_view["_asset_dossier"] = serde_json::to_value(dossier).map_err(|e| {
+                SearchError::InternalError(format!("Failed to serialize deep_scan asset dossier: {e}"))
+            })?;
+        }
+
         let mut asset_warnings: Vec<QueryWarningOutput> = Vec::new();
         if let Some(w) = window_clamp_warning {
             asset_warnings.push(w);
         }
-        let asset_events_cap = interactive_view_scan_cap(
-            ASSET_EVENTS_SCAN_CAP,
-            ASSET_EVENTS_MULTI_VM_SCAN_CAP,
-            self.is_multi_vm(),
-        );
         if total_count >= asset_events_cap as u64 {
+            let message = if deep_scan {
+                format!(
+                    "Asset view full scan reached the {asset_events_cap}-event safety ceiling; facets and pagination may be partial"
+                )
+            } else {
+                format!(
+                    "Asset view hit the {asset_events_cap}-event scan cap; facets and pagination may be partial"
+                )
+            };
             asset_warnings.push(QueryWarningOutput {
                 severity: "warning".to_string(),
                 code: "ASSET_VIEW_SCAN_TRUNCATED".to_string(),
-                message: format!(
-                    "Asset view hit the {asset_events_cap}-event scan cap; facets and pagination may be partial"
-                ),
+                message,
                 suggestion: Some("Narrow the time picker to inspect a smaller window".to_string()),
                 impact: Some(format!(
                     "Truncated asset events to the newest {asset_events_cap} events"
@@ -4494,6 +4631,7 @@ impl NanoOcsfBackend {
             display_type: Some(DisplayType::Asset),
             column_order: None,
             truncated,
+            deep_scan: deep_scan.then_some(true),
         })
     }
 
@@ -4773,6 +4911,7 @@ impl NanoOcsfBackend {
                         display_type: Some(DisplayType::Table),
                         column_order: pp.column_order,
                         truncated,
+                        deep_scan: None,
                     });
                 }
                 if let Some(obj) = tree_payload.as_object_mut() {
@@ -4797,6 +4936,7 @@ impl NanoOcsfBackend {
                 display_type: Some(DisplayType::Tree),
                 column_order: None,
                 truncated,
+                deep_scan: None,
             })
         })
         .await
@@ -4839,6 +4979,7 @@ impl NanoOcsfBackend {
         use serde_json::json;
 
         let started = Instant::now();
+        let deep_scan = is_deep_scan_active(req, self.default_search_lane());
         let this = Arc::clone(self);
         let req_clone = req.clone();
         let parsed_clone = parsed.clone();
@@ -4980,6 +5121,7 @@ impl NanoOcsfBackend {
                     display_type: Some(DisplayType::Lateral),
                     column_order: None,
                     truncated: false,
+                    deep_scan: deep_scan.then_some(true),
                 });
             };
 
@@ -5027,10 +5169,24 @@ impl NanoOcsfBackend {
             let net_only_class_set = ClassUidSet::from_slice(&[4001]);
 
             let is_multi_vm = this.is_multi_vm();
-            let lateral_hop_scan_cap: usize =
-                interactive_view_scan_cap(20_000, 10_000, is_multi_vm);
-            const LATERAL_MAX_EDGES: usize = 5_000;
-            const LATERAL_MAX_PUSHDOWN_FRONTIER: usize = 64;
+            let enforce_multi_vm_soft_budget = is_multi_vm && !deep_scan;
+            let lateral_hop_scan_cap: usize = effective_view_scan_cap(
+                20_000,
+                10_000,
+                nanosiem_core::search::service::deep_scan::DEEP_NANO_LATERAL_HOP_SCAN_CAP,
+                is_multi_vm,
+                deep_scan,
+            );
+            let lateral_max_edges: usize = if deep_scan {
+                nanosiem_core::search::service::deep_scan::DEEP_NANO_LATERAL_MAX_EDGES
+            } else {
+                5_000
+            };
+            let lateral_max_pushdown_frontier: usize = if deep_scan {
+                nanosiem_core::search::service::deep_scan::DEEP_NANO_LATERAL_MAX_PUSHDOWN_FRONTIER
+            } else {
+                64
+            };
 
             let lat_cols = vec![
                 "event_time_ms".to_string(),
@@ -5136,7 +5292,7 @@ impl NanoOcsfBackend {
                         break;
                     }
                     if hop > 0
-                        && is_multi_vm
+                        && enforce_multi_vm_soft_budget
                         && !all_edges.is_empty()
                         && started.elapsed()
                             >= std::time::Duration::from_secs(LATERAL_MULTI_VM_SOFT_STOP_SECS)
@@ -5145,7 +5301,7 @@ impl NanoOcsfBackend {
                         lateral_budget_truncated = true;
                         break;
                     }
-                    let push_frontier = frontier_hosts.len() <= LATERAL_MAX_PUSHDOWN_FRONTIER;
+                    let push_frontier = frontier_hosts.len() <= lateral_max_pushdown_frontier;
                     let base_hop_filter = build_lateral_hop_filter(
                         hop_seed_user,
                         &frontier_hosts,
@@ -5154,9 +5310,10 @@ impl NanoOcsfBackend {
 
                     // Bound secondary hops (`hop > 0`) on Multi-VM once Hop 0 has yielded edges
                     // using an isolated child `QueryCancelContext` bridged via
-                    // `register_scoped_interrupt`.
+                    // `register_scoped_interrupt`. Deep-scan background jobs rely on the outer
+                    // HeavyLongHaul timeout + cancel token instead of the 15s interactive cap.
                     let (hop_cancel_owned, _hop_interrupt_guard) =
-                        if hop > 0 && is_multi_vm && !all_edges.is_empty() {
+                        if hop > 0 && enforce_multi_vm_soft_budget && !all_edges.is_empty() {
                             let (child, guard) = make_soft_budget_child_cancel_ctx(
                                 started,
                                 LATERAL_MULTI_VM_TOTAL_BUDGET_SECS,
@@ -5250,7 +5407,7 @@ impl NanoOcsfBackend {
                         Ok(edges) => edges,
                         Err(SearchError::QueryTimeout(_))
                             if hop > 0
-                                && is_multi_vm
+                                && enforce_multi_vm_soft_budget
                                 && !all_edges.is_empty()
                                 && hop_cancel_owned.as_ref().is_some_and(
                                     nano_spool::query::gear1::QueryCancelContext::is_timed_out,
@@ -5292,9 +5449,9 @@ impl NanoOcsfBackend {
                     }
                     frontier_hosts = next_frontier;
                     all_edges.extend(hop_edges);
-                    if all_edges.len() >= LATERAL_MAX_EDGES {
+                    if all_edges.len() >= lateral_max_edges {
                         lateral_truncated = true;
-                        all_edges.truncate(LATERAL_MAX_EDGES);
+                        all_edges.truncate(lateral_max_edges);
                         break;
                     }
                     if frontier_hosts.is_empty() {
@@ -5331,11 +5488,15 @@ impl NanoOcsfBackend {
             if lateral_truncated {
                 let message = if lateral_budget_truncated {
                     format!(
-                        "Lateral movement secondary-hop expansion reached the interactive Multi-VM time budget ({LATERAL_MULTI_VM_TOTAL_BUDGET_SECS}s) or scan/edge limits ({lateral_hop_scan_cap} rows/hop, {LATERAL_MAX_EDGES} edges); deeper hops may be incomplete"
+                        "Lateral movement secondary-hop expansion reached the interactive Multi-VM time budget ({LATERAL_MULTI_VM_TOTAL_BUDGET_SECS}s) or scan/edge limits ({lateral_hop_scan_cap} rows/hop, {lateral_max_edges} edges); deeper hops may be incomplete"
+                    )
+                } else if deep_scan {
+                    format!(
+                        "Lateral movement full scan reached the safety ceiling ({lateral_hop_scan_cap} rows/hop or {lateral_max_edges} edges); deeper hops may be incomplete"
                     )
                 } else {
                     format!(
-                        "Lateral movement expansion hit scan/edge limits ({lateral_hop_scan_cap} rows/hop or {LATERAL_MAX_EDGES} edges); graph may be incomplete"
+                        "Lateral movement expansion hit scan/edge limits ({lateral_hop_scan_cap} rows/hop or {lateral_max_edges} edges); graph may be incomplete"
                     )
                 };
                 warnings.push(nanosiem_core::search::QueryWarningOutput {
@@ -5408,6 +5569,7 @@ impl NanoOcsfBackend {
                 display_type: Some(DisplayType::Lateral),
                 column_order: None,
                 truncated,
+                deep_scan: deep_scan.then_some(true),
             })
         })
         .await
@@ -5438,66 +5600,173 @@ impl NanoOcsfBackend {
         use nanosiem_core::search::DisplayType;
 
         let started = Instant::now();
-        let this = Arc::clone(self);
-        let req_clone = req.clone();
-        let cloud_info = cloud_info.clone();
-        let scope_clone = scope.clone();
+        let deep_scan = is_deep_scan_active(req, self.default_search_lane());
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        tokio::task::spawn_blocking(move || {
-            let cloud_scan_cap: usize = scaled_view_cap(20_000);
-            let (rows, cloud_truncated) = this.scan_cloud_rows_for_tenant_sync(
-                Some(&req_clone.query),
-                &req_clone.time_range,
-                None,
-                cloud_info.account.as_deref(),
-                cloud_info.principal.as_deref(),
-                &scope_clone,
-                tenant_owned.as_deref(),
-                cloud_scan_cap,
-            )?;
+        let (stage_provider, stage_account) = extract_cloud_stage_scope(Some(&req.query));
+        let effective_provider = cloud_info.provider.clone().or(stage_provider);
+        let effective_account = cloud_info.account.clone().or(stage_account);
 
-            let total_count = rows.len() as u64;
-            let cloud_view =
-                build_ocsf_cloud_view_envelope(&rows, &cloud_info, &req_clone.query);
-            let cloud_warnings = cloud_truncated.then(|| {
-                vec![nanosiem_core::search::QueryWarningOutput {
-                    severity: "warning".to_string(),
-                    code: "CLOUD_VIEW_SCAN_TRUNCATED".to_string(),
-                    message: format!(
-                        "Cloud activity view hit the {cloud_scan_cap}-event scan cap; summary counts may be partial"
-                    ),
-                    suggestion: Some(
-                        "Narrow the time window or filter by `account=` / `principal=`".to_string(),
-                    ),
-                    impact: Some(format!("Truncated cloud input to {cloud_scan_cap} events")),
-                }]
-            });
+        // NAN-6510: on opt-in async deep_scan jobs, compute the embedded
+        // `_cloud_dossier` or `_cloud_overview` in a SINGLE pass at the deep-scan
+        // ceiling (honoring pre-pipe filters in `req.query`, propagating errors,
+        // and preserving the scan's `truncated` flag) rather than running two
+        // back-to-back 250k-row scans.
+        let (cloud_view, total_count, cloud_truncated, reported_cap) = if deep_scan {
+            let deep_cap = nanosiem_core::search::service::deep_scan::DEEP_NANO_CLOUD_SCAN_CAP;
+            if let Some(principal) = cloud_info
+                .principal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (dossier, truncated) = self
+                    .cloud_dossier_for_tenant_with_cap(
+                        principal,
+                        effective_account.as_deref(),
+                        effective_provider.as_deref(),
+                        &CloudDossierFacetFilters::default(),
+                        &req.time_range,
+                        scope,
+                        tenant_owned.as_deref(),
+                        Some(&req.query),
+                        Some(deep_cap),
+                    )
+                    .await?;
+                let total_count = dossier.error_rate.events_total;
+                let dossier_val = serde_json::to_value(&dossier).map_err(|e| {
+                    SearchError::InternalError(format!(
+                        "Failed to serialize deep_scan cloud dossier: {e}"
+                    ))
+                })?;
+                let view = serde_json::json!({
+                    "_display_type": "cloud",
+                    "_cloud_group_by": cloud_info.group_by.as_str(),
+                    "_cloud_principal": cloud_info.principal,
+                    "_cloud_account": effective_account,
+                    "_cloud_provider": effective_provider,
+                    "_cloud_query": req.query,
+                    "_cloud_dossier": dossier_val,
+                });
+                (view, total_count, truncated, deep_cap)
+            } else {
+                let (overview, truncated) = self
+                    .cloud_overview_section_for_tenant_with_cap(
+                        None,
+                        effective_provider.as_deref(),
+                        effective_account.as_deref(),
+                        &req.time_range,
+                        scope,
+                        tenant_owned.as_deref(),
+                        Some(&req.query),
+                        Some(deep_cap),
+                    )
+                    .await?;
+                let total_count = overview.header.events_total;
+                let overview_val = serde_json::to_value(&overview).map_err(|e| {
+                    SearchError::InternalError(format!(
+                        "Failed to serialize deep_scan cloud overview: {e}"
+                    ))
+                })?;
+                let view = serde_json::json!({
+                    "_display_type": "cloud",
+                    "_cloud_group_by": cloud_info.group_by.as_str(),
+                    "_cloud_principal": cloud_info.principal,
+                    "_cloud_account": effective_account,
+                    "_cloud_provider": effective_provider,
+                    "_cloud_query": req.query,
+                    "_cloud_overview": overview_val,
+                });
+                (view, total_count, truncated, deep_cap)
+            }
+        } else {
+            let this = Arc::clone(self);
+            let req_clone = req.clone();
+            let mut cloud_info_clone = cloud_info.clone();
+            if cloud_info_clone.account.is_none() {
+                cloud_info_clone.account = effective_account.clone();
+            }
+            if cloud_info_clone.provider.is_none() {
+                cloud_info_clone.provider = effective_provider.clone();
+            }
+            let effective_provider_for_block = effective_provider.clone();
+            // NAN-6308 / NAN-6524: cloud log scan never reads `class_uid = 2004` findings.
+            let scope_clone = without_findings(scope);
+            let tenant_for_block = tenant_owned.clone();
 
-            let truncated = nanosiem_core::search::compute_truncated_from_warnings(
-                cloud_warnings.as_deref(),
-            );
-            Ok(nanosiem_core::SearchResponse {
-                results: vec![cloud_view],
-                total_count,
-                execution_time_ms: started.elapsed().as_millis() as u64,
-                server_wall_ms: None,
-                queue_wait_ms: Some(0),
-                fields: Vec::new(),
-                generated_sql: None,
-                histogram: None,
-                warnings: cloud_warnings,
-                cost_score: None,
-                display_type: Some(DisplayType::Cloud),
-                column_order: None,
-                truncated,
+            tokio::task::spawn_blocking(move || {
+                let cloud_scan_cap: usize = scaled_view_cap(20_000);
+                let reported_cap = cloud_scan_cap.min(GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1));
+                let (rows, cloud_truncated) = this.scan_cloud_rows_for_tenant_sync(
+                    Some(&req_clone.query),
+                    &req_clone.time_range,
+                    effective_provider_for_block.as_deref(),
+                    cloud_info_clone.account.as_deref(),
+                    cloud_info_clone.principal.as_deref(),
+                    &scope_clone,
+                    tenant_for_block.as_deref(),
+                    cloud_scan_cap,
+                )?;
+
+                let total_count = rows.len() as u64;
+                let mut cloud_view =
+                    build_ocsf_cloud_view_envelope(&rows, &cloud_info_clone, &req_clone.query);
+                if let Some(obj) = cloud_view.as_object_mut() {
+                    obj.insert(
+                        "_cloud_provider".to_string(),
+                        effective_provider_for_block
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                Ok::<_, SearchError>((cloud_view, total_count, cloud_truncated, reported_cap))
             })
+            .await
+            .map_err(|e| SearchError::InternalError(format!("cloud view worker failed: {e}")))??
+        };
+
+        let cloud_warnings = cloud_truncated.then(|| {
+            let message = if deep_scan {
+                format!(
+                    "Cloud activity full scan reached the {reported_cap}-event safety ceiling; summary counts may be partial"
+                )
+            } else {
+                format!(
+                    "Cloud activity view hit the {reported_cap}-event scan cap; summary counts may be partial"
+                )
+            };
+            vec![nanosiem_core::search::QueryWarningOutput {
+                severity: "warning".to_string(),
+                code: "CLOUD_VIEW_SCAN_TRUNCATED".to_string(),
+                message,
+                suggestion: Some(
+                    "Narrow the time window or filter by `account=` / `principal=`".to_string(),
+                ),
+                impact: Some(format!("Truncated cloud input to {reported_cap} events")),
+            }]
+        });
+
+        let truncated =
+            nanosiem_core::search::compute_truncated_from_warnings(cloud_warnings.as_deref());
+        Ok(nanosiem_core::SearchResponse {
+            results: vec![cloud_view],
+            total_count,
+            execution_time_ms: started.elapsed().as_millis() as u64,
+            server_wall_ms: None,
+            queue_wait_ms: Some(0),
+            fields: Vec::new(),
+            generated_sql: None,
+            histogram: None,
+            warnings: cloud_warnings,
+            cost_score: None,
+            display_type: Some(DisplayType::Cloud),
+            column_order: None,
+            truncated,
+            deep_scan: deep_scan.then_some(true),
         })
-        .await
-        .map_err(|e| SearchError::InternalError(format!("cloud view worker failed: {e}")))?
     }
 
     /// Execute `ioc=... | retro [by asset|user]` directly against `LiveOcsfStore` with
@@ -5524,14 +5793,81 @@ impl NanoOcsfBackend {
         use serde_json::json;
 
         let started = Instant::now();
-        let this = Arc::clone(self);
-        let req_clone = req.clone();
-        let parsed_clone = parsed.clone();
-        let scope_clone = scope.clone();
+        let deep_scan = is_deep_scan_active(req, self.default_search_lane());
         let tenant_owned = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        // NAN-6510: on opt-in async deep_scan jobs, execute the full retro rollup directly
+        // at the lifted deep-scan row budget (`DEEP_NANO_RETRO_VIEW_ROW_BUDGET`) and embed
+        // `_retro_response` into the marker row so RetroView hydrates seamlessly in-place.
+        if deep_scan {
+            let (axis, literal_indicators, feed_name, feed_arg, lookup_table) =
+                extract_retro_spec(parsed);
+            let retro_req = RetroRequest {
+                query: req.query.clone(),
+                time_range: req.time_range.clone(),
+                axis: axis.as_str().to_string(),
+                offset: Some(0),
+                limit: Some(100),
+                sort: None,
+            };
+            let retro_resp = self
+                .retro_view_for_tenant_with_mode(&retro_req, scope, tenant_owned.as_deref(), true)
+                .await?;
+            let total_hits = retro_resp
+                .indicator
+                .as_ref()
+                .map(|i| i.hits)
+                .or(retro_resp.total_indicators)
+                .or_else(|| retro_resp.pivot_rows.as_ref().map(|r| r.len() as u64))
+                .unwrap_or(0);
+            let single_indicator = (retro_resp.submode == "summary")
+                .then(|| literal_indicators.first().cloned())
+                .flatten();
+            let retro_warnings = retro_resp.warnings.clone();
+            let truncated = retro_resp.partial.unwrap_or(false)
+                || retro_resp.rows_truncated.unwrap_or(false)
+                || retro_resp.indicators_truncated.unwrap_or(false)
+                || nanosiem_core::search::compute_truncated_from_warnings(
+                    retro_warnings.as_deref(),
+                );
+            let retro_value = serde_json::to_value(&retro_resp).map_err(|e| {
+                SearchError::InternalError(format!("serialize deep_scan retro response: {e}"))
+            })?;
+            let marker = json!({
+                "_display_type": "retro",
+                "_retro_submode": retro_resp.submode,
+                "_retro_axis": retro_resp.axis,
+                "_retro_indicator": single_indicator,
+                "_retro_feed": feed_name,
+                "_retro_feed_arg": feed_arg,
+                "_retro_lookup": lookup_table,
+                "_retro_response": retro_value,
+            });
+            return Ok(nanosiem_core::SearchResponse {
+                results: vec![marker],
+                total_count: total_hits.max(1),
+                execution_time_ms: started.elapsed().as_millis() as u64,
+                server_wall_ms: None,
+                queue_wait_ms: Some(0),
+                fields: Vec::new(),
+                generated_sql: retro_resp.generated_sql,
+                histogram: None,
+                warnings: retro_warnings,
+                cost_score: None,
+                display_type: Some(DisplayType::Retro),
+                column_order: None,
+                truncated,
+                deep_scan: Some(true),
+            });
+        }
+
+        let this = Arc::clone(self);
+        let req_clone = req.clone();
+        let parsed_clone = parsed.clone();
+        let scope_clone = scope.clone();
 
         tokio::task::spawn_blocking(move || {
             let (snap, pinned_hot, _stale_warn) =
@@ -5833,6 +6169,7 @@ impl NanoOcsfBackend {
                 display_type: Some(DisplayType::Retro),
                 column_order: None,
                 truncated,
+                deep_scan: None,
             })
         })
         .await
@@ -5876,6 +6213,7 @@ impl NanoOcsfBackend {
         let lookback_days = requested_days.max(1) as i64;
 
         let started = Instant::now();
+        let deep_scan = is_deep_scan_active(req, self.default_search_lane());
         let this = Arc::clone(self);
         let req_clone = req.clone();
         let parsed_clone = parsed.clone();
@@ -5999,13 +6337,28 @@ impl NanoOcsfBackend {
             };
 
             let is_multi_vm = this.is_multi_vm();
+            let enforce_multi_vm_soft_budget = is_multi_vm && !deep_scan;
             // Aggregated `(dim_cols) -> (_cnt, _first_ms)` tuples are narrow, so keep the current
             // tuple cap up to `GEAR1_MAX_TIME_TOPK_HEAD - 1` (`65_535`, Fable RC5 P2-1) while
-            // keeping the raw lookback wave scan bounded on Multi-VM (`10_000`).
-            let baseline_current_cap: usize =
-                GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1);
-            let baseline_lookback_cap: usize =
-                interactive_view_scan_cap(100_000, 10_000, is_multi_vm);
+            // keeping the raw lookback wave scan bounded on Multi-VM (`10_000`). On opt-in
+            // `deep_scan` background jobs, lift both caps to explicit finite safety ceilings.
+            let baseline_current_cap: usize = if deep_scan {
+                nanosiem_core::search::service::deep_scan::DEEP_NANO_BASELINE_CURRENT_CAP
+            } else {
+                GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1)
+            };
+            let baseline_lookback_cap: usize = effective_view_scan_cap(
+                100_000,
+                10_000,
+                nanosiem_core::search::service::deep_scan::DEEP_NANO_BASELINE_LOOKBACK_CAP,
+                is_multi_vm,
+                deep_scan,
+            );
+            let baseline_multi_vm_max_segments: usize = if deep_scan {
+                nanosiem_core::search::service::deep_scan::DEEP_NANO_BASELINE_MULTI_VM_MAX_STATS_SEGMENTS
+            } else {
+                BASELINE_MULTI_VM_MAX_STATS_SEGMENTS
+            };
 
             let dim_specs: Vec<(&str, &[&str])> = vec![
                 ("process_name", &["process.name", "actor.process.name"]),
@@ -6115,7 +6468,7 @@ impl NanoOcsfBackend {
                 let (mut current_waves, seg_sampled) = if is_multi_vm {
                     stratify_baseline_segments_into_waves_by_key(
                         current_live,
-                        BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+                        baseline_multi_vm_max_segments,
                         BASELINE_MULTI_VM_WAVE_SEGMENTS,
                         |seg| {
                             let m = seg.meta();
@@ -6162,7 +6515,7 @@ impl NanoOcsfBackend {
                     if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled) {
                         return Err(SearchError::Cancelled);
                     }
-                    if is_multi_vm
+                    if enforce_multi_vm_soft_budget
                         && wave_idx > 0
                         && started.elapsed()
                             >= std::time::Duration::from_secs(BASELINE_MULTI_VM_SOFT_STOP_SECS)
@@ -6173,8 +6526,10 @@ impl NanoOcsfBackend {
                     }
 
                     // Bound secondary Multi-VM waves (`wave_idx > 0`) with an isolated child
-                    // `QueryCancelContext` bridged via `register_scoped_interrupt`.
-                    let (wave_cancel_owned, _wave_interrupt_guard) = if is_multi_vm && wave_idx > 0 {
+                    // `QueryCancelContext` bridged via `register_scoped_interrupt`. Deep-scan
+                    // background jobs rely on the outer HeavyLongHaul timeout + cancel token.
+                    let (wave_cancel_owned, _wave_interrupt_guard) =
+                        if enforce_multi_vm_soft_budget && wave_idx > 0 {
                         let (child, guard) = make_soft_budget_child_cancel_ctx(
                             started,
                             BASELINE_MULTI_VM_TOTAL_BUDGET_SECS,
@@ -6205,7 +6560,7 @@ impl NanoOcsfBackend {
                     let mut qres = match wave_res {
                         Ok(r) => r,
                         Err(SearchError::QueryTimeout(_))
-                            if is_multi_vm
+                            if enforce_multi_vm_soft_budget
                                 && wave_idx > 0
                                 && wave_cancel_owned.as_ref().is_some_and(
                                     nano_spool::query::gear1::QueryCancelContext::is_timed_out,
@@ -6446,8 +6801,18 @@ impl NanoOcsfBackend {
                         "Baseline current-window scan reached the interactive Multi-VM time budget (soft gate {BASELINE_MULTI_VM_SOFT_STOP_SECS}s / wave limit {BASELINE_MULTI_VM_TOTAL_BUDGET_SECS}s) after scanning {baseline_segs_scanned}/{baseline_segs_total} remote segments (stratified across classes and time bounds); results may be incomplete"
                     )
                 } else if baseline_seg_sampled {
+                    if deep_scan {
+                        format!(
+                            "Baseline full scan reached the safety ceiling ({baseline_segs_scanned}/{baseline_segs_total} remote segments, current={baseline_current_cap} distinct tuples, lookback={baseline_lookback_cap} rows); results may be incomplete"
+                        )
+                    } else {
+                        format!(
+                            "Baseline current-window scan was stratified across {baseline_segs_scanned}/{baseline_segs_total} remote segments (current={baseline_current_cap} distinct tuples, lookback={baseline_lookback_cap} rows); results may be incomplete"
+                        )
+                    }
+                } else if deep_scan {
                     format!(
-                        "Baseline current-window scan was stratified across {baseline_segs_scanned}/{baseline_segs_total} remote segments (current={baseline_current_cap} distinct tuples, lookback={baseline_lookback_cap} rows); results may be incomplete"
+                        "Baseline full scan reached the safety ceiling (current={baseline_current_cap} distinct tuples, lookback={baseline_lookback_cap} rows); results may be incomplete"
                     )
                 } else {
                     format!(
@@ -6499,6 +6864,7 @@ impl NanoOcsfBackend {
                     "coverage".to_string(),
                 ]),
                 truncated,
+                deep_scan: deep_scan.then_some(true),
             })
         })
         .await
@@ -6608,6 +6974,7 @@ impl NanoOcsfBackend {
                 display_type: Some(DisplayType::Events),
                 column_order: None,
                 truncated: false,
+                deep_scan: None,
             });
         }
 
@@ -7594,6 +7961,7 @@ impl NanoOcsfBackend {
             display_type: Some(display_type),
             column_order,
             truncated,
+            deep_scan: None,
         })
     }
 
@@ -8727,6 +9095,501 @@ fn investigation_row_visible(row: &BTreeMap<String, Value>, scope: &ScopeSet) ->
     !scope.signals_denied() && finding_origin_visible_row(row, scope)
 }
 
+fn is_internal_nano_audit_row(row: &BTreeMap<String, Value>) -> bool {
+    let is_audit_source =
+        row_non_empty_str(row, &["source_type", "_source_type", "metadata.log_source"])
+            .is_some_and(|st| st.eq_ignore_ascii_case("audit"));
+    let is_nano_provider = row_non_empty_str(row, &["cloud.provider"])
+        .is_some_and(|p| p.eq_ignore_ascii_case("nano"));
+    is_audit_source || is_nano_provider
+}
+
+#[derive(Debug, Default)]
+struct FindingCloudContext {
+    origins: Vec<String>,
+    principal: Option<String>,
+    account: Option<String>,
+    service: Option<String>,
+    provider: Option<String>,
+    any_entity: Option<String>,
+    is_internal_audit: bool,
+}
+
+fn is_generic_internal_product(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    lc.is_empty()
+        || lc == "nano"
+        || lc == "nanosiem"
+        || lc == "nano siem"
+        || lc == "detection engine"
+        || lc == "signals"
+        || lc == "detection_finding"
+}
+
+fn entity_kind_is_principal(kind: &str) -> bool {
+    let lc = kind.trim().to_ascii_lowercase();
+    lc.contains("user")
+        || lc.contains("email")
+        || lc.contains("principal")
+        || lc == "role"
+        || lc == "service_account"
+        || lc == "identity"
+}
+
+fn entity_kind_is_account(kind: &str) -> bool {
+    let lc = kind.trim().to_ascii_lowercase();
+    lc.contains("cloud_account") || lc == "account" || lc == "subscription" || lc == "project"
+}
+
+fn infer_provider_from_source(src: &str) -> Option<&'static str> {
+    let lc = src.trim().to_ascii_lowercase();
+    if lc.contains("aws") || lc.contains("cloudtrail") || lc.contains("guardduty") {
+        Some("aws")
+    } else if lc.contains("gcp") || lc.contains("google") {
+        Some("gcp")
+    } else if lc.contains("azure") || lc.contains("entra") || lc.contains("o365") || lc.contains("m365") {
+        Some("azure")
+    } else if lc.contains("okta") {
+        Some("okta")
+    } else {
+        None
+    }
+}
+
+fn lookup_nested_str<'a>(obj: &'a serde_json::Map<String, Value>, dotted: &str) -> Option<&'a str> {
+    if let Some(s) = obj
+        .get(dotted)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s);
+    }
+    let mut cur: Option<&Value> = None;
+    for (idx, part) in dotted.split('.').enumerate() {
+        cur = if idx == 0 {
+            obj.get(part)
+        } else {
+            cur.and_then(Value::as_object).and_then(|m| m.get(part))
+        };
+    }
+    cur.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_finding_unmapped_tail(row: &BTreeMap<String, Value>) -> Option<serde_json::Map<String, Value>> {
+    let raw = row.get("unmapped_tail").and_then(Value::as_str)?.trim();
+    if !raw.starts_with('{') {
+        return None;
+    }
+    match serde_json::from_str::<Value>(raw).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Extract structured cloud principal / account / service / provider / origin provenance from
+/// an OCSF `class_uid = 2004` finding row (canonical OCSF 1.10.0 `observables[]`, `resources[]`,
+/// `evidences[]`, `finding_info.data_sources`, plus legacy `unmapped.*` / hunt / baseline keys).
+fn extract_finding_cloud_context(row: &BTreeMap<String, Value>) -> FindingCloudContext {
+    let mut ctx = FindingCloudContext::default();
+
+    // 1. Origin data sources (`finding_info.data_sources`, `unmapped.origin_source_types*`,
+    //    `evidences[].data.source_type`, plus non-generic outer `source_type` like `aws_guardduty`).
+    let mut origin_set: BTreeSet<String> = extract_row_origin_source_types_map(row)
+        .into_iter()
+        .collect();
+    if let Some(st) = row_non_empty_str(row, &["source_type", "_source_type", "metadata.log_source"]) {
+        let lc = st.to_ascii_lowercase();
+        if !is_detection_finding_source_name(&lc) {
+            origin_set.insert(lc);
+        }
+    }
+    ctx.origins = origin_set.into_iter().collect();
+    if ctx.origins.iter().any(|o| o.eq_ignore_ascii_case("audit")) {
+        ctx.is_internal_audit = true;
+    }
+
+    // 2. Direct top-level OCSF fields.
+    ctx.principal = row_non_empty_str(
+        row,
+        &[
+            "actor.user.name",
+            "user.name",
+            "actor.user.email_addr",
+            "user.email_addr",
+        ],
+    )
+    .map(str::to_string);
+    ctx.account = row_non_empty_str(row, &["cloud.account.uid", "cloud.account.name"])
+        .map(str::to_string);
+    ctx.service = row_non_empty_str(row, &["api.service.name", "metadata.product.name"])
+        .filter(|s| !is_generic_internal_product(s))
+        .map(str::to_string);
+    if let Some(raw_prov) = row_non_empty_str(row, &["cloud.provider"]) {
+        if raw_prov.eq_ignore_ascii_case("nano") {
+            ctx.is_internal_audit = true;
+        } else {
+            ctx.provider = Some(raw_prov.to_ascii_lowercase());
+        }
+    }
+
+    // 3. `observables` (Value::Array, JSON string, or flattened Dremel leaf columns).
+    let inspect_obs_obj = |obj: &serde_json::Map<String, Value>, ctx: &mut FindingCloudContext| {
+        let Some(val) = obj
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if ctx.any_entity.is_none() {
+            ctx.any_entity = Some(val.to_string());
+        }
+        let type_id = obj.get("type_id").and_then(json_to_i64).unwrap_or(0);
+        let type_name = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        if ctx.principal.is_none()
+            && (matches!(type_id, 4 | 5)
+                || entity_kind_is_principal(type_name)
+                || entity_kind_is_principal(name))
+        {
+            ctx.principal = Some(val.to_string());
+        }
+        if ctx.account.is_none()
+            && (type_id == 10 || entity_kind_is_account(type_name) || entity_kind_is_account(name))
+        {
+            ctx.account = Some(val.to_string());
+        }
+    };
+    if let Some(obs_val) = row.get("observables") {
+        match obs_val {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        inspect_obs_obj(obj, &mut ctx);
+                    }
+                }
+            }
+            Value::String(s) if s.trim().starts_with('[') => {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
+                    for item in &arr {
+                        if let Some(obj) = item.as_object() {
+                            inspect_obs_obj(obj, &mut ctx);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(obs_v) = row_non_empty_str(row, &["observables.value"]) {
+        if ctx.any_entity.is_none() {
+            ctx.any_entity = Some(obs_v.to_string());
+        }
+        let tid = row.get("observables.type_id").and_then(json_to_i64).unwrap_or(0);
+        let tname = row_non_empty_str(row, &["observables.type"]).unwrap_or("");
+        let oname = row_non_empty_str(row, &["observables.name"]).unwrap_or("");
+        if ctx.principal.is_none()
+            && (matches!(tid, 4 | 5)
+                || entity_kind_is_principal(tname)
+                || entity_kind_is_principal(oname))
+        {
+            ctx.principal = Some(obs_v.to_string());
+        }
+        if ctx.account.is_none()
+            && (tid == 10 || entity_kind_is_account(tname) || entity_kind_is_account(oname))
+        {
+            ctx.account = Some(obs_v.to_string());
+        }
+    }
+
+    // 4. `resources` (`resources[]` or flattened leaves).
+    for (uid, name, rtype) in cloud_row_resources(row) {
+        let best = if !name.is_empty() { &name } else { &uid };
+        if best.is_empty() {
+            continue;
+        }
+        if ctx.any_entity.is_none() {
+            ctx.any_entity = Some(best.to_string());
+        }
+        if ctx.principal.is_none() && entity_kind_is_principal(&rtype) {
+            ctx.principal = Some(best.to_string());
+        }
+        if ctx.account.is_none() && entity_kind_is_account(&rtype) {
+            ctx.account = Some(if !uid.is_empty() { uid } else { name });
+        }
+    }
+
+    // 5. Hunt / Baseline / legacy risk entity columns (and `unmapped_tail` JSON fallback).
+    let tail = parse_finding_unmapped_tail(row);
+    let hunt_val = row_non_empty_str(row, &["unmapped.hunt.entity_value"]).or_else(|| {
+        tail.as_ref()
+            .and_then(|t| lookup_nested_str(t, "hunt.entity_value"))
+    });
+    let hunt_type = row_non_empty_str(row, &["unmapped.hunt.entity_type"])
+        .or_else(|| {
+            tail.as_ref()
+                .and_then(|t| lookup_nested_str(t, "hunt.entity_type"))
+        })
+        .unwrap_or("");
+    if let Some(hv) = hunt_val {
+        if ctx.any_entity.is_none() {
+            ctx.any_entity = Some(hv.to_string());
+        }
+        if ctx.principal.is_none() && entity_kind_is_principal(hunt_type) {
+            ctx.principal = Some(hv.to_string());
+        }
+        if ctx.account.is_none() && entity_kind_is_account(hunt_type) {
+            ctx.account = Some(hv.to_string());
+        }
+    }
+
+    let base_subj = row_non_empty_str(row, &["unmapped.baseline.primary_subject"]).or_else(|| {
+        tail.as_ref()
+            .and_then(|t| lookup_nested_str(t, "baseline.primary_subject"))
+    });
+    let base_kind = row_non_empty_str(row, &["unmapped.baseline.primary_subject_kind"])
+        .or_else(|| {
+            tail.as_ref()
+                .and_then(|t| lookup_nested_str(t, "baseline.primary_subject_kind"))
+        })
+        .unwrap_or("");
+    if let Some(bs) = base_subj {
+        if ctx.any_entity.is_none() {
+            ctx.any_entity = Some(bs.to_string());
+        }
+        if ctx.principal.is_none() && entity_kind_is_principal(base_kind) {
+            ctx.principal = Some(bs.to_string());
+        }
+        if ctx.account.is_none() && entity_kind_is_account(base_kind) {
+            ctx.account = Some(bs.to_string());
+        }
+    }
+
+    let risk_ent = row_non_empty_str(row, &["unmapped.risk_entity"]).or_else(|| {
+        tail.as_ref()
+            .and_then(|t| lookup_nested_str(t, "risk_entity"))
+    });
+    let risk_ent_type = row_non_empty_str(row, &["unmapped.risk_entity_type"])
+        .or_else(|| {
+            tail.as_ref()
+                .and_then(|t| lookup_nested_str(t, "risk_entity_type"))
+        })
+        .unwrap_or("");
+    if let Some(re) = risk_ent {
+        if ctx.any_entity.is_none() {
+            ctx.any_entity = Some(re.to_string());
+        }
+        if ctx.principal.is_none() && entity_kind_is_principal(risk_ent_type) {
+            ctx.principal = Some(re.to_string());
+        }
+        if ctx.account.is_none() && entity_kind_is_account(risk_ent_type) {
+            ctx.account = Some(re.to_string());
+        }
+    }
+
+    // 6. Embedded `evidences[].data` sample events.
+    let inspect_ev_obj = |ev: &serde_json::Map<String, Value>, ctx: &mut FindingCloudContext| {
+        let data = ev.get("data").and_then(Value::as_object).unwrap_or(ev);
+        if ctx.principal.is_none() {
+            ctx.principal = lookup_nested_str(data, "actor.user.name")
+                .or_else(|| lookup_nested_str(data, "user.name"))
+                .or_else(|| lookup_nested_str(data, "actor.user.email_addr"))
+                .or_else(|| lookup_nested_str(data, "user.email_addr"))
+                .map(str::to_string);
+        }
+        if ctx.account.is_none() {
+            ctx.account = lookup_nested_str(data, "cloud.account.uid")
+                .or_else(|| lookup_nested_str(data, "cloud.account.name"))
+                .map(str::to_string);
+        }
+        if ctx.service.is_none() {
+            ctx.service = lookup_nested_str(data, "api.service.name")
+                .or_else(|| lookup_nested_str(data, "metadata.product.name"))
+                .filter(|s| !is_generic_internal_product(s))
+                .map(str::to_string);
+        }
+        if let Some(raw_prov) = lookup_nested_str(data, "cloud.provider") {
+            if raw_prov.eq_ignore_ascii_case("nano") {
+                ctx.is_internal_audit = true;
+            } else if ctx.provider.is_none() {
+                ctx.provider = Some(raw_prov.to_ascii_lowercase());
+            }
+        }
+    };
+    if let Some(ev_val) = row.get("evidences") {
+        match ev_val {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        inspect_ev_obj(obj, &mut ctx);
+                    }
+                }
+            }
+            Value::String(s) if s.trim().starts_with('[') => {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
+                    for item in &arr {
+                        if let Some(obj) = item.as_object() {
+                            inspect_ev_obj(obj, &mut ctx);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if ctx.provider.is_none() {
+        for origin in &ctx.origins {
+            if let Some(p) = infer_provider_from_source(origin) {
+                ctx.provider = Some(p.to_string());
+                break;
+            }
+        }
+    }
+    if ctx.any_entity.is_none() {
+        ctx.any_entity = ctx.principal.clone().or_else(|| ctx.account.clone());
+    }
+    ctx
+}
+
+fn source_name_matches_ocsf(a: &str, b: &str) -> bool {
+    let a_lc = a.trim().to_ascii_lowercase();
+    let b_lc = b.trim().to_ascii_lowercase();
+    if a_lc.is_empty() || b_lc.is_empty() {
+        return false;
+    }
+    let a_base = a_lc.strip_suffix("_ocsf").unwrap_or(a_lc.as_str());
+    let b_base = b_lc.strip_suffix("_ocsf").unwrap_or(b_lc.as_str());
+    a_lc == b_lc || a_base == b_base
+}
+
+fn looks_like_cloud_source_name(src: &str) -> bool {
+    let lc = src.trim().to_ascii_lowercase();
+    lc.contains("cloud")
+        || lc.contains("aws")
+        || lc.contains("gcp")
+        || lc.contains("azure")
+        || lc.contains("entra")
+        || lc.contains("okta")
+        || lc.contains("iam")
+        || lc.contains("guardduty")
+        || lc.contains("cloudtrail")
+        || lc.contains("o365")
+        || lc.contains("m365")
+        || lc.contains("google_workspace")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finding_matches_cloud_overview_scope(
+    ctx: &FindingCloudContext,
+    explicit_source_filters: Option<&[String]>,
+    include_internal_audit: bool,
+    has_base_query: bool,
+    provider_filter: Option<&str>,
+    account_filter: Option<&str>,
+    scanned_sources: &BTreeSet<String>,
+    real_accounts_lc: &BTreeSet<String>,
+    scanned_principals_lc: &BTreeSet<String>,
+) -> bool {
+    // 0. Internal nano SIEM audit findings (`source_type="audit"` / `cloud.provider="nano"`)
+    //    stay excluded unless explicitly requested.
+    if !include_internal_audit && ctx.is_internal_audit {
+        return false;
+    }
+
+    let matches_entity = ctx
+        .principal
+        .as_deref()
+        .is_some_and(|p| scanned_principals_lc.contains(&p.to_ascii_lowercase()))
+        || ctx
+            .account
+            .as_deref()
+            .is_some_and(|a| real_accounts_lc.contains(&a.to_ascii_lowercase()))
+        || ctx.any_entity.as_deref().is_some_and(|e| {
+            let lc = e.to_ascii_lowercase();
+            scanned_principals_lc.contains(&lc) || real_accounts_lc.contains(&lc)
+        });
+
+    let matches_scanned_source = ctx
+        .origins
+        .iter()
+        .any(|o| scanned_sources.iter().any(|s| source_name_matches_ocsf(o, s)));
+    let matches_cloud_kw = ctx.origins.iter().any(|o| looks_like_cloud_source_name(o));
+    let has_cloud_meta = ctx.account.is_some() || ctx.service.is_some() || ctx.provider.is_some();
+
+    // 1. Explicit log-source filter in base_query (e.g. `metadata.log_source="mizan_cloud"`):
+    //    strictly enforce source provenance so endpoint/host/postgres findings never leak in.
+    if let Some(explicit) = explicit_source_filters {
+        if explicit.is_empty() {
+            // Contradictory ANDed source filters (`source_type="a" AND source_type="b"`).
+            return false;
+        }
+        if !ctx.origins.is_empty() {
+            let matches_explicit = ctx
+                .origins
+                .iter()
+                .any(|o| explicit.iter().any(|f| source_name_matches_ocsf(o, f)));
+            if !matches_explicit {
+                return false;
+            }
+        } else if !(matches_entity && has_cloud_meta) {
+            // Origin-less findings must carry real cloud metadata AND match a scanned cloud entity.
+            return false;
+        }
+    }
+
+    // 2. Non-cloud explicit origin rejection: when a finding declares origin data sources
+    //    (e.g. `windows_sysmon`, `linux_auditd`) and NONE match scanned cloud sources or cloud
+    //    source keywords, reject it even if a username/entity happens to overlap.
+    if !ctx.origins.is_empty() && !matches_scanned_source && !matches_cloud_kw {
+        return false;
+    }
+
+    // 3. Explicit account scope on the cloud overview (`| cloud account="..."`).
+    if let Some(want_acct) = account_filter.map(str::trim).filter(|a| !a.is_empty()) {
+        if want_acct.eq_ignore_ascii_case("default") {
+            // `account="default"` scopes to rows with empty/default account — reject findings
+            // bound to a real non-default cloud account.
+            if let Some(ref fa) = ctx.account {
+                let fa_t = fa.trim();
+                if !fa_t.is_empty() && !fa_t.eq_ignore_ascii_case("default") {
+                    return false;
+                }
+            }
+        } else if let Some(ref fa) = ctx.account {
+            if !fa.eq_ignore_ascii_case(want_acct) {
+                return false;
+            }
+        } else if !matches_entity {
+            return false;
+        }
+    }
+
+    // 4. Explicit provider scope on the cloud overview (`| cloud provider="..."`).
+    if let Some(want_prov) = provider_filter.map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(ref fp) = ctx.provider {
+            if !fp.eq_ignore_ascii_case(want_prov) {
+                return false;
+            }
+        } else if !matches_scanned_source && !matches_entity {
+            return false;
+        }
+    }
+
+    // 5. General cloud relevance gate: drop endpoint-only / non-cloud findings.
+    if has_base_query && explicit_source_filters.is_none() {
+        // Non-source base query (e.g. `cloud.region="eastus"`): require overlap with the
+        // scanned cloud rows (source or entity) rather than pulling unrelated global findings.
+        matches_scanned_source || matches_entity
+    } else {
+        matches_scanned_source || matches_cloud_kw || has_cloud_meta || matches_entity
+    }
+}
+
 fn is_cloud_row_ocsf(row: &BTreeMap<String, Value>) -> bool {
     let cls = row.get("class_uid").and_then(json_to_i64).unwrap_or(0) as u32;
     if cls == 6003 || cls == 6001 || cls == 6002 {
@@ -9353,46 +10216,126 @@ impl NanoOcsfBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
+        let account_norm = account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let account_is_default = account_norm
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("default"));
+        let normalized_query = normalize_cloud_base_query(query_opt);
+        let include_internal_audit =
+            query_explicitly_targets_audit(normalized_query.as_deref(), provider_norm.as_deref());
 
         let mut filters: Vec<FilterExpr> = Vec::new();
+        let mut extra_where_stages: Vec<PipeStage> = Vec::new();
         let mut class_hint: Option<u32> = None;
         let mut class_set: Option<ClassUidSet> = None;
 
-        if let Some(q) = query_opt.map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
+        if let Some(ref q) = normalized_query {
+            // NAN-6308 / NAN-6524: enforce dataset RBAC and reject non-`logs` dataset selectors
+            // (`signals`, `risk`, `deviations`, etc.) so cloud views can never open raw findings.
+            nanosiem_core::search::service::check_dataset_access(scope, None, q)?;
+            let (_without_ds, resolved_ds) =
+                super::adapter::resolve_spool_dataset_selector(q, None)
+                    .map_err(SearchError::ParseError)?;
+            if resolved_ds
+                .as_deref()
+                .is_some_and(|d| !d.eq_ignore_ascii_case("logs"))
+            {
+                return Err(SearchError::BadRequest(
+                    "Cloud views only query the logs dataset".to_string(),
+                ));
+            }
             let compiled = compile_core_query(q, Some(&clamped_tr), now_ms)
                 .map_err(SearchError::ParseError)?;
+            if compiled.deferred_base_where.is_some()
+                || !compiled.duckdb_stages.is_empty()
+                || !compiled.post_stages.is_empty()
+            {
+                return Err(SearchError::BadRequest(
+                    "Cloud base queries only support search and where filter expressions"
+                        .to_string(),
+                ));
+            }
+            for stage in compiled.plan.stages {
+                match stage {
+                    PipeStage::Where(_) => extra_where_stages.push(stage),
+                    _ => {
+                        return Err(SearchError::BadRequest(
+                            "Cloud base queries only support search and where filter expressions"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
             if !matches!(compiled.plan.scan_filter, FilterExpr::True) {
                 filters.push(compiled.plan.scan_filter);
             }
             class_hint = compiled.plan.class_uid_hint;
             class_set = compiled.class_uid_set;
         }
-        if class_hint.is_none() && class_set.is_none() {
-            // Restrict both hot and cold scans to cloud-capable OCSF classes and push a strict
-            // superset of `is_cloud_row_ocsf` BEFORE `Head(cap + 1)` so non-cloud `class_uid=3002`
-            // Windows AD events are pruned before cap counting or row materialization!
-            filters.push(FilterExpr::InSet {
-                field: "class_uid".to_string(),
-                values: Arc::new(OCSF_CLOUD_CLASSES.iter().map(|c| c.to_string()).collect()),
+        if !include_internal_audit {
+            // NAN-6524: exclude internal SIEM audit events (`source_type="audit"` /
+            // `cloud.provider="nano"`) unless explicitly requested in the base query or provider,
+            // using `Not(Eq("nano"))` so segments without `cloud.provider` are never dropped.
+            filters.push(FilterExpr::Compare {
+                field: "source_type".to_string(),
+                op: CmpOp::Neq,
+                value: "audit".to_string(),
             });
+            filters.push(FilterExpr::Not(Box::new(FilterExpr::Compare {
+                field: "cloud.provider".to_string(),
+                op: CmpOp::Eq,
+                value: "nano".to_string(),
+            })));
+        }
+
+        // NAN-6308 / NAN-6524: unconditionally restrict cloud log scans to `OCSF_CLOUD_CLASSES`
+        // (intersecting any user `class_uid` filter) so `class_uid=2004` findings and `2099`
+        // deviations can NEVER be opened or probed through cloud base-query filters.
+        let has_explicit_class_filter = class_hint.is_some() || class_set.is_some();
+        let effective_class_set = match class_set.or_else(|| class_hint.map(ClassUidSet::from_single)) {
+            Some(user_set) => {
+                let allowed: Vec<u32> = OCSF_CLOUD_CLASSES
+                    .iter()
+                    .copied()
+                    .filter(|&c| user_set.matches(c))
+                    .collect();
+                if allowed.is_empty() {
+                    return Ok((Vec::new(), false));
+                }
+                ClassUidSet::from_slice(&allowed)
+            }
+            None => ClassUidSet::from_slice(OCSF_CLOUD_CLASSES),
+        };
+        filters.push(FilterExpr::InSet {
+            field: "class_uid".to_string(),
+            values: Arc::new(OCSF_CLOUD_CLASSES.iter().map(|c| c.to_string()).collect()),
+        });
+        if !has_explicit_class_filter {
+            // Push a strict superset of `is_cloud_row_ocsf` BEFORE `Head(cap + 1)` so non-cloud
+            // `class_uid=3002` Windows AD events are pruned before cap counting or materialization.
             filters.push(cloud_row_scan_predicate());
         }
         if let Some(ref want_prov) = provider_norm {
             filters.push(cloud_provider_scan_predicate(want_prov));
         }
-        if let Some(acct) = account.map(str::trim).filter(|s| !s.is_empty()) {
-            filters.push(FilterExpr::Or(vec![
-                FilterExpr::Compare {
-                    field: "cloud.account.uid".to_string(),
-                    op: CmpOp::Eq,
-                    value: acct.to_string(),
-                },
-                FilterExpr::Compare {
-                    field: "cloud.account.name".to_string(),
-                    op: CmpOp::Eq,
-                    value: acct.to_string(),
-                },
-            ]));
+        if let Some(ref acct) = account_norm {
+            if !account_is_default {
+                filters.push(FilterExpr::Or(vec![
+                    FilterExpr::Compare {
+                        field: "cloud.account.uid".to_string(),
+                        op: CmpOp::Eq,
+                        value: acct.clone(),
+                    },
+                    FilterExpr::Compare {
+                        field: "cloud.account.name".to_string(),
+                        op: CmpOp::Eq,
+                        value: acct.clone(),
+                    },
+                ]));
+            }
         }
         if let Some(p) = principal.map(str::trim).filter(|s| !s.is_empty()) {
             filters.push(FilterExpr::Or(vec![
@@ -9412,7 +10355,17 @@ impl NanoOcsfBackend {
                     value: p.to_string(),
                 },
                 FilterExpr::Compare {
+                    field: "user.uid".to_string(),
+                    op: CmpOp::Eq,
+                    value: p.to_string(),
+                },
+                FilterExpr::Compare {
                     field: "actor.user.email_addr".to_string(),
+                    op: CmpOp::Eq,
+                    value: p.to_string(),
+                },
+                FilterExpr::Compare {
+                    field: "user.email_addr".to_string(),
                     op: CmpOp::Eq,
                     value: p.to_string(),
                 },
@@ -9426,12 +10379,6 @@ impl NanoOcsfBackend {
         };
         let scan_filter = with_time_bounds(scan_filter, start_ms, end_ms);
 
-        // Select segments lazily using full `ClassUidSet` (defaulting to `OCSF_CLOUD_CLASSES`
-        // when `class_hint`/`class_set` is absent so `* | cloud` NEVER opens `4001` segments!).
-        let has_explicit_class_filter = class_hint.is_some() || class_set.is_some();
-        let effective_class_set = class_set
-            .or_else(|| class_hint.map(ClassUidSet::from_single))
-            .unwrap_or_else(|| ClassUidSet::from_slice(OCSF_CLOUD_CLASSES));
         let pre_open_filter = CiCompiledFilter::compile(&scan_filter).ok();
         let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
             .as_ref()
@@ -9467,41 +10414,26 @@ impl NanoOcsfBackend {
         // Project ONLY columns needed by cloud views (`| cloud`, cloud-overview, cloud-dossier,
         // cloud-events, cloud-user-timeline, cloud-entity-pivot), omitting multi-KB `raw_data` and
         // `unmapped_tail` so 20k-25k cloud rows never exceed the 128 MiB view memory budget.
-        // Mythos f040 + CRE P1-10: `execute_plan_live_hot_and_cold_with_cancel` enforces the
-        // zero-rewrite fail-closed `class_uid = 2004` origin-provenance mask filter and
-        // `detections:view` gate; include 2004 provenance columns whenever `effective_class_set`
-        // allows 2004 AND either hot OR cold 2004 segments overlap.
-        let includes_2004 = effective_class_set.matches(2004)
-            && (active_live.iter().any(|seg| seg.meta().class_uid == 2004)
-                || self.has_overlapping_cold_for_window(&snap, Some(2004), start_ms, end_ms, &rbac));
-        let mut projection: Vec<String> = CLOUD_VIEW_PROJECTION_COLUMNS
+        let projection: Vec<String> = CLOUD_VIEW_PROJECTION_COLUMNS
             .iter()
             .map(|c| c.to_string())
             .collect();
-        if includes_2004 {
-            for col in [
-                "finding_info.uid",
-                "finding_info.data_sources",
-                "evidences",
-                "unmapped.origin_source_types",
-                "unmapped.origin_source_types_csv",
-                "unmapped_tail",
-            ] {
-                projection.push(col.to_string());
-            }
-        }
 
-        let effective_cap = cap.min(GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1));
+        let effective_cap = if self.default_search_lane() == SearchLane::HeavyLongHaul {
+            cap.min(nanosiem_core::search::service::deep_scan::DEEP_NANO_CLOUD_SCAN_CAP)
+        } else {
+            cap.min(GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1))
+        };
+        let mut plan_stages = extra_where_stages;
+        plan_stages.push(PipeStage::Sort(vec![SortKey {
+            field: "event_time_ms".to_string(),
+            descending: true,
+        }]));
+        plan_stages.push(PipeStage::Head(effective_cap + 1));
+        plan_stages.push(PipeStage::Table(projection));
         let plan = optimize_plan(NplPlan {
             search: scan_filter,
-            stages: vec![
-                PipeStage::Sort(vec![SortKey {
-                    field: "event_time_ms".to_string(),
-                    descending: true,
-                }]),
-                PipeStage::Head(effective_cap + 1),
-                PipeStage::Table(projection),
-            ],
+            stages: plan_stages,
         });
         let qres = self.execute_plan_live_hot_and_cold_with_cancel(
             &plan,
@@ -9515,13 +10447,20 @@ impl NanoOcsfBackend {
         if let Some(ctx) = vm_ctx {
             ctx.charge_rows(&qres.rows)?;
         }
-        let truncated = qres.rows.len() > effective_cap;
+        let truncated = qres.rows.len() > effective_cap || qres.truncated;
 
         let mut rows: Vec<BTreeMap<String, Value>> =
             Vec::with_capacity(qres.rows.len().min(effective_cap));
         for row in qres.rows.into_iter().take(effective_cap) {
+            let cls = row.get("class_uid").and_then(json_to_i64).unwrap_or(0) as u32;
+            if cls == 2004 || cls == super::adapter::DEVIATION_CLASS_UID {
+                continue;
+            }
             // Mythos f040: row-level origin provenance (cold segments, mixed segments).
             if !investigation_row_visible(&row, scope) {
+                continue;
+            }
+            if !include_internal_audit && is_internal_nano_audit_row(&row) {
                 continue;
             }
             if !has_explicit_class_filter && !is_cloud_row_ocsf(&row) {
@@ -9529,6 +10468,12 @@ impl NanoOcsfBackend {
             }
             if let Some(ref want_prov) = provider_norm {
                 if cloud_row_provider(&row) != *want_prov {
+                    continue;
+                }
+            }
+            if account_is_default {
+                let row_acct = cloud_row_account(&row);
+                if !row_acct.is_empty() && !row_acct.eq_ignore_ascii_case("default") {
                     continue;
                 }
             }
@@ -9540,7 +10485,33 @@ impl NanoOcsfBackend {
     /// Build `CloudOverview` for `POST /api/search/cloud-overview` over OCSF cloud classes
     /// (`6003`/`3001`/`3002`/`3003`/`3004`/`3005`/`3006`/`6001`/`6002`) with fail-closed
     /// `(ScopeSet, tenant_id)` RBAC.
+    #[allow(clippy::too_many_arguments)]
     pub async fn cloud_overview_section_for_tenant(
+        self: &Arc<Self>,
+        section: Option<&str>,
+        provider: Option<&str>,
+        account: Option<&str>,
+        query: Option<&str>,
+        time_range: &TimeRangeInput,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<CloudOverview, SearchError> {
+        self.cloud_overview_section_for_tenant_with_cap(
+            section,
+            provider,
+            account,
+            time_range,
+            scope,
+            tenant_id,
+            query,
+            None,
+        )
+        .await
+        .map(|(overview, _)| overview)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cloud_overview_section_for_tenant_with_cap(
         self: &Arc<Self>,
         section: Option<&str>,
         provider: Option<&str>,
@@ -9548,11 +10519,14 @@ impl NanoOcsfBackend {
         time_range: &TimeRangeInput,
         scope: &ScopeSet,
         tenant_id: Option<&str>,
-    ) -> Result<CloudOverview, SearchError> {
+        query: Option<&str>,
+        cap_override: Option<usize>,
+    ) -> Result<(CloudOverview, bool), SearchError> {
         time_range.validate().map_err(SearchError::from)?;
         let section = section.map(str::to_string);
         let provider = provider.map(str::to_string);
         let account = account.map(str::to_string);
+        let query_owned = query.map(str::to_string);
         let tr = time_range.clone();
         let scope = scope.clone();
         let tenant_owned = tenant_id
@@ -9563,22 +10537,35 @@ impl NanoOcsfBackend {
         let hidden = hidden_rules_for_scope(&scope).await?;
 
         self.run_gated_product_view_blocking("cloud_overview", move |this, cancel, vm_ctx| {
-            let overview_scan_cap: usize = scaled_view_cap(25_000);
-            let (rows, _) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
-                None,
+            let overview_scan_cap: usize = cap_override.unwrap_or_else(|| scaled_view_cap(25_000));
+            // NAN-6308 / NAN-6524: pass `without_findings(&scope)` to the log scanner so a
+            // tenant-limited caller can never probe hidden `class_uid = 2004` findings via the
+            // base query; full `&scope` is reserved for the guarded anomaly feed below.
+            let log_scope = without_findings(&scope);
+            let (rows, scan_truncated) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
+                query_owned.as_deref(),
                 &tr,
                 provider.as_deref(),
                 account.as_deref(),
                 None,
-                &scope,
+                &log_scope,
                 tenant_owned.as_deref(),
                 overview_scan_cap,
                 Some(cancel.as_ref()),
                 vm_ctx.as_ref(),
             )?;
 
-            let start_ms = tr.start.timestamp_millis();
-            let end_ms = tr.end.timestamp_millis();
+            // Clamp timeline buckets and the 2004 finding window consistently with
+            // `scan_cloud_rows_for_tenant_sync_with_cancel` (`MAX_CLOUD_VIEW_HOURS`).
+            let clamped_end = tr.end;
+            let max_span = Duration::hours(MAX_CLOUD_VIEW_HOURS);
+            let clamped_start = if clamped_end - tr.start > max_span {
+                clamped_end - max_span
+            } else {
+                tr.start
+            };
+            let start_ms = clamped_start.timestamp_millis();
+            let end_ms = clamped_end.timestamp_millis();
             let span_ms = (end_ms - start_ms).max(1);
             let bucket_count: u32 = 48;
             let trend_buckets: usize = 12;
@@ -9586,6 +10573,8 @@ impl NanoOcsfBackend {
             let mut provider_counts: BTreeMap<String, u64> = BTreeMap::new();
             let mut region_set: BTreeSet<String> = BTreeSet::new();
             let mut principal_set: BTreeSet<String> = BTreeSet::new();
+            let mut scanned_sources: BTreeSet<String> = BTreeSet::new();
+            let mut real_accounts_lc: BTreeSet<String> = BTreeSet::new();
             // account -> (provider, events, fails, denied, principals, regions, principal_counts)
             #[allow(clippy::type_complexity)]
             let mut acct_stats: BTreeMap<
@@ -9619,6 +10608,15 @@ impl NanoOcsfBackend {
                 let denied = cloud_row_is_denied(row);
                 let mfa = row.get("actor.session.is_mfa").and_then(Value::as_bool);
                 let (res_id, res_name, _) = cloud_row_resource_fields(row);
+
+                if let Some(st) =
+                    row_non_empty_str(row, &["source_type", "_source_type", "metadata.log_source"])
+                {
+                    scanned_sources.insert(st.to_ascii_lowercase());
+                }
+                if !acct.is_empty() && !acct.eq_ignore_ascii_case("default") {
+                    real_accounts_lc.insert(acct.to_ascii_lowercase());
+                }
 
                 if failed {
                     events_failed += 1;
@@ -9748,6 +10746,19 @@ impl NanoOcsfBackend {
             }
 
             // Pull cloud-related detection findings (`class_uid = 2004`) if caller holds `detections:view`.
+            let scanned_principals_lc: BTreeSet<String> = principal_set
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect();
+            let normalized_base_query = normalize_cloud_base_query(query_owned.as_deref());
+            let explicit_source_filters =
+                extract_explicit_source_filters(normalized_base_query.as_deref());
+            let include_internal_audit = query_explicitly_targets_audit(
+                normalized_base_query.as_deref(),
+                provider.as_deref(),
+            );
+            let has_base_query = normalized_base_query.is_some();
+
             let mut anomalies: Vec<CloudOverviewAnomaly> = Vec::new();
             let mut open_alerts = CloudOverviewOpenAlerts::default();
             if !scope.signals_denied() {
@@ -9777,6 +10788,64 @@ impl NanoOcsfBackend {
                     true,
                 )?;
                 if !active_2004.is_empty() {
+                    // Project only columns needed for finding scope/redaction/entity extraction
+                    // (omitting raw_data) so a 2,000-row pre-filter scan stays compact and
+                    // endpoint-heavy environments cannot crowd out cloud findings.
+                    let finding_projection: Vec<String> = [
+                        "_id",
+                        "id",
+                        "metadata.uid",
+                        "metadata.log_source",
+                        "metadata.product.name",
+                        "event_time_ms",
+                        "class_uid",
+                        "source_type",
+                        "_source_type",
+                        "severity",
+                        "unmapped.severity",
+                        "finding_info.uid",
+                        "finding_info.title",
+                        "finding_info.analytic.uid",
+                        "finding_info.analytic.name",
+                        "finding_info.data_sources",
+                        "message",
+                        "actor.user.name",
+                        "actor.user.email_addr",
+                        "user.name",
+                        "user.email_addr",
+                        "cloud.account.uid",
+                        "cloud.account.name",
+                        "cloud.provider",
+                        "api.service.name",
+                        "observables",
+                        "observables.value",
+                        "observables.type_id",
+                        "observables.type",
+                        "observables.name",
+                        "resources",
+                        "resources.uid",
+                        "resources.name",
+                        "resources.type",
+                        "resource.uid",
+                        "resource.name",
+                        "resource.type",
+                        "evidences",
+                        "evidences.data.source_type",
+                        "unmapped.rule_id",
+                        "unmapped.rule_name",
+                        "unmapped.origin_source_types",
+                        "unmapped.origin_source_types_csv",
+                        "unmapped.hunt.entity_value",
+                        "unmapped.hunt.entity_type",
+                        "unmapped.baseline.primary_subject",
+                        "unmapped.baseline.primary_subject_kind",
+                        "unmapped.risk_entity",
+                        "unmapped.risk_entity_type",
+                        "unmapped_tail",
+                    ]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
                     let plan_2004 = optimize_plan(NplPlan {
                         search: with_time_bounds(
                             FilterExpr::Compare {
@@ -9792,7 +10861,8 @@ impl NanoOcsfBackend {
                                 field: "event_time_ms".to_string(),
                                 descending: true,
                             }]),
-                            PipeStage::Head(100),
+                            PipeStage::Head(2_000),
+                            PipeStage::Table(finding_projection),
                         ],
                     });
                     match this.execute_plan_hot_and_cold_for_scope_with_cancel(
@@ -9810,6 +10880,30 @@ impl NanoOcsfBackend {
                             for frow in q2004.rows {
                                 if !finding_origin_visible_row(&frow, &scope) {
                                     continue;
+                                }
+                                let mut fctx = extract_finding_cloud_context(&frow);
+                                if !finding_matches_cloud_overview_scope(
+                                    &fctx,
+                                    explicit_source_filters.as_deref(),
+                                    include_internal_audit,
+                                    has_base_query,
+                                    provider.as_deref(),
+                                    account.as_deref(),
+                                    &scanned_sources,
+                                    &real_accounts_lc,
+                                    &scanned_principals_lc,
+                                ) {
+                                    continue;
+                                }
+                                // If the finding only carried an untyped entity that matches a
+                                // cloud principal observed in this window, promote it to
+                                // `principal` so clicking opens that principal's Cloud Dossier.
+                                if fctx.principal.is_none() {
+                                    if let Some(ref ent) = fctx.any_entity {
+                                        if scanned_principals_lc.contains(&ent.to_ascii_lowercase()) {
+                                            fctx.principal = Some(ent.clone());
+                                        }
+                                    }
                                 }
                                 let rule_hidden = hidden
                                     .as_deref()
@@ -9849,15 +10943,9 @@ impl NanoOcsfBackend {
                                         kind: "detection".to_string(),
                                         title: title.to_string(),
                                         detail: detail.to_string(),
-                                        principal: row_non_empty_str(
-                                            &frow,
-                                            &["actor.user.name", "user.name"],
-                                        )
-                                        .map(str::to_string),
-                                        account: row_non_empty_str(&frow, &["cloud.account.uid"])
-                                            .map(str::to_string),
-                                        service: row_non_empty_str(&frow, &["api.service.name"])
-                                            .map(str::to_string),
+                                        principal: fctx.principal,
+                                        account: fctx.account,
+                                        service: fctx.service,
                                     });
                                 }
                             }
@@ -10033,38 +11121,41 @@ impl NanoOcsfBackend {
             let posture_score = 100u32.saturating_sub(penalty);
             let window_label = format_window_label(&tr);
 
-            Ok(CloudOverview {
-                header: CloudOverviewHeader {
-                    org: tenant_owned.clone().unwrap_or_else(|| "Organization".to_string()),
-                    org_id: tenant_owned.unwrap_or_else(|| "default".to_string()),
-                    window_label: window_label.clone(),
-                    accounts: accounts.len() as u64,
-                    principals: principal_set.len() as u64,
-                    regions: region_set.len() as u64,
-                    providers: providers_list,
-                    events_total,
-                    events_failed,
-                    events_denied,
-                    open_alerts,
-                    posture_score,
-                    posture_delta: 0,
-                    posture_reason: (events_denied > 0)
-                        .then(|| format!("{events_denied} denied cloud calls in window")),
+            Ok((
+                CloudOverview {
+                    header: CloudOverviewHeader {
+                        org: tenant_owned.clone().unwrap_or_else(|| "Organization".to_string()),
+                        org_id: tenant_owned.unwrap_or_else(|| "default".to_string()),
+                        window_label: window_label.clone(),
+                        accounts: accounts.len() as u64,
+                        principals: principal_set.len() as u64,
+                        regions: region_set.len() as u64,
+                        providers: providers_list,
+                        events_total,
+                        events_failed,
+                        events_denied,
+                        open_alerts,
+                        posture_score,
+                        posture_delta: 0,
+                        posture_reason: (events_denied > 0)
+                            .then(|| format!("{events_denied} denied cloud calls in window")),
+                    },
+                    accounts,
+                    risky_principals,
+                    timeline: CloudOverviewTimeline {
+                        label: window_label,
+                        buckets: bucket_count,
+                        lanes: top_lanes,
+                        points: tl_points,
+                        markers: Vec::<CloudOverviewTimelineMarker>::new(),
+                    },
+                    anomalies,
+                    service_health,
+                    changes,
+                    section,
                 },
-                accounts,
-                risky_principals,
-                timeline: CloudOverviewTimeline {
-                    label: window_label,
-                    buckets: bucket_count,
-                    lanes: top_lanes,
-                    points: tl_points,
-                    markers: Vec::<CloudOverviewTimelineMarker>::new(),
-                },
-                anomalies,
-                service_health,
-                changes,
-                section,
-            })
+                scan_truncated,
+            ))
         })
         .await
     }
@@ -10077,15 +11168,45 @@ impl NanoOcsfBackend {
         principal: &str,
         account: Option<&str>,
         provider: Option<&str>,
+        query: Option<&str>,
         facets: &CloudDossierFacetFilters,
         time_range: &TimeRangeInput,
         scope: &ScopeSet,
         tenant_id: Option<&str>,
     ) -> Result<CloudDossier, SearchError> {
+        self.cloud_dossier_for_tenant_with_cap(
+            principal,
+            account,
+            provider,
+            facets,
+            time_range,
+            scope,
+            tenant_id,
+            query,
+            None,
+        )
+        .await
+        .map(|(dossier, _)| dossier)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cloud_dossier_for_tenant_with_cap(
+        self: &Arc<Self>,
+        principal: &str,
+        account: Option<&str>,
+        provider: Option<&str>,
+        facets: &CloudDossierFacetFilters,
+        time_range: &TimeRangeInput,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        query: Option<&str>,
+        cap_override: Option<usize>,
+    ) -> Result<(CloudDossier, bool), SearchError> {
         time_range.validate().map_err(SearchError::from)?;
         let principal = principal.trim().to_string();
         let account = account.map(str::to_string);
         let provider = provider.map(str::to_string);
+        let query_owned = query.map(str::to_string);
         let facets = facets.clone();
         let tr = time_range.clone();
         let scope = without_findings(scope);
@@ -10095,9 +11216,9 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("cloud_dossier", move |this, cancel, vm_ctx| {
-            let dossier_scan_cap: usize = scaled_view_cap(20_000);
-            let (raw_rows, _) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
-                None,
+            let dossier_scan_cap: usize = cap_override.unwrap_or_else(|| scaled_view_cap(20_000));
+            let (raw_rows, scan_truncated) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
+                query_owned.as_deref(),
                 &tr,
                 provider.as_deref(),
                 account.as_deref(),
@@ -10556,95 +11677,98 @@ impl NanoOcsfBackend {
             let is_role = principal.to_ascii_lowercase().contains("role");
             let window_label = format_window_label(&tr);
 
-            Ok(CloudDossier {
-                identity: CloudDossierIdentity {
-                    id: principal.clone(),
-                    principal_type: if is_role { "role" } else { "user" }.to_string(),
-                    arn: None,
-                    account: first_acct.clone(),
-                    account_name: first_acct.clone(),
-                    first_seen: first_ms.map(format_epoch_ms_rfc3339),
-                    last_seen: last_ms.map(format_epoch_ms_rfc3339),
-                    created_by: None,
-                    key_age_days: None,
-                    mfa: mfa_state,
-                    mfa_policy_required: false,
-                    console: console_calls > 0,
-                    api_only: console_calls == 0 && events_total > 0,
-                    assumed_roles: assumed_roles.into_iter().collect(),
-                    groups: Vec::new(),
-                    tags: Vec::new(),
-                    user_agents,
-                    ips,
-                },
-                risk: CloudDossierRisk {
-                    score: risk_score,
-                    band: cloud_risk_band(risk_score).to_string(),
-                    delta: 0,
-                    factors: risk_factors,
-                },
-                facets: CloudDossierFacets {
-                    provider: to_dossier_facets(prov_facets),
-                    service: to_dossier_facets(svc_facets),
-                    region: to_dossier_facets(reg_facets),
-                    account: to_dossier_facets(acct_facets),
-                    resource_type: to_dossier_facets(rtype_facets),
-                    change_type: to_dossier_facets(ctype_facets),
-                },
-                assume_chain: CloudDossierAssumeChain {
-                    origin_label: principal.clone(),
-                    origin_account: first_acct,
-                    origin_ip,
-                    origin_first_at: first_ms.map(format_epoch_ms_rfc3339),
-                    origin_note: None,
-                    hops: assume_hops,
-                    key_actions,
-                },
-                timeline: CloudDossierTimeline {
-                    label: window_label.clone(),
-                    buckets: tl_buckets,
-                    lanes,
-                    points,
-                    markers: Vec::<CloudDossierTimelineMarker>::new(),
-                },
-                regions,
-                top_actions,
-                top_resources,
-                auth_posture: CloudDossierAuthPosture {
-                    total_principals: u64::from(events_total > 0),
-                    with_mfa: u64::from(mfa_true > 0 && mfa_false == 0),
-                    without_mfa: u64::from(mfa_false > 0),
-                    privileged_without_mfa: u64::from(priv_no_mfa > 0),
-                    privileged_calls_without_mfa: priv_no_mfa,
-                    console_logins: console_calls,
-                    console_logins_without_mfa: console_no_mfa,
-                    api_key_only_principals: u64::from(console_calls == 0 && events_total > 0),
-                    oldest_key_days: 0,
-                    principals: if events_total > 0 {
-                        vec![CloudDossierPosturePrincipal {
-                            name: principal,
-                            mfa: mfa_state,
-                            privileged: priv_calls > 0,
-                            key_age_days: None,
-                            last_call: last_ms.map(format_epoch_ms_rfc3339),
-                            privileged_calls: priv_calls,
-                            anomaly: priv_no_mfa > 0 || denied_calls > 0,
-                            is_role,
-                        }]
-                    } else {
-                        Vec::new()
+            Ok((
+                CloudDossier {
+                    identity: CloudDossierIdentity {
+                        id: principal.clone(),
+                        principal_type: if is_role { "role" } else { "user" }.to_string(),
+                        arn: None,
+                        account: first_acct.clone(),
+                        account_name: first_acct.clone(),
+                        first_seen: first_ms.map(format_epoch_ms_rfc3339),
+                        last_seen: last_ms.map(format_epoch_ms_rfc3339),
+                        created_by: None,
+                        key_age_days: None,
+                        mfa: mfa_state,
+                        mfa_policy_required: false,
+                        console: console_calls > 0,
+                        api_only: console_calls == 0 && events_total > 0,
+                        assumed_roles: assumed_roles.into_iter().collect(),
+                        groups: Vec::new(),
+                        tags: Vec::new(),
+                        user_agents,
+                        ips,
                     },
+                    risk: CloudDossierRisk {
+                        score: risk_score,
+                        band: cloud_risk_band(risk_score).to_string(),
+                        delta: 0,
+                        factors: risk_factors,
+                    },
+                    facets: CloudDossierFacets {
+                        provider: to_dossier_facets(prov_facets),
+                        service: to_dossier_facets(svc_facets),
+                        region: to_dossier_facets(reg_facets),
+                        account: to_dossier_facets(acct_facets),
+                        resource_type: to_dossier_facets(rtype_facets),
+                        change_type: to_dossier_facets(ctype_facets),
+                    },
+                    assume_chain: CloudDossierAssumeChain {
+                        origin_label: principal.clone(),
+                        origin_account: first_acct,
+                        origin_ip,
+                        origin_first_at: first_ms.map(format_epoch_ms_rfc3339),
+                        origin_note: None,
+                        hops: assume_hops,
+                        key_actions,
+                    },
+                    timeline: CloudDossierTimeline {
+                        label: window_label.clone(),
+                        buckets: tl_buckets,
+                        lanes,
+                        points,
+                        markers: Vec::<CloudDossierTimelineMarker>::new(),
+                    },
+                    regions,
+                    top_actions,
+                    top_resources,
+                    auth_posture: CloudDossierAuthPosture {
+                        total_principals: u64::from(events_total > 0),
+                        with_mfa: u64::from(mfa_true > 0 && mfa_false == 0),
+                        without_mfa: u64::from(mfa_false > 0),
+                        privileged_without_mfa: u64::from(priv_no_mfa > 0),
+                        privileged_calls_without_mfa: priv_no_mfa,
+                        console_logins: console_calls,
+                        console_logins_without_mfa: console_no_mfa,
+                        api_key_only_principals: u64::from(console_calls == 0 && events_total > 0),
+                        oldest_key_days: 0,
+                        principals: if events_total > 0 {
+                            vec![CloudDossierPosturePrincipal {
+                                name: principal,
+                                mfa: mfa_state,
+                                privileged: priv_calls > 0,
+                                key_age_days: None,
+                                last_call: last_ms.map(format_epoch_ms_rfc3339),
+                                privileged_calls: priv_calls,
+                                anomaly: priv_no_mfa > 0 || denied_calls > 0,
+                                is_role,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                    error_rate: CloudDossierErrorRate {
+                        events_total,
+                        events_allowed: events_total.saturating_sub(failed_calls),
+                        events_failed: failed_calls,
+                        events_denied: denied_calls,
+                        top_errors,
+                    },
+                    stream,
+                    window_label,
                 },
-                error_rate: CloudDossierErrorRate {
-                    events_total,
-                    events_allowed: events_total.saturating_sub(failed_calls),
-                    events_failed: failed_calls,
-                    events_denied: denied_calls,
-                    top_errors,
-                },
-                stream,
-                window_label,
-            })
+                scan_truncated,
+            ))
         })
         .await
     }
@@ -11543,6 +12667,17 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         tenant_id: Option<&str>,
     ) -> Result<RetroResponse, SearchError> {
+        self.retro_view_for_tenant_with_mode(req, scope, tenant_id, false)
+            .await
+    }
+
+    async fn retro_view_for_tenant_with_mode(
+        self: &Arc<Self>,
+        req: &RetroRequest,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        deep_scan: bool,
+    ) -> Result<RetroResponse, SearchError> {
         req.time_range.validate().map_err(SearchError::from)?;
         // The handler applies the whole AI command policy. This holds for any other caller too:
         // an AI search never makes the server fetch an outside URL.
@@ -11683,7 +12818,7 @@ impl NanoOcsfBackend {
             let total_available_exact = resolved.total_available_exact;
             let source_error = resolved.source_error.clone();
             let unresolved_source = resolved.unresolved_source.clone();
-            let row_budget = effective_retro_view_row_budget();
+            let row_budget = effective_retro_view_row_budget_with_mode(deep_scan);
             let mut rows_capped = false;
             let mut matched_rows: Vec<BTreeMap<String, Value>> = Vec::new();
             if (!active_segs.is_empty() || has_cold) && !scanned_indicators.is_empty() {
@@ -11948,12 +13083,19 @@ impl NanoOcsfBackend {
                 });
             }
             if rows_capped {
+                let message = if deep_scan {
+                    format!(
+                        "Retro IOC full scan reached the {row_budget}-row safety ceiling; hit counts are lower bounds and unmatched indicators cannot be confirmed as zero-hit"
+                    )
+                } else {
+                    format!(
+                        "Retro IOC hunt hit the {row_budget}-row scan budget; hit counts are lower bounds and unmatched indicators cannot be confirmed as zero-hit"
+                    )
+                };
                 retro_warnings.push(nanosiem_core::search::QueryWarningOutput {
                     severity: "warning".to_string(),
                     code: "RETRO_SCAN_TRUNCATED".to_string(),
-                    message: format!(
-                        "Retro IOC hunt hit the {row_budget}-row scan budget; hit counts are lower bounds and unmatched indicators cannot be confirmed as zero-hit"
-                    ),
+                    message,
                     suggestion: Some(
                         "Narrow the time window or hunt fewer indicators per query".to_string(),
                     ),
@@ -12090,6 +13232,7 @@ impl NanoOcsfBackend {
                         rows_truncated: rows_truncated_opt,
                         partial: partial_opt,
                         warnings: warnings_opt,
+                        deep_scan: deep_scan.then_some(true),
                     })
                 }
                 "list" => {
@@ -12177,6 +13320,7 @@ impl NanoOcsfBackend {
                         rows_truncated: rows_truncated_opt,
                         partial: partial_opt,
                         warnings: warnings_opt,
+                        deep_scan: deep_scan.then_some(true),
                     })
                 }
                 _ => {
@@ -12241,6 +13385,7 @@ impl NanoOcsfBackend {
                         rows_truncated: rows_truncated_opt,
                         partial: partial_opt,
                         warnings: warnings_opt,
+                        deep_scan: deep_scan.then_some(true),
                     })
                 }
             }
@@ -17140,8 +18285,8 @@ fn with_time_bounds(
     }
 }
 
-fn clamp_asset_time_range(tr: &TimeRangeInput) -> TimeRangeInput {
-    let max_span = Duration::hours(MAX_ASSET_VIEW_HOURS);
+fn clamp_asset_time_range_hours(tr: &TimeRangeInput, max_hours: i64) -> TimeRangeInput {
+    let max_span = Duration::hours(max_hours);
     if tr.end - tr.start > max_span {
         TimeRangeInput::new(tr.end - max_span, tr.end)
     } else {
@@ -21695,6 +22840,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: ds.map(str::to_string),
+            deep_scan: None,
         };
 
         // --- Tier-B Views ---
@@ -22382,7 +23528,7 @@ mod tests {
 
         // 1. All 5 Cloud Companion endpoints + strict cross-tenant isolation.
         let ov_a = backend
-            .cloud_overview_section_for_tenant(None, None, None, &tr, &open, Some("tenant_a"))
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &open, Some("tenant_a"))
             .await
             .unwrap();
         assert_eq!(ov_a.header.events_total, 3);
@@ -22390,7 +23536,7 @@ mod tests {
         assert_eq!(ov_a.accounts[0].id, "111122223333");
 
         let ov_b = backend
-            .cloud_overview_section_for_tenant(None, None, None, &tr, &open, Some("tenant_b"))
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &open, Some("tenant_b"))
             .await
             .unwrap();
         assert_eq!(ov_b.header.events_total, 1);
@@ -22401,6 +23547,7 @@ mod tests {
                 "alice-admin",
                 None,
                 Some("aws"),
+                None,
                 &CloudDossierFacetFilters::default(),
                 &tr,
                 &open,
@@ -22415,6 +23562,7 @@ mod tests {
         let dossier_b_miss = backend
             .cloud_dossier_for_tenant(
                 "alice-admin",
+                None,
                 None,
                 None,
                 &CloudDossierFacetFilters::default(),
@@ -22637,6 +23785,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let tree_res = backend
             .execute_search_for_tenant(&tree_req, &open, Some("tenant_a"))
@@ -22687,6 +23836,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("risk".to_string()),
+            deep_scan: None,
         };
         let risk_a = backend
             .execute_search_for_tenant(&risk_req, &open, Some("tenant_a"))
@@ -23698,11 +24848,11 @@ mod f040_investigation_finding_scope_tests {
     use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
     use serde_json::json;
 
-    fn finding(ts: i64, rand: u64, origin: &str) -> OcsfRecord {
+    fn finding(ts: i64, rand: u64, origin: &str, title: &str) -> OcsfRecord {
         let payload = json!({
             "class_uid": 2004,
             "severity": "critical",
-            "finding_info": { "uid": format!("f-{rand}"), "title": "Payroll exfil" },
+            "finding_info": { "uid": format!("f-{rand}"), "title": title },
             "cloud": { "provider": "aws", "account": { "uid": "111122223333" } },
             "actor": { "user": { "name": "ceo" } },
             "unmapped": { "origin_source_types": [origin] }
@@ -23721,16 +24871,59 @@ mod f040_investigation_finding_scope_tests {
         }
     }
 
-    #[test]
-    fn f040_investigation_scan_hides_findings_from_denied_origin_sources() {
+    #[tokio::test]
+    async fn f040_investigation_scan_hides_findings_from_denied_origin_sources() {
         let dir = std::env::temp_dir().join(format!("nano_f040_{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let now = Utc::now();
         let ts = (now - Duration::minutes(5)).timestamp_millis();
         let coord = ManifestCoordinator::open(&dir).unwrap();
+        // Cloud API activity row from `hr_payroll` so the unrestricted cloud overview
+        // treats `hr_payroll` as an active scanned cloud source while `restricted` denies it.
+        let payroll_cloud_payload = json!({
+            "class_uid": 6003,
+            "activity_id": 2,
+            "status_id": 1,
+            "status": "Success",
+            "metadata": { "log_source": "hr_payroll" },
+            "cloud": { "provider": "aws", "region": "us-east-1", "account": { "uid": "111122223333" } },
+            "api": { "service": { "name": "payroll" }, "operation": "ExportPayroll" },
+            "actor": { "user": { "name": "ceo" } }
+        });
+        let payroll_cloud = OcsfRecord {
+            id: mint_uuidv8(ts - 10, 6003, 2, 99),
+            event_time_ms: ts - 10,
+            ingest_time_ms: ts - 9,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: deterministic_source_type_id("hr_payroll"),
+            source_type: "hr_payroll".to_string(),
+            wire_bytes: serde_json::to_vec(&payroll_cloud_payload).unwrap().len(),
+            payload: payroll_cloud_payload,
+            matched_rule_ids: Vec::new(),
+        };
+        let (cloud_meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("cloud.seg"),
+            vec![payroll_cloud],
+            WriterConfig {
+                segment_id: "cloud".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&cloud_meta, "cloud.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
         let (meta, _) = write_segment_atomic_with_sidecar(
             &dir.join("sig.seg"),
-            vec![finding(ts, 1, "hr_payroll"), finding(ts + 1, 2, "aws_cloudtrail")],
+            vec![
+                finding(ts, 1, "hr_payroll", "Payroll exfil"),
+                finding(ts + 1, 2, "aws_cloudtrail", "CloudTrail exfil"),
+            ],
             WriterConfig {
                 segment_id: "sig".to_string(),
                 ..Default::default()
@@ -23743,64 +24936,65 @@ mod f040_investigation_finding_scope_tests {
         let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
         let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
 
-        let uid = |rows: &[BTreeMap<String, Value>]| -> Vec<String> {
-            let mut v: Vec<String> = rows
-                .iter()
-                .filter_map(|r| {
-                    r.get("finding_info.uid")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| {
-                            r.get("finding_info")
-                                .and_then(|f| f.get("uid"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                })
-                .collect();
-            v.sort();
-            v
-        };
-
-        // Unrestricted caller with detections:view sees both findings (no regression).
+        // NAN-6308 / NAN-6524: `scan_cloud_rows_for_tenant_sync` unconditionally excludes
+        // `class_uid = 2004` findings even for an unrestricted caller.
         let open = ScopeSet::unrestricted();
-        let (rows, _) = backend
-            .scan_cloud_rows_for_tenant_sync(Some("class_uid=2004"), &tr, None, None, None, &open, None, 100)
+        let (raw_rows, _) = backend
+            .scan_cloud_rows_for_tenant_sync(
+                Some("class_uid=2004"),
+                &tr,
+                None,
+                None,
+                None,
+                &open,
+                None,
+                100,
+            )
             .unwrap();
-        assert_eq!(rows.len(), 2, "unrestricted investigation view keeps findings");
+        assert!(
+            raw_rows.is_empty(),
+            "cloud log scanner must never return class_uid=2004 findings"
+        );
 
-        // Source-restricted caller: the finding derived from the denied source is hidden.
+        // Guarded `cloud_overview_section_for_tenant` anomaly feed enforces f040 origin hiding:
+        // 1. Unrestricted caller with detections:view sees both findings.
+        let ov_open = backend
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &open, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ov_open.anomalies.len(),
+            2,
+            "unrestricted cloud overview keeps both cloud findings: {:?}",
+            ov_open.anomalies
+        );
+
+        // 2. Source-restricted caller: the finding derived from denied `hr_payroll` is hidden,
+        //    while `aws_cloudtrail` remains visible.
         let restricted = ScopeSet::from_denied(["hr_payroll".to_string()].into_iter().collect());
-        let (rows, _) = backend
-            .scan_cloud_rows_for_tenant_sync(
-                Some("class_uid=2004"),
-                &tr,
-                None,
-                None,
-                None,
-                &restricted,
-                None,
-                100,
-            )
+        let ov_restricted = backend
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &restricted, None)
+            .await
             .unwrap();
-        assert_eq!(rows.len(), 1, "denied-origin finding must not leak: {:?}", uid(&rows));
-        assert!(!uid(&rows).contains(&"f-1".to_string()));
+        assert_eq!(
+            ov_restricted.anomalies.len(),
+            1,
+            "denied-origin finding must not leak: {:?}",
+            ov_restricted.anomalies
+        );
+        assert_eq!(ov_restricted.anomalies[0].title, "CloudTrail exfil");
 
-        // Caller without detections:view sees no findings at all.
+        // 3. Caller without detections:view sees no findings at all.
         let no_detections = ScopeSet::unrestricted().with_signals_denied(true);
-        let (rows, _) = backend
-            .scan_cloud_rows_for_tenant_sync(
-                Some("class_uid=2004"),
-                &tr,
-                None,
-                None,
-                None,
-                &no_detections,
-                None,
-                100,
-            )
+        let ov_no_det = backend
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &no_detections, None)
+            .await
             .unwrap();
-        assert!(rows.is_empty(), "findings need detections:view");
+        assert!(
+            ov_no_det.anomalies.is_empty(),
+            "findings need detections:view: {:?}",
+            ov_no_det.anomalies
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -24257,6 +25451,7 @@ mod tuning_rollup_and_truncation_tests {
             async_mode: false,
             priority: None,
             dataset: Some("signals".to_string()),
+            deep_scan: None,
         };
         let parsed = nanosiem_core::parse_query("*").unwrap();
         let resp = backend
@@ -24342,6 +25537,7 @@ mod tuning_rollup_and_truncation_tests {
                 async_mode: false,
                 priority: None,
                 dataset: Some(dataset_kind.to_string()),
+                deep_scan: None,
             };
             let parsed = nanosiem_core::parse_query(query_str).unwrap();
             let resp = backend
@@ -24391,6 +25587,7 @@ mod tuning_rollup_and_truncation_tests {
             async_mode: false,
             priority: None,
             dataset: Some("signals".to_string()),
+            deep_scan: None,
         };
         let parsed = nanosiem_core::parse_query("*").unwrap();
         let resp = backend
@@ -24456,6 +25653,7 @@ mod tuning_rollup_and_truncation_tests {
                 async_mode: false,
                 priority: None,
                 dataset: Some(dataset_kind.to_string()),
+                deep_scan: None,
             };
             let parsed = nanosiem_core::parse_query("*").unwrap();
             let err = backend
@@ -24521,6 +25719,7 @@ mod tuning_rollup_and_truncation_tests {
             async_mode: false,
             priority: None,
             dataset: Some(ds.to_string()),
+            deep_scan: None,
         };
         let star_parsed = nanosiem_core::parse_query("*").unwrap();
 
@@ -24799,6 +25998,7 @@ mod tuning_rollup_and_truncation_tests {
             async_mode: false,
             priority: None,
             dataset: Some("signals".to_string()),
+            deep_scan: None,
         };
         let star_parsed = nanosiem_core::parse_query("*").unwrap();
         let scope = ScopeSet::unrestricted();
@@ -25696,6 +26896,7 @@ mod tuning_rollup_and_truncation_tests {
             async_mode: false,
             priority: None,
             dataset: Some("risk".to_string()),
+            deep_scan: None,
         };
 
         let open_scope = ScopeSet::unrestricted();
@@ -25844,6 +27045,7 @@ mod tuning_rollup_and_truncation_tests {
             async_mode: false,
             priority: None,
             dataset: (dataset_kind == "risk").then(|| "risk".to_string()),
+            deep_scan: None,
         };
 
         // 1. With ZERO denied (`audit`) findings in the 7d window, restricted `dataset=risk` and
@@ -27141,6 +28343,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let search_resp = backend
             .execute_retro_view_search_for_tenant(&search_req, &parsed, &scope, None)
@@ -27464,10 +28667,12 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let cloud_info = CloudCommandInfo {
             group_by: CloudGroupBy::Resource,
             show_mfa: false,
+            provider: None,
             account: None,
             principal: None,
         };
@@ -27505,7 +28710,7 @@ mod nan6140_cutover_tests {
 
         // 3. `/api/search/cloud-overview` counts ONLY the 4 cloud rows (zero AD 3002 pollution).
         let overview = backend
-            .cloud_overview_section_for_tenant(None, None, None, &tr, &scope, None)
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &scope, None)
             .await
             .unwrap();
         assert_eq!(overview.header.events_total, 4);
@@ -27524,6 +28729,7 @@ mod nan6140_cutover_tests {
         let dossier = backend
             .cloud_dossier_for_tenant(
                 "alice",
+                None,
                 None,
                 None,
                 &CloudDossierFacetFilters::default(),
@@ -27740,6 +28946,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_user = backend
             .execute_retro_view_search_for_tenant(&req_user, &parsed_user, &scope, None)
@@ -27837,6 +29044,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_io = backend
             .execute_retro_view_search_for_tenant(&req_io, &parsed_io, &scope, None)
@@ -28348,6 +29556,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let cloud_resp = backend
             .execute_cloud_view_search_for_tenant(
@@ -28355,6 +29564,7 @@ mod nan6140_cutover_tests {
                 &CloudCommandInfo {
                     group_by: CloudGroupBy::Resource,
                     show_mfa: false,
+                    provider: None,
                     account: None,
                     principal: None,
                 },
@@ -28391,6 +29601,7 @@ mod nan6140_cutover_tests {
         let dossier = backend
             .cloud_dossier_for_tenant(
                 "alice",
+                None,
                 None,
                 None,
                 &CloudDossierFacetFilters::default(),
@@ -28973,6 +30184,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // (1) `class_uid=3002 user.name="alice.secops" | lateral` -> preserves cross-class
@@ -29015,17 +30227,24 @@ mod nan6140_cutover_tests {
                 || k.contains("seg_1007")),
             "* | cloud MUST NOT open 4001/4003/1007 remote segments, read: {cloud_reads:?}"
         );
-        // CRE P1-10: multi-class `class_set` (`class_hint == None`) MUST NOT drop explicit non-cloud
-        // classes via `!is_cloud_row_ocsf(&row)`!
+        // NAN-6524: `| cloud` unconditionally restricts scans to `OCSF_CLOUD_CLASSES`
+        // (intersecting any user `class_uid` filter) so non-cloud classes (`4001`, `2004`, `2099`)
+        // can never be opened or probed via cloud base-query filters.
+        let _ = store.take_read_keys();
         let cloud_multi_resp = backend
             .execute_search(&mk_req("(class_uid=6003 OR class_uid=4001) | cloud"), &scope)
             .await
             .unwrap();
+        let cloud_multi_reads = store.take_read_keys();
         assert_eq!(cloud_multi_resp.display_type, Some(DisplayType::Cloud));
         assert_eq!(
             cloud_multi_resp.results[0]["_cloud_pagination"]["total_count"],
-            json!(2),
-            "multi-class explicit class_set | cloud must preserve both 6003 and 4001 rows"
+            json!(1),
+            "multi-class (6003 OR 4001) | cloud must keep cloud 6003 and exclude non-cloud 4001"
+        );
+        assert!(
+            !cloud_multi_reads.iter().any(|k| k.contains("seg_4001")),
+            "multi-class | cloud MUST NOT open non-cloud seg_4001, read: {cloud_multi_reads:?}"
         );
 
         // (3) `class_uid=1007 device.hostname="wkstn-01" | baseline window=7d` -> Fable P2-2:
@@ -29753,6 +30972,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -30136,6 +31356,7 @@ mod nan6140_cutover_tests {
             async_mode: false,
             priority: None,
             dataset: Some("signals".to_string()),
+            deep_scan: None,
         };
 
         // A. `dc(source_type) AS origin_sources` reports 2 distinct origins (not constant 1)!
@@ -30876,7 +32097,7 @@ mod nan6140_cutover_tests {
         let scope = ScopeSet::unrestricted();
 
         let overview = backend
-            .cloud_overview_section_for_tenant(None, None, None, &tr, &scope, None)
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &scope, None)
             .await
             .unwrap();
         assert_eq!(overview.header.events_total, 82);
@@ -30925,6 +32146,7 @@ mod nan6140_cutover_tests {
                 "principal-1",
                 None,
                 None,
+                None,
                 &CloudDossierFacetFilters::default(),
                 &tr,
                 &scope,
@@ -30956,6 +32178,568 @@ mod nan6140_cutover_tests {
                 .all(|ev| ev.error_code.as_deref() != Some("200")),
             "HTTP 200 must never appear as stream error_code"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nan_6510_nano_store_deep_scan_lane_and_cap_guards() {
+        use nanosiem_core::search::service::deep_scan::{
+            DEEP_NANO_ASSET_EVENTS_SCAN_CAP, DEEP_NANO_BASELINE_LOOKBACK_CAP,
+            DEEP_NANO_LATERAL_HOP_SCAN_CAP, DEEP_NANO_RETRO_VIEW_ROW_BUDGET,
+        };
+
+        let now = Utc::now();
+        let make_req = |deep_scan: Option<bool>| SearchRequest {
+            query: r#"device.hostname="web-01" | asset"#.to_string(),
+            time_range: TimeRangeInput::new(now - Duration::days(7), now),
+            limit: None,
+            offset: None,
+            include_sql: None,
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: true,
+            priority: None,
+            dataset: None,
+            deep_scan,
+        };
+
+        // Only `SearchLane::HeavyLongHaul` + `Some(true)` activates deep scan.
+        assert!(!is_deep_scan_active(&make_req(Some(true)), SearchLane::Interactive));
+        assert!(!is_deep_scan_active(&make_req(Some(true)), SearchLane::Priority0));
+        assert!(!is_deep_scan_active(&make_req(None), SearchLane::HeavyLongHaul));
+        assert!(!is_deep_scan_active(&make_req(Some(false)), SearchLane::HeavyLongHaul));
+        assert!(is_deep_scan_active(&make_req(Some(true)), SearchLane::HeavyLongHaul));
+
+        // Interactive vs deep-scan bounded caps across views (Multi-VM & Single-VM).
+        let asset_int = effective_view_scan_cap(
+            ASSET_EVENTS_SCAN_CAP,
+            ASSET_EVENTS_MULTI_VM_SCAN_CAP,
+            DEEP_NANO_ASSET_EVENTS_SCAN_CAP,
+            true,
+            false,
+        );
+        let asset_deep = effective_view_scan_cap(
+            ASSET_EVENTS_SCAN_CAP,
+            ASSET_EVENTS_MULTI_VM_SCAN_CAP,
+            DEEP_NANO_ASSET_EVENTS_SCAN_CAP,
+            true,
+            true,
+        );
+        assert_eq!(asset_int, ASSET_EVENTS_MULTI_VM_SCAN_CAP);
+        assert_eq!(asset_deep, DEEP_NANO_ASSET_EVENTS_SCAN_CAP);
+        assert!(asset_deep > asset_int);
+
+        let lat_deep = effective_view_scan_cap(
+            20_000,
+            10_000,
+            DEEP_NANO_LATERAL_HOP_SCAN_CAP,
+            true,
+            true,
+        );
+        assert_eq!(lat_deep, DEEP_NANO_LATERAL_HOP_SCAN_CAP);
+
+        let base_deep = effective_view_scan_cap(
+            100_000,
+            10_000,
+            DEEP_NANO_BASELINE_LOOKBACK_CAP,
+            true,
+            true,
+        );
+        assert_eq!(base_deep, DEEP_NANO_BASELINE_LOOKBACK_CAP);
+
+        // Asset window clamp lifts from 6h -> 72h while staying bounded (7d -> 72h).
+        let wide = TimeRangeInput::new(now - Duration::days(7), now);
+        let clamped_int = clamp_asset_time_range_hours(&wide, 6);
+        let clamped_deep = clamp_asset_time_range_hours(&wide, 72);
+        assert_eq!((clamped_int.end - clamped_int.start).num_hours(), 6);
+        assert_eq!((clamped_deep.end - clamped_deep.start).num_hours(), 72);
+
+        // Retro row budget lifts cleanly under deep_scan when no test override is active.
+        let _guard = TEST_RETRO_OVERRIDE_LOCK.lock().unwrap();
+        TEST_RETRO_VIEW_ROW_BUDGET_OVERRIDE.store(0, Ordering::Relaxed);
+        assert_eq!(effective_retro_view_row_budget_with_mode(false), RETRO_VIEW_ROW_BUDGET);
+        assert_eq!(
+            effective_retro_view_row_budget_with_mode(true),
+            DEEP_NANO_RETRO_VIEW_ROW_BUDGET
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_overview_and_dossier_base_query_scoping_audit_exclusion_and_anomaly_filtering() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_cloud_scope_6524_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_ms = 1_770_100_000_000i64;
+
+        let mut cloud_6003: Vec<OcsfRecord> = Vec::new();
+        // 1. mizan_cloud 6003 event with explicit account
+        cloud_6003.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 1_000, 6003, 1, 1),
+            event_time_ms: base_ms + 1_000,
+            ingest_time_ms: base_ms + 1_000,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "mizan_cloud".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 6003,
+                "activity_id": 3,
+                "status_id": 1,
+                "status": "Success",
+                "metadata": { "log_source": "mizan_cloud" },
+                "cloud": { "provider": "azure", "region": "eastus", "account": { "uid": "sub-mizan-1" } },
+                "api": { "service": { "name": "microsoft.graph" }, "operation": "UpdateRoleAssignment" },
+                "actor": { "user": { "name": "sarah@mizan.example" } }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 2. mizan_cloud 6003 event with EMPTY account -> bucketed under synthetic "default"
+        cloud_6003.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 2_000, 6003, 1, 2),
+            event_time_ms: base_ms + 2_000,
+            ingest_time_ms: base_ms + 2_000,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "mizan_cloud".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 6003,
+                "activity_id": 2,
+                "status_id": 1,
+                "status": "Success",
+                "metadata": { "log_source": "mizan_cloud" },
+                "cloud": { "provider": "azure", "region": "eastus" },
+                "api": { "service": { "name": "entra.directory" }, "operation": "ListUsers" },
+                "actor": { "user": { "name": "sarah@mizan.example" } }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 3. Another cloud source (aws_cloudtrail) that must be excluded when base_query scopes to mizan_cloud
+        cloud_6003.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 3_000, 6003, 2, 3),
+            event_time_ms: base_ms + 3_000,
+            ingest_time_ms: base_ms + 3_000,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 2,
+            source_type: "aws_cloudtrail".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 6003,
+                "activity_id": 1,
+                "status_id": 1,
+                "status": "Success",
+                "metadata": { "log_source": "aws_cloudtrail" },
+                "cloud": { "provider": "aws", "region": "us-east-1", "account": { "uid": "123456789012" } },
+                "api": { "service": { "name": "iam" }, "operation": "CreateAccessKey" },
+                "actor": { "user": { "name": "sarah@mizan.example" } }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 4. Internal nano audit event (`source_type="audit"`, `cloud.provider="nano"`)
+        cloud_6003.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 4_000, 6003, 3, 4),
+            event_time_ms: base_ms + 4_000,
+            ingest_time_ms: base_ms + 4_000,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 3,
+            source_type: "audit".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 6003,
+                "activity_id": 3,
+                "status_id": 1,
+                "status": "Success",
+                "metadata": { "log_source": "audit" },
+                "cloud": { "provider": "nano" },
+                "api": { "service": { "name": "settings" }, "operation": "update_settings" },
+                "actor": { "user": { "name": "dan@nano.rs" } }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+
+        let mut auth_3002: Vec<OcsfRecord> = Vec::new();
+        // 5. Entra ID 3002 sign-in under mizan_cloud (`metadata.product.name="Entra ID"`, no `api.service.name`)
+        auth_3002.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 5_000, 3002, 1, 5),
+            event_time_ms: base_ms + 5_000,
+            ingest_time_ms: base_ms + 5_000,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "mizan_cloud".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 3002,
+                "activity_id": 1,
+                "status_id": 2,
+                "status": "Failure",
+                "status_code": "AADSTS50053",
+                "metadata": { "log_source": "mizan_cloud", "product": { "name": "Entra ID" } },
+                "cloud": { "provider": "azure", "region": "eastus", "account": { "uid": "sub-mizan-1" } },
+                "user": { "name": "sarah@mizan.example" }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 6. Internal nano auth audit event (`source_type="audit"`, `cloud.provider="nano"`)
+        auth_3002.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 6_000, 3002, 3, 6),
+            event_time_ms: base_ms + 6_000,
+            ingest_time_ms: base_ms + 6_000,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 3,
+            source_type: "audit".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 3002,
+                "activity_id": 1,
+                "status_id": 1,
+                "status": "Success",
+                "metadata": { "log_source": "audit" },
+                "cloud": { "provider": "nano" },
+                "api": { "service": { "name": "auth" }, "operation": "login" },
+                "user": { "name": "dan@nano.rs" }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+
+        let mut findings_2004: Vec<OcsfRecord> = Vec::new();
+        // 7. Endpoint/host 2004 finding (windows_sysmon / ws06 / curl.exe) -> MUST be excluded!
+        findings_2004.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 7_000, 2004, 4, 7),
+            event_time_ms: base_ms + 7_000,
+            ingest_time_ms: base_ms + 7_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "signals".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "high",
+                "finding_info": {
+                    "uid": "f-endpoint-1",
+                    "title": "Suspicious curl.exe on ws06",
+                    "data_sources": ["windows_sysmon"]
+                },
+                "observables": [{ "name": "device.hostname", "value": "ws06", "type": "Hostname", "type_id": 1 }]
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 8. Cloud 2004 finding originating from `mizan_cloud` with principal in `observables` and account/service in `evidences`
+        findings_2004.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 8_000, 2004, 4, 8),
+            event_time_ms: base_ms + 8_000,
+            ingest_time_ms: base_ms + 8_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "signals".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "critical",
+                "finding_info": {
+                    "uid": "f-mizan-1",
+                    "title": "Entra Role Escalation",
+                    "data_sources": ["mizan_cloud"]
+                },
+                "observables": [{ "name": "actor.user.name", "value": "sarah@mizan.example", "type": "User Name", "type_id": 4 }],
+                "evidences": [{
+                    "data": {
+                        "source_type": "mizan_cloud",
+                        "cloud": { "provider": "azure", "account": { "uid": "sub-mizan-1" } },
+                        "api": { "service": { "name": "microsoft.graph" } }
+                    }
+                }]
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 9. AWS CloudTrail 2004 finding -> included in unscoped overview, EXCLUDED when base_query scopes to mizan_cloud
+        findings_2004.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 9_000, 2004, 4, 9),
+            event_time_ms: base_ms + 9_000,
+            ingest_time_ms: base_ms + 9_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "signals".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "medium",
+                "finding_info": {
+                    "uid": "f-aws-1",
+                    "title": "AWS IAM Access Key Created",
+                    "data_sources": ["aws_cloudtrail"]
+                },
+                "unmapped": {
+                    "hunt": { "entity_value": "aws-ops", "entity_type": "user" }
+                }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 10. Endpoint `windows_sysmon` 2004 finding sharing cloud principal `sarah@mizan.example`
+        //     -> MUST be excluded even in unscoped overview (P1-1: non-cloud origin rejects shared-user leakage!).
+        findings_2004.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 10_000, 2004, 4, 10),
+            event_time_ms: base_ms + 10_000,
+            ingest_time_ms: base_ms + 10_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "signals".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "high",
+                "finding_info": {
+                    "uid": "f-endpoint-shared-user",
+                    "title": "Sysmon PowerShell by sarah",
+                    "data_sources": ["windows_sysmon"]
+                },
+                "observables": [{ "name": "actor.user.name", "value": "sarah@mizan.example", "type": "User Name", "type_id": 4 }]
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 11. Internal nano `audit` 2004 finding -> EXCLUDED by default, INCLUDED when `metadata.log_source="audit"` (P1-1).
+        findings_2004.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 11_000, 2004, 4, 11),
+            event_time_ms: base_ms + 11_000,
+            ingest_time_ms: base_ms + 11_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "signals".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "medium",
+                "finding_info": {
+                    "uid": "f-nano-audit",
+                    "title": "Internal SIEM Settings Changed",
+                    "data_sources": ["audit"]
+                },
+                "cloud": { "provider": "nano" },
+                "actor": { "user": { "name": "dan@nano.rs" } }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 12. Origin-less finding with only a shared username (no cloud metadata) -> EXCLUDED under explicit source filter (P1-1).
+        findings_2004.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 12_000, 2004, 4, 12),
+            event_time_ms: base_ms + 12_000,
+            ingest_time_ms: base_ms + 12_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "signals".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 2004,
+                "severity": "low",
+                "finding_info": {
+                    "uid": "f-originless-user",
+                    "title": "Originless Host Alert for sarah"
+                },
+                "user": { "name": "sarah@mizan.example" }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        for (name, recs) in [
+            ("seg_6003", cloud_6003),
+            ("seg_3002", auth_3002),
+            ("seg_2004", findings_2004),
+        ] {
+            let fname = format!("{name}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                dir.join(&fname),
+                recs,
+                WriterConfig {
+                    segment_id: name.to_string(),
+                    tenant_id: "default".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, "l0"), None)
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(base_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(base_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // A. Unscoped `| cloud`: excludes internal nano audit logs & findings (`dan@nano.rs`,
+        //    `settings`, `auth`) and excludes endpoint `windows_sysmon` findings (even when they
+        //    share principal `sarah@mizan.example`!).
+        let ov_all = backend
+            .cloud_overview_section_for_tenant(None, None, None, None, &tr, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(ov_all.header.events_total, 4, "3 mizan_cloud + 1 aws_cloudtrail, 0 nano audit");
+        assert!(
+            ov_all.header.providers.iter().all(|p| p.id != "nano"),
+            "internal nano audit provider must be excluded by default: {:?}",
+            ov_all.header.providers
+        );
+        assert!(
+            ov_all.risky_principals.iter().all(|p| p.id != "dan@nano.rs"),
+            "internal nano audit principal must be excluded by default"
+        );
+        assert!(
+            ov_all.anomalies.iter().all(|a| !a.title.contains("ws06")
+                && !a.title.contains("Sysmon PowerShell")
+                && !a.title.contains("Internal SIEM")),
+            "endpoint and internal audit findings must not appear in unscoped cloud overview: {:?}",
+            ov_all.anomalies
+        );
+
+        // B. Scoped `metadata.log_source="mizan_cloud" | cloud`: keeps ONLY mizan_cloud events & findings.
+        let ov_mizan = backend
+            .cloud_overview_section_for_tenant(
+                None,
+                None,
+                None,
+                Some(r#"metadata.log_source="mizan_cloud" | cloud"#),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ov_mizan.header.events_total, 3, "only the 3 mizan_cloud events");
+        assert!(ov_mizan.header.providers.iter().all(|p| p.id == "azure"));
+        assert_eq!(ov_mizan.anomalies.len(), 1, "only the mizan_cloud finding");
+        assert_eq!(ov_mizan.anomalies[0].title, "Entra Role Escalation");
+        assert_eq!(
+            ov_mizan.anomalies[0].principal.as_deref(),
+            Some("sarah@mizan.example")
+        );
+        assert_eq!(
+            ov_mizan.anomalies[0].account.as_deref(),
+            Some("sub-mizan-1")
+        );
+        assert_eq!(
+            ov_mizan.anomalies[0].service.as_deref(),
+            Some("microsoft.graph")
+        );
+        assert_eq!(ov_mizan.header.open_alerts.critical, 1);
+        assert_eq!(ov_mizan.header.open_alerts.high, 0);
+
+        // C. Explicit `account="default"` scopes cleanly to rows with empty `cloud.account.uid`
+        //    AND excludes findings bound to a real non-default account (`sub-mizan-1`)!
+        let ov_default_acct = backend
+            .cloud_overview_section_for_tenant(
+                None,
+                None,
+                Some("default"),
+                Some(r#"metadata.log_source="mizan_cloud""#),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ov_default_acct.header.events_total, 1,
+            "account=default must match the mizan_cloud row with empty cloud.account.uid"
+        );
+        assert_eq!(ov_default_acct.service_health[0].id, "entra.directory");
+        assert!(
+            ov_default_acct
+                .anomalies
+                .iter()
+                .all(|a| a.title != "Entra Role Escalation"),
+            "account=default must exclude findings bound to real account sub-mizan-1: {:?}",
+            ov_default_acct.anomalies
+        );
+
+        // D. Explicit `metadata.log_source="audit"` opts IN to internal nano audit events & findings!
+        let ov_audit = backend
+            .cloud_overview_section_for_tenant(
+                None,
+                None,
+                None,
+                Some(r#"metadata.log_source="audit""#),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ov_audit.header.events_total, 2, "explicit audit query returns the 2 audit events");
+        assert!(
+            ov_audit
+                .anomalies
+                .iter()
+                .any(|a| a.title == "Internal SIEM Settings Changed"),
+            "explicit audit query must include internal audit finding: {:?}",
+            ov_audit.anomalies
+        );
+
+        // F. P2-2: non-Where pipeline stages (e.g. `| stats count`) are rejected, not silently dropped.
+        let stage_err = backend
+            .cloud_overview_section_for_tenant(
+                None,
+                None,
+                None,
+                Some(r#"metadata.log_source="mizan_cloud" | stats count"#),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .expect_err("non-Where stage in cloud base query must return BadRequest");
+        assert!(matches!(stage_err, SearchError::BadRequest(_)), "{stage_err:?}");
+
+        // E. Cloud Principal Dossier respects `base_query` (`sarah@mizan.example` exists in BOTH
+        //    mizan_cloud (3) and aws_cloudtrail (1); scoped dossier must return only 3!).
+        let dossier_mizan = backend
+            .cloud_dossier_for_tenant(
+                "sarah@mizan.example",
+                None,
+                None,
+                Some(r#"metadata.log_source="mizan_cloud""#),
+                &CloudDossierFacetFilters::default(),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dossier_mizan.error_rate.events_total, 3,
+            "cloud dossier must respect base_query and exclude aws_cloudtrail event"
+        );
+        assert!(dossier_mizan.facets.provider.iter().all(|p| p.name == "azure"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

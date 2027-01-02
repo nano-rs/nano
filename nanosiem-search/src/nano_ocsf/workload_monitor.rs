@@ -67,7 +67,7 @@ pub const DEFAULT_INTERACTIVE_SCRATCH_SLOTS: u64 = 8;
 pub const MIN_PER_QUERY_SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Floor for the permanent spill-directory lease held by each long-lived `QueryEngine`
-/// (`engine` / `cold_duckdb_p0_engine`, `64 MiB`).
+/// (`engine` / `cold_duckdb_p0_engine` / `heavy_duckdb_engine`, `64 MiB`).
 pub const ENGINE_SPILL_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Ceiling for each permanent long-lived `QueryEngine` DuckDB disk-spill lease (`1 GiB`).
@@ -77,9 +77,9 @@ pub const ENGINE_SPILL_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_ENGINE_SPILL_LEASE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Compute the per-engine permanent DuckDB disk-spill lease (`[64 MiB ..= 1 GiB]`, bounded to
-/// `<= 1/16` of `max_total_scratch_bytes` so both permanent engines together use at most `1/8`
-/// of the scratch volume). The engine's DuckDB `max_temp_directory_size` is pinned 1:1 to this
-/// exact byte count via [`format_duckdb_size`].
+/// `<= 1/16` of `max_total_scratch_bytes` so all three permanent engines together use at most
+/// `3/16` of the scratch volume). The engine's DuckDB `max_temp_directory_size` is pinned 1:1
+/// to this exact byte count via [`format_duckdb_size`].
 pub fn engine_spill_lease_bytes_for_scratch(max_total_scratch_bytes: u64) -> u64 {
     let sixteenth = align_scratch_bytes(max_total_scratch_bytes / 16);
     sixteenth.clamp(ENGINE_SPILL_LEASE_BYTES, MAX_ENGINE_SPILL_LEASE_BYTES)

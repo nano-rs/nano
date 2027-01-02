@@ -1631,6 +1631,7 @@ impl NanoOcsfBackend {
             display_type: Some(display_type),
             column_order,
             truncated,
+            deep_scan: None,
         })
     }
 }
@@ -2368,6 +2369,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("spans".to_string()),
+            deep_scan: None,
         };
         let span_resp = backend
             .execute_search(&span_req, &ScopeSet::unrestricted())
@@ -2392,6 +2394,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("metrics".to_string()),
+            deep_scan: None,
         };
         let metric_resp = backend
             .execute_search(&metric_req, &ScopeSet::unrestricted())
@@ -2738,6 +2741,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("spans".to_string()),
+            deep_scan: None,
         };
         let tb_spans_resp = backend
             .execute_otel_spans_dataset_for_tenant_sync(
@@ -3202,6 +3206,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("spans".to_string()),
+            deep_scan: None,
         };
 
         let cancel = super::super::agentlane::AgentLaneCancelToken::new();

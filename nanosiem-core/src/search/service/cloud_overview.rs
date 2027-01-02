@@ -17,11 +17,13 @@ use super::lateral::{source_scope_bound_predicate, SourceScopedClient};
 use super::SearchService;
 use crate::auth::ScopeSet;
 use crate::extensions::CloudRiskProvider;
-use crate::query::TimeRange;
+use crate::query::{
+    parse_query, Command, Comparator, PrettyPrint, Query, SearchExpr, TimeRange, Value as QueryValue,
+};
 use crate::risk::{EntityRiskSummary, RiskFilter, RiskTimeWindow};
 use crate::search::{parse_clickhouse_error, SearchError};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 // ============================================================================
 // Response types — mirror nanosiem-web/src/lib/api/types.ts CloudOverview*
@@ -369,10 +371,692 @@ fn window_label(time_range: &TimeRange) -> String {
 }
 
 // ============================================================================
+// Shared cloud base-query normalization & scope helpers (NAN-6524)
+// ============================================================================
+
+/// Find the byte index of the first top-level pipe (`|`, not `||`) outside
+/// quotes, comments, regex literals, and `[...]` subsearch brackets.
+fn find_first_top_level_pipe(q: &str) -> Option<usize> {
+    let bytes = q.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut in_glued_unmapped = false;
+    let mut in_regex = false;
+    let mut bracket_depth = 0usize;
+
+    while i < len {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+
+        if let Some(qch) = quote {
+            if in_glued_unmapped && c == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if c == qch {
+                quote = None;
+                in_glued_unmapped = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_regex {
+            if c == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if c == b'/' {
+                in_regex = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if c == b'/' && at_boundary && next == Some(b'/') {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && at_boundary && next == Some(b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+
+        if c == b'"' || c == b'\'' {
+            let prefix = &q[..i];
+            in_glued_unmapped = c == b'"'
+                && prefix.ends_with('.')
+                && prefix[..prefix.len() - 1]
+                    .rsplit(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '(' | '[' | ',' | '|'))
+                    .next()
+                    .is_some_and(|tok| tok == "unmapped" || tok.starts_with("unmapped."));
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+
+        if c == b'/' {
+            let before = q[..i].trim_end();
+            if before.ends_with('=') {
+                // Scan ahead to verify closing `/` on the same line.
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < len {
+                    let ch = bytes[j];
+                    if ch == b'\n' || ch == b'\r' {
+                        break;
+                    }
+                    if ch == b'\\' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if ch == b'/' {
+                        let mut k = j + 1;
+                        while k < len && matches!(bytes[k], b'i' | b'g' | b'm' | b's' | b'u' | b'y') {
+                            k += 1;
+                        }
+                        closed = k == len
+                            || bytes[k].is_ascii_whitespace()
+                            || matches!(bytes[k], b'|' | b')' | b']');
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    in_regex = true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if c == b'|' && bracket_depth == 0 {
+            if next == Some(b'|') {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn find_cloud_stage_args(q: &str) -> Option<(usize, usize, &str)> {
+    let mut from = 0usize;
+    while let Some(rel) = find_first_top_level_pipe(&q[from..]) {
+        let start = from + rel;
+        let rest = &q[start + 1..];
+        let end = match find_first_top_level_pipe(rest) {
+            Some(next_rel) => start + 1 + next_rel,
+            None => q.len(),
+        };
+        let body = q[start + 1..end].trim();
+        let bytes = body.as_bytes();
+        if bytes.len() >= 5
+            && body[..5].eq_ignore_ascii_case("cloud")
+            && (bytes.len() == 5 || bytes[5].is_ascii_whitespace())
+        {
+            return Some((start, end, body[5..].trim()));
+        }
+        if end >= q.len() {
+            break;
+        }
+        from = end;
+    }
+    None
+}
+
+fn parse_cloud_stage_kv_tokens(args: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = args.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        let key_start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let key = &args[key_start..i];
+        let mut j = i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if !key.is_empty() && j < len && bytes[j] == b'=' {
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len {
+                break;
+            }
+            let val = if bytes[j] == b'"' || bytes[j] == b'\'' {
+                let qch = bytes[j];
+                let v_start = j + 1;
+                let mut k = v_start;
+                while k < len && bytes[k] != qch {
+                    k += 1;
+                }
+                let raw = &args[v_start..k];
+                i = (k + 1).min(len);
+                raw.replace("\\\\", "\\")
+            } else {
+                let v_start = j;
+                let mut k = v_start;
+                while k < len && !bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                i = k;
+                args[v_start..k].to_string()
+            };
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push((key.to_ascii_lowercase(), trimmed));
+            }
+        } else {
+            // Skip positional or unrecognized token.
+            if i == key_start {
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let qch = bytes[i];
+                    i += 1;
+                    while i < len && bytes[i] != qch {
+                        i += 1;
+                    }
+                    i = (i + 1).min(len);
+                } else {
+                    while i < len && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract `(provider, account)` scope hints from an inline `| cloud ...` stage, if present.
+pub fn extract_cloud_stage_scope(raw: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(q) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let Some((_, _, args)) = find_cloud_stage_args(q) else {
+        return (None, None);
+    };
+    let mut provider = None;
+    let mut account = None;
+    for (k, v) in parse_cloud_stage_kv_tokens(args) {
+        match k.as_str() {
+            "provider" => provider = Some(v),
+            "account" => account = Some(v),
+            _ => {}
+        }
+    }
+    (provider, account)
+}
+
+fn strip_cloud_ast(query: &Query) -> Query {
+    match query {
+        Query::Search(expr) => Query::Search(expr.clone()),
+        Query::Piped { source, command } => {
+            if matches!(command, Command::Cloud { .. }) {
+                strip_cloud_ast(source)
+            } else {
+                // If an earlier stage already had `| cloud`, stop at that boundary.
+                let stripped_src = strip_cloud_ast(source);
+                if contains_cloud_stage(source) {
+                    stripped_src
+                } else {
+                    Query::Piped {
+                        source: Box::new(stripped_src),
+                        command: command.clone(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn contains_cloud_stage(query: &Query) -> bool {
+    match query {
+        Query::Search(_) => false,
+        Query::Piped { source, command } => {
+            matches!(command, Command::Cloud { .. }) || contains_cloud_stage(source)
+        }
+    }
+}
+
+fn is_match_all_query(query: &Query) -> bool {
+    match query {
+        Query::Search(SearchExpr::Keyword(kw)) => {
+            let t = kw.trim();
+            t.is_empty() || t == "*"
+        }
+        Query::Search(SearchExpr::Group(inner)) => is_match_all_query(&Query::Search((**inner).clone())),
+        _ => false,
+    }
+}
+
+/// Split a leading inline `dataset=<name>` selector (e.g. `dataset=signals`, `dataset=risk`,
+/// `dataset=deviations`, `dataset=logs`) so `parse_query` + `pretty_print` in
+/// [`normalize_cloud_base_query`] never rewrites `dataset=signals foo` into
+/// `dataset="signals" AND foo` (which would hide the selector from `check_dataset_access`
+/// and `resolve_dataset_selector`).
+fn split_leading_dataset_selector(q: &str) -> Option<(String, &str)> {
+    let trimmed = q.trim_start();
+    let rest = trimmed
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("dataset="))
+        .map(|_| &trimmed[8..])?;
+    let name_len = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    if name_len == 0 {
+        return None;
+    }
+    let (name, tail) = rest.split_at(name_len);
+    if !(tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with('|')) {
+        return None;
+    }
+    let lc = name.to_ascii_lowercase();
+    let recognized = crate::query::Dataset::from_selector_strict(&lc).is_some()
+        || lc == "deviations"
+        || lc == "deviation";
+    if !recognized {
+        return None;
+    }
+    Some((lc, tail.trim()))
+}
+
+/// Normalize an optional cloud base nPL query string:
+/// - strips any `| cloud ...` stage (and trailing stages after it),
+/// - preserves any leading `dataset=<name>` selector verbatim so downstream dataset RBAC
+///   and non-`logs` dataset rejection always see it,
+/// - returns `None` for empty / `"*"` / `"search *"`,
+/// - canonicalizes via `parse_query` + `PrettyPrint` when parseable so cache keys
+///   match across equivalent inputs (e.g. `metadata.log_source="mizan_cloud"` vs
+///   `metadata.log_source="mizan_cloud" | cloud`).
+pub fn normalize_cloud_base_query(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed == "*" || trimmed.eq_ignore_ascii_case("search *") {
+        return None;
+    }
+
+    // Strip any `| cloud ...` stage lexically first so bare `| cloud` or native spool syntax
+    // (`icontains` / `elem(...)`) still strips cleanly even if `parse_query` rejects it.
+    let pre_cloud = match find_cloud_stage_args(trimmed) {
+        Some((start, _, _)) => trimmed[..start].trim(),
+        None => trimmed,
+    };
+    if pre_cloud.is_empty() || pre_cloud == "*" || pre_cloud.eq_ignore_ascii_case("search *") {
+        return None;
+    }
+
+    let (dataset_prefix, body) = match split_leading_dataset_selector(pre_cloud) {
+        Some((ds, tail)) => (Some(ds), tail),
+        None => (None, pre_cloud),
+    };
+
+    let normalized_body = if body.is_empty() || body == "*" || body.eq_ignore_ascii_case("search *") {
+        None
+    } else {
+        let parse_input = if body.starts_with('|') {
+            format!("* {body}")
+        } else {
+            body.to_string()
+        };
+        if let Ok(ast) = parse_query(&parse_input) {
+            let stripped = strip_cloud_ast(&ast);
+            if is_match_all_query(&stripped) {
+                None
+            } else {
+                let printed = stripped.pretty_print();
+                let p = printed.trim();
+                if p.is_empty() || p == "*" {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            }
+        } else {
+            Some(body.to_string())
+        }
+    };
+
+    match (dataset_prefix, normalized_body) {
+        (Some(ds), Some(b)) if ds == "logs" => Some(b),
+        (Some(ds), None) if ds == "logs" => None,
+        (Some(ds), Some(b)) => Some(format!("dataset={ds} {b}")),
+        (Some(ds), None) => Some(format!("dataset={ds}")),
+        (None, b) => b,
+    }
+}
+
+fn is_source_field_name(field: &str) -> bool {
+    field.eq_ignore_ascii_case("source_type")
+        || field.eq_ignore_ascii_case("metadata.log_source")
+        || field.eq_ignore_ascii_case("sourcetype")
+}
+
+fn is_provider_field_name(field: &str) -> bool {
+    field.eq_ignore_ascii_case("cloud.provider") || field.eq_ignore_ascii_case("cloud_provider")
+}
+
+fn query_value_as_str(v: &QueryValue) -> Option<&str> {
+    match v {
+        QueryValue::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn expr_targets_audit(expr: &SearchExpr, negated: bool) -> bool {
+    match expr {
+        SearchExpr::FieldFilter { field, op, value } => {
+            let positive = matches!(
+                op,
+                Comparator::Eq
+                    | Comparator::Like
+                    | Comparator::Contains
+                    | Comparator::StartsWith
+                    | Comparator::EndsWith
+                    | Comparator::Regex
+            );
+            let negative = matches!(
+                op,
+                Comparator::Ne
+                    | Comparator::NotLike
+                    | Comparator::NotContains
+                    | Comparator::NotStartsWith
+                    | Comparator::NotEndsWith
+                    | Comparator::NotRegex
+            );
+            let is_positive = (!negated && positive) || (negated && negative);
+            if !is_positive {
+                return false;
+            }
+            if let Some(s) = query_value_as_str(value) {
+                let s = s.trim();
+                if is_source_field_name(field) && s.eq_ignore_ascii_case("audit") {
+                    return true;
+                }
+                if is_provider_field_name(field) && s.eq_ignore_ascii_case("nano") {
+                    return true;
+                }
+            }
+            false
+        }
+        SearchExpr::InList {
+            field,
+            values,
+            negated: list_negated,
+        } => {
+            if negated ^ *list_negated {
+                return false;
+            }
+            values.iter().any(|v| {
+                query_value_as_str(v).is_some_and(|s| {
+                    let s = s.trim();
+                    (is_source_field_name(field) && s.eq_ignore_ascii_case("audit"))
+                        || (is_provider_field_name(field) && s.eq_ignore_ascii_case("nano"))
+                })
+            })
+        }
+        SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+            expr_targets_audit(l, negated) || expr_targets_audit(r, negated)
+        }
+        SearchExpr::Not(inner) => expr_targets_audit(inner, !negated),
+        SearchExpr::Group(inner) => expr_targets_audit(inner, negated),
+        _ => false,
+    }
+}
+
+/// Returns `true` only when the caller explicitly requested internal nano audit logs
+/// (`source_type="audit"`, `metadata.log_source="audit"`, or `provider="nano"` / `cloud.provider="nano"`).
+/// When `false`, Cloud Overview / Cloud Dossier exclude internal SIEM audit events so internal
+/// logins never pollute cloud security posture.
+pub fn query_explicitly_targets_audit(base_query: Option<&str>, provider: Option<&str>) -> bool {
+    if provider.is_some_and(|p| p.trim().eq_ignore_ascii_case("nano")) {
+        return true;
+    }
+    let Some(q) = normalize_cloud_base_query(base_query) else {
+        return false;
+    };
+    let Ok(ast) = parse_query(&q) else {
+        return false;
+    };
+    fn walk_query(ast: &Query) -> bool {
+        match ast {
+            Query::Search(expr) => expr_targets_audit(expr, false),
+            Query::Piped { source, command } => {
+                walk_query(source)
+                    || matches!(command, Command::Where { condition } if expr_targets_audit(condition, false))
+            }
+        }
+    }
+    walk_query(&ast)
+}
+
+/// Extract explicit positive `metadata.log_source` / `source_type` constraints from
+/// `expr`. Returns `None` when unconstrained, `Some(set)` when constrained to `set`
+/// (`AND` intersects; `OR` unions only when both branches constrain). An empty
+/// `Some(∅)` represents a contradictory filter such as `source_type="a" AND source_type="b"`.
+fn collect_explicit_source_filters_expr(expr: &SearchExpr) -> Option<BTreeSet<String>> {
+    match expr {
+        SearchExpr::FieldFilter {
+            field,
+            op: Comparator::Eq,
+            value,
+        } if is_source_field_name(field) => {
+            let s = query_value_as_str(value)?;
+            let lc = s.trim().to_ascii_lowercase();
+            if lc.is_empty() || lc.contains('*') || lc.contains('?') {
+                return None;
+            }
+            Some(BTreeSet::from([lc]))
+        }
+        SearchExpr::InList {
+            field,
+            values,
+            negated: false,
+        } if is_source_field_name(field) => {
+            let mut set = BTreeSet::new();
+            for v in values {
+                let s = query_value_as_str(v)?;
+                let lc = s.trim().to_ascii_lowercase();
+                if lc.is_empty() || lc.contains('*') || lc.contains('?') {
+                    return None;
+                }
+                set.insert(lc);
+            }
+            Some(set)
+        }
+        SearchExpr::And(l, r) => match (
+            collect_explicit_source_filters_expr(l),
+            collect_explicit_source_filters_expr(r),
+        ) {
+            (Some(ls), Some(rs)) => Some(ls.intersection(&rs).cloned().collect()),
+            (Some(s), None) | (None, Some(s)) => Some(s),
+            (None, None) => None,
+        },
+        SearchExpr::Or(l, r) => match (
+            collect_explicit_source_filters_expr(l),
+            collect_explicit_source_filters_expr(r),
+        ) {
+            (Some(mut ls), Some(rs)) => {
+                ls.extend(rs);
+                Some(ls)
+            }
+            _ => None,
+        },
+        SearchExpr::Group(inner) => collect_explicit_source_filters_expr(inner),
+        _ => None,
+    }
+}
+
+/// Extract explicit positive `metadata.log_source` / `source_type` values from `base_query`
+/// (lowercased).
+/// - `None`: `base_query` does not constrain log sources.
+/// - `Some(vec)`: log sources are constrained to `vec` (empty `Some(vec![])` indicates
+///   contradictory `AND`ed source filters that cannot match any finding).
+pub fn extract_explicit_source_filters(base_query: Option<&str>) -> Option<Vec<String>> {
+    let q = normalize_cloud_base_query(base_query)?;
+    let ast = parse_query(&q).ok()?;
+
+    // Walk forward from root Search through leading `| where` stages, stopping at any
+    // non-Where command so post-`eval`/`stats` clauses do not corrupt source constraints.
+    let mut stages = Vec::new();
+    let mut cur = &ast;
+    let root_expr = loop {
+        match cur {
+            Query::Search(expr) => break expr,
+            Query::Piped { source, command } => {
+                stages.push(command);
+                cur = source;
+            }
+        }
+    };
+    stages.reverse();
+
+    let mut constraint = collect_explicit_source_filters_expr(root_expr);
+    for cmd in stages {
+        let Command::Where { condition } = cmd else {
+            break;
+        };
+        if let Some(next) = collect_explicit_source_filters_expr(condition) {
+            constraint = Some(match constraint {
+                Some(prev) => prev.intersection(&next).cloned().collect(),
+                None => next,
+            });
+        }
+    }
+    constraint.map(|s| s.into_iter().collect())
+}
+
+fn extract_filter_search_expr(ast: &Query) -> Result<Option<SearchExpr>, SearchError> {
+    let mut stages = Vec::new();
+    let mut cur = ast;
+    let root_expr = loop {
+        match cur {
+            Query::Search(expr) => break expr,
+            Query::Piped { source, command } => {
+                stages.push(command);
+                cur = source;
+            }
+        }
+    };
+    stages.reverse();
+
+    let mut combined = if is_match_all_query(&Query::Search(root_expr.clone())) {
+        None
+    } else {
+        Some(root_expr.clone())
+    };
+    for cmd in stages {
+        match cmd {
+            Command::Where { condition } => {
+                combined = match combined {
+                    Some(prev) => Some(SearchExpr::And(
+                        Box::new(SearchExpr::Group(Box::new(prev))),
+                        Box::new(SearchExpr::Group(Box::new(condition.clone()))),
+                    )),
+                    None => Some(condition.clone()),
+                };
+            }
+            _ => {
+                return Err(SearchError::ParseError(
+                    "Cloud base queries only support search and where filter expressions"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(combined)
+}
+
+// ============================================================================
 // Public entry
 // ============================================================================
 
 impl SearchService {
+    /// Compile an optional cloud base nPL query string into a parameterized-safe
+    /// ClickHouse SQL boolean predicate under the caller's `ScopeSet`.
+    pub(crate) fn compile_cloud_base_query_sql(
+        &self,
+        query_filter: Option<&str>,
+        scope: &ScopeSet,
+    ) -> Result<Option<String>, SearchError> {
+        let Some(norm) = normalize_cloud_base_query(query_filter) else {
+            return Ok(None);
+        };
+        super::check_dataset_access(scope, None, &norm)?;
+        if let Some((ds, _)) = split_leading_dataset_selector(&norm) {
+            if !ds.eq_ignore_ascii_case("logs") {
+                return Err(SearchError::ParseError(
+                    "Cloud views only query the logs dataset".to_string(),
+                ));
+            }
+        }
+        let (without_ds, resolved_ds) =
+            crate::search::query_processing::resolve_dataset_selector(&norm, None)?;
+        if resolved_ds
+            .as_deref()
+            .is_some_and(|d| !d.eq_ignore_ascii_case("logs"))
+        {
+            return Err(SearchError::ParseError(
+                "Cloud views only query the logs dataset".to_string(),
+            ));
+        }
+        let scoped =
+            crate::search::query_processing::ScopedQuery::parse(&without_ds, scope.deny_set())?;
+        super::validate_query_field_names(scoped.query(), self.active_profile.as_ref())?;
+        let Some(expr) = extract_filter_search_expr(scoped.query())? else {
+            return Ok(None);
+        };
+        let generator = self.sql_generator(crate::query::GeneratorScope::viewer(scope));
+        let raw_pred = generator
+            .generate_search_expr(&expr)
+            .map_err(|e| SearchError::SqlGenError(e.to_string()))?;
+        let trimmed = raw_pred.trim();
+        if trimmed.is_empty() || trimmed == "1 = 1" {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::search::execution::escape_question_marks_in_strings(trimmed),
+        ))
+    }
+
     /// NAN-1801: this aggregate builds its own hand-rolled SQL over `logs` /
     /// `signals` (it does NOT go through the nPL source-scope injection), so
     /// the caller's `ScopeSet` is threaded down here and its deny-set
@@ -383,11 +1067,19 @@ impl SearchService {
         &self,
         provider_filter: Option<&str>,
         account_filter: Option<&str>,
+        query_filter: Option<&str>,
         time_range: &TimeRange,
         scope: &ScopeSet,
     ) -> Result<CloudOverview, SearchError> {
-        self.query_cloud_overview_section(None, provider_filter, account_filter, time_range, scope)
-            .await
+        self.query_cloud_overview_section(
+            None,
+            provider_filter,
+            account_filter,
+            query_filter,
+            time_range,
+            scope,
+        )
+        .await
     }
 
     /// NAN-3077: one card group of the Cloud overview (see
@@ -399,6 +1091,7 @@ impl SearchService {
         section: Option<&str>,
         provider_filter: Option<&str>,
         account_filter: Option<&str>,
+        query_filter: Option<&str>,
         time_range: &TimeRange,
         scope: &ScopeSet,
     ) -> Result<CloudOverview, SearchError> {
@@ -458,6 +1151,37 @@ impl SearchService {
         let resource_name_col = profile.udm_column_sql("resource_name").map(|_| resource_tuple.name.clone());
         let resource_type_col = profile.udm_column_sql("resource_type").map(|_| resource_tuple.ty.clone());
 
+        // Resolve optional base nPL query predicate (NAN-6524) + default exclusion
+        // of internal nano audit logs unless explicitly targeted.
+        let normalized_base_query = normalize_cloud_base_query(query_filter);
+        let base_query_pred =
+            self.compile_cloud_base_query_sql(normalized_base_query.as_deref(), scope)?;
+        let base_query_and = base_query_pred
+            .as_deref()
+            .map(|pred| format!("\n              AND ({pred})"))
+            .unwrap_or_default();
+        let include_internal_audit =
+            query_explicitly_targets_audit(normalized_base_query.as_deref(), provider_filter);
+        let audit_exclude_and = if include_internal_audit {
+            String::new()
+        } else {
+            let mut terms = vec!["lower(source_type) != 'audit'".to_string()];
+            if let Some(ref col) = cloud_provider_col {
+                terms.push(format!("lower({col}) != 'nano'"));
+            }
+            format!("\n              AND {}", terms.join(" AND "))
+        };
+        let audit_exclude_l_and = if include_internal_audit {
+            String::new()
+        } else {
+            let mut terms = vec!["lower(l.source_type) != 'audit'".to_string()];
+            if let Some(ref col) = cloud_provider_col {
+                // sql-lint: allow(profile column constant)
+                terms.push(format!("lower(l.{col}) != 'nano'"));
+            }
+            format!("\n              AND {}", terms.join(" AND "))
+        };
+
         // The provider/account filters can only apply when the schema actually
         // has the gating column; otherwise drop the clause (and its bind).
         let provider_filter_active = provider_filter
@@ -468,12 +1192,30 @@ impl SearchService {
             .filter(|a| !a.is_empty())
             .is_some()
             && cloud_account_id_col.is_some();
+        let account_is_default = account_filter
+            .map(str::trim)
+            .is_some_and(|a| a.eq_ignore_ascii_case("default"));
         let provider_clause = match (&cloud_provider_col, provider_filter_active) {
             (Some(col), true) => format!(" AND lower({col}) = lower(?)"),
             _ => String::new(),
         };
+        let provider_clause_l = match (&cloud_provider_col, provider_filter_active) {
+            // sql-lint: allow(profile column constant)
+            (Some(col), true) => format!("\n              AND lower(l.{col}) = lower(?)"),
+            _ => String::new(),
+        };
         let account_clause = match (&cloud_account_id_col, account_filter_active) {
+            (Some(col), true) if account_is_default => format!(" AND ({col} = ? OR {col} = '')"),
             (Some(col), true) => format!(" AND {col} = ?"),
+            _ => String::new(),
+        };
+        let account_clause_l = match (&cloud_account_id_col, account_filter_active) {
+            // sql-lint: allow(profile column constant)
+            (Some(col), true) if account_is_default => {
+                format!("\n              AND (l.{col} = ? OR l.{col} = '')")
+            }
+            // sql-lint: allow(profile column constant)
+            (Some(col), true) => format!("\n              AND l.{col} = ?"),
             _ => String::new(),
         };
         let extra_bind = |q: clickhouse::query::Query| -> clickhouse::query::Query {
@@ -557,6 +1299,7 @@ impl SearchService {
             }
         };
         let accounts_expr = match &cloud_account_id_col {
+            Some(col) if account_is_default => format!("uniq(if({col} = '', 'default', {col}))"),
             Some(col) => format!("uniqIf({col}, {col} != '')"),
             None => "toUInt64(0)".to_string(),
         };
@@ -577,10 +1320,10 @@ impl SearchService {
                 {principals_expr} AS principals,
                 {regions_expr} AS regions
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {cloud_scope_predicate}
               {provider_clause}
-              {account_clause}{scope_and}"#,
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}"#,
         );
         // Provider breakdown — only meaningful when the schema maps
         // `cloud_provider`. When unmapped we hand the executor a no-result query
@@ -589,10 +1332,10 @@ impl SearchService {
             Some(col) => format!(
                 r#"SELECT lower({col}) AS provider, count() AS cnt
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {col} != ''
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY provider
             ORDER BY cnt DESC
             LIMIT 5"#,
@@ -600,9 +1343,9 @@ impl SearchService {
             None => format!(
                 r#"SELECT '' AS provider, count() AS cnt
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY provider
             LIMIT 0"#,
             ),
@@ -632,6 +1375,16 @@ impl SearchService {
                 let provider_inner = cloud_provider_col.as_deref().unwrap_or("''");
                 let region_inner = cloud_region_col.as_deref().unwrap_or("''");
                 let principal_inner = user_col.as_deref().unwrap_or("''");
+                let account_proj = if account_is_default {
+                    format!("if({acct} = '', 'default', {acct})")
+                } else {
+                    acct.clone()
+                };
+                let non_empty_acct_gate = if account_is_default {
+                    String::new()
+                } else {
+                    format!("\n                  AND {acct} != ''")
+                };
                 format!(
                     r#"SELECT
                 account_id,
@@ -641,16 +1394,15 @@ impl SearchService {
                 uniqIf(region_v, region_v != '') AS regions,
                 argMaxIf(principal_v, cnt, principal_v != '') AS top_principal
             FROM (
-                SELECT {acct} AS account_id,
+                SELECT {account_proj} AS account_id,
                        {provider_inner} AS provider_raw,
                        {region_inner} AS region_v,
                        {principal_inner} AS principal_v,
                        count() AS cnt
                 FROM {logs_table}
-                PREWHERE timestamp BETWEEN ? AND ?
-                  AND {acct} != ''
+                WHERE timestamp BETWEEN ? AND ?{non_empty_acct_gate}
                   {provider_clause}
-                  {account_clause}{scope_and}
+                  {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
                 GROUP BY account_id, provider_raw, region_v, principal_v
             )
             GROUP BY account_id, provider
@@ -662,9 +1414,9 @@ impl SearchService {
                 r#"SELECT '' AS account_id, '' AS provider, count() AS events,
                 toUInt64(0) AS principals, toUInt64(0) AS regions, '' AS top_principal
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY account_id, provider
             LIMIT 0"#,
             ),
@@ -696,11 +1448,11 @@ impl SearchService {
                 count() AS events,
                 toString(max(timestamp)) AS last_seen
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {user} != ''
               {principal_provider_gate}
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY principal{group_account}
             ORDER BY events DESC
             LIMIT {TOP_PRINCIPALS_LIMIT}"#,
@@ -710,9 +1462,9 @@ impl SearchService {
                 r#"SELECT '' AS principal, '' AS account_id, count() AS events,
                 '' AS last_seen
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY principal, account_id
             LIMIT 0"#,
             ),
@@ -725,26 +1477,37 @@ impl SearchService {
         // Cross-account timeline is keyed on `cloud_account_id`; without it there
         // are no lanes to plot, so emit a zero-row shape.
         let timeline_sql = match &cloud_account_id_col {
-            Some(acct) => format!(
-                r#"SELECT
-                {acct} AS account_id,
+            Some(acct) => {
+                let account_proj = if account_is_default {
+                    format!("if({acct} = '', 'default', {acct})")
+                } else {
+                    acct.clone()
+                };
+                let non_empty_acct_gate = if account_is_default {
+                    String::new()
+                } else {
+                    format!("\n              AND {acct} != ''")
+                };
+                format!(
+                    r#"SELECT
+                {account_proj} AS account_id,
                 toUInt32(intDiv(toUnixTimestamp(timestamp) - {timeline_unix_start}, {timeline_bucket_secs})) AS bucket,
                 count() AS events
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
-              AND {acct} != ''
+            WHERE timestamp BETWEEN ? AND ?{non_empty_acct_gate}
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY account_id, bucket
             HAVING bucket < {TIMELINE_BUCKETS}
             ORDER BY events DESC"#,
-            ),
+                )
+            }
             None => format!(
                 r#"SELECT '' AS account_id, toUInt32(0) AS bucket, count() AS events
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY account_id, bucket
             LIMIT 0"#,
             ),
@@ -795,10 +1558,10 @@ impl SearchService {
                 {errors_expr} AS errors,
                 {top_error_expr} AS top_error
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {svc} != ''
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY service
             ORDER BY events DESC
             LIMIT {TOP_SERVICES_LIMIT}"#,
@@ -806,9 +1569,9 @@ impl SearchService {
             None => format!(
                 r#"SELECT '' AS service, count() AS events, toUInt64(0) AS errors, '' AS top_error
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY service
             LIMIT 0"#,
             ),
@@ -821,19 +1584,19 @@ impl SearchService {
                 toUInt32(intDiv(toUnixTimestamp(timestamp) - {timeline_unix_start}, {trend_bucket_secs})) AS bucket,
                 count() AS events
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {svc} != ''
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY service, bucket
             HAVING bucket < {SERVICE_TREND_BUCKETS}"#,
             ),
             None => format!(
                 r#"SELECT '' AS service, toUInt32(0) AS bucket, count() AS events
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY service, bucket
             LIMIT 0"#,
             ),
@@ -911,10 +1674,17 @@ impl SearchService {
                     if let Some(col) = &resource_name_col {
                         terms.push(format!("{col} != ''"));
                     }
-                    if terms.is_empty() {
+                    let mut where_parts: Vec<String> = Vec::new();
+                    if !terms.is_empty() {
+                        where_parts.push(format!("({})", terms.join(" OR ")));
+                    }
+                    if let Some(ref pred) = base_query_pred {
+                        where_parts.push(format!("({pred})"));
+                    }
+                    if where_parts.is_empty() {
                         String::new()
                     } else {
-                        format!("WHERE {}", terms.join(" OR "))
+                        format!("WHERE {}", where_parts.join(" AND "))
                     }
                 };
                 // Project the DECODED change_type label (string) — under OCSF the
@@ -937,7 +1707,7 @@ impl SearchService {
             PREWHERE timestamp BETWEEN ? AND ?{change_kind_filter}
               AND {svc} != ''
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{audit_exclude_and}{scope_and}
             {resource_filter}
             ORDER BY timestamp DESC
             LIMIT {TOP_CHANGES_LIMIT}"#,
@@ -947,9 +1717,9 @@ impl SearchService {
                 r#"SELECT toString(timestamp) AS ts, '' AS service, '' AS kind,
                 '' AS account_id, '' AS actor, '' AS action, '' AS target, '' AS target_type
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {provider_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             ORDER BY timestamp DESC
             LIMIT 0"#,
             ),
@@ -998,8 +1768,32 @@ impl SearchService {
         // The matched event's timestamp is copied from the log into the signal,
         // so bounding both to the same window keeps the result identical while
         // cutting parts read from 349/349 to just the window's partitions.
-        let anomalies_sql = format!(
-            r#"SELECT
+        let anomalies_sql = if let Some(ref pred) = base_query_pred {
+            format!(
+                r#"SELECT
+                toString(s.id) AS id,
+                toString(s.timestamp) AS ts,
+                s.severity AS severity,
+                s.rule_name AS rule_name,
+                s.risk_entity AS principal,
+                {anomaly_account_outer},
+                {anomaly_service_outer},
+                s.metadata AS metadata
+            FROM (
+                SELECT *
+                FROM {logs_table}
+                WHERE timestamp BETWEEN ? AND ?
+                  AND ({pred}){audit_exclude_and}{scope_and}
+            ) AS l
+            INNER JOIN {signals_table} AS s ON s.matched_log_id = l.id
+            WHERE s.timestamp BETWEEN ? AND ?
+              AND {anomaly_cloud_predicate}{provider_clause_l}{account_clause_l}
+            ORDER BY s.timestamp DESC
+            LIMIT {ANOMALIES_LIMIT}"#,
+            )
+        } else {
+            format!(
+                r#"SELECT
                 toString(s.id) AS id,
                 toString(s.timestamp) AS ts,
                 s.severity AS severity,
@@ -1012,10 +1806,11 @@ impl SearchService {
             INNER JOIN {signals_table} AS s ON s.matched_log_id = l.id
             WHERE l.timestamp BETWEEN ? AND ?
               AND s.timestamp BETWEEN ? AND ?
-              AND {anomaly_cloud_predicate}{anomaly_scope_and}
+              AND {anomaly_cloud_predicate}{audit_exclude_l_and}{provider_clause_l}{account_clause_l}{anomaly_scope_and}
             ORDER BY s.timestamp DESC
             LIMIT {ANOMALIES_LIMIT}"#,
-        );
+            )
+        };
 
         // --- Kick off queries in parallel -----------------------------------
         // Every subquery uses the same `fetch_rows` JSONEachRow path — the
@@ -1096,14 +1891,16 @@ impl SearchService {
             "cloud_overview.changes",
         );
         let anomalies_fut = fetch_rows(
-            clickhouse
-                .query(&anomalies_sql)
-                // Two ranges: the `l` (logs, probe) bound then the `s` (signals,
-                // build) bound — order matches the `?` placeholders above.
-                .bind(start_str.clone())
-                .bind(end_str.clone())
-                .bind(start_str.clone())
-                .bind(end_str.clone()),
+            extra_bind(
+                clickhouse
+                    .query(&anomalies_sql)
+                    // Two ranges: the `l` (logs, probe) bound then the `s` (signals,
+                    // build) bound — order matches the `?` placeholders above.
+                    .bind(start_str.clone())
+                    .bind(end_str.clone())
+                    .bind(start_str.clone())
+                    .bind(end_str.clone()),
+            ),
             "cloud_overview.anomalies",
         );
 
@@ -1859,5 +2656,118 @@ mod f009_detections_view_tests {
         assert!(anomalies.is_empty());
         let open = count_open_alerts(&anomalies);
         assert_eq!(format!("{open:?}"), format!("{:?}", CloudOverviewOpenAlerts::default()));
+    }
+
+    #[tokio::test]
+    async fn cloud_base_query_normalization_and_audit_detection() {
+        assert_eq!(normalize_cloud_base_query(None), None);
+        assert_eq!(normalize_cloud_base_query(Some("")), None);
+        assert_eq!(normalize_cloud_base_query(Some("*")), None);
+        assert_eq!(normalize_cloud_base_query(Some("| cloud")), None);
+        assert_eq!(
+            normalize_cloud_base_query(Some(r#"* | cloud account="sub-1""#)),
+            None
+        );
+
+        let a = normalize_cloud_base_query(Some(r#"metadata.log_source="mizan_cloud""#));
+        let b = normalize_cloud_base_query(Some(
+            r#"metadata.log_source="mizan_cloud" | cloud account="sub-1" provider=azure"#,
+        ));
+        assert!(a.is_some());
+        assert_eq!(a, b);
+
+        assert_eq!(
+            extract_cloud_stage_scope(Some(
+                r#"metadata.log_source="mizan_cloud" | cloud provider=azure account="sub-1""#
+            )),
+            (Some("azure".to_string()), Some("sub-1".to_string()))
+        );
+
+        assert!(!query_explicitly_targets_audit(None, None));
+        assert!(!query_explicitly_targets_audit(
+            Some(r#"metadata.log_source="mizan_cloud""#),
+            None
+        ));
+        assert!(!query_explicitly_targets_audit(
+            Some(r#"metadata.log_source!="audit""#),
+            None
+        ));
+        assert!(!query_explicitly_targets_audit(
+            Some(r#"metadata.log_source="azure_audit""#),
+            None
+        ));
+        assert!(query_explicitly_targets_audit(
+            Some(r#"metadata.log_source="audit""#),
+            None
+        ));
+        assert!(query_explicitly_targets_audit(
+            Some(r#"source_type="audit""#),
+            None
+        ));
+        assert!(query_explicitly_targets_audit(
+            Some(r#"cloud.provider="nano""#),
+            None
+        ));
+        assert!(query_explicitly_targets_audit(None, Some("nano")));
+
+        assert_eq!(
+            extract_explicit_source_filters(Some(r#"metadata.log_source="mizan_cloud""#)),
+            Some(vec!["mizan_cloud".to_string()])
+        );
+        assert_eq!(
+            extract_explicit_source_filters(Some(
+                r#"metadata.log_source="aws_cloudtrail" OR source_type="mizan_cloud""#
+            )),
+            Some(vec!["aws_cloudtrail".to_string(), "mizan_cloud".to_string()])
+        );
+        // P2-3: ANDed source filters intersect (contradictory filters yield Some([])).
+        assert_eq!(
+            extract_explicit_source_filters(Some(
+                r#"metadata.log_source="mizan_cloud" AND source_type="aws_cloudtrail""#
+            )),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            extract_explicit_source_filters(Some(
+                r#"metadata.log_source IN ("mizan_cloud", "aws_cloudtrail") | where source_type="mizan_cloud""#
+            )),
+            Some(vec!["mizan_cloud".to_string()])
+        );
+        assert_eq!(extract_explicit_source_filters(Some(r#"cloud.region="eastus""#)), None);
+
+        // P2-1: non-Where pipeline stages (eval/stats) are rejected, not silently dropped.
+        let svc = super::super::npl_golden_corpus_tests::sql_only_service("ocsf");
+        let err = svc
+            .compile_cloud_base_query_sql(
+                Some(r#"metadata.log_source="mizan_cloud" | eval x=1 | where x=1"#),
+                &ScopeSet::unrestricted(),
+            )
+            .expect_err("eval stage in cloud base query must be rejected");
+        assert!(matches!(err, SearchError::ParseError(_)), "{err:?}");
+
+        let ds_err = svc
+            .compile_cloud_base_query_sql(
+                Some(r#"dataset=signals rule_name="test""#),
+                &ScopeSet::unrestricted(),
+            )
+            .expect_err("non-logs dataset must be rejected");
+        assert!(matches!(ds_err, SearchError::ParseError(_)), "{ds_err:?}");
+
+        let forbidden_err = svc
+            .compile_cloud_base_query_sql(
+                Some(r#"dataset=signals rule_name="test""#),
+                &ScopeSet::unrestricted().with_signals_denied(true),
+            )
+            .expect_err("signals without detections:view must return Forbidden");
+        assert!(matches!(forbidden_err, SearchError::Forbidden(_)), "{forbidden_err:?}");
+
+        let ok_pred = svc
+            .compile_cloud_base_query_sql(
+                Some(r#"metadata.log_source="mizan_cloud" | where status="Failure""#),
+                &ScopeSet::unrestricted(),
+            )
+            .expect("valid search + where base query")
+            .expect("non-empty SQL predicate");
+        assert!(ok_pred.contains("mizan_cloud"), "{ok_pred}");
     }
 }

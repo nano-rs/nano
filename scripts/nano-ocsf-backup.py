@@ -64,6 +64,7 @@ DIR_MODE_PRIVATE = 0o700
 FILE_MODE_PRIVATE = 0o600
 
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+OCI_NAMESPACE_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
 REGION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 TRANSIENT_S3_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -1511,7 +1512,17 @@ def _s3_config_from_namespace(
     endpoint = getattr(args, f"{attr_prefix}endpoint", None) or os.environ.get("NANO_COLD_TIER_ENDPOINT", "")
     region = getattr(args, f"{attr_prefix}region", None) or os.environ.get("NANO_COLD_TIER_REGION", "us-east-1")
     if not endpoint:
-        endpoint = f"https://s3.{region}.amazonaws.com"
+        provider = os.environ.get("NANO_COLD_TIER_PROVIDER", "").strip().lower()
+        if provider in ("oci", "oracle", "oracle_cloud", "oracle-cloud"):
+            namespace = os.environ.get("NANO_COLD_TIER_OCI_NAMESPACE", "").strip().lower()
+            if not OCI_NAMESPACE_RE.fullmatch(namespace) or not REGION_RE.fullmatch(region):
+                raise BackupError(
+                    f"--{flag_prefix}bucket on an Oracle Cloud install needs --{flag_prefix}endpoint, or "
+                    "NANO_COLD_TIER_OCI_NAMESPACE (from `oci os ns get`) and NANO_COLD_TIER_REGION"
+                )
+            endpoint = f"https://{namespace}.compat.objectstorage.{region}.oraclecloud.com"
+        else:
+            endpoint = f"https://s3.{region}.amazonaws.com"
     prefix = getattr(args, f"{attr_prefix}prefix", None) or ""
 
     access_key = getattr(args, f"{attr_prefix}access_key", None) or ""

@@ -433,7 +433,7 @@ pub enum Command {
     },
     /// cloud command: create a cloud-centric investigation view with faceted summaries
     /// Syntax: | cloud [by=provider|account|region|service|resource] [show_mfa=true]
-    ///                 [principal=<id>] [account=<id>]
+    ///                 [provider=<id>] [principal=<id>] [account=<id>]
     /// Example: cloud_provider=aws | cloud
     /// Example: cloud_service=iam | cloud by=account show_mfa=true
     /// Example: | cloud principal=contractor-acme       -- NAN-395 principal dossier
@@ -442,6 +442,8 @@ pub enum Command {
         group_by: CloudGroupBy,
         /// Whether to include MFA usage analysis panel
         show_mfa: bool,
+        /// Optional provider scope ("aws", "gcp", "azure", etc.)
+        provider: Option<String>,
         /// Scope to a single IAM principal (user / role / service-account) —
         /// switches the Search result pane to the principal dossier view.
         /// When None, renders the org-wide cloud overview.

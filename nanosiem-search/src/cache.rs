@@ -205,6 +205,8 @@ struct CachedSearchResponseRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     column_order: &'a Option<Vec<String>>,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deep_scan: &'a Option<bool>,
 }
 
 impl<'a> From<&'a SearchResponse> for CachedSearchResponseRef<'a> {
@@ -223,6 +225,7 @@ impl<'a> From<&'a SearchResponse> for CachedSearchResponseRef<'a> {
             display_type,
             column_order,
             truncated,
+            deep_scan,
         } = resp;
         Self {
             results,
@@ -236,6 +239,7 @@ impl<'a> From<&'a SearchResponse> for CachedSearchResponseRef<'a> {
             display_type,
             column_order,
             truncated: *truncated,
+            deep_scan,
         }
     }
 }
@@ -564,6 +568,9 @@ impl SearchResultCache {
             // cross-dataset cache poisoning.
             request.dataset.as_deref().unwrap_or("logs").as_bytes(),
         ];
+        if request.deep_scan.unwrap_or(false) {
+            components.push(b"ds1");
+        }
         components.extend_from_slice(extra);
         Self::companion_key(prefix, &components, scope)
     }
@@ -1171,6 +1178,7 @@ mod tests {
             display_type: None,
             column_order: None,
             truncated: false,
+            deep_scan: None,
         }
     }
 
@@ -1236,6 +1244,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scope = ScopeSet::unrestricted();
         assert_ne!(
@@ -1272,6 +1281,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: dataset.map(String::from),
+            deep_scan: None,
         };
         // logs (None) vs spans vs metrics are all distinct.
         let scope = ScopeSet::unrestricted();
@@ -1368,6 +1378,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let unrestricted = ScopeSet::unrestricted();
@@ -1445,6 +1456,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let analyst = nanosiem_core::auth::compose_viewer_scope(&ScopeSet::unrestricted(), false);

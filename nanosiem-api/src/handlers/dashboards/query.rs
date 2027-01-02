@@ -539,6 +539,7 @@ fn prepare_piped_panel_request(
         async_mode: false,
         priority: None,
         dataset,
+        deep_scan: None,
     };
 
     // NAN-708 / NAN-712: parse once, reject surface-bound commands and unscoped prevalence.
@@ -615,6 +616,7 @@ fn agentlane_sql_to_search_response(
         display_type: None,
         column_order: (!sql_resp.columns.is_empty()).then_some(sql_resp.columns),
         truncated: sql_truncated,
+        deep_scan: None,
     };
     (resp, sql_truncated)
 }
@@ -2454,6 +2456,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let test_uid = uuid::Uuid::now_v7();
         let (resp, cached, _) = execute_piped_panel_nano_ocsf(
@@ -2788,6 +2791,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let err = run_live_piped_panel_nano_ocsf(
             &nano,
@@ -2948,6 +2952,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scope = ScopeSet::unrestricted();
         let key_priv = dashboard_panel_cache_key(&req, &scope, Some("tenant_a"), true);
@@ -3056,6 +3061,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             }),
             sql_query: None,
             time_range: tr.clone(),
@@ -3169,6 +3175,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scope_all = ScopeSet::unrestricted();
         let scope_denied = ScopeSet::from_denied(["hr_payroll".to_string()].into_iter().collect());
@@ -3299,6 +3306,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let ast = parse_query(&kpi_30d.query).unwrap();
         let (adm_lane, q_lane) =
@@ -3539,6 +3547,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             }),
             sql_query: None,
             time_range: tr,
@@ -3906,6 +3915,7 @@ mod tests {
             display_type: None,
             column_order: None,
             truncated: false,
+            deep_scan: None,
         };
 
         // Enclave-pinned tenant MUST override a conflicting `tenant:<role>` JWT claim.

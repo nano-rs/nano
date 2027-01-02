@@ -30,7 +30,7 @@ use crate::ingest::{
     stamp_record_authoritative_tenant,
 };
 use crate::storage::live_store::DiskPressureStatus;
-use crate::types::{mint_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
+use crate::types::{mint_monotonic_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
 use anyhow::{bail, Context, Result};
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pki_types::pem::PemObject;
@@ -174,8 +174,6 @@ pub const SYSLOG_OCSF_CLASS_UID: u32 = 6002;
 pub const SYSLOG_OCSF_CATEGORY_UID: u32 = 6;
 /// OCSF `activity_id` (`99` = Other).
 pub const SYSLOG_OCSF_ACTIVITY_ID: u32 = 99;
-
-static SYSLOG_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Multi-consumer cooperative cancellation token used for graceful syslog listener shutdown.
 #[derive(Clone)]
@@ -1244,8 +1242,7 @@ pub fn syslog_line_to_ocsf_record_with_tz(
 
     // Build canonical OCSF 1.10.0 syslog record directly.
     let (sev_id, sev_name) = syslog_severity_to_ocsf(parsed.severity);
-    let seq = SYSLOG_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let id_bytes = mint_uuidv8(event_time_ms, SYSLOG_OCSF_CLASS_UID, shard_id, seq);
+    let id_bytes = mint_monotonic_uuidv8(event_time_ms, SYSLOG_OCSF_CLASS_UID, shard_id);
     let uid_str = uuid::Uuid::from_bytes(id_bytes).to_string();
     let source_type_id = registry.source_type_id(SYSLOG_LOG_SOURCE);
 
@@ -1561,7 +1558,7 @@ impl Default for SyslogListenerConfig {
             tcp_framing: resolve_syslog_tcp_framing(),
             max_udp_queued_bytes: configured_syslog_udp_queued_bytes(),
             tenant_id: resolve_syslog_tenant_id(),
-            shard_id: 0,
+            shard_id: crate::types::resolve_ingest_shard_id(),
             pause_gate: Arc::new(IngestPauseGate::new()),
             startup_hydrated: None,
             disk_pressure: None,

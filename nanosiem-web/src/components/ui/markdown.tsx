@@ -2,6 +2,7 @@
 
 import { useCallback, useMemo, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { Link, useHref, useInRouterContext } from 'react-router-dom';
 import remarkGfm from 'remark-gfm';
 import { highlightCode, langLabel, isQueryLang } from '@/lib/syntax-highlight-md';
 import {
@@ -9,6 +10,12 @@ import {
   type MarkdownTransform,
 } from '@/components/ui/markdown-transform-context';
 import { copyText } from '@/lib/clipboard';
+import { getEnclaveBasePath } from '@/lib/enclave-isolation';
+import {
+  classifyMarkdownHref,
+  normalizeInternalMarkdownPath,
+  resolveStandaloneInternalHref,
+} from '@/lib/markdown-links';
 
 /**
  * Disable GFM bare-URL / email autolink literals (`https://…`, `www.…`, `a@b`)
@@ -78,7 +85,28 @@ interface MarkdownProps {
  * Markdown renderer that outputs React elements instead of raw HTML.
  * Replaces the old renderMarkdown() + dangerouslySetInnerHTML pattern.
  */
-export function Markdown({ children, className, onRunQuery, transformChildren }: MarkdownProps) {
+export function Markdown(props: MarkdownProps) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <MarkdownWithRouterBase {...props} />;
+  }
+  return <MarkdownBody {...props} activeBase={getEnclaveBasePath()} useRouterLink={false} />;
+}
+
+/** Reads the router basename once per `<Markdown>` render (only mounted inside a Router). */
+function MarkdownWithRouterBase(props: MarkdownProps) {
+  const routerBase = useHref('/');
+  return <MarkdownBody {...props} activeBase={routerBase} useRouterLink />;
+}
+
+function MarkdownBody({
+  children,
+  className,
+  onRunQuery,
+  transformChildren,
+  activeBase,
+  useRouterLink,
+}: MarkdownProps & { activeBase: string; useRouterLink: boolean }) {
   const codeComponent = useCallback(
     (props: ComponentPropsWithoutRef<'code'>) => <CodeBlock {...props} onRunQuery={onRunQuery} />,
     [onRunQuery],
@@ -94,86 +122,131 @@ export function Markdown({ children, className, onRunQuery, transformChildren }:
     return activeTransform;
   }, [activeTransform]);
 
+  const normalizedBase = activeBase.replace(/\/+$/, '');
+
+  const anchorComponent = useCallback(
+    ({ href, children: linkChildren }: ComponentPropsWithoutRef<'a'>) => {
+      // Only allow same-origin paths and https. Skip entity tokenization
+      // inside the anchor body — EntityChip renders its own <a>, and
+      // nesting anchors is an HTML validity error (React warns in dev).
+      const kind = classifyMarkdownHref(href);
+      if (kind === 'internal' && href) {
+        if (useRouterLink) {
+          const to = normalizeInternalMarkdownPath(href, normalizedBase);
+          if (!to) {
+            return <span>{wrap(linkChildren)}</span>;
+          }
+          return (
+            <Link to={to} className="text-primary hover:underline">
+              {linkChildren}
+            </Link>
+          );
+        }
+        const resolved = resolveStandaloneInternalHref(href, normalizedBase);
+        if (!resolved) {
+          return <span>{wrap(linkChildren)}</span>;
+        }
+        return (
+          <a href={resolved} className="text-primary hover:underline">
+            {linkChildren}
+          </a>
+        );
+      }
+      if (kind === 'external') {
+        // NAN-5691: leave the SIEM tab where it is and send no Referer.
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-primary hover:underline"
+          >
+            {linkChildren}
+          </a>
+        );
+      }
+      return <span>{wrap(linkChildren)}</span>;
+    },
+    [normalizedBase, useRouterLink, wrap],
+  );
+
+  const components = useMemo(
+    () => ({
+      h1: ({ children: c }: ComponentPropsWithoutRef<'h1'>) => (
+        <h2 className="text-base font-bold text-foreground mt-4 mb-1.5">{wrap(c)}</h2>
+      ),
+      h2: ({ children: c }: ComponentPropsWithoutRef<'h2'>) => (
+        <>
+          <hr className="my-2 border-border/30" />
+          <h3 className="text-sm font-bold text-foreground mb-1">{wrap(c)}</h3>
+        </>
+      ),
+      h3: ({ children: c }: ComponentPropsWithoutRef<'h3'>) => (
+        <h4 className="text-sm font-semibold text-foreground mt-2.5 mb-1">{wrap(c)}</h4>
+      ),
+      h4: ({ children: c }: ComponentPropsWithoutRef<'h4'>) => (
+        <h4 className="text-xs font-semibold text-foreground mt-2 mb-0.5">{wrap(c)}</h4>
+      ),
+      p: ({ children: c }: ComponentPropsWithoutRef<'p'>) => (
+        <p className="my-1 leading-relaxed">{wrap(c)}</p>
+      ),
+      strong: ({ children: c }: ComponentPropsWithoutRef<'strong'>) => (
+        <strong className="font-semibold text-foreground">{wrap(c)}</strong>
+      ),
+      em: ({ children: c }: ComponentPropsWithoutRef<'em'>) => (
+        <em className="italic">{wrap(c)}</em>
+      ),
+      blockquote: ({ children: c }: ComponentPropsWithoutRef<'blockquote'>) => (
+        <blockquote className="my-1.5 border-l-2 border-border pl-3 text-muted-foreground">
+          {c}
+        </blockquote>
+      ),
+      a: anchorComponent,
+      // NAN-5691: never render an image. Markdown here is written by
+      // analysts and agents; an <img> would make every viewer's browser
+      // fire a request (same-origin ones carry the session cookie) just by
+      // opening the page. The alt text stands in.
+      img: ({ alt }: ComponentPropsWithoutRef<'img'>) => <span>{alt ?? ''}</span>,
+      ul: ({ children: c }: ComponentPropsWithoutRef<'ul'>) => (
+        <ul className="my-1.5 space-y-0.5">{c}</ul>
+      ),
+      ol: ({ children: c }: ComponentPropsWithoutRef<'ol'>) => (
+        <ol className="my-1.5 space-y-0.5">{c}</ol>
+      ),
+      li: ({ children: c }: ComponentPropsWithoutRef<'li'>) => (
+        <li className="flex gap-1.5 list-none text-foreground text-xs leading-normal">
+          <span className="shrink-0">•</span>
+          <span className="min-w-0">{wrap(c)}</span>
+        </li>
+      ),
+      hr: () => <hr className="my-2 border-border" />,
+      code: codeComponent,
+      pre: ({ children: c }: ComponentPropsWithoutRef<'pre'>) => <>{c}</>,
+      table: ({ children: c }: ComponentPropsWithoutRef<'table'>) => (
+        <div className="overflow-x-auto my-1">
+          <table className="text-xs border-collapse w-full">{c}</table>
+        </div>
+      ),
+      thead: ({ children: c }: ComponentPropsWithoutRef<'thead'>) => (
+        <thead className="border-b border-border">{c}</thead>
+      ),
+      th: ({ children: c }: ComponentPropsWithoutRef<'th'>) => (
+        <th className="text-left px-2 py-1 text-xs font-semibold text-muted-foreground">{c}</th>
+      ),
+      td: ({ children: c }: ComponentPropsWithoutRef<'td'>) => (
+        <td className="px-2 py-1 text-xs border-t border-border/50">{wrap(c)}</td>
+      ),
+    }),
+    [anchorComponent, codeComponent, wrap],
+  );
+
   return (
     <div className={className}>
-    <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
-      components={{
-        h1: ({ children }) => <h2 className="text-base font-bold text-foreground mt-4 mb-1.5">{wrap(children)}</h2>,
-        h2: ({ children }) => <><hr className="my-2 border-border/30" /><h3 className="text-sm font-bold text-foreground mb-1">{wrap(children)}</h3></>,
-        h3: ({ children }) => <h4 className="text-sm font-semibold text-foreground mt-2.5 mb-1">{wrap(children)}</h4>,
-        h4: ({ children }) => <h4 className="text-xs font-semibold text-foreground mt-2 mb-0.5">{wrap(children)}</h4>,
-        p: ({ children }) => <p className="my-1 leading-relaxed">{wrap(children)}</p>,
-        strong: ({ children }) => <strong className="font-semibold text-foreground">{wrap(children)}</strong>,
-        em: ({ children }) => <em className="italic">{wrap(children)}</em>,
-        blockquote: ({ children }) => (
-          <blockquote className="my-1.5 border-l-2 border-border pl-3 text-muted-foreground">
-            {children}
-          </blockquote>
-        ),
-        a: ({ href, children }) => {
-          // Only allow same-origin paths and https. Skip entity tokenization
-          // inside the anchor body — EntityChip renders its own <a>, and
-          // nesting anchors is an HTML validity error (React warns in dev).
-          const kind = linkKind(href);
-          if (kind === 'internal') {
-            return <a href={href} className="text-primary hover:underline">{children}</a>;
-          }
-          if (kind === 'external') {
-            // NAN-5691: leave the SIEM tab where it is and send no Referer.
-            return (
-              <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
-                {children}
-              </a>
-            );
-          }
-          return <span>{wrap(children)}</span>;
-        },
-        // NAN-5691: never render an image. Markdown here is written by
-        // analysts and agents; an <img> would make every viewer's browser
-        // fire a request (same-origin ones carry the session cookie) just by
-        // opening the page. The alt text stands in.
-        img: ({ alt }) => <span>{alt ?? ''}</span>,
-        ul: ({ children }) => <ul className="my-1.5 space-y-0.5">{children}</ul>,
-        ol: ({ children }) => <ol className="my-1.5 space-y-0.5">{children}</ol>,
-        li: ({ children }) => (
-          <li className="flex gap-1.5 list-none text-foreground text-xs leading-normal">
-            <span className="shrink-0">•</span>
-            <span className="min-w-0">{wrap(children)}</span>
-          </li>
-        ),
-        hr: () => <hr className="my-2 border-border" />,
-        code: codeComponent,
-        pre: ({ children }) => <>{children}</>,
-        table: ({ children }) => (
-          <div className="overflow-x-auto my-1">
-            <table className="text-xs border-collapse w-full">{children}</table>
-          </div>
-        ),
-        thead: ({ children }) => <thead className="border-b border-border">{children}</thead>,
-        th: ({ children }) => <th className="text-left px-2 py-1 text-xs font-semibold text-muted-foreground">{children}</th>,
-        td: ({ children }) => <td className="px-2 py-1 text-xs border-t border-border/50">{wrap(children)}</td>,
-      }}
-    >
-      {children}
-    </ReactMarkdown>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+        {children}
+      </ReactMarkdown>
     </div>
   );
-}
-
-/**
- * NAN-5691 / NAN-6463: which links render as links. `internal` = a same-origin
- * path (`/x`, never protocol-relative `//host`, nor `/\host` / `/%5Chost`
- * since `mdast-util-to-hast` percent-encodes `\` to `%5C` and browsers treat
- * leading `/\` as protocol-relative); `external` = https only (also rejecting
- * leading `/`, `\`, or `%5C` after `https://`). Anything else (http:, mailto:,
- * javascript:, data:, relative `x/y`) renders as plain text.
- */
-function linkKind(href: string | undefined): 'internal' | 'external' | null {
-  if (!href) return null;
-  if (href.startsWith('/') && !/^\/(?:\/|\\|%5c)/i.test(href)) return 'internal';
-  if (/^https:\/\/(?![/\\]|%5c)/i.test(href)) return 'external';
-  return null;
 }
 
 /** Code block / inline code component */

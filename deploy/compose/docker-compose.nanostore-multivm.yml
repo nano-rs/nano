@@ -92,6 +92,9 @@ x-object-store-env: &object-store-env
   NANO_COLD_TIER_BUCKET: ${NANO_COLD_TIER_BUCKET:-nanostore}
   NANO_COLD_TIER_PREFIX: ${NANO_COLD_TIER_PREFIX:-cluster}
   NANO_COLD_TIER_REGION: ${NANO_COLD_TIER_REGION:-us-east-1}
+  # Oracle Cloud (provider=oci) also needs NANO_COLD_TIER_ENDPOINT here, because this file
+  # defaults it to the bundled RustFS. See examples/nanostore-multicloud.env.example, Option 6.
+  NANO_COLD_TIER_OCI_NAMESPACE: ${NANO_COLD_TIER_OCI_NAMESPACE:-}
   NANO_COLD_TIER_PATH_STYLE: ${NANO_COLD_TIER_PATH_STYLE:-true}
   NANO_COLD_TIER_ACCESS_KEY_ID: ${NANO_COLD_TIER_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-}}
   NANO_COLD_TIER_SECRET_ACCESS_KEY: ${NANO_COLD_TIER_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-}}

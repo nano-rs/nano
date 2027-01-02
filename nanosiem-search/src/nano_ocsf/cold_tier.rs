@@ -318,7 +318,7 @@ fn push_cold_degraded_warnings(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NanoColdTierStats {
     pub enabled: bool,
-    /// `"none"`, `"local"`, `"s3"`, `"gcs"`, `"azure"`, `"r2"`, or `"rustfs"`.
+    /// `"none"`, `"local"`, `"s3"`, `"gcs"`, `"azure"`, `"r2"`, `"rustfs"`, or `"oci"`.
     pub provider: String,
     /// Active cold-tier write format (`"seg"` or `"parquet"`), accounting for N-1 upgrade
     /// preservation of existing cold Parquet segments when `NANO_COLD_TIER_FORMAT` is unset.
@@ -1671,7 +1671,9 @@ impl NanoOcsfBackend {
     ) -> Result<(DuckDbConfig, ScopedTempDir), SearchError> {
         match lane {
             SearchLane::Priority0 => self.try_priority0_duckdb_config_with_cancel(cancel),
-            SearchLane::Interactive => self.try_cold_duckdb_config_with_cancel(cancel),
+            SearchLane::Interactive | SearchLane::Background => {
+                self.try_cold_duckdb_config_with_cancel(cancel)
+            }
             SearchLane::HeavyLongHaul => self.try_heavy_duckdb_config_with_cancel(cancel),
         }
     }
@@ -5279,6 +5281,7 @@ impl NanoOcsfBackend {
                 display_type: Some(compiled.display_type),
                 column_order,
                 truncated,
+                deep_scan: None,
             },
             attempt_hot_open_failures,
         ))
@@ -5835,6 +5838,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let unrestricted = ScopeSet::unrestricted();
         let resp = backend.execute_search(&req, &unrestricted).await.unwrap();
@@ -5861,6 +5865,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let agg_resp = backend.execute_search(&agg_req, &unrestricted).await.unwrap();
         assert_eq!(agg_resp.results.len(), 1);
@@ -6539,6 +6544,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let tracker_push = Arc::new(SearchProgressTracker::start_now());
         let resp_push = backend
@@ -6573,6 +6579,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let tracker_raw = Arc::new(SearchProgressTracker::start_now());
         let resp_raw = backend
@@ -6803,6 +6810,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_1007 = backend
             .execute_search(&req_1007, &restricted_scope)
@@ -6830,6 +6838,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_2004_w1 = backend
             .execute_search(&req_2004_w1, &restricted_scope)
@@ -6875,6 +6884,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_2004_w2 = backend
             .execute_search(&req_2004_w2, &restricted_scope)
@@ -7011,6 +7021,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend.execute_search(&req, &restricted_scope).await.unwrap();
         assert_eq!(resp.results.len(), 1, "windowed fallback must return allowed finding and drop denied");
@@ -7100,6 +7111,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let unrestricted = ScopeSet::unrestricted();
         let total = (COLD_ROWS + HOT_ROWS) as u64;
@@ -7319,6 +7331,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = fed_backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -7389,6 +7402,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let trunc_resp = trunc_backend
             .execute_search(&stats_req, &ScopeSet::unrestricted())
@@ -7804,6 +7818,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
 
             let resp_g1 = {
@@ -7996,6 +8011,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let skip_resp = skip_backend.execute_search(&skip_req, &scope).await.unwrap();
         assert_eq!(skip_resp.results.len(), 10);
@@ -8159,6 +8175,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. GDPR Art. 17 redaction + cross-tenant isolation + denied source_type!
@@ -8431,6 +8448,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let resp_g1 = {
                 let _g = EnvVarGuard::set("NANO_GEAR1_COLD_PARQUET", "true");
@@ -8783,6 +8801,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".to_string()),
+            deep_scan: None,
         };
         let resp_logs = backend.execute_search(&req_logs, &signals_denied).await.unwrap();
         let hosts: BTreeSet<String> = resp_logs
@@ -9305,6 +9324,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: dataset.map(str::to_string),
+            deep_scan: None,
         };
 
         // --- 1A. `| tree` under `signals_denied` MUST NOT return 2004 `"signal"`/`"findings"` ---
@@ -9911,6 +9931,7 @@ mod tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 };
                 let resp = backend
                     .execute_search(&req, &ScopeSet::unrestricted())
@@ -10010,6 +10031,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // HeavyLongHaul lane MUST return all 10,005 rows without clamping to 10,000!
@@ -10202,6 +10224,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend
             .execute_search(&raw_req, &ScopeSet::unrestricted())
@@ -10226,6 +10249,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let agg = backend
             .execute_search(&agg_req, &ScopeSet::unrestricted())
@@ -10434,6 +10458,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_b64 = backend.execute_search(&req_b64, &scope).await.unwrap();
         assert_eq!(resp_b64.results.len(), 1);
@@ -10743,6 +10768,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let compiled =
             crate::nano_ocsf::adapter::compile_core_query(&req.query, Some(&tr), now_ms).unwrap();
@@ -10915,6 +10941,7 @@ mod tests {
                             async_mode: false,
                             priority: None,
                             dataset: None,
+                            deep_scan: None,
                         },
                         &scope,
                     )

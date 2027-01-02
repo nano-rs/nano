@@ -3,7 +3,7 @@
 //! Microsecond structural fingerprinter & zero-drop unknown-source quarantine.
 //!
 //! Classifies raw log payloads across all 64 real OCSF 1.9 parsers in
-//! `../parsers/parsers-ocsf/` WITHOUT requiring a `source_type` header, using a
+//! `deploy/parsers-ocsf/` WITHOUT requiring a `source_type` header, using a
 //! zero-DOM single-pass JSON top-level key scanner and fast byte/prefix checks
 //! for XML and delimited/text formats (`< 1 µs` typical latency).
 //!

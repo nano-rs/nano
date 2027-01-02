@@ -3710,10 +3710,11 @@ mod tests {
             "mirror accounted_bytes ({accounted_single}) MUST include LiveSegment/SegmentReader heap RSS (> raw {raw_chunk_bytes})"
         );
 
-        // Tight mirror cap sized for 1 chunk: pushing a 2nd uncommitted chunk evicts F1 and
-        // surfaces an explicit overflow degraded reason until F1 commits!
+        // Tight mirror cap sized for 1 chunk (< 2 chunks, with headroom for minor compression
+        // variance between F1 and F2): pushing a 2nd uncommitted chunk evicts F1 and surfaces an
+        // explicit overflow degraded reason until F1 commits!
         let mut tight_cfg = HotTailConfig::enabled_for_test();
-        tight_cfg.search_max_bytes = accounted_single;
+        tight_cfg.search_max_bytes = accounted_single + accounted_single / 2;
         let tight_mirror = HotTailMirror::new(tight_cfg);
         tight_mirror.apply_poll_batch("ingest-cap", "http://127.0.0.1:18080", b1);
 

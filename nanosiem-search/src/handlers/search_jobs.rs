@@ -102,11 +102,24 @@ pub async fn get_search_job(
         let mut inline = if let Some(ref nano) = state.nano_ocsf {
             nano.background_jobs().inline_result(&job, inline_limit)?
         } else {
-            state
+            let inline = state
                 .background_jobs
                 .inline_result(&job, inline_limit)
                 .await
-                .map_err(SearchError::from)?
+                .map_err(SearchError::from)?;
+            if super::search::effective_scope(&auth).signals_denied()
+                && inline
+                    .as_ref()
+                    .is_some_and(|resp| super::background_jobs::rows_contain_cloud_signals(&resp.results))
+            {
+                tracing::warn!(
+                    job_id = %job_id,
+                    user_id = %auth.claims.sub,
+                    "Background search job hidden: caller lacks detections:view for embedded cloud signals"
+                );
+                return Err(SearchError::NotFound(format!("Job not found: {}", job_id)));
+            }
+            inline
         };
         // A6.1 + Fable R3-13: Keep defense-in-depth row-drop (and `fields` rebuild) for
         // post-erasure identity jobs; pre-erasure identity jobs were already refused with 410 above.

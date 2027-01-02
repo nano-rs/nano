@@ -1793,3 +1793,178 @@ async fn storage_agnostic_engine_delivers_findings_and_invalidates_sync_cache_on
     assert_eq!(delivered[0].0.as_deref(), Some("acme"));
     assert_eq!(delivered[0].1.len(), 1);
 }
+
+/// Fable Round 2 P0-1 regression: verify NanoStore Tier-1 `Live` and `Alerting` plans
+/// build exact `entity_fusion_inbox` fan-out entries (`producer_lineage = "nanostore_tier1"`)
+/// preserving `case_visibility`, `case_group_ids`, and real F-34 `origin_source_types`, and
+/// flow cleanly through `inbox_row_to_observation_and_attestation` + `FusionEngine` without
+/// anti-loop false rejections!
+#[tokio::test]
+async fn fable_r2_p0_1_tier1_live_and_alerting_plans_fanout_to_entity_fusion_inbox() {
+    use super::engine::build_fusion_inbox_entry_from_nano_plan;
+    use super::hooks::BatchHookCache;
+    use nanosiem_core::db::repository::DetectionRuleRepository;
+    use nanosiem_core::fusion::{
+        inbox_row_to_observation_and_attestation, EntityRef, EvidenceFamily, FusionEngine,
+        FusionInboxRow, FusionMode, IngestResult,
+    };
+
+    let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy("postgres://127.0.0.1:1/nonexistent")
+        .unwrap();
+    let rule_repo = DetectionRuleRepository::new(lazy_pool);
+
+    let now = Utc::now();
+    let group_id = Uuid::new_v4();
+
+    // 1. Live mode Tier-1 rule (`group` visibility with preloaded case_group_ids in hook cache).
+    let mut live_rule = sample_rule(RuleMode::Live, AlertMode::Grouped, DetectionMode::Scheduled);
+    live_rule.id = Uuid::new_v4();
+    live_rule.name = "AD CS Certificate Enrollment".to_string();
+    live_rule.risk_entity_field = Some("actor.user.name".to_string());
+    live_rule.case_visibility = "group".to_string();
+    let live_alert = NanoDetectionAlert {
+        rule_id: live_rule.id.to_string(),
+        rule_name: live_rule.name.clone(),
+        tenant_id: Some("acme".to_string()),
+        severity: "high".to_string(),
+        entity_key: "alice".to_string(),
+        match_count: 1,
+        window_start_ms: now.timestamp_millis() - 60_000,
+        window_end_ms: now.timestamp_millis(),
+        window_bucket_start_ms: now.timestamp_millis() - 60_000,
+        dedup_hash: "tier1-live-hash-1".to_string(),
+        is_late_arrival_backcheck: false,
+        matched_rows: vec![json!({
+            "id": "tier1-live-ev-1",
+            "class_uid": 3004,
+            "time": now.timestamp_millis(),
+            "tenant_id": "acme",
+            "source_type": "windows_event",
+            "actor": { "user": { "name": "alice" } },
+            "metadata": { "event_code": "4886" }
+        })],
+        scan_truncated: false,
+    };
+    let mut eval = NanoSignalEvaluator::new(300, 1024);
+    let live_plan = eval.evaluate_tier1_alert_uncommitted(&live_rule, &live_alert, 1.0, now);
+    assert_eq!(live_plan.outcome, NanoSignalOutcome::LiveMatchReady);
+
+    let mut hook_cache = BatchHookCache {
+        enabled_webhooks: None,
+        case_groups_by_rule: HashMap::new(),
+    };
+    hook_cache
+        .case_groups_by_rule
+        .insert(live_rule.id, Some(vec![group_id]));
+
+    let live_entry = build_fusion_inbox_entry_from_nano_plan(
+        &live_rule,
+        &live_plan,
+        &rule_repo,
+        Some(&hook_cache),
+        "nanostore_tier1",
+        None,
+    )
+    .await
+    .expect("Tier-1 Live plan must produce FusionInboxInsert");
+    assert_eq!(live_entry.producer_lineage, "nanostore_tier1");
+    assert_eq!(live_entry.case_visibility, "group");
+    assert_eq!(live_entry.case_group_ids, vec![group_id]);
+    assert!(live_entry.origin_source_types.contains(&"windows_event".to_string()));
+
+    // 2. Alerting mode Tier-1 rule (`private` visibility + created alert_id).
+    let mut alert_rule =
+        sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+    alert_rule.id = Uuid::new_v4();
+    alert_rule.name = "Privileged Session Grant".to_string();
+    alert_rule.risk_entity_field = Some("user.name".to_string());
+    alert_rule.case_visibility = "private".to_string();
+    let t_alert = now + chrono::Duration::minutes(2);
+    let alerting_input = NanoDetectionAlert {
+        rule_id: alert_rule.id.to_string(),
+        rule_name: alert_rule.name.clone(),
+        tenant_id: Some("acme".to_string()),
+        severity: "high".to_string(),
+        entity_key: "alice".to_string(),
+        match_count: 1,
+        window_start_ms: t_alert.timestamp_millis() - 60_000,
+        window_end_ms: t_alert.timestamp_millis(),
+        window_bucket_start_ms: t_alert.timestamp_millis() - 60_000,
+        dedup_hash: "tier1-alert-hash-2".to_string(),
+        is_late_arrival_backcheck: false,
+        matched_rows: vec![json!({
+            "id": "tier1-alert-ev-2",
+            "class_uid": 3003,
+            "time": t_alert.timestamp_millis(),
+            "tenant_id": "acme",
+            "source_type": "restricted_ad_audit",
+            "user": { "name": "alice" }
+        })],
+        scan_truncated: false,
+    };
+    let alert_plan = eval.evaluate_tier1_alert_uncommitted(&alert_rule, &alerting_input, 1.0, now);
+    assert_eq!(alert_plan.outcome, NanoSignalOutcome::AlertReady);
+    let created_alert_id = Uuid::new_v4();
+    let alert_entry = build_fusion_inbox_entry_from_nano_plan(
+        &alert_rule,
+        &alert_plan,
+        &rule_repo,
+        Some(&hook_cache),
+        "nanostore_tier1",
+        Some(created_alert_id),
+    )
+    .await
+    .expect("Tier-1 Alerting plan must produce FusionInboxInsert");
+    assert_eq!(alert_entry.producer_lineage, "nanostore_tier1");
+    assert_eq!(alert_entry.case_visibility, "private");
+    assert_eq!(alert_entry.evidence_id, created_alert_id.to_string());
+    assert!(alert_entry
+        .origin_source_types
+        .contains(&"restricted_ad_audit".to_string()));
+
+    // 3. Round-trip BOTH entries through `inbox_row_to_observation_and_attestation` + `FusionEngine`!
+    let mut fusion_engine = FusionEngine::new(FusionMode::Active);
+    for (seq, entry, expected_vis, expected_fam) in [
+        (1i64, live_entry, "group", EvidenceFamily::CredentialAbuse),
+        (2i64, alert_entry, "private", EvidenceFamily::PrivilegeGrant),
+    ] {
+        let row = FusionInboxRow {
+            id: seq,
+            tenant_id: entry.tenant_id,
+            rule_id: entry.rule_id,
+            rule_name: entry.rule_name,
+            sensor_id: entry.sensor_id,
+            producer_lineage: entry.producer_lineage,
+            event_time: entry.event_time,
+            arrival_time: entry.arrival_time,
+            origin_id: entry.origin_id,
+            evidence_id: entry.evidence_id,
+            class_uid: entry.class_uid,
+            event_code: entry.event_code,
+            severity: entry.severity,
+            entity_type: entry.entity_type,
+            entity_key: entry.entity_key,
+            case_visibility: entry.case_visibility,
+            case_group_ids: entry.case_group_ids,
+            origin_source_types: entry.origin_source_types,
+            payload_json: entry.payload_json,
+            created_at: now,
+        };
+        let (obs_opt, _) = inbox_row_to_observation_and_attestation(&row);
+        let obs = obs_opt.expect("inbox row must convert to FusionObservation");
+        assert_eq!(obs.scope.normalized_visibility(), expected_vis);
+        assert_eq!(obs.entity, EntityRef::user("alice").unwrap());
+        assert_eq!(obs.family, expected_fam);
+        assert!(
+            matches!(fusion_engine.ingest(obs), IngestResult::Processed { .. }),
+            "nanostore_tier1 observation must pass anti-loop guard and ingest cleanly"
+        );
+    }
+
+    // Also verify `process_tier1_alerts` explicitly calls `enqueue_inbox_batch` with `"nanostore_tier1"`.
+    let engine_src = include_str!("engine.rs");
+    assert!(engine_src.contains("\"nanostore_tier1\""));
+    assert!(engine_src.contains("pending_tier1_fusion"));
+}

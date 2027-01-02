@@ -138,14 +138,15 @@
 #   the stack starts, with a ready sink config (vector-sink.toml). Unattended
 #   without names it warns and says what to run; it never fails for it.
 #   Enterprise: NANO_TIERING (on | off, default off; or --tiering) and NANO_TIERING_PROVIDER (s3 |
-#   s3-compatible | gcs | azure), NANO_TIERING_BUCKET, NANO_TIERING_REGION,
+#   s3-compatible | gcs | azure | oci), NANO_TIERING_BUCKET, NANO_TIERING_REGION,
 #   NANO_TIERING_ENDPOINT, NANO_TIERING_PREFIX (default nano),
 #   NANO_TIERING_MOVE_FACTOR (default 0.3; 0 pauses), NANO_TIERING_CACHE_SIZE
 #   (default 10Gi), NANO_TIERING_USE_ENVIRONMENT_CREDENTIALS, and the secrets
 #   NANO_TIERING_ACCESS_KEY_ID / NANO_TIERING_SECRET_ACCESS_KEY (or
 #   NANO_TIERING_AZURE_ACCOUNT_URL / _CONTAINER / _ACCOUNT_NAME /
 #   _ACCOUNT_KEY): NAN-5445 ClickHouse hot/cold storage tiering on a single
-#   host. Asked once on a TTY, kept in .env; a later run that passes any of
+#   host. provider oci also needs NANO_TIERING_OCI_NAMESPACE, and works with
+#   --engine spool too. Asked once on a TTY, kept in .env; a later run that passes any of
 #   them updates .env. Role-split clusters use the inventory `tiering:` block.
 #   Once on, a changed provider, bucket, prefix, region, endpoint, Azure
 #   account or container (or a role-split host rename) is refused unless
@@ -309,15 +310,15 @@ while [[ $# -gt 0 ]]; do
         # _AZURE_ACCOUNT_KEY) in the environment, or answer the hidden prompt.
         --tiering)
             [[ $# -ge 2 ]] || { printf '%s
-' "--tiering requires off, s3, s3-compatible, gcs or azure" >&2; exit 2; }
+' "--tiering requires off, s3, s3-compatible, gcs, azure or oci" >&2; exit 2; }
             case "$2" in
                 off) export NANO_TIERING=off ;;
-                s3|s3-compatible|gcs|azure) export NANO_TIERING=on NANO_TIERING_PROVIDER="$2" ;;
+                s3|s3-compatible|gcs|azure|oci) export NANO_TIERING=on NANO_TIERING_PROVIDER="$2" ;;
                 *) printf '%s
-' "--tiering requires off, s3, s3-compatible, gcs or azure (got $2)" >&2; exit 2 ;;
+' "--tiering requires off, s3, s3-compatible, gcs, azure or oci (got $2)" >&2; exit 2 ;;
             esac
             shift 2 ;;
-        --tiering-bucket|--tiering-region|--tiering-endpoint|--tiering-prefix|--tiering-move-factor|--tiering-cache-size|--tiering-azure-account-url|--tiering-azure-container|--tiering-azure-account-name)
+        --tiering-bucket|--tiering-region|--tiering-endpoint|--tiering-prefix|--tiering-move-factor|--tiering-cache-size|--tiering-azure-account-url|--tiering-azure-container|--tiering-azure-account-name|--tiering-oci-namespace)
             [[ $# -ge 2 ]] || { printf '%s
 ' "$1 requires a value" >&2; exit 2; }
             tiering_key="NANO_TIERING_$(printf '%s' "${1#--tiering-}" | tr 'a-z-' 'A-Z_')"
@@ -399,12 +400,13 @@ Usage: install.sh [--non-interactive | --yes]
                   [--engine spool|nanostore|clickhouse]
                   [--role app,ingest,clickhouse,keeper,postgres,monitoring --inventory inventory.yaml]
                   [--accept-topology-migration CURRENT_IDENTITY_SHA256]
-                  [--tiering off|s3|s3-compatible|gcs|azure [--tiering-bucket B] [--tiering-region R]
+                  [--tiering off|s3|s3-compatible|gcs|azure|oci [--tiering-bucket B] [--tiering-region R]
                    [--tiering-endpoint URL] [--tiering-prefix P] [--tiering-move-factor F]
                    [--tiering-cache-size 10Gi] [--tiering-use-environment-credentials]
                    [--cold-tier-format seg|parquet]
                    [--tiering-azure-account-url URL --tiering-azure-container C
-                    --tiering-azure-account-name A]]
+                    --tiering-azure-account-name A]
+                   [--tiering-oci-namespace NS]]
                   [--replicas yes|no]
                   [--enable-ui-upgrades]
        install.sh --cutover-preflight
@@ -453,6 +455,11 @@ storage tiering? [y/N]", default no). Secrets come from the environment
 NANO_TIERING_AZURE_ACCOUNT_KEY) or a hidden prompt, never from flags.
 Role-split clusters use the inventory `tiering:` block. See
 docs/administration/storage-tiering.md.
+
+--tiering oci (Oracle Cloud) needs --tiering-oci-namespace (from `oci os ns
+get`), --tiering-region and --tiering-bucket, and builds the endpoint. The
+keys are an OCI Customer Secret Key. With --engine spool it sets up the
+nano/spool cold tier (NANO_COLD_TIER_* in .env) instead of ClickHouse's.
 
 --replicas yes|no (enterprise, fresh single-host install) answers "Keep a second
 copy of your event data?". no (the default) installs this server alone; its
@@ -2645,6 +2652,77 @@ configure_nanostore_cold_tier_format() {
     fi
 }
 
+# The value of cold-tier setting $1 (BUCKET, REGION, ...) for `--tiering oci`
+# on nano/spool: the flag or NANO_TIERING_* value, then NANO_COLD_TIER_*, then
+# what .env already records.
+nanostore_oci_value() {
+    local tiering_key="NANO_TIERING_$1" cold_key="NANO_COLD_TIER_$1" value
+    value=$(trim_space "${!tiering_key:-${!cold_key:-}}")
+    [[ -n "$value" ]] || value=$(env_value "$cold_key")
+    printf '%s' "$value"
+}
+
+# Whether this run asks nano/spool for an Oracle Cloud cold tier.
+nanostore_oci_requested() {
+    [[ "${STORAGE_ENGINE:-}" == nanostore ]] || return 1
+    [[ "$(printf '%s' "${NANO_TIERING:-}" | tr '[:upper:]' '[:lower:]')" =~ ^(on|true|yes|1)$ ]] || return 1
+    [[ "$(printf '%s' "${NANO_TIERING_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')" == oci ]]
+}
+
+# Checks one of those values; prints what it should be when it is not usable.
+nanostore_oci_problem() {
+    local value="$2"
+    case "$1" in
+        OCI_NAMESPACE) [[ "$value" =~ ^[a-z0-9_-]{1,63}$ ]] || printf 'the Object Storage namespace printed by: oci os ns get' ;;
+        REGION) [[ "$value" =~ ^[a-z0-9]+(-[a-z0-9]+)+-[0-9]+$ ]] || printf 'the full region identifier, for example us-ashburn-1' ;;
+        BUCKET) [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$value" != *..* ]] || printf 'the name of an existing bucket' ;;
+        ACCESS_KEY_ID) answer_env_safe "$value" || printf 'the access key of an OCI Customer Secret Key' ;;
+        SECRET_ACCESS_KEY) answer_env_safe "$value" || printf 'the secret of an OCI Customer Secret Key' ;;
+    esac
+}
+
+# `--tiering oci` with nano/spool: records the NANO_COLD_TIER_* keys. nano-spool
+# builds the endpoint from the namespace and region and uses path-style URLs.
+configure_nanostore_oci_cold_tier() {
+    nanostore_oci_requested || return 0
+    [[ -z "$(trim_space "${NANO_TIERING_ENDPOINT:-}")" ]] \
+        || fail "--tiering oci builds the endpoint from the namespace and region; drop --tiering-endpoint. For a separate Oracle cloud (government, for example), set NANO_COLD_TIER_ENDPOINT in .env."
+    local key value problem old_provider old_location new_location
+    local -a updates=(NANO_COLD_TIER_PROVIDER=oci)
+    for key in OCI_NAMESPACE REGION BUCKET ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+        value=$(nanostore_oci_value "$key")
+        problem=$(nanostore_oci_problem "$key" "$value")
+        while [[ -n "$problem" ]]; do
+            have_controlling_tty || fail "--tiering oci needs NANO_TIERING_$key: $problem."
+            [[ -z "$value" ]] || warn "That value is not usable. Enter $problem."
+            answer_read "Oracle Cloud: $problem" "" "$( [[ "$key" != SECRET_ACCESS_KEY ]] || printf secret )" || true
+            value=$(trim_space "$ANSWER_REPLY")
+            problem=$(nanostore_oci_problem "$key" "$value")
+        done
+        updates+=("NANO_COLD_TIER_$key=$value")
+    done
+    old_provider=$(printf '%s' "$(env_value NANO_COLD_TIER_PROVIDER)" | tr '[:upper:]' '[:lower:]')
+    value=$(nanostore_oci_value PREFIX)
+    value="${value#/}"; value="${value%/}"
+    [[ -n "$value" || "$old_provider" == oci ]] || value=nano
+    [[ -z "$value" || ( "$value" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && "$value" != *..* ) ]] \
+        || fail "NANO_TIERING_PREFIX may use letters, digits, '.', '_', '-' and '/' only."
+    updates+=("NANO_COLD_TIER_PREFIX=$value")
+    # Older segments stay where they were written, so a changed location loses them.
+    if [[ -n "$old_provider" && "$old_provider" != none && "${NANO_TIERING_ALLOW_RELOCATE:-}" != 1 ]]; then
+        old_location="$old_provider|$(env_value NANO_COLD_TIER_OCI_NAMESPACE)|$(env_value NANO_COLD_TIER_REGION)|$(env_value NANO_COLD_TIER_BUCKET)|$(env_value NANO_COLD_TIER_PREFIX)"
+        new_location="oci|${updates[1]#*=}|${updates[2]#*=}|${updates[3]#*=}|$value"
+        [[ "$old_location" == "$new_location" ]] \
+            || fail "This install already has a cold tier ($old_provider, bucket $(env_value NANO_COLD_TIER_BUCKET)). Events stored there would no longer be found. Copy the objects to the new bucket first, then re-run with NANO_TIERING_ALLOW_RELOCATE=1."
+    fi
+    # Settings of another provider would override or contradict the OCI ones. An
+    # endpoint set by hand for OCI stays: separate Oracle clouds need their own.
+    [[ "$old_provider" == oci ]] \
+        || updates+=(NANO_COLD_TIER_URI= NANO_COLD_TIER_ENDPOINT= NANO_COLD_TIER_PATH_STYLE=)
+    nano_env_set_keys .env "${updates[@]}" || fail "Could not record the Oracle Cloud cold tier in .env."
+    ok "Cold tier: Oracle Cloud bucket ${updates[3]#*=} (${updates[2]#*=})"
+}
+
 # A likely cause for a failed object-store probe ($1 = probe output, $2 =
 # provider), as a sentence with a leading space; empty when none is known.
 tiering_probe_cause() {
@@ -2652,6 +2730,14 @@ tiering_probe_cause() {
         case "$1" in
             *403* | *AccessDenied* | *"Access denied"* | *insufficient* | *Forbidden*)
                 printf '%s' " On Google Cloud this is usually a VM whose service account has the read-only storage scope (the default): use an HMAC key (NANO_TIERING_ACCESS_KEY_ID / NANO_TIERING_SECRET_ACCESS_KEY) with Storage Object Admin on the bucket, or stop the VM and give it the storage read-write scope." ;;
+        esac
+    fi
+    if [[ "${2:-}" == oci ]]; then
+        case "$1" in
+            *403* | *401* | *SignatureDoesNotMatch* | *AccessDenied* | *Forbidden*)
+                printf '%s' " On Oracle Cloud this is usually an API signing key used in place of a Customer Secret Key, a region that is not the bucket's, or a user whose group may not manage objects in the bucket." ;;
+            *404* | *NoSuchBucket*)
+                printf '%s' " Create the bucket first, and check the namespace with: oci os ns get." ;;
         esac
     fi
     return 0
@@ -3106,7 +3192,7 @@ ANSWER_STEPS=(admin_email admin_name admin_password base_url schema
     backup_s3_prefix backup_s3_access backup_s3_secret backup_schedule backup_keep
     volume ingest_path retention
     tiering tier_provider tier_azure_url tier_azure_name tier_azure_container tier_azure_key
-    tier_bucket tier_endpoint tier_region tier_prefix tier_env_creds tier_access tier_secret
+    tier_bucket tier_endpoint tier_oci_ns tier_region tier_prefix tier_env_creds tier_access tier_secret
     tier_move tier_cache tier_cold_format)
 # Review screen lines: "item first-step last-step label".
 ANSWER_ITEMS=("admin_email admin_email admin_email Admin email"
@@ -3268,6 +3354,7 @@ answer_env_safe() {
 # written; secrets go through the environment, never argv).
 answer_tiering_check() {
     NANO_TIERING=on NANO_TIERING_PROVIDER="$ANS_TIER_PROVIDER" NANO_TIERING_BUCKET="${ANS_TIER_BUCKET:-}" \
+        NANO_TIERING_OCI_NAMESPACE="${ANS_TIER_OCI_NS:-}" \
         NANO_TIERING_ENDPOINT="${ANS_TIER_ENDPOINT:-}" NANO_TIERING_REGION="${ANS_TIER_REGION:-}" \
         NANO_TIERING_PREFIX="${ANS_TIER_PREFIX:-}" NANO_TIERING_MOVE_FACTOR="${ANS_TIER_MOVE:-}" \
         NANO_TIERING_CACHE_SIZE="${ANS_TIER_CACHE:-}" \
@@ -3297,7 +3384,8 @@ answer_tiering_env() {
     printf '%s\n' "NANO_TIERING_BUCKET=$ANS_TIER_BUCKET" "NANO_TIERING_PREFIX=$ANS_TIER_PREFIX" \
         "NANO_TIERING_USE_ENVIRONMENT_CREDENTIALS=${ANS_TIER_ENV_CREDS:-false}"
     [[ "$ANS_TIER_PROVIDER" == s3-compatible ]] && printf '%s\n' "NANO_TIERING_ENDPOINT=$ANS_TIER_ENDPOINT"
-    [[ "$ANS_TIER_PROVIDER" == s3 || "$ANS_TIER_PROVIDER" == s3-compatible ]] \
+    [[ "$ANS_TIER_PROVIDER" == oci ]] && printf '%s\n' "NANO_TIERING_OCI_NAMESPACE=$ANS_TIER_OCI_NS"
+    [[ "$ANS_TIER_PROVIDER" =~ ^(s3|s3-compatible|oci)$ ]] \
         && printf '%s\n' "NANO_TIERING_REGION=$ANS_TIER_REGION"
     if [[ "${ANS_TIER_ENV_CREDS:-false}" != true ]]; then
         printf '%s\n' "NANO_TIERING_ACCESS_KEY_ID=$ANS_TIER_ACCESS" "NANO_TIERING_SECRET_ACCESS_KEY=$ANS_TIER_SECRET"
@@ -3334,7 +3422,8 @@ answer_step_applies() {
         tier_bucket|tier_prefix) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true && "${ANS_TIER_PROVIDER:-}" != azure ]] ;;
         tier_endpoint) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true && "${ANS_TIER_PROVIDER:-}" == s3-compatible ]] ;;
         tier_region) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true \
-            && ( "${ANS_TIER_PROVIDER:-}" == s3 || "${ANS_TIER_PROVIDER:-}" == s3-compatible ) ]] ;;
+            && "${ANS_TIER_PROVIDER:-}" =~ ^(s3|s3-compatible|oci)$ ]] ;;
+        tier_oci_ns) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true && "${ANS_TIER_PROVIDER:-}" == oci ]] ;;
         tier_env_creds) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true \
             && ( "${ANS_TIER_PROVIDER:-}" == s3 || "${ANS_TIER_PROVIDER:-}" == gcs ) ]] ;;
         tier_access|tier_secret) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true \
@@ -3590,24 +3679,24 @@ answer_ask_step() {
         tiering)
             if [[ "$ANSWER_TIERING_INTRO" == 0 ]]; then
                 ANSWER_TIERING_INTRO=1
-                printf '%s\n' "Cold storage tiering keeps recent events on this host's disk and moves older ClickHouse parts to object storage (AWS S3, S3-compatible, GCS or Azure Blob) when the disk fills; they stay searchable. You can turn it on later with: scripts/nano tiering configure" > /dev/tty
+                printf '%s\n' "Cold storage tiering keeps recent events on this host's disk and moves older ClickHouse parts to object storage (AWS S3, S3-compatible, GCS, Azure Blob or Oracle Cloud) when the disk fills; they stay searchable. You can turn it on later with: scripts/nano tiering configure" > /dev/tty
             fi
             answer_yes_no "Enable cold storage tiering?" "${ANS_TIERING:-false}" || return
             ANS_TIERING=$ANSWER_REPLY ;;
         tier_provider)
             while :; do
-                answer_read "Object store: s3, s3-compatible (Wasabi, RustFS, ...), gcs or azure" "${ANS_TIER_PROVIDER:-s3}" || return
+                answer_read "Object store: s3, s3-compatible (Wasabi, RustFS, ...), gcs, azure or oci" "${ANS_TIER_PROVIDER:-s3}" || return
                 value=$(printf '%s' "$ANSWER_REPLY" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
                 case "$value" in
-                    s3|s3-compatible|gcs|azure)
+                    s3|s3-compatible|gcs|azure|oci)
                         # A different store: its location and credentials are asked anew.
                         if [[ "$value" != "${ANS_TIER_PROVIDER:-}" ]]; then
-                            ANS_TIER_BUCKET="" ANS_TIER_ENDPOINT="" ANS_TIER_REGION="" ANS_TIER_ACCESS="" ANS_TIER_SECRET=""
+                            ANS_TIER_BUCKET="" ANS_TIER_ENDPOINT="" ANS_TIER_OCI_NS="" ANS_TIER_REGION="" ANS_TIER_ACCESS="" ANS_TIER_SECRET=""
                             ANS_TIER_ENV_CREDS="" ANS_TIER_AZURE_URL="" ANS_TIER_AZURE_NAME="" ANS_TIER_AZURE_CONTAINER="" ANS_TIER_AZURE_KEY=""
                         fi
                         ANS_TIER_PROVIDER=$value; return 0 ;;
                 esac
-                warn "Enter s3, s3-compatible, gcs or azure."
+                warn "Enter s3, s3-compatible, gcs, azure or oci."
             done ;;
         tier_cold_format)
             while :; do
@@ -3638,7 +3727,14 @@ answer_ask_step() {
             ANS_TIER_BUCKET=$(trim_space "$ANSWER_REPLY") ;;
         tier_endpoint) answer_read "Endpoint (https://host[:port])" "${ANS_TIER_ENDPOINT:-}" || return
             ANS_TIER_ENDPOINT=$(trim_space "$ANSWER_REPLY") ;;
-        tier_region) answer_read "Region" "${ANS_TIER_REGION:-us-east-1}" || return
+        tier_oci_ns) answer_read "Object Storage namespace (from: oci os ns get)" "${ANS_TIER_OCI_NS:-}" || return
+            ANS_TIER_OCI_NS=$(trim_space "$ANSWER_REPLY") ;;
+        tier_region)
+            if [[ "$ANS_TIER_PROVIDER" == oci ]]; then
+                answer_read "Region (for example us-ashburn-1)" "${ANS_TIER_REGION:-}" || return
+            else
+                answer_read "Region" "${ANS_TIER_REGION:-us-east-1}" || return
+            fi
             ANS_TIER_REGION=$(trim_space "$ANSWER_REPLY") ;;
         tier_prefix) answer_read "Key prefix inside the bucket" "${ANS_TIER_PREFIX:-nano}" || return
             ANS_TIER_PREFIX=$(trim_space "$ANSWER_REPLY") ;;
@@ -3650,6 +3746,7 @@ answer_ask_step() {
         tier_access)
             label="Access key ID"
             [[ "$ANS_TIER_PROVIDER" == gcs ]] && label="HMAC access key"
+            [[ "$ANS_TIER_PROVIDER" == oci ]] && label="Customer Secret Key: access key"
             answer_read "$label" "${ANS_TIER_ACCESS:-}" || return
             ANS_TIER_ACCESS=$(trim_space "$ANSWER_REPLY") ;;
         tier_secret)
@@ -3749,6 +3846,7 @@ answer_step_env() {
         tier_azure_key) printf NANO_TIERING_AZURE_ACCOUNT_KEY ;;
         tier_bucket) printf NANO_TIERING_BUCKET ;;
         tier_endpoint) printf NANO_TIERING_ENDPOINT ;;
+        tier_oci_ns) printf NANO_TIERING_OCI_NAMESPACE ;;
         tier_region) printf NANO_TIERING_REGION ;;
         tier_prefix) printf NANO_TIERING_PREFIX ;;
         tier_env_creds) printf NANO_TIERING_USE_ENVIRONMENT_CREDENTIALS ;;
@@ -3833,6 +3931,7 @@ answer_item_value() {
             else
                 text="$ANS_TIER_PROVIDER bucket $ANS_TIER_BUCKET/$ANS_TIER_PREFIX"
                 [[ "$ANS_TIER_PROVIDER" == s3-compatible ]] && text+=" at $ANS_TIER_ENDPOINT"
+                [[ "$ANS_TIER_PROVIDER" == oci ]] && text+=" in namespace $ANS_TIER_OCI_NS"
                 [[ -n "${ANS_TIER_REGION:-}" ]] && answer_step_applies tier_region && text+=" ($ANS_TIER_REGION)"
                 if [[ "${ANS_TIER_ENV_CREDS:-false}" == true ]]; then text+=", instance credentials"; else text+=", keys set (hidden)"; fi
             fi
@@ -3977,7 +4076,7 @@ tiering_question_applies() {
     [[ -z "$(env_value NANO_TIERING)" ]] || return 1
     for key in NANO_TIERING NANO_TIERING_PROVIDER NANO_TIERING_BUCKET NANO_TIERING_REGION NANO_TIERING_ENDPOINT \
         NANO_TIERING_PREFIX NANO_TIERING_MOVE_FACTOR NANO_TIERING_CACHE_SIZE NANO_TIERING_USE_ENVIRONMENT_CREDENTIALS \
-        NANO_TIERING_AZURE_ACCOUNT_URL NANO_TIERING_AZURE_CONTAINER NANO_TIERING_AZURE_ACCOUNT_NAME \
+        NANO_TIERING_AZURE_ACCOUNT_URL NANO_TIERING_AZURE_CONTAINER NANO_TIERING_AZURE_ACCOUNT_NAME NANO_TIERING_OCI_NAMESPACE \
         NANO_TIERING_ACCESS_KEY_ID NANO_TIERING_SECRET_ACCESS_KEY NANO_TIERING_AZURE_ACCOUNT_KEY; do
         [[ -z "$(trim_space "${!key:-}")" ]] || return 1
     done
@@ -4058,6 +4157,13 @@ unattended_missing_inputs() {
 unattended_feature_inputs() {
     local edition="$1" kind out
     if [[ "${STORAGE_ENGINE:-}" == "nanostore" ]]; then
+        if nanostore_oci_requested; then
+            local oci_key oci_problem
+            for oci_key in OCI_NAMESPACE REGION BUCKET ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+                oci_problem=$(nanostore_oci_problem "$oci_key" "$(nanostore_oci_value "$oci_key")")
+                [[ -z "$oci_problem" ]] || printf '%s\t%s\n' "NANO_TIERING_$oci_key" "$oci_problem"
+            done
+        fi
         if [[ -z "${ROLE_ARG:-}" && "$(normalize_bool "${NANO_BACKUP_ENABLED:-}")" == true \
             && "$(env_value NANO_BACKUP_ASKED)" != true ]]; then
             local backup_cron backup_dir
@@ -7212,6 +7318,7 @@ if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
             || fail "Could not record NANO_OCSF_RETENTION_DAYS in .env."
     fi
     configure_nanostore_cold_tier_format
+    configure_nanostore_oci_cold_tier
     configure_detection_max_matches
 else
     configure_ingest_ack_durability
@@ -8476,7 +8583,10 @@ if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" && "$NANO_EDITION
                 ok "Object store check from this host: $tiering_probe"
             else
                 tiering_probe="${tiering_probe#tiering: }"
-                tiering_cause=$(tiering_probe_cause "$tiering_probe" "$(env_value NANO_TIERING_PROVIDER)")
+                tiering_kind=$(env_value NANO_TIERING_PROVIDER)
+                # provider oci is recorded as s3-compatible with OCI's endpoint.
+                [[ "$(env_value NANO_TIERING_ENDPOINT)" != *.compat.objectstorage.* ]] || tiering_kind=oci
+                tiering_cause=$(tiering_probe_cause "$tiering_probe" "$tiering_kind")
                 if [[ "$tiering_sha" != "$tiering_prev_sha" ]]; then
                     # Put the previous digest back so a re-run probes again.
                     nano_env_set_keys .env "NANO_TIERING_CONFIG_SHA256=$tiering_prev_sha" || true

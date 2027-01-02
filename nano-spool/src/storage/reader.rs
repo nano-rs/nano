@@ -27,7 +27,8 @@ use crate::storage::writer::{
     decode_bool_col, decode_dict_single_row, decode_dict_strings,
     decode_f64_col, decode_fixed16_col, decode_fsst_byte_view_append, decode_fsst_selected_rows,
     decode_fsst_single_row, decode_fsst_strings, decode_hex_single_row, decode_hex_strings,
-    decode_i64_col, decode_ipv4_single_row, decode_ipv4_strings, decode_plain_single_row,
+    decode_i64_col, decode_i64_col_with_dedup, decode_ipv4_single_row, decode_ipv4_strings,
+    decode_plain_single_row,
     decode_plain_strings, decode_u32_offsets, decode_u64_col, follow_level_offsets_range,
     read_presence, read_varint_u32, read_varint_u64, zigzag_decode, ByteViewColumn,
     ColumnChunkMeta, ColumnCodec, LegacySegmentFooterV1, SourceTypeRange, StripeDirectory,
@@ -253,6 +254,7 @@ impl StripeFilterShardState {
 
 struct StripeFilterShard {
     max_bytes: usize,
+    current_bytes: AtomicUsize,
     lru: Mutex<StripeFilterShardState>,
     inflight: Mutex<HashMap<(u64, u32), Weak<Mutex<()>>>>,
 }
@@ -261,9 +263,21 @@ impl StripeFilterShard {
     fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes: max_bytes.max(1),
+            current_bytes: AtomicUsize::new(0),
             lru: Mutex::new(StripeFilterShardState::new()),
             inflight: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    fn has_room_for(&self, min_bytes: usize) -> bool {
+        let min_bytes = min_bytes.max(1);
+        min_bytes <= self.max_bytes
+            && self
+                .current_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(min_bytes)
+                <= self.max_bytes
     }
 
     fn contains(&self, key: (u64, u32)) -> bool {
@@ -350,6 +364,7 @@ impl StripeFilterShard {
             let seq = g.next_seq;
             g.next_seq = g.next_seq.saturating_add(1);
             g.current_bytes = g.current_bytes.saturating_add(bytes);
+            self.current_bytes.store(g.current_bytes, Ordering::Relaxed);
             global_bytes.fetch_add(bytes, Ordering::Relaxed);
             g.entries.insert(
                 key,
@@ -369,6 +384,49 @@ impl StripeFilterShard {
         inserted
     }
 
+    fn insert_if_absent_no_evict(
+        &self,
+        key: (u64, u32),
+        filters: Arc<StripeFilters>,
+        bytes: usize,
+        global_bytes: &AtomicUsize,
+    ) -> bool {
+        if bytes > self.max_bytes {
+            return false;
+        }
+        let mut rejected: Option<Arc<StripeFilters>> = None;
+        let inserted = if let Ok(mut g) = self.lru.lock() {
+            if g.entries.contains_key(&key)
+                || g.current_bytes.saturating_add(bytes) > self.max_bytes
+            {
+                rejected = Some(filters);
+                false
+            } else {
+                let seq = g.next_seq;
+                g.next_seq = g.next_seq.saturating_add(1);
+                g.current_bytes = g.current_bytes.saturating_add(bytes);
+                self.current_bytes.store(g.current_bytes, Ordering::Relaxed);
+                global_bytes.fetch_add(bytes, Ordering::Relaxed);
+                g.entries.insert(
+                    key,
+                    CachedStripeFilterEntry {
+                        filters,
+                        bytes,
+                        seq,
+                    },
+                );
+                g.lru_order.insert(seq, key);
+                g.by_reader.entry(key.0).or_default().push(key.1);
+                true
+            }
+        } else {
+            rejected = Some(filters);
+            false
+        };
+        drop(rejected);
+        inserted
+    }
+
     fn evict_reader(&self, reader_id: u64, global_bytes: &AtomicUsize) {
         let mut evicted: Vec<Arc<StripeFilters>> = Vec::new();
         if let Ok(mut g) = self.lru.lock() {
@@ -381,6 +439,7 @@ impl StripeFilterShard {
                         evicted.push(old.filters);
                     }
                 }
+                self.current_bytes.store(g.current_bytes, Ordering::Relaxed);
             }
         }
         drop(evicted);
@@ -558,6 +617,34 @@ impl StripeFilterCache {
             &self.evictions,
         );
         Ok((loaded, inserted))
+    }
+
+    /// Lock-free approximate capacity pre-check for speculative tail piggybacking so single-stripe
+    /// opens skip `StripeFilters::from_bytes` deserialization when the target shard is already
+    /// full (mirroring `RawTokenFilterCache::has_room_for`, Fable P2-6).
+    #[inline]
+    pub(crate) fn has_room_for(&self, reader_id: u64, stripe_idx: u32, min_bytes: usize) -> bool {
+        self.shard_for(reader_id, stripe_idx).has_room_for(min_bytes)
+    }
+
+    /// Speculative zero-eviction insert used when `SegmentReader::open_header_with_tail_window`
+    /// piggybacks `stripes[0]`'s `StripeFilters` directly from the already-fetched tail buffer of
+    /// a single-stripe segment (`seg_raw_filter_len == 0`, NAN-6525 P0.2). Never evicts existing
+    /// entries so bursts of segment opens cannot thrash hot cached stripe filters (Fable P2-6).
+    pub(crate) fn insert_if_absent_no_evict(
+        &self,
+        reader_id: u64,
+        stripe_idx: u32,
+        filters: Arc<StripeFilters>,
+        bytes: usize,
+    ) -> bool {
+        let shard = self.shard_for(reader_id, stripe_idx);
+        shard.insert_if_absent_no_evict(
+            (reader_id, stripe_idx),
+            filters,
+            bytes.max(1),
+            &self.total_bytes,
+        )
     }
 
     /// Evict all cached stripe filters belonging to `reader_id` (invoked when a `SegmentReader`
@@ -1137,9 +1224,10 @@ pub use crate::storage::writer::SegmentFooter;
 
 /// Default tail read window (`256 KiB`) so even large 125k-row segments open in 1 single tail-GET.
 const DEFAULT_TAIL_READ_BYTES: u64 = 256 * 1024;
-/// Compact remote tail read window (`16 KiB`) for `SegmentReader::open_source`, so opening a
-/// remote S3/R2/GCS `.seg` file issues only 1–2 tiny tail range-GETs (trailer + exact footer).
-const DEFAULT_REMOTE_TAIL_READ_BYTES: u64 = 16 * 1024;
+/// Compact remote tail read window (`32 KiB`) for `SegmentReader::open_source`, so opening a
+/// remote S3/R2/GCS `.seg` file issues 1 tiny tail range-GET covering both the compact `SEG3`
+/// footer and `stripes[0]`'s filter blob on single-stripe segments (0 extra GETs; NAN-6525 P0.2).
+const DEFAULT_REMOTE_TAIL_READ_BYTES: u64 = 32 * 1024;
 /// Streaming chunk size for `verify_checksum()` (`256 KiB` -> O(1) bounded memory).
 const CHECKSUM_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 /// Threshold below which `fetch_raw_event_by_id` reads the full stripe in 1 single contiguous GET
@@ -1904,6 +1992,103 @@ fn validate_footer_row_layout(footer: &SegmentFooter) -> Result<()> {
                 s.row_start
             )));
         }
+        if s.min_event_time_ms > s.max_event_time_ms {
+            return Err(corrupt(format!(
+                "stripe {i} has inverted event_time bounds ({} > {})",
+                s.min_event_time_ms, s.max_event_time_ms
+            )));
+        }
+        if footer.meta.min_event_time_ms > s.min_event_time_ms
+            || footer.meta.max_event_time_ms < s.max_event_time_ms
+        {
+            return Err(corrupt(format!(
+                "segment meta event_time bounds [{}, {}] do not enclose stripe {i} [{}, {}]",
+                footer.meta.min_event_time_ms,
+                footer.meta.max_event_time_ms,
+                s.min_event_time_ms,
+                s.max_event_time_ms
+            )));
+        }
+        for (mi, mb) in s.mini_blocks.iter().enumerate() {
+            let mb_end = mb.row_start.checked_add(mb.row_count).ok_or_else(|| {
+                corrupt(format!(
+                    "stripe {i} mini_block {mi} row_start+row_count overflow"
+                ))
+            })?;
+            if mb_end > s.row_count {
+                return Err(corrupt(format!(
+                    "stripe {i} mini_block {mi} row range [{}..{mb_end}] exceeds stripe row_count {}",
+                    mb.row_start, s.row_count
+                )));
+            }
+            for &(stid, rel_start, rel_end, _, _) in &mb.id_ranges {
+                if rel_start > rel_end || rel_end > mb.row_count {
+                    return Err(corrupt(format!(
+                        "stripe {i} mini_block {mi} id_range [{rel_start}..{rel_end}] exceeds row_count {}",
+                        mb.row_count
+                    )));
+                }
+                if !s.source_type_ids.is_empty() && !s.source_type_ids.contains(&stid) {
+                    return Err(corrupt(format!(
+                        "stripe {i} mini_block {mi} id_range source_type_id {stid} not in stripe source_type_ids"
+                    )));
+                }
+            }
+        }
+        for (si, sb) in s.super_blocks.iter().enumerate() {
+            let sb_end = sb.row_start.checked_add(sb.row_count).ok_or_else(|| {
+                corrupt(format!(
+                    "stripe {i} super_block {si} row_start+row_count overflow"
+                ))
+            })?;
+            if sb_end > s.row_count {
+                return Err(corrupt(format!(
+                    "stripe {i} super_block {si} row range [{}..{sb_end}] exceeds stripe row_count {}",
+                    sb.row_start, s.row_count
+                )));
+            }
+        }
+        for &(stid, rel_start, rel_end, _, _) in &s.id_ranges {
+            if rel_start > rel_end || rel_end > s.row_count {
+                return Err(corrupt(format!(
+                    "stripe {i} id_range [{rel_start}..{rel_end}] exceeds stripe row_count {}",
+                    s.row_count
+                )));
+            }
+            if !s.source_type_ids.is_empty() && !s.source_type_ids.contains(&stid) {
+                return Err(corrupt(format!(
+                    "stripe {i} id_range source_type_id {stid} not in stripe source_type_ids"
+                )));
+            }
+        }
+        let validate_col_meta = |col_name: &str, col: &ColumnChunkMeta| -> Result<()> {
+            if col.mini_chunks.is_empty() {
+                if col.len == 0 && (col.uncompressed_len > 0 || col.xxh3_64.is_some()) {
+                    return Err(corrupt(format!(
+                        "stripe {i} column {col_name} has len=0 with uncompressed_len={} / xxh3={:?}",
+                        col.uncompressed_len, col.xxh3_64
+                    )));
+                }
+            } else {
+                for (ci, mc) in col.mini_chunks.iter().enumerate() {
+                    if mc.len == 0 && (mc.uncompressed_len > 0 || mc.xxh3_64.is_some()) {
+                        return Err(corrupt(format!(
+                            "stripe {i} column {col_name} mini_chunk {ci} has len=0 with uncompressed_len={} / xxh3={:?}",
+                            mc.uncompressed_len, mc.xxh3_64
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        };
+        for (col_name, col) in &s.columns {
+            validate_col_meta(col_name, col)?;
+        }
+        for (arr_name, arr_dir) in &s.arrays {
+            for (leaf_name, col) in &arr_dir.columns {
+                validate_col_meta(&format!("{arr_name}.{leaf_name}"), col)?;
+            }
+        }
         next_row = next_row
             .checked_add(u64::from(s.row_count))
             .ok_or_else(|| corrupt(format!("stripe {i} row_count sum overflow")))?;
@@ -1969,7 +2154,7 @@ impl SegmentReader {
     }
 
     /// Open a remote or local segment via a `SegmentByteSource` using an adaptive tail probe
-    /// (`(file_len / 50).clamp(16 KiB, 128 KiB)`) so compacted L2 segments open in **1 single RTT**
+    /// (`(file_len / 50).clamp(32 KiB, 128 KiB)`) so compacted L2 segments open in **1 single RTT**
     /// while keeping tail transfer `<= 2%` of object size (`CP-9`).
     pub fn open_source(
         source: Arc<dyn crate::storage::object_store::SegmentByteSource>,
@@ -2266,6 +2451,46 @@ impl SegmentReader {
                 }
             }
         }
+        let reader_instance_id = NEXT_SEGMENT_READER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let mut has_cached_stripe_filters = false;
+        if footer.seg_raw_filter_len == 0 && footer.stripes.len() == 1 {
+            // NAN-6525 P0.2: Single-stripe segments elide `seg_raw_filter` and place
+            // `stripes[0]`'s dual `BinaryFuse8` filter blob immediately before `footer_offset`.
+            // Piggyback it directly from the already-fetched `tail` buffer into
+            // `global_stripe_filter_cache()` (zero-eviction) so single-stripe S3/R2 opens incur
+            // 0 extra GET requests on filter pruning! If checksum or decode fails, skip caching
+            // so `read_stripe_filters(0)` propagates the exact `StorageError` cleanly.
+            let s0 = &footer.stripes[0];
+            let sf_off = s0.filter_offset;
+            let sf_len = s0.filter_len as usize;
+            if sf_len > 0 && sf_len <= MAX_DECOMPRESSED_CHUNK_BYTES && sf_off >= tail_start {
+                if let Some(sf_end) = sf_off.checked_add(sf_len as u64) {
+                    let tail_end = tail_start.saturating_add(tail.len() as u64);
+                    if sf_end <= tail_end {
+                        let rel = (sf_off - tail_start) as usize;
+                        let slice = &tail[rel..rel + sf_len];
+                        if verify_xxh3_checksum("StripeFilters", s0.filter_xxh3_64, slice).is_ok()
+                        {
+                            let cache = global_stripe_filter_cache();
+                            if cache.has_room_for(reader_instance_id, s0.stripe_idx, sf_len) {
+                                if let Ok(parsed) = StripeFilters::from_bytes(slice) {
+                                    let parsed = Arc::new(parsed);
+                                    let filter_bytes = parsed.estimated_heap_bytes().max(1);
+                                    if cache.insert_if_absent_no_evict(
+                                        reader_instance_id,
+                                        s0.stripe_idx,
+                                        parsed,
+                                        filter_bytes,
+                                    ) {
+                                        has_cached_stripe_filters = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         drop(tail);
 
         let mut col_dtype_masks: HashMap<String, u8> =
@@ -2309,7 +2534,6 @@ impl SegmentReader {
             &array_leaf_dtype_masks,
         );
         let may_have_spilled_root_columns = footer.may_have_spilled_root_columns();
-        let reader_instance_id = NEXT_SEGMENT_READER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
             reader_instance_id,
@@ -2320,7 +2544,7 @@ impl SegmentReader {
             stripe_id_filters,
             mb_id_filters,
             expected_sha256,
-            has_cached_stripe_filters: AtomicBool::new(false),
+            has_cached_stripe_filters: AtomicBool::new(has_cached_stripe_filters),
             raw_token_filter_key,
             raw_token_filter_tail_corrupt,
             has_cached_zstd_dicts: AtomicBool::new(false),
@@ -2827,62 +3051,48 @@ impl SegmentReader {
         stripe_idx: u32,
         col_paths: &[&str],
     ) -> Result<Vec<(u64, usize)>> {
+        self.collect_stripe_column_byte_ranges_inner(stripe_idx, col_paths, true)
+    }
+
+    /// Collect compressed byte ranges for ONLY the listed physical columns (and any required
+    /// `zstd_dict`) WITHOUT expanding `SkeletonRefZstd.ref_columns` or `has_msg_eq_raw -> raw_data`.
+    #[cfg(test)]
+    pub(crate) fn collect_stripe_physical_column_byte_ranges(
+        &self,
+        stripe_idx: u32,
+        col_paths: &[&str],
+    ) -> Result<Vec<(u64, usize)>> {
+        self.collect_stripe_column_byte_ranges_inner(stripe_idx, col_paths, false)
+    }
+
+    fn collect_stripe_column_byte_ranges_inner(
+        &self,
+        stripe_idx: u32,
+        col_paths: &[&str],
+        expand_closure: bool,
+    ) -> Result<Vec<(u64, usize)>> {
         let s_dir = self
             .footer
             .stripes
             .get(stripe_idx as usize)
             .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
         let mut unique_paths: Vec<&str> = Vec::with_capacity(col_paths.len());
-        let mut need_raw_for_msg_dedup = false;
-        let mut has_raw_requested = false;
-        let mut need_id_for_uid_elision = false;
-        let mut has_id_requested = false;
         for &path in col_paths {
             if !unique_paths.contains(&path) {
                 unique_paths.push(path);
-                if path == "raw_data" {
-                    has_raw_requested = true;
-                }
-                if path == COL_ID {
-                    has_id_requested = true;
-                }
-                if path == "message"
-                    && s_dir
-                        .columns
-                        .get("message")
-                        .is_some_and(|m| m.has_msg_eq_raw)
-                {
-                    need_raw_for_msg_dedup = true;
-                }
-                if path == "metadata.uid"
-                    && s_dir
-                        .columns
-                        .get("metadata.uid")
-                        .is_some_and(|m| m.has_uid_eq_id)
-                {
-                    need_id_for_uid_elision = true;
-                }
             }
         }
-        let mut metas: Vec<&ColumnChunkMeta> = Vec::with_capacity(unique_paths.len() + 2);
-        for &path in &unique_paths {
-            if let Some(meta) = s_dir.columns.get(path) {
-                metas.push(meta);
-            }
-        }
-        if need_raw_for_msg_dedup && !has_raw_requested {
-            if let Some(raw_meta) = s_dir.columns.get("raw_data") {
-                metas.push(raw_meta);
-            }
-        }
-        if need_id_for_uid_elision && !has_id_requested {
-            if let Some(id_meta) = s_dir.columns.get(COL_ID) {
-                metas.push(id_meta);
-            }
-        }
-        let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(metas.len() * 2 + 1);
+        let fetch_list: Vec<(&str, &ColumnChunkMeta)> = if expand_closure {
+            collect_stripe_column_closure(s_dir, &unique_paths)?
+        } else {
+            unique_paths
+                .iter()
+                .filter_map(|&p| s_dir.columns.get_key_value(p).map(|(k, m)| (k.as_str(), m)))
+                .collect()
+        };
+        let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(fetch_list.len() * 2 + 1);
         let mut need_stripe_dict = false;
-        for meta in metas {
+        for (_, meta) in fetch_list {
             if meta.mini_chunks.is_empty() {
                 if meta.len > 0 {
                     ranges.push((meta.offset, meta.len as usize));
@@ -2922,8 +3132,216 @@ impl SegmentReader {
             usize::MAX,
             None,
             true,
+            true,
         )?;
         Ok(map.remove(&0).unwrap_or_default())
+    }
+
+    /// Prefetch ONLY the physical compressed byte ranges of the listed columns (WITHOUT expanding
+    /// `SkeletonRefZstd.ref_columns` or `has_msg_eq_raw -> raw_data`) so Tier-3 keyword scans and
+    /// `UuidZstd` pushdown never pull unused `ref_columns` from GCS/S3.
+    pub(crate) fn prefetch_stripe_physical_column_ranges(
+        &self,
+        stripe_reqs: &[(u32, Vec<String>)],
+        max_gap_bytes: u64,
+        max_span_bytes: usize,
+    ) -> Result<PrefetchedStripeRanges> {
+        self.prefetch_stripe_physical_column_ranges_bounded(
+            stripe_reqs,
+            max_gap_bytes,
+            max_span_bytes,
+            usize::MAX,
+            None,
+        )
+    }
+
+    /// Bounded, cancellation-aware variant of [`Self::prefetch_stripe_physical_column_ranges`]
+    /// (Fable R1 P2-2).
+    pub(crate) fn prefetch_stripe_physical_column_ranges_bounded(
+        &self,
+        stripe_reqs: &[(u32, Vec<String>)],
+        max_gap_bytes: u64,
+        max_span_bytes: usize,
+        max_total_chunk_bytes: usize,
+        is_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<PrefetchedStripeRanges> {
+        let mut map = Self::prefetch_multi_segment_stripe_column_ranges_inner(
+            &[(0usize, self, stripe_reqs)],
+            max_gap_bytes,
+            max_span_bytes,
+            max_total_chunk_bytes,
+            is_cancelled,
+            true,
+            false,
+        )?;
+        Ok(map.remove(&0).unwrap_or_default())
+    }
+
+    /// Bounded, cancellation-aware gap-coalesced prefetch over an explicit slice of cold
+    /// `(offset, len)` byte ranges of this segment (Fable R1 P2-1/P2-2).
+    fn prefetch_raw_ranges_bounded(
+        &self,
+        ranges: &[(u64, usize)],
+        max_gap_bytes: u64,
+        max_span_bytes: usize,
+        max_total_chunk_bytes: usize,
+        is_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<PrefetchedStripeRanges> {
+        let cancelled = || is_cancelled.is_some_and(|f| f());
+        if ranges.is_empty() || max_total_chunk_bytes == 0 || cancelled() {
+            return Ok(PrefetchedStripeRanges::default());
+        }
+        let mut seen: HashSet<(u64, usize)> = HashSet::with_capacity(ranges.len());
+        let mut planned_bytes = 0usize;
+        let mut ram_miss_items: Vec<(u64, usize)> = Vec::new();
+        for &(off, len) in ranges {
+            if len == 0 || !seen.insert((off, len)) {
+                continue;
+            }
+            if self.reader.try_read_range_in_ram(off, len).is_some() {
+                continue;
+            }
+            if planned_bytes.saturating_add(len) > max_total_chunk_bytes {
+                continue;
+            }
+            planned_bytes = planned_bytes.saturating_add(len);
+            ram_miss_items.push((off, len));
+        }
+        if ram_miss_items.is_empty() || cancelled() {
+            return Ok(PrefetchedStripeRanges::default());
+        }
+
+        let mut out = PrefetchedStripeRanges::default();
+        let mut cold_ranges: Vec<(u64, usize)> = Vec::new();
+        let nvme_results: Vec<Option<(u64, usize, Result<Option<Vec<u8>>>)>> =
+            if ram_miss_items.len() == 1 {
+                let (off, len) = ram_miss_items[0];
+                vec![Some((off, len, self.reader.try_read_range_cached(off, len)))]
+            } else {
+                use rayon::prelude::*;
+                io_pool_install(|| {
+                    ram_miss_items
+                        .into_par_iter()
+                        .map(|(off, len)| {
+                            if cancelled() {
+                                return None;
+                            }
+                            Some((off, len, self.reader.try_read_range_cached(off, len)))
+                        })
+                        .collect()
+                })
+            };
+        if cancelled() {
+            return Ok(out);
+        }
+        for (off, len, res) in nvme_results.into_iter().flatten() {
+            match res? {
+                Some(cached) => out.insert(off, cached),
+                None => cold_ranges.push((off, len)),
+            }
+        }
+        if cold_ranges.is_empty() || cancelled() {
+            return Ok(out);
+        }
+
+        struct CoalescedSpan {
+            start: u64,
+            end: u64,
+            members: Vec<(u64, usize)>,
+        }
+        cold_ranges.sort_unstable_by_key(|&(off, len)| (off, len));
+        let eff_max_span = max_span_bytes.min(max_total_chunk_bytes).max(1) as u64;
+        let mut spans: Vec<CoalescedSpan> = Vec::new();
+        let mut total_span_bytes = 0usize;
+        for (off, len) in cold_ranges {
+            let end = off.checked_add(len as u64).ok_or_else(|| StorageError::Corrupt {
+                kind: "SegmentRange",
+                detail: format!("byte range overflow: offset={off} len={len}"),
+            })?;
+            if let Some(last) = spans.last_mut() {
+                let candidate_end = last.end.max(end);
+                let within_gap = off <= last.end.saturating_add(max_gap_bytes);
+                let within_span = candidate_end.saturating_sub(last.start) <= eff_max_span;
+                let added_span = candidate_end.saturating_sub(last.end) as usize;
+                if within_gap
+                    && within_span
+                    && total_span_bytes.saturating_add(added_span) <= max_total_chunk_bytes
+                {
+                    last.end = candidate_end;
+                    last.members.push((off, len));
+                    total_span_bytes = total_span_bytes.saturating_add(added_span);
+                    continue;
+                }
+            }
+            if total_span_bytes.saturating_add(len) > max_total_chunk_bytes {
+                continue;
+            }
+            total_span_bytes = total_span_bytes.saturating_add(len);
+            spans.push(CoalescedSpan {
+                start: off,
+                end,
+                members: vec![(off, len)],
+            });
+        }
+        if spans.is_empty() || cancelled() {
+            return Ok(out);
+        }
+
+        let fetch_one = |sp: CoalescedSpan| -> Result<Option<Vec<((u64, usize), Vec<u8>)>>> {
+            if cancelled() {
+                return Ok(None);
+            }
+            let span_len = usize::try_from(sp.end.saturating_sub(sp.start)).map_err(|_| {
+                StorageError::Corrupt {
+                    kind: "PrefetchSpan",
+                    detail: format!("span length overflow [{}, {})", sp.start, sp.end),
+                }
+            })?;
+            let buf = self.reader.read_range_uncached(sp.start, span_len)?;
+            if buf.len() < span_len {
+                return Err(StorageError::Corrupt {
+                    kind: "PrefetchSpan",
+                    detail: format!(
+                        "short read on coalesced span [{}, +{}): got {} bytes",
+                        sp.start,
+                        span_len,
+                        buf.len()
+                    ),
+                });
+            }
+            let mut sliced = Vec::with_capacity(sp.members.len());
+            for (off, len) in sp.members {
+                let rel = usize::try_from(off.saturating_sub(sp.start)).map_err(|_| {
+                    StorageError::Corrupt {
+                        kind: "PrefetchSpan",
+                        detail: format!("relative offset overflow {off} - {}", sp.start),
+                    }
+                })?;
+                let end = rel.checked_add(len).ok_or_else(|| StorageError::Corrupt {
+                    kind: "PrefetchSpan",
+                    detail: format!("slice end overflow rel={rel} len={len}"),
+                })?;
+                let chunk = buf[rel..end].to_vec();
+                self.reader.cache_range_hint(off, &chunk);
+                sliced.push(((off, len), chunk));
+            }
+            Ok(Some(sliced))
+        };
+
+        let results: Vec<Result<Option<Vec<((u64, usize), Vec<u8>)>>>> = if spans.len() == 1 {
+            vec![fetch_one(spans.into_iter().next().unwrap())]
+        } else {
+            use rayon::prelude::*;
+            io_pool_install(|| spans.into_par_iter().map(fetch_one).collect())
+        };
+        for res in results {
+            if let Some(items) = res? {
+                for ((off, _), chunk) in items {
+                    out.insert(off, chunk);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Prefetch compressed scalar column chunks across multiple segments and stripes in ONE flat
@@ -2941,6 +3359,7 @@ impl SegmentReader {
             max_span_bytes,
             max_total_chunk_bytes,
             None,
+            true,
             true,
         )
     }
@@ -2965,6 +3384,7 @@ impl SegmentReader {
             max_total_chunk_bytes,
             is_cancelled,
             false,
+            true,
         )
         .unwrap_or_default()
     }
@@ -2976,6 +3396,7 @@ impl SegmentReader {
         max_total_chunk_bytes: usize,
         is_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
         fail_fast: bool,
+        expand_closure: bool,
     ) -> Result<HashMap<usize, PrefetchedStripeRanges>> {
         type SegColdRanges = (Arc<dyn ByteRangeReader>, Vec<(u64, usize)>);
         struct NvmeProbeOutcome {
@@ -3000,7 +3421,11 @@ impl SegmentReader {
             let mut seen: HashSet<(u64, usize)> = HashSet::new();
             for (stripe_idx, cols) in stripe_reqs {
                 let col_refs: Vec<&str> = cols.iter().map(String::as_str).collect();
-                let ranges = match seg.collect_stripe_column_byte_ranges(*stripe_idx, &col_refs) {
+                let ranges = match seg.collect_stripe_column_byte_ranges_inner(
+                    *stripe_idx,
+                    &col_refs,
+                    expand_closure,
+                ) {
                     Ok(r) => r,
                     Err(e) if !fail_fast => {
                         tracing::warn!(
@@ -3102,7 +3527,10 @@ impl SegmentReader {
             return Ok(out);
         }
 
-        // 3. Coalesce cold byte ranges within each segment under `(max_gap_bytes, max_span_bytes)`.
+        // 3. Coalesce cold byte ranges within each segment under `(max_gap_bytes, max_span_bytes)`,
+        //    strictly bounding total coalesced span bytes (including gaps!) to
+        //    `max_total_chunk_bytes` so gap-merged reads never exceed the wave RAM budget
+        //    (Fable R1 P2-3).
         struct WaveCoalescedSpan {
             seg_key: usize,
             reader: Arc<dyn ByteRangeReader>,
@@ -3110,8 +3538,9 @@ impl SegmentReader {
             end: u64,
             members: Vec<(u64, usize)>,
         }
-        let eff_max_span = max_span_bytes.max(1) as u64;
+        let eff_max_span = max_span_bytes.min(max_total_chunk_bytes).max(1) as u64;
         let mut all_spans: Vec<WaveCoalescedSpan> = Vec::new();
+        let mut total_coalesced_span_bytes = 0usize;
         for (seg_key, (rdr, mut cold_ranges)) in cold_by_seg {
             cold_ranges.sort_unstable_by_key(|&(off, len)| (off, len));
             let seg_span_start = all_spans.len();
@@ -3124,12 +3553,24 @@ impl SegmentReader {
                     let candidate_end = last.end.max(end);
                     let within_gap = off <= last.end.saturating_add(max_gap_bytes);
                     let within_span = candidate_end.saturating_sub(last.start) <= eff_max_span;
-                    if within_gap && within_span {
+                    let added_span = usize::try_from(candidate_end.saturating_sub(last.end))
+                        .unwrap_or(usize::MAX);
+                    if within_gap
+                        && within_span
+                        && total_coalesced_span_bytes.saturating_add(added_span)
+                            <= max_total_chunk_bytes
+                    {
                         last.end = candidate_end;
                         last.members.push((off, len));
+                        total_coalesced_span_bytes =
+                            total_coalesced_span_bytes.saturating_add(added_span);
                         continue;
                     }
                 }
+                if total_coalesced_span_bytes.saturating_add(len) > max_total_chunk_bytes {
+                    continue;
+                }
+                total_coalesced_span_bytes = total_coalesced_span_bytes.saturating_add(len);
                 all_spans.push(WaveCoalescedSpan {
                     seg_key,
                     reader: Arc::clone(&rdr),
@@ -3256,61 +3697,26 @@ impl SegmentReader {
             .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
 
         let row_count = s_dir.row_count as usize;
-        let mut columns = BTreeMap::new();
-
         let mut unique_paths: Vec<&str> = Vec::with_capacity(col_paths.len());
-        let mut need_raw_for_msg_dedup = false;
-        let mut has_raw_requested = false;
-        let mut need_id_for_uid_elision = false;
-        let mut has_id_requested = false;
-
+        let mut requested_set: HashSet<&str> = HashSet::with_capacity(col_paths.len());
         for &path in col_paths {
-            if !unique_paths.contains(&path) {
+            if requested_set.insert(path) {
                 unique_paths.push(path);
-                if path == "raw_data" {
-                    has_raw_requested = true;
-                }
-                if path == COL_ID {
-                    has_id_requested = true;
-                }
-                if path == "message" {
-                    if let Some(m) = s_dir.columns.get("message") {
-                        if m.has_msg_eq_raw {
-                            need_raw_for_msg_dedup = true;
-                        }
-                    }
-                }
-                if path == "metadata.uid" {
-                    if let Some(m) = s_dir.columns.get("metadata.uid") {
-                        if m.has_uid_eq_id {
-                            need_id_for_uid_elision = true;
-                        }
-                    }
-                }
             }
         }
 
-        let mut fetch_list: Vec<(&str, &ColumnChunkMeta)> = Vec::with_capacity(unique_paths.len() + 2);
+        let mut columns = BTreeMap::new();
         for &path in &unique_paths {
-            if let Some(meta) = s_dir.columns.get(path) {
-                fetch_list.push((path, meta));
-            } else {
+            if !s_dir.columns.contains_key(path) {
                 columns.insert(path.to_string(), ColumnData::empty_strings(row_count));
             }
         }
 
-        let prefetch_raw_hidden = need_raw_for_msg_dedup && !has_raw_requested;
-        if prefetch_raw_hidden {
-            if let Some(raw_meta) = s_dir.columns.get("raw_data") {
-                fetch_list.push(("raw_data", raw_meta));
-            }
-        }
-        let prefetch_id_hidden = need_id_for_uid_elision && !has_id_requested;
-        if prefetch_id_hidden {
-            if let Some(id_meta) = s_dir.columns.get(COL_ID) {
-                fetch_list.push((COL_ID, id_meta));
-            }
-        }
+        // Expand transitive dependency closure in strict topological post-order so every
+        // referenced source/key/COL_REF column is fetched, decoded, and hydrated BEFORE its
+        // dependent (`has_uid_eq_id`, `has_time_eq_event_time`, `CloneElision`, `FdElision`,
+        // `SkeletonRefZstd`, `has_msg_eq_raw`)!
+        let fetch_list = collect_stripe_column_closure(s_dir, &unique_paths)?;
 
         // Build range list: single-chunk columns contribute 1 range; mini-blocked columns contribute
         // their non-empty mini-chunk ranges (contiguous Zone-0 hunt FSST mini-chunks auto-coalesce
@@ -3370,42 +3776,105 @@ impl SegmentReader {
             None => None,
         };
 
-        let mut msg_dedup_bm: Option<PresenceBitmap> = None;
-        let mut uid_elide_bm: Option<PresenceBitmap> = None;
-        let mut hidden_raw_col: Option<ColumnData> = None;
-        let mut hidden_id_col: Option<ColumnData> = None;
+        let mut decoded_map: BTreeMap<String, ColumnData> = BTreeMap::new();
 
         for ((path, meta), (r_start, r_cnt)) in fetch_list.into_iter().zip(col_range_spans.into_iter())
         {
-            let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
-                if !meta.col_zstd_dict.is_empty() {
-                    Some(self.get_or_build_col_zstd_dict(
-                        stripe_idx as usize,
-                        path,
-                        &meta.col_zstd_dict,
-                    )?)
-                } else {
-                    None
-                };
-            let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &col_dict_arc {
-                Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
-                    dict.as_ref(),
-                )?),
-                None => None,
-            };
+            if meta.has_time_eq_event_time && path != "time" {
+                return Err(StorageError::Corrupt {
+                    kind: "TimeEqEventTime",
+                    detail: format!(
+                        "column '{path}' has has_time_eq_event_time set (only valid on 'time')"
+                    ),
+                });
+            }
 
-            let (col, maybe_dedup) = if meta.mini_chunks.is_empty() {
+            let (mut col, maybe_dedup) = if meta.codec == ColumnCodec::CloneElision {
+                if !meta.mini_chunks.is_empty() || meta.is_polymorphic {
+                    return Err(StorageError::Corrupt {
+                        kind: "CloneElision",
+                        detail: format!(
+                            "CloneElision column '{path}' must be single-chunk and non-polymorphic"
+                        ),
+                    });
+                }
                 verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[r_start])?;
-                decode_column_chunk(
-                    meta.codec,
-                    meta.dtype,
-                    meta.uncompressed_len,
-                    meta.is_polymorphic,
-                    &meta.fsst_sym_table,
-                    None,
+                let c = decode_clone_elision_column(
+                    path,
+                    meta,
                     &raw_buffers[r_start],
-                )?
+                    &decoded_map,
+                    row_count,
+                )?;
+                (c, None)
+            } else if meta.codec == ColumnCodec::FdElision {
+                if !meta.mini_chunks.is_empty() || meta.is_polymorphic {
+                    return Err(StorageError::Corrupt {
+                        kind: "FdElision",
+                        detail: format!(
+                            "FdElision column '{path}' must be single-chunk and non-polymorphic"
+                        ),
+                    });
+                }
+                verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[r_start])?;
+                let c = decode_fd_elision_column(
+                    path,
+                    meta,
+                    &raw_buffers[r_start],
+                    &decoded_map,
+                    row_count,
+                )?;
+                (c, None)
+            } else if meta.mini_chunks.is_empty() {
+                verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[r_start])?;
+                if meta.codec == ColumnCodec::SkeletonRefZstd {
+                    if meta.is_polymorphic || meta.dtype != ColumnDtype::String {
+                        return Err(StorageError::Corrupt {
+                            kind: "SkeletonRefZstd",
+                            detail: format!(
+                                "SkeletonRefZstd invalid for column '{path}' dtype={:?} poly={}",
+                                meta.dtype, meta.is_polymorphic
+                            ),
+                        });
+                    }
+                    let c = decode_skeleton_ref_chunk_all(
+                        &raw_buffers[r_start],
+                        row_count,
+                        0,
+                        &decoded_map,
+                    )?;
+                    (c, None)
+                } else {
+                    decode_column_chunk_with_time_elision(
+                        meta.codec,
+                        meta.dtype,
+                        meta.uncompressed_len,
+                        row_count,
+                        meta.is_polymorphic,
+                        meta.has_time_eq_event_time,
+                        &meta.fsst_sym_table,
+                        None,
+                        &raw_buffers[r_start],
+                    )?
+                }
             } else {
+                let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
+                    if !meta.col_zstd_dict.is_empty() {
+                        Some(self.get_or_build_col_zstd_dict(
+                            stripe_idx as usize,
+                            path,
+                            &meta.col_zstd_dict,
+                        )?)
+                    } else {
+                        None
+                    };
+                let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> =
+                    match &col_dict_arc {
+                        Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                            dict.as_ref(),
+                        )?),
+                        None => None,
+                    };
                 let mut parts: Vec<ColumnData> = Vec::with_capacity(meta.mini_chunks.len());
                 let mut dedup_parts: Vec<PresenceBitmap> = Vec::new();
                 let mut any_dedup = false;
@@ -3447,12 +3916,34 @@ impl SegmentReader {
                             mc.xxh3_64,
                             &raw_buffers[buf_cursor],
                         )?;
-                        let (c, d) = if mc.uses_stripe_dict && col_decompressor.is_some() {
-                            decode_column_chunk(
+                        let mc_rows = mc.row_count as usize;
+                        let (c, d) = if mc.codec == ColumnCodec::SkeletonRefZstd {
+                            if meta.is_polymorphic || meta.dtype != ColumnDtype::String {
+                                return Err(StorageError::Corrupt {
+                                    kind: "SkeletonRefZstd",
+                                    detail: format!(
+                                        "SkeletonRefZstd mini-chunk invalid for '{path}' dtype={:?} poly={}",
+                                        meta.dtype, meta.is_polymorphic
+                                    ),
+                                });
+                            }
+                            (
+                                decode_skeleton_ref_chunk_all(
+                                    &raw_buffers[buf_cursor],
+                                    mc_rows,
+                                    acc_rows,
+                                    &decoded_map,
+                                )?,
+                                None,
+                            )
+                        } else if mc.uses_stripe_dict && col_decompressor.is_some() {
+                            decode_column_chunk_with_time_elision(
                                 mc.codec,
                                 meta.dtype,
                                 mc.uncompressed_len,
+                                mc_rows,
                                 meta.is_polymorphic,
+                                meta.has_time_eq_event_time,
                                 &meta.fsst_sym_table,
                                 col_decompressor.as_mut(),
                                 &raw_buffers[buf_cursor],
@@ -3463,11 +3954,13 @@ impl SegmentReader {
                             } else {
                                 None
                             };
-                            decode_column_chunk(
+                            decode_column_chunk_with_time_elision(
                                 mc.codec,
                                 meta.dtype,
                                 mc.uncompressed_len,
+                                mc_rows,
                                 meta.is_polymorphic,
+                                meta.has_time_eq_event_time,
                                 &meta.fsst_sym_table,
                                 dec,
                                 &raw_buffers[buf_cursor],
@@ -3517,75 +4010,32 @@ impl SegmentReader {
                 (stitched, stitched_dedup)
             };
 
-            if path == "message" && meta.has_msg_eq_raw {
-                msg_dedup_bm = maybe_dedup;
-            } else if path == "metadata.uid" && meta.has_uid_eq_id {
-                uid_elide_bm = maybe_dedup;
-            }
-            if path == "raw_data" && prefetch_raw_hidden {
-                hidden_raw_col = Some(col);
-            } else if path == COL_ID && prefetch_id_hidden {
-                hidden_id_col = Some(col);
-            } else {
-                columns.insert(path.to_string(), col);
-            }
-        }
-
-        // Hydrate `message` from `raw_data` if requested & deduplicated (borrow `raw_data`
-        // directly without cloning the entire column!).
-        if let Some(eq_bm) = msg_dedup_bm {
-            if eq_bm.any_true() {
-                if let Some(mut msg_col) = columns.remove("message") {
-                    let raw_col_ref = if prefetch_raw_hidden {
-                        hidden_raw_col.as_ref()
-                    } else {
-                        columns.get("raw_data")
-                    };
-                    if let Some(raw_col) = raw_col_ref {
-                        if let Some(msg_vals) = msg_col.materialize_plain_strings_mut() {
-                            let limit = row_count.min(msg_vals.len()).min(raw_col.len());
-                            for i in 0..limit {
-                                if eq_bm.get(i) {
-                                    if let Some(s) = raw_col.as_str(i) {
-                                        msg_vals[i] = s.to_string();
-                                    }
-                                }
-                            }
-                        }
+            // Hydrate 1-bit elision flags immediately in topological order so any downstream
+            // `CloneElision` / `SkeletonRefZstd` column sees the exact hydrated values!
+            if let Some(eq_bm) = maybe_dedup {
+                if eq_bm.any_true() {
+                    if path == "message" && meta.has_msg_eq_raw {
+                        hydrate_msg_eq_raw_col(&mut col, &eq_bm, decoded_map.get("raw_data"), row_count, None)?;
+                    } else if path == "metadata.uid" && meta.has_uid_eq_id {
+                        hydrate_uid_eq_id_col(&mut col, &eq_bm, decoded_map.get(COL_ID), row_count, None)?;
+                    } else if path == "time" && meta.has_time_eq_event_time {
+                        hydrate_time_eq_event_time_col(
+                            &mut col,
+                            &eq_bm,
+                            decoded_map.get(COL_EVENT_TIME_MS),
+                            row_count,
+                            None,
+                        )?;
                     }
-                    columns.insert("message".to_string(), msg_col);
                 }
             }
+
+            decoded_map.insert(path.to_string(), col);
         }
 
-        // Hydrate `metadata.uid` from `_id` (`UUIDv8`) if requested & elided (zero clone!).
-        if let Some(eq_bm) = uid_elide_bm {
-            if eq_bm.any_true() {
-                if let Some(mut uid_col) = columns.remove("metadata.uid") {
-                    let id_col_ref = if prefetch_id_hidden {
-                        hidden_id_col.as_ref()
-                    } else {
-                        columns.get(COL_ID)
-                    };
-                    if let Some(ColumnData {
-                        values: ColumnValues::Fixed16(ids),
-                        ..
-                    }) = id_col_ref
-                    {
-                        if let Some(uid_vals) = uid_col.materialize_plain_strings_mut() {
-                            let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
-                            for i in 0..row_count.min(uid_vals.len()).min(ids.len()) {
-                                if eq_bm.get(i) {
-                                    let s = uuid::Uuid::from_bytes(ids[i])
-                                        .hyphenated()
-                                        .encode_lower(&mut buf);
-                                    uid_vals[i] = s.to_string();
-                                }
-                            }
-                        }
-                    }
-                    columns.insert("metadata.uid".to_string(), uid_col);
-                }
+        for (k, v) in decoded_map {
+            if requested_set.contains(k.as_str()) {
+                columns.insert(k, v);
             }
         }
 
@@ -3632,34 +4082,10 @@ impl SegmentReader {
         rows.dedup();
 
         let mut unique_paths: Vec<&str> = Vec::with_capacity(col_paths.len());
-        let mut need_raw_for_msg_dedup = false;
-        let mut has_raw_requested = false;
-        let mut need_id_for_uid_elision = false;
-        let mut has_id_requested = false;
-
+        let mut requested_set: HashSet<&str> = HashSet::with_capacity(col_paths.len());
         for &path in col_paths {
-            if !unique_paths.contains(&path) {
+            if requested_set.insert(path) {
                 unique_paths.push(path);
-                if path == "raw_data" {
-                    has_raw_requested = true;
-                }
-                if path == COL_ID {
-                    has_id_requested = true;
-                }
-                if path == "message" {
-                    if let Some(m) = s_dir.columns.get("message") {
-                        if m.has_msg_eq_raw {
-                            need_raw_for_msg_dedup = true;
-                        }
-                    }
-                }
-                if path == "metadata.uid" {
-                    if let Some(m) = s_dir.columns.get("metadata.uid") {
-                        if m.has_uid_eq_id {
-                            need_id_for_uid_elision = true;
-                        }
-                    }
-                }
             }
         }
 
@@ -3680,28 +4106,12 @@ impl SegmentReader {
             });
         }
 
-        let mut fetch_list: Vec<(&str, &ColumnChunkMeta)> =
-            Vec::with_capacity(unique_paths.len() + 2);
         for &path in &unique_paths {
-            if let Some(meta) = s_dir.columns.get(path) {
-                fetch_list.push((path, meta));
-            } else {
+            if !s_dir.columns.contains_key(path) {
                 columns.insert(path.to_string(), ColumnData::empty_strings(row_count));
             }
         }
-
-        let prefetch_raw_hidden = need_raw_for_msg_dedup && !has_raw_requested;
-        if prefetch_raw_hidden {
-            if let Some(raw_meta) = s_dir.columns.get("raw_data") {
-                fetch_list.push(("raw_data", raw_meta));
-            }
-        }
-        let prefetch_id_hidden = need_id_for_uid_elision && !has_id_requested;
-        if prefetch_id_hidden {
-            if let Some(id_meta) = s_dir.columns.get(COL_ID) {
-                fetch_list.push((COL_ID, id_meta));
-            }
-        }
+        let fetch_list = collect_stripe_column_closure(s_dir, &unique_paths)?;
 
         // Plan selective byte ranges: validate ALL mini-chunk row bounds upfront (CF4 guard),
         // then push I/O ranges ONLY for mini-chunks overlapped by `rows`.
@@ -3826,244 +4236,354 @@ impl SegmentReader {
             None => None,
         };
 
-        let mut msg_dedup_bm: Option<PresenceBitmap> = None;
-        let mut uid_elide_bm: Option<PresenceBitmap> = None;
-        let mut hidden_raw_col: Option<ColumnData> = None;
-        let mut hidden_id_col: Option<ColumnData> = None;
+        let mut decoded_map: BTreeMap<String, ColumnData> = BTreeMap::new();
         let mut local_rows_scratch: Vec<u32> = Vec::new();
 
         for ((path, meta), plan) in fetch_list.into_iter().zip(col_plans.into_iter()) {
-            let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
-                if !meta.col_zstd_dict.is_empty() {
-                    Some(self.get_or_build_col_zstd_dict(
-                        stripe_idx as usize,
-                        path,
-                        &meta.col_zstd_dict,
-                    )?)
-                } else {
-                    None
+            if meta.has_time_eq_event_time && path != "time" {
+                return Err(StorageError::Corrupt {
+                    kind: "TimeEqEventTime",
+                    detail: format!(
+                        "column '{path}' has has_time_eq_event_time set (only valid on 'time')"
+                    ),
+                });
+            }
+
+            let (mut col, maybe_dedup) = if meta.codec == ColumnCodec::CloneElision {
+                let ColFetchPlan::SingleChunk { buf_idx } = plan else {
+                    return Err(StorageError::Corrupt {
+                        kind: "CloneElision",
+                        detail: format!("CloneElision column '{path}' must be single-chunk"),
+                    });
                 };
-            let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &col_dict_arc {
-                Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
-                    dict.as_ref(),
-                )?),
-                None => None,
-            };
-
-            let (col, maybe_dedup) = match plan {
-                ColFetchPlan::SingleChunk { buf_idx } => {
-                    verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[buf_idx])?;
-                    if decodes_selected_rows(meta.codec)
-                        && !meta.is_polymorphic
-                        && rows.len().saturating_mul(2) < row_count
-                    {
-                        let raw = zstd_decompress_bounded(
-                            &raw_buffers[buf_idx],
-                            meta.uncompressed_len as usize,
-                        )?;
-                        let (c, dedup) =
-                            decode_selected_rows(meta.codec, &raw, &meta.fsst_sym_table, &rows)?;
-                        if c.len() != row_count {
-                            return Err(StorageError::Corrupt {
-                                kind: "StripeColumnChunk",
-                                detail: format!(
-                                    "selected-row column row_count {} does not match stripe row_count {row_count}",
-                                    c.len()
-                                ),
-                            });
-                        }
-                        (c, dedup)
-                    } else {
-                        decode_column_chunk(
-                            meta.codec,
-                            meta.dtype,
-                            meta.uncompressed_len,
-                            meta.is_polymorphic,
-                            &meta.fsst_sym_table,
-                            None,
-                            &raw_buffers[buf_idx],
-                        )?
-                    }
+                if meta.is_polymorphic {
+                    return Err(StorageError::Corrupt {
+                        kind: "CloneElision",
+                        detail: format!("CloneElision column '{path}' cannot be polymorphic"),
+                    });
                 }
-                ColFetchPlan::MiniChunks(mc_plans) => {
-                    let mut parts: Vec<ColumnData> = Vec::with_capacity(mc_plans.len());
-                    let mut dedup_parts: Vec<PresenceBitmap> = Vec::new();
-                    let mut any_dedup = false;
-
-                    for (mc, mcp) in meta.mini_chunks.iter().zip(mc_plans.into_iter()) {
-                        let Some(buf_idx) = mcp.buf_idx else {
-                            // Untouched OR zero-length mini-chunk: 0 I/O, 0 Zstd, 0 FSST!
-                            parts.push(empty_col_for_dtype(meta.dtype, mcp.mc_rows));
-                            dedup_parts.push(PresenceBitmap::new_all_false(mcp.mc_rows));
-                            continue;
-                        };
-                        verify_xxh3_checksum(
-                            "StripeMiniChunk",
-                            mc.xxh3_64,
-                            &raw_buffers[buf_idx],
-                        )?;
-                        let (p0, p1) = mcp.sel_span;
-                        let sel_cnt = p1 - p0;
-                        let (c, d) = if decodes_selected_rows(mc.codec)
-                            && !meta.is_polymorphic
-                            && sel_cnt.saturating_mul(2) < mcp.mc_rows
-                        {
-                            let raw = if mc.uses_stripe_dict && col_decompressor.is_some() {
-                                zstd_decompress_with_dict_bounded(
-                                    col_decompressor.as_mut().unwrap(),
-                                    &raw_buffers[buf_idx],
-                                    mc.uncompressed_len as usize,
-                                )?
-                            } else if mc.uses_stripe_dict && stripe_decompressor.is_some() {
-                                zstd_decompress_with_dict_bounded(
-                                    stripe_decompressor.as_mut().unwrap(),
-                                    &raw_buffers[buf_idx],
-                                    mc.uncompressed_len as usize,
-                                )?
-                            } else {
-                                zstd_decompress_bounded(
-                                    &raw_buffers[buf_idx],
-                                    mc.uncompressed_len as usize,
-                                )?
-                            };
-                            local_rows_scratch.clear();
-                            local_rows_scratch.extend(
-                                rows[p0..p1].iter().map(|&r| r - mcp.mc_start as u32),
-                            );
-                            decode_selected_rows(
-                                mc.codec,
-                                &raw,
-                                &meta.fsst_sym_table,
-                                &local_rows_scratch,
-                            )?
-                        } else if mc.uses_stripe_dict && col_decompressor.is_some() {
-                            decode_column_chunk(
-                                mc.codec,
-                                meta.dtype,
-                                mc.uncompressed_len,
-                                meta.is_polymorphic,
-                                &meta.fsst_sym_table,
-                                col_decompressor.as_mut(),
-                                &raw_buffers[buf_idx],
-                            )?
-                        } else {
-                            let dec = if mc.uses_stripe_dict {
-                                stripe_decompressor.as_mut()
-                            } else {
-                                None
-                            };
-                            decode_column_chunk(
-                                mc.codec,
-                                meta.dtype,
-                                mc.uncompressed_len,
-                                meta.is_polymorphic,
-                                &meta.fsst_sym_table,
-                                dec,
-                                &raw_buffers[buf_idx],
-                            )?
-                        };
-                        if c.len() != mcp.mc_rows {
-                            return Err(StorageError::Corrupt {
-                                kind: "StripeMiniChunk",
-                                detail: format!(
-                                    "decoded mini_chunk rows {} does not match metadata row_count {}",
-                                    c.len(),
-                                    mcp.mc_rows
-                                ),
-                            });
-                        }
-                        if let Some(bm) = d {
-                            any_dedup = true;
-                            dedup_parts.push(bm);
-                        } else {
-                            dedup_parts.push(PresenceBitmap::new_all_false(mcp.mc_rows));
-                        }
-                        parts.push(c);
-                    }
-                    let stitched = ColumnData::concat(parts, meta.dtype);
-                    let stitched_dedup = if any_dedup {
-                        let refs: Vec<&PresenceBitmap> = dedup_parts.iter().collect();
-                        Some(PresenceBitmap::concat(&refs))
+                verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[buf_idx])?;
+                let c = if rows.len() < row_count {
+                    decode_clone_elision_column_for_rows(
+                        path,
+                        meta,
+                        &raw_buffers[buf_idx],
+                        &decoded_map,
+                        row_count,
+                        &rows,
+                    )?
+                } else {
+                    decode_clone_elision_column(
+                        path,
+                        meta,
+                        &raw_buffers[buf_idx],
+                        &decoded_map,
+                        row_count,
+                    )?
+                };
+                (c, None)
+            } else if meta.codec == ColumnCodec::FdElision {
+                let ColFetchPlan::SingleChunk { buf_idx } = plan else {
+                    return Err(StorageError::Corrupt {
+                        kind: "FdElision",
+                        detail: format!("FdElision column '{path}' must be single-chunk"),
+                    });
+                };
+                if meta.is_polymorphic {
+                    return Err(StorageError::Corrupt {
+                        kind: "FdElision",
+                        detail: format!("FdElision column '{path}' cannot be polymorphic"),
+                    });
+                }
+                verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &raw_buffers[buf_idx])?;
+                let c = if rows.len() < row_count {
+                    decode_fd_elision_column_for_rows(
+                        path,
+                        meta,
+                        &raw_buffers[buf_idx],
+                        &decoded_map,
+                        row_count,
+                        &rows,
+                    )?
+                } else {
+                    decode_fd_elision_column(
+                        path,
+                        meta,
+                        &raw_buffers[buf_idx],
+                        &decoded_map,
+                        row_count,
+                    )?
+                };
+                (c, None)
+            } else {
+                let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
+                    if !meta.col_zstd_dict.is_empty() {
+                        Some(self.get_or_build_col_zstd_dict(
+                            stripe_idx as usize,
+                            path,
+                            &meta.col_zstd_dict,
+                        )?)
                     } else {
                         None
                     };
-                    (stitched, stitched_dedup)
+                let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> =
+                    match &col_dict_arc {
+                        Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                            dict.as_ref(),
+                        )?),
+                        None => None,
+                    };
+
+                match plan {
+                    ColFetchPlan::SingleChunk { buf_idx } => {
+                        verify_xxh3_checksum(
+                            "StripeColumnChunk",
+                            meta.xxh3_64,
+                            &raw_buffers[buf_idx],
+                        )?;
+                        if meta.codec == ColumnCodec::SkeletonRefZstd {
+                            if meta.is_polymorphic || meta.dtype != ColumnDtype::String {
+                                return Err(StorageError::Corrupt {
+                                    kind: "SkeletonRefZstd",
+                                    detail: format!(
+                                        "SkeletonRefZstd invalid for '{path}' dtype={:?} poly={}",
+                                        meta.dtype, meta.is_polymorphic
+                                    ),
+                                });
+                            }
+                            let c = if rows.len() < row_count {
+                                decode_skeleton_ref_chunk_for_rows(
+                                    &raw_buffers[buf_idx],
+                                    row_count,
+                                    0,
+                                    &rows,
+                                    &decoded_map,
+                                )?
+                            } else {
+                                decode_skeleton_ref_chunk_all(
+                                    &raw_buffers[buf_idx],
+                                    row_count,
+                                    0,
+                                    &decoded_map,
+                                )?
+                            };
+                            (c, None)
+                        } else if decodes_selected_rows(meta.codec)
+                            && !meta.is_polymorphic
+                            && rows.len().saturating_mul(2) < row_count
+                        {
+                            let raw = zstd_decompress_bounded(
+                                &raw_buffers[buf_idx],
+                                meta.uncompressed_len as usize,
+                            )?;
+                            let (c, dedup) = decode_selected_rows(
+                                meta.codec,
+                                &raw,
+                                &meta.fsst_sym_table,
+                                &rows,
+                            )?;
+                            if c.len() != row_count {
+                                return Err(StorageError::Corrupt {
+                                    kind: "StripeColumnChunk",
+                                    detail: format!(
+                                        "selected-row column row_count {} does not match stripe row_count {row_count}",
+                                        c.len()
+                                    ),
+                                });
+                            }
+                            (c, dedup)
+                        } else {
+                            decode_column_chunk_with_time_elision(
+                                meta.codec,
+                                meta.dtype,
+                                meta.uncompressed_len,
+                                row_count,
+                                meta.is_polymorphic,
+                                meta.has_time_eq_event_time,
+                                &meta.fsst_sym_table,
+                                None,
+                                &raw_buffers[buf_idx],
+                            )?
+                        }
+                    }
+                    ColFetchPlan::MiniChunks(mc_plans) => {
+                        let mut parts: Vec<ColumnData> = Vec::with_capacity(mc_plans.len());
+                        let mut dedup_parts: Vec<PresenceBitmap> = Vec::new();
+                        let mut any_dedup = false;
+
+                        for (mc, mcp) in meta.mini_chunks.iter().zip(mc_plans.into_iter()) {
+                            let Some(buf_idx) = mcp.buf_idx else {
+                                // Untouched OR zero-length mini-chunk: 0 I/O, 0 Zstd, 0 FSST!
+                                parts.push(empty_col_for_dtype(meta.dtype, mcp.mc_rows));
+                                dedup_parts.push(PresenceBitmap::new_all_false(mcp.mc_rows));
+                                continue;
+                            };
+                            verify_xxh3_checksum(
+                                "StripeMiniChunk",
+                                mc.xxh3_64,
+                                &raw_buffers[buf_idx],
+                            )?;
+                            let (p0, p1) = mcp.sel_span;
+                            let sel_cnt = p1 - p0;
+                            let (c, d) = if mc.codec == ColumnCodec::SkeletonRefZstd {
+                                if meta.is_polymorphic || meta.dtype != ColumnDtype::String {
+                                    return Err(StorageError::Corrupt {
+                                        kind: "SkeletonRefZstd",
+                                        detail: format!(
+                                            "SkeletonRefZstd mini-chunk invalid for '{path}' dtype={:?} poly={}",
+                                            meta.dtype, meta.is_polymorphic
+                                        ),
+                                    });
+                                }
+                                let sc = if sel_cnt < mcp.mc_rows {
+                                    local_rows_scratch.clear();
+                                    local_rows_scratch.extend(
+                                        rows[p0..p1].iter().map(|&r| r - mcp.mc_start as u32),
+                                    );
+                                    decode_skeleton_ref_chunk_for_rows(
+                                        &raw_buffers[buf_idx],
+                                        mcp.mc_rows,
+                                        mcp.mc_start,
+                                        &local_rows_scratch,
+                                        &decoded_map,
+                                    )?
+                                } else {
+                                    decode_skeleton_ref_chunk_all(
+                                        &raw_buffers[buf_idx],
+                                        mcp.mc_rows,
+                                        mcp.mc_start,
+                                        &decoded_map,
+                                    )?
+                                };
+                                (sc, None)
+                            } else if decodes_selected_rows(mc.codec)
+                                && !meta.is_polymorphic
+                                && sel_cnt.saturating_mul(2) < mcp.mc_rows
+                            {
+                                let raw = if mc.uses_stripe_dict && col_decompressor.is_some() {
+                                    zstd_decompress_with_dict_bounded(
+                                        col_decompressor.as_mut().unwrap(),
+                                        &raw_buffers[buf_idx],
+                                        mc.uncompressed_len as usize,
+                                    )?
+                                } else if mc.uses_stripe_dict && stripe_decompressor.is_some() {
+                                    zstd_decompress_with_dict_bounded(
+                                        stripe_decompressor.as_mut().unwrap(),
+                                        &raw_buffers[buf_idx],
+                                        mc.uncompressed_len as usize,
+                                    )?
+                                } else {
+                                    zstd_decompress_bounded(
+                                        &raw_buffers[buf_idx],
+                                        mc.uncompressed_len as usize,
+                                    )?
+                                };
+                                local_rows_scratch.clear();
+                                local_rows_scratch.extend(
+                                    rows[p0..p1].iter().map(|&r| r - mcp.mc_start as u32),
+                                );
+                                decode_selected_rows(
+                                    mc.codec,
+                                    &raw,
+                                    &meta.fsst_sym_table,
+                                    &local_rows_scratch,
+                                )?
+                            } else if mc.uses_stripe_dict && col_decompressor.is_some() {
+                                decode_column_chunk_with_time_elision(
+                                    mc.codec,
+                                    meta.dtype,
+                                    mc.uncompressed_len,
+                                    mcp.mc_rows,
+                                    meta.is_polymorphic,
+                                    meta.has_time_eq_event_time,
+                                    &meta.fsst_sym_table,
+                                    col_decompressor.as_mut(),
+                                    &raw_buffers[buf_idx],
+                                )?
+                            } else {
+                                let dec = if mc.uses_stripe_dict {
+                                    stripe_decompressor.as_mut()
+                                } else {
+                                    None
+                                };
+                                decode_column_chunk_with_time_elision(
+                                    mc.codec,
+                                    meta.dtype,
+                                    mc.uncompressed_len,
+                                    mcp.mc_rows,
+                                    meta.is_polymorphic,
+                                    meta.has_time_eq_event_time,
+                                    &meta.fsst_sym_table,
+                                    dec,
+                                    &raw_buffers[buf_idx],
+                                )?
+                            };
+                            if c.len() != mcp.mc_rows {
+                                return Err(StorageError::Corrupt {
+                                    kind: "StripeMiniChunk",
+                                    detail: format!(
+                                        "decoded mini_chunk rows {} does not match metadata row_count {}",
+                                        c.len(),
+                                        mcp.mc_rows
+                                    ),
+                                });
+                            }
+                            if let Some(bm) = d {
+                                any_dedup = true;
+                                dedup_parts.push(bm);
+                            } else {
+                                dedup_parts.push(PresenceBitmap::new_all_false(mcp.mc_rows));
+                            }
+                            parts.push(c);
+                        }
+                        let stitched = ColumnData::concat(parts, meta.dtype);
+                        let stitched_dedup = if any_dedup {
+                            let refs: Vec<&PresenceBitmap> = dedup_parts.iter().collect();
+                            Some(PresenceBitmap::concat(&refs))
+                        } else {
+                            None
+                        };
+                        (stitched, stitched_dedup)
+                    }
                 }
             };
 
-            if path == "message" && meta.has_msg_eq_raw {
-                msg_dedup_bm = maybe_dedup;
-            } else if path == "metadata.uid" && meta.has_uid_eq_id {
-                uid_elide_bm = maybe_dedup;
-            }
-            if path == "raw_data" && prefetch_raw_hidden {
-                hidden_raw_col = Some(col);
-            } else if path == COL_ID && prefetch_id_hidden {
-                hidden_id_col = Some(col);
-            } else {
-                columns.insert(path.to_string(), col);
-            }
-        }
-
-        // Hydrate `message` from `raw_data` across selected rows if requested & deduplicated
-        // (borrow `raw_data` directly without cloning the entire column!).
-        if let Some(eq_bm) = msg_dedup_bm {
-            if eq_bm.any_true() {
-                if let Some(mut msg_col) = columns.remove("message") {
-                    let raw_col_ref = if prefetch_raw_hidden {
-                        hidden_raw_col.as_ref()
-                    } else {
-                        columns.get("raw_data")
-                    };
-                    if let Some(raw_col) = raw_col_ref {
-                        if let Some(msg_vals) = msg_col.materialize_plain_strings_mut() {
-                            let limit = row_count.min(msg_vals.len()).min(raw_col.len());
-                            for &r in &rows {
-                                let i = r as usize;
-                                if i < limit && eq_bm.get(i) {
-                                    if let Some(s) = raw_col.as_str(i) {
-                                        msg_vals[i] = s.to_string();
-                                    }
-                                }
-                            }
-                        }
+            if let Some(eq_bm) = maybe_dedup {
+                if eq_bm.any_true() {
+                    if path == "message" && meta.has_msg_eq_raw {
+                        hydrate_msg_eq_raw_col(
+                            &mut col,
+                            &eq_bm,
+                            decoded_map.get("raw_data"),
+                            row_count,
+                            Some(&rows),
+                        )?;
+                    } else if path == "metadata.uid" && meta.has_uid_eq_id {
+                        hydrate_uid_eq_id_col(
+                            &mut col,
+                            &eq_bm,
+                            decoded_map.get(COL_ID),
+                            row_count,
+                            Some(&rows),
+                        )?;
+                    } else if path == "time" && meta.has_time_eq_event_time {
+                        hydrate_time_eq_event_time_col(
+                            &mut col,
+                            &eq_bm,
+                            decoded_map.get(COL_EVENT_TIME_MS),
+                            row_count,
+                            Some(&rows),
+                        )?;
                     }
-                    columns.insert("message".to_string(), msg_col);
                 }
             }
+
+            decoded_map.insert(path.to_string(), col);
         }
 
-        // Hydrate `metadata.uid` from `_id` (`UUIDv8`) across selected rows if requested & elided
-        // (zero clone!).
-        if let Some(eq_bm) = uid_elide_bm {
-            if eq_bm.any_true() {
-                if let Some(mut uid_col) = columns.remove("metadata.uid") {
-                    let id_col_ref = if prefetch_id_hidden {
-                        hidden_id_col.as_ref()
-                    } else {
-                        columns.get(COL_ID)
-                    };
-                    if let Some(ColumnData {
-                        values: ColumnValues::Fixed16(ids),
-                        ..
-                    }) = id_col_ref
-                    {
-                        if let Some(uid_vals) = uid_col.materialize_plain_strings_mut() {
-                            let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
-                            let limit = row_count.min(uid_vals.len()).min(ids.len());
-                            for &r in &rows {
-                                let i = r as usize;
-                                if i < limit && eq_bm.get(i) {
-                                    let s = uuid::Uuid::from_bytes(ids[i])
-                                        .hyphenated()
-                                        .encode_lower(&mut buf);
-                                    uid_vals[i] = s.to_string();
-                                }
-                            }
-                        }
-                    }
-                    columns.insert("metadata.uid".to_string(), uid_col);
-                }
+        for (k, v) in decoded_map {
+            if requested_set.contains(k.as_str()) {
+                columns.insert(k, v);
             }
         }
 
@@ -4073,6 +4593,287 @@ impl SegmentReader {
             row_count,
             columns,
         })
+    }
+
+    /// Gear-1 binary equality pushdown over a `UuidZstd` column (`NAN-6529` / `NAN-6530`):
+    /// evaluates exact or ASCII case-insensitive equality directly over packed binary UUID lanes /
+    /// `Dict16` dictionary without formatting every row back to ASCII.
+    ///
+    /// Returns `Ok(None)` when `col_path` is not a pure non-polymorphic `UuidZstd` column or
+    /// when `eval_uuid_eq_mask` defers to full decode (guarantees 0% FN!).
+    pub(crate) fn eval_uuid_column_eq_mask_with_prefetch(
+        &self,
+        stripe_idx: u32,
+        col_path: &str,
+        target: &str,
+        case_insensitive: bool,
+        prefetch: Option<&PrefetchedStripeRanges>,
+        is_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Option<Vec<bool>>> {
+        let s_dir = self
+            .footer
+            .stripes
+            .get(stripe_idx as usize)
+            .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let Some(meta) = s_dir.columns.get(col_path) else {
+            return Ok(None);
+        };
+        if meta.is_polymorphic
+            || meta.dtype != ColumnDtype::String
+            || meta.has_msg_eq_raw
+            || meta.has_uid_eq_id
+            || meta.has_time_eq_event_time
+        {
+            return Ok(None);
+        }
+        let row_count = s_dir.row_count as usize;
+        if meta.mini_chunks.is_empty() {
+            if meta.codec != ColumnCodec::UuidZstd {
+                return Ok(None);
+            }
+            let owned_raw;
+            let raw: &[u8] = if let Some(hit) =
+                prefetch.and_then(|p| p.get(meta.offset, meta.len as usize))
+            {
+                hit
+            } else {
+                owned_raw = self.reader.read_range(meta.offset, meta.len as usize)?;
+                &owned_raw
+            };
+            verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, raw)?;
+            return crate::storage::uuid_codec::eval_uuid_eq_mask(
+                raw,
+                row_count,
+                target,
+                case_insensitive,
+            );
+        }
+        if !meta
+            .mini_chunks
+            .iter()
+            .all(|mc| mc.len == 0 || mc.codec == ColumnCodec::UuidZstd)
+        {
+            return Ok(None);
+        }
+        let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(meta.mini_chunks.len());
+        let mut acc_rows: usize = 0;
+        for mc in &meta.mini_chunks {
+            let mc_rows = mc.row_count as usize;
+            acc_rows = acc_rows.checked_add(mc_rows).ok_or_else(|| StorageError::Corrupt {
+                kind: "UuidZstd",
+                detail: "mini_chunk row count overflow".into(),
+            })?;
+            if mc.len > 0 {
+                ranges.push((mc.offset, mc.len as usize));
+            }
+        }
+        if acc_rows != row_count {
+            return Err(StorageError::Corrupt {
+                kind: "UuidZstd",
+                detail: format!("mini_chunk rows {acc_rows} != stripe row_count {row_count}"),
+            });
+        }
+        // Gap-coalesce any unprefetched scattered Zone-2/3 `UuidZstd` mini-chunks into minimal
+        // bounded, cancellation-aware GCS/S3 Range-GETs (handles both `prefetch.is_none()` AND
+        // partial best-effort wave prefetches without re-fetching hits — Fable R1 P2-1 & P2-2!).
+        let mut bufs = vec![Vec::new(); ranges.len()];
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut miss_ranges: Vec<(u64, usize)> = Vec::new();
+        for (idx, &(off, len)) in ranges.iter().enumerate() {
+            if let Some(hit) = prefetch.and_then(|p| p.get(off, len)) {
+                bufs[idx] = hit.to_vec();
+            } else {
+                miss_indices.push(idx);
+                miss_ranges.push((off, len));
+            }
+        }
+        if !miss_ranges.is_empty() {
+            let local_prefetch = if miss_ranges.len() >= 2 {
+                let mem_mib = crate::sizing::effective_container_memory_mib();
+                let local_cap: usize = if mem_mib <= 2_560 {
+                    2 * 1024 * 1024
+                } else if mem_mib <= 5_120 {
+                    4 * 1024 * 1024
+                } else if mem_mib <= 10_240 {
+                    16 * 1024 * 1024
+                } else {
+                    32 * 1024 * 1024
+                };
+                let local_span = configured_range_coalesce_max_span_bytes().min(local_cap);
+                Some(self.prefetch_raw_ranges_bounded(
+                    &miss_ranges,
+                    configured_range_coalesce_gap_bytes(),
+                    local_span,
+                    local_cap,
+                    is_cancelled,
+                )?)
+            } else {
+                None
+            };
+            let miss_bufs = self.read_ranges_coalesced_parallel_with_prefetch(
+                &miss_ranges,
+                local_prefetch.as_ref(),
+            )?;
+            for (dst_idx, buf) in miss_indices.into_iter().zip(miss_bufs) {
+                bufs[dst_idx] = buf;
+            }
+        }
+        let mut out = Vec::with_capacity(row_count);
+        let mut cur = 0usize;
+        for mc in &meta.mini_chunks {
+            let mc_rows = mc.row_count as usize;
+            if mc.len == 0 {
+                out.resize(out.len() + mc_rows, false);
+                continue;
+            }
+            let buf = &bufs[cur];
+            cur += 1;
+            verify_xxh3_checksum("StripeMiniChunk", mc.xxh3_64, buf)?;
+            let Some(part) = crate::storage::uuid_codec::eval_uuid_eq_mask(
+                buf,
+                mc_rows,
+                target,
+                case_insensitive,
+            )? else {
+                return Ok(None);
+            };
+            out.extend_from_slice(&part);
+        }
+        Ok(Some(out))
+    }
+
+    /// Gear-1 integer-key equality pushdown over an `FdElision` column (`NAN-6529` / `NAN-6530`):
+    /// inspects the tiny `FDE1` lookup table first; when `has_exceptions == false`, prunes in 0 I/O
+    /// against `key_col`'s zone map / `small_int_mask` (or empty matching key set), otherwise
+    /// evaluates via `clone_fd::eval_fd_eq_mask` with 100% zero-FN parity!
+    #[cfg(test)]
+    pub(crate) fn eval_fd_column_eq_mask(
+        &self,
+        stripe_idx: u32,
+        col_path: &str,
+        target: &str,
+        case_insensitive: bool,
+    ) -> Result<Option<Vec<bool>>> {
+        self.eval_fd_column_eq_mask_with_prefetch(
+            stripe_idx,
+            col_path,
+            target,
+            case_insensitive,
+            None,
+        )
+    }
+
+    pub(crate) fn eval_fd_column_eq_mask_with_prefetch(
+        &self,
+        stripe_idx: u32,
+        col_path: &str,
+        target: &str,
+        case_insensitive: bool,
+        prefetch: Option<&PrefetchedStripeRanges>,
+    ) -> Result<Option<Vec<bool>>> {
+        let s_dir = self
+            .footer
+            .stripes
+            .get(stripe_idx as usize)
+            .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let Some(meta) = s_dir.columns.get(col_path) else {
+            return Ok(None);
+        };
+        if meta.codec != ColumnCodec::FdElision
+            || meta.is_polymorphic
+            || !meta.mini_chunks.is_empty()
+            || meta.dtype != ColumnDtype::String
+        {
+            return Ok(None);
+        }
+        if meta.ref_columns.len() != 1 {
+            return Err(StorageError::Corrupt {
+                kind: "FdElision",
+                detail: format!(
+                    "FdElision column '{col_path}' expected 1 ref_column, found {}",
+                    meta.ref_columns.len()
+                ),
+            });
+        }
+        let key_col = meta.ref_columns[0].as_str();
+        let Some(key_meta) = s_dir.columns.get(key_col) else {
+            return Err(StorageError::Corrupt {
+                kind: "FdElision",
+                detail: format!("FdElision column '{col_path}' references missing key column '{key_col}'"),
+            });
+        };
+        // P2-2: Guard zone-map shortcut upfront against crafted non-Int64, polymorphic, or
+        // depth-2 key columns before trusting `!has_exceptions` zone maps.
+        if key_meta.dtype != ColumnDtype::Int64
+            || key_meta.is_polymorphic
+            || matches!(
+                key_meta.codec,
+                ColumnCodec::CloneElision | ColumnCodec::FdElision | ColumnCodec::SkeletonRefZstd
+            )
+        {
+            return Err(StorageError::Corrupt {
+                kind: "FdElision",
+                detail: format!(
+                    "FdElision column '{col_path}' key column '{key_col}' must be non-polymorphic physical Int64 (got dtype={:?}, poly={}, codec={:?})",
+                    key_meta.dtype, key_meta.is_polymorphic, key_meta.codec
+                ),
+            });
+        }
+        let row_count = s_dir.row_count as usize;
+        let owned_fd;
+        let fd_bytes: &[u8] = if let Some(hit) =
+            prefetch.and_then(|p| p.get(meta.offset, meta.len as usize))
+        {
+            hit
+        } else {
+            owned_fd = self.reader.read_range(meta.offset, meta.len as usize)?;
+            &owned_fd
+        };
+        verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, fd_bytes)?;
+        let (fd_table, has_exceptions) =
+            crate::storage::clone_fd::decode_fd_table(fd_bytes, row_count)?;
+
+        if !has_exceptions {
+            let matching_keys =
+                crate::storage::clone_fd::eval_fd_eq_keys_ci(&fd_table, target, case_insensitive);
+            if matching_keys.is_empty() {
+                return Ok(Some(vec![false; row_count]));
+            }
+            // Sound 0-I/O zone-map & small_int_mask check on `key_col`!
+            let key_may_exist = matching_keys.iter().any(|&k| {
+                if let Some(mask) = key_meta.small_int_mask {
+                    if !(0..64).contains(&k) || (mask & (1u64 << (k as u32))) == 0 {
+                        return false;
+                    }
+                }
+                if let (Some(lo), Some(hi)) = (key_meta.min_u64, key_meta.max_u64) {
+                    let ord = crate::storage::writer::encode_i64_ordered(k);
+                    if ord < lo || ord > hi {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !key_may_exist {
+                return Ok(Some(vec![false; row_count]));
+            }
+        }
+
+        let key_batch = self.read_stripe_columns_with_prefetch(stripe_idx, &[key_col], prefetch)?;
+        let Some(key_data) = key_batch.columns.get(key_col) else {
+            return Err(StorageError::Corrupt {
+                kind: "FdElision",
+                detail: format!("failed to load FdElision key column '{key_col}'"),
+            });
+        };
+        let keys_opt = column_to_opt_i64s(key_data, row_count, key_col)?;
+        let mask = crate::storage::clone_fd::eval_fd_eq_mask(
+            fd_bytes,
+            &keys_opt,
+            target,
+            case_insensitive,
+        )?;
+        Ok(Some(mask))
     }
 
     /// Read a text column (`FsstZstd` and `ClpZstd` chunks, not polymorphic) directly into ONE
@@ -4189,6 +4990,18 @@ impl SegmentReader {
     /// escapes that are not event text, and the query engine looks up all of these columns only
     /// among the decoded ones.
     pub(crate) fn is_text_column(s_dir: &StripeDirectory, col_path: &str) -> bool {
+        Self::is_text_column_unhydrated(s_dir, col_path)
+            && (!s_dir
+                .columns
+                .get(col_path)
+                .is_some_and(|m| m.has_msg_eq_raw)
+                || (col_path == "message" && Self::is_text_column(s_dir, "raw_data")))
+    }
+
+    /// Like [`Self::is_text_column`], without requiring `raw_data` to also be an `FsstZstd` /
+    /// `ClpZstd` column when `col_path == "message"` has `has_msg_eq_raw` (safe ONLY when the
+    /// caller has already searched `raw_data` with the exact same keyword matcher!).
+    pub(crate) fn is_text_column_unhydrated(s_dir: &StripeDirectory, col_path: &str) -> bool {
         let is_text_codec =
             |c: ColumnCodec| matches!(c, ColumnCodec::FsstZstd | ColumnCodec::ClpZstd);
         let Some(meta) = s_dir.columns.get(col_path) else {
@@ -4197,6 +5010,7 @@ impl SegmentReader {
         !RESERVED_STRIPE_COLUMNS.contains(&col_path)
             && !meta.is_polymorphic
             && !meta.has_uid_eq_id
+            && !meta.has_time_eq_event_time
             && if meta.mini_chunks.is_empty() {
                 is_text_codec(meta.codec)
             } else {
@@ -4204,8 +5018,27 @@ impl SegmentReader {
                     .iter()
                     .all(|mc| mc.len == 0 || is_text_codec(mc.codec))
             }
-            && (!meta.has_msg_eq_raw
-                || (col_path == "message" && Self::is_text_column(s_dir, "raw_data")))
+    }
+
+    /// Returns `true` when `col_path` is a non-polymorphic String column encoded (wholly or on
+    /// any non-empty mini-chunk) with [`ColumnCodec::SkeletonRefZstd`].
+    pub(crate) fn is_skeleton_ref_column(s_dir: &StripeDirectory, col_path: &str) -> bool {
+        let Some(meta) = s_dir.columns.get(col_path) else {
+            return false;
+        };
+        !RESERVED_STRIPE_COLUMNS.contains(&col_path)
+            && !meta.is_polymorphic
+            && meta.dtype == ColumnDtype::String
+            && !meta.has_msg_eq_raw
+            && !meta.has_uid_eq_id
+            && !meta.has_time_eq_event_time
+            && if meta.mini_chunks.is_empty() {
+                meta.codec == ColumnCodec::SkeletonRefZstd
+            } else {
+                meta.mini_chunks
+                    .iter()
+                    .any(|mc| mc.len > 0 && mc.codec == ColumnCodec::SkeletonRefZstd)
+            }
     }
 
     /// Hand each decompressed chunk of a text column to `visit`, with the stripe-local index of
@@ -4378,6 +5211,587 @@ impl SegmentReader {
             };
             check_rows("StripeMiniChunk", rows, mc_rows)?;
             first_row += mc_rows;
+        }
+        Ok(())
+    }
+
+    /// Decode ONLY `"message"`'s own physical chunk(s) when `has_msg_eq_raw == true` and
+    /// `"raw_data"` has ALREADY been searched with the exact same keyword matcher!
+    ///
+    /// Clears `presence` bits for rows where `eq_bm[r] == true` (since `message[r] == raw_data[r]`
+    /// was already tested), completely avoiding `collect_stripe_column_closure` pulling
+    /// `raw_data` + all `SkeletonRefZstd` `ref_columns` on syslog/auditd/CEF stripes!
+    pub(crate) fn read_unhydrated_message_for_keyword(
+        &self,
+        stripe_idx: u32,
+        prefetch: Option<&PrefetchedStripeRanges>,
+    ) -> Result<Option<ColumnData>> {
+        let s_dir = self
+            .footer
+            .stripes
+            .get(stripe_idx as usize)
+            .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let Some(meta) = s_dir.columns.get("message") else {
+            return Ok(None);
+        };
+        if !meta.has_msg_eq_raw
+            || meta.is_polymorphic
+            || meta.dtype != ColumnDtype::String
+            || matches!(
+                meta.codec,
+                ColumnCodec::CloneElision | ColumnCodec::FdElision | ColumnCodec::SkeletonRefZstd
+            )
+        {
+            return Ok(None);
+        }
+        if meta.mini_chunks.iter().any(|mc| {
+            mc.len > 0
+                && matches!(
+                    mc.codec,
+                    ColumnCodec::CloneElision
+                        | ColumnCodec::FdElision
+                        | ColumnCodec::SkeletonRefZstd
+                )
+        }) {
+            return Ok(None);
+        }
+
+        let row_count = s_dir.row_count as usize;
+        let clear_dedup = |col: &mut ColumnData, maybe_dedup: Option<PresenceBitmap>| {
+            if let Some(eq_bm) = maybe_dedup {
+                if eq_bm.any_true() {
+                    let lim = col.presence.len.min(eq_bm.len);
+                    for r in 0..lim {
+                        if eq_bm.get(r) {
+                            col.presence.set(r, false);
+                        }
+                    }
+                }
+            }
+        };
+
+        if meta.mini_chunks.is_empty() {
+            let bufs = self.read_ranges_coalesced_parallel_with_prefetch(
+                &[(meta.offset, meta.len as usize)],
+                prefetch,
+            )?;
+            verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &bufs[0])?;
+            let (mut col, maybe_dedup) = decode_column_chunk_with_time_elision(
+                meta.codec,
+                meta.dtype,
+                meta.uncompressed_len,
+                row_count,
+                false,
+                false,
+                &meta.fsst_sym_table,
+                None,
+                &bufs[0],
+            )?;
+            clear_dedup(&mut col, maybe_dedup);
+            return Ok(Some(col));
+        }
+
+        let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(meta.mini_chunks.len() + 1);
+        let mut need_stripe_dict = false;
+        let mut acc_rows: usize = 0;
+        for mc in &meta.mini_chunks {
+            let mc_rows = mc.row_count as usize;
+            if mc_rows > row_count || mc_rows > crate::storage::writer::MAX_COLUMN_DECODE_ROWS {
+                return Err(StorageError::Corrupt {
+                    kind: "StripeMiniChunk",
+                    detail: format!(
+                        "mini_chunk row_count {} exceeds stripe row_count {row_count}",
+                        mc.row_count
+                    ),
+                });
+            }
+            acc_rows = acc_rows.checked_add(mc_rows).ok_or_else(|| StorageError::Corrupt {
+                kind: "StripeMiniChunk",
+                detail: format!(
+                    "cumulative mini_chunk rows overflowed stripe row_count {row_count}"
+                ),
+            })?;
+            if acc_rows > row_count {
+                return Err(StorageError::Corrupt {
+                    kind: "StripeMiniChunk",
+                    detail: format!(
+                        "cumulative mini_chunk rows {acc_rows} exceeds stripe row_count {row_count}"
+                    ),
+                });
+            }
+            if mc.len > 0 {
+                if mc.uses_stripe_dict && meta.col_zstd_dict.is_empty() {
+                    need_stripe_dict = true;
+                }
+                ranges.push((mc.offset, mc.len as usize));
+            }
+        }
+        if acc_rows != row_count {
+            return Err(StorageError::Corrupt {
+                kind: "StripeMiniChunk",
+                detail: format!(
+                    "cumulative mini_chunk rows {acc_rows} does not match stripe row_count {row_count}"
+                ),
+            });
+        }
+
+        let cached_stripe_dict = if need_stripe_dict && s_dir.zstd_dict_len > 0 {
+            self.cached_stripe_zstd_dict(stripe_idx)
+        } else {
+            None
+        };
+        let stripe_dict_range_idx =
+            if need_stripe_dict && s_dir.zstd_dict_len > 0 && cached_stripe_dict.is_none() {
+                let idx = ranges.len();
+                ranges.push((s_dir.zstd_dict_offset, s_dir.zstd_dict_len as usize));
+                Some(idx)
+            } else {
+                None
+            };
+        let raw_buffers = self.read_ranges_coalesced_parallel_with_prefetch(&ranges, prefetch)?;
+        let stripe_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
+            if let Some(cached) = cached_stripe_dict {
+                Some(cached)
+            } else if let Some(d_idx) = stripe_dict_range_idx {
+                Some(self.cache_stripe_zstd_dict(
+                    stripe_idx as usize,
+                    &raw_buffers[d_idx],
+                    s_dir.zstd_dict_uncomp_len as usize,
+                )?)
+            } else {
+                None
+            };
+        let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
+            if !meta.col_zstd_dict.is_empty() {
+                Some(self.get_or_build_col_zstd_dict(
+                    stripe_idx as usize,
+                    "message",
+                    &meta.col_zstd_dict,
+                )?)
+            } else {
+                None
+            };
+        let mut stripe_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &stripe_dict_arc {
+            Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                dict.as_ref(),
+            )?),
+            None => None,
+        };
+        let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &col_dict_arc {
+            Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                dict.as_ref(),
+            )?),
+            None => None,
+        };
+
+        let mut parts: Vec<ColumnData> = Vec::with_capacity(meta.mini_chunks.len());
+        let mut buf_cursor = 0usize;
+        for mc in &meta.mini_chunks {
+            let mc_rows = mc.row_count as usize;
+            if mc.len == 0 {
+                parts.push(empty_col_for_dtype(meta.dtype, mc_rows));
+                continue;
+            }
+            verify_xxh3_checksum("StripeMiniChunk", mc.xxh3_64, &raw_buffers[buf_cursor])?;
+            let dec = if !mc.uses_stripe_dict {
+                None
+            } else if col_decompressor.is_some() {
+                col_decompressor.as_mut()
+            } else {
+                stripe_decompressor.as_mut()
+            };
+            let (mut col, maybe_dedup) = decode_column_chunk_with_time_elision(
+                mc.codec,
+                meta.dtype,
+                mc.uncompressed_len,
+                mc_rows,
+                false,
+                false,
+                &meta.fsst_sym_table,
+                dec,
+                &raw_buffers[buf_cursor],
+            )?;
+            buf_cursor += 1;
+            clear_dedup(&mut col, maybe_dedup);
+            parts.push(col);
+        }
+        Ok(Some(ColumnData::concat(parts, meta.dtype)))
+    }
+
+    /// Lazy-`ColRef`, zero-alloc streaming keyword scanner over a [`ColumnCodec::SkeletonRefZstd`]
+    /// column (both single-chunk and multi-mini-chunk Zone-0b, including mixed fallback plain
+    /// mini-chunks) (`NAN-6535`).
+    ///
+    /// 1. Fetches ONLY `col_path`'s physical bytes (NEVER eagerly pulling `ref_columns`!).
+    /// 2. Skips any mini-chunk containing zero `unmatched` rows without decompressing it.
+    /// 3. Runs [`PreparedSkeletonRef::scan_keyword_rows_without_col_refs`] on each chunk:
+    ///    - Fast Path 1 matches template literals / `Constant` / `Dict` / `PlainStrings` / etc.
+    ///      with 0 `ColRef` fetches and 0 full-row reconstructions!
+    ///    - Fast Path 2 skips guaranteed non-matching templates/chunks with 0 `ColRef` fetches
+    ///      and 0 reconstructions!
+    /// 4. Step C lazily fetches ONLY the minimal `needed_col_ref_ids` (cached per-stripe in
+    ///    `lazy_ref_cols`) and reconstructs ONLY `fallback_local_rows` into ONE reused
+    ///    `SkeletonRowDecodeScratch` buffer (`0` per-row `String` allocations!).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_skeleton_ref_column_for_keyword(
+        &self,
+        stripe_idx: u32,
+        col_path: &str,
+        prefetch: Option<&PrefetchedStripeRanges>,
+        unmatched_sorted: &[u32],
+        matched: &mut [bool],
+        needles_lower_ascii: Option<&[&str]>,
+        ascii_ac: Option<&aho_corasick::AhoCorasick>,
+        col_ref_state_fn: impl Fn(&str) -> crate::storage::skeleton_ref::ColRefKeywordState,
+        match_str: &dyn Fn(&str) -> bool,
+    ) -> Result<()> {
+        if unmatched_sorted.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(
+            unmatched_sorted.is_sorted(),
+            "scan_skeleton_ref_column_for_keyword requires ascending unmatched_sorted"
+        );
+        let s_dir = self
+            .footer
+            .stripes
+            .get(stripe_idx as usize)
+            .ok_or_else(|| StorageError::StripeOutOfBounds(stripe_idx, self.stripe_count()))?;
+        let Some(meta) = s_dir.columns.get(col_path) else {
+            return Ok(());
+        };
+        if meta.is_polymorphic || meta.dtype != ColumnDtype::String {
+            return Err(StorageError::Corrupt {
+                kind: "SkeletonRefZstd",
+                detail: format!(
+                    "SkeletonRefZstd invalid for '{col_path}' dtype={:?} poly={}",
+                    meta.dtype, meta.is_polymorphic
+                ),
+            });
+        }
+        let row_count = s_dir.row_count as usize;
+
+        let mut lazy_ref_cols: BTreeMap<String, ColumnData> = BTreeMap::new();
+        let mut row_scratch = crate::storage::skeleton_ref::SkeletonRowDecodeScratch::new();
+        let mut local_rows_buf: Vec<u32> = Vec::new();
+        let mut col_ref_states_buf: Vec<crate::storage::skeleton_ref::ColRefKeywordState> =
+            Vec::new();
+        let mut needed_paths_buf: Vec<String> = Vec::new();
+
+        let mut scan_one_skr_chunk = |bytes: &[u8],
+                                      first_row: usize,
+                                      chunk_rows: usize,
+                                      chunk_unmatched: &[u32],
+                                      matched_out: &mut [bool]|
+         -> Result<()> {
+            if chunk_unmatched.is_empty() {
+                return Ok(());
+            }
+            let prepared = crate::storage::skeleton_ref::PreparedSkeletonRef::open(bytes)?;
+            if prepared.row_count() != chunk_rows {
+                return Err(StorageError::Corrupt {
+                    kind: "SkeletonRefZstd",
+                    detail: format!(
+                        "SkeletonRefZstd chunk row_count {} != expected {chunk_rows}",
+                        prepared.row_count()
+                    ),
+                });
+            }
+            local_rows_buf.clear();
+            local_rows_buf.extend(chunk_unmatched.iter().map(|&r| r - first_row as u32));
+            col_ref_states_buf.clear();
+            col_ref_states_buf.extend(
+                prepared
+                    .referenced_columns()
+                    .iter()
+                    .map(|p| col_ref_state_fn(p.as_str())),
+            );
+            let prescan = prepared.scan_keyword_rows_without_col_refs(
+                &local_rows_buf,
+                needles_lower_ascii,
+                ascii_ac,
+                &col_ref_states_buf,
+                match_str,
+            )?;
+            for local_r in prescan.matched_local_rows {
+                matched_out[first_row + local_r as usize] = true;
+            }
+            if prescan.fallback_local_rows.is_empty() {
+                return Ok(());
+            }
+            if prescan.needed_col_ref_ids.is_empty() {
+                let empty_map = prepared
+                    .resolve_col_map_for(&crate::storage::skeleton_ref::EmptyColRefLookup);
+                for &local_r in &prescan.fallback_local_rows {
+                    if let Some(s) = prepared.decode_row_into(
+                        local_r as usize,
+                        &empty_map,
+                        &crate::storage::skeleton_ref::EmptyColRefLookup,
+                        &mut row_scratch,
+                    )? {
+                        if match_str(s) {
+                            matched_out[first_row + local_r as usize] = true;
+                        }
+                    }
+                    row_scratch.trim_if_oversized(1024 * 1024);
+                }
+                return Ok(());
+            }
+            needed_paths_buf.clear();
+            for &id in &prescan.needed_col_ref_ids {
+                needed_paths_buf.push(prepared.referenced_columns()[id].clone());
+            }
+            let missing_refs: Vec<&str> = needed_paths_buf
+                .iter()
+                .map(String::as_str)
+                .filter(|p| !lazy_ref_cols.contains_key(*p))
+                .collect();
+            if !missing_refs.is_empty() {
+                #[cfg(test)]
+                TEST_SKELETON_KW_COLREF_LOADS.fetch_add(
+                    missing_refs.len(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let loaded =
+                    self.read_stripe_columns_with_prefetch(stripe_idx, &missing_refs, prefetch)?;
+                for (k, v) in loaded.columns {
+                    lazy_ref_cols.insert(k, v);
+                }
+            }
+            let lookup = LoadedStripeColRefLookup::build(
+                &needed_paths_buf,
+                &lazy_ref_cols,
+                first_row,
+                chunk_rows,
+                Some(&prescan.fallback_local_rows),
+            )?;
+            let col_map = prepared.resolve_col_map_for(&lookup);
+            for &local_r in &prescan.fallback_local_rows {
+                if let Some(s) =
+                    prepared.decode_row_into(local_r as usize, &col_map, &lookup, &mut row_scratch)?
+                {
+                    if match_str(s) {
+                        matched_out[first_row + local_r as usize] = true;
+                    }
+                }
+                row_scratch.trim_if_oversized(1024 * 1024);
+            }
+            Ok(())
+        };
+
+        if meta.mini_chunks.is_empty() {
+            let bufs = self.read_ranges_coalesced_parallel_with_prefetch(
+                &[(meta.offset, meta.len as usize)],
+                prefetch,
+            )?;
+            verify_xxh3_checksum("StripeColumnChunk", meta.xxh3_64, &bufs[0])?;
+            let hi = unmatched_sorted.partition_point(|&r| (r as usize) < row_count);
+            return scan_one_skr_chunk(&bufs[0], 0, row_count, &unmatched_sorted[..hi], matched);
+        }
+
+        // Multi-mini-chunk layout (Zone-0b contiguous greedy chunks): validate footer row counts
+        // upfront and collect byte ranges ONLY for chunks overlapping `unmatched_sorted`.
+        let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(meta.mini_chunks.len() + 1);
+        let mut chunk_plans: Vec<(usize, usize, usize, usize, Option<usize>)> =
+            Vec::with_capacity(meta.mini_chunks.len());
+        let mut need_stripe_dict = false;
+        let mut acc_rows: usize = 0;
+        for mc in &meta.mini_chunks {
+            let mc_rows = mc.row_count as usize;
+            if mc_rows > row_count || mc_rows > crate::storage::writer::MAX_COLUMN_DECODE_ROWS {
+                return Err(StorageError::Corrupt {
+                    kind: "StripeMiniChunk",
+                    detail: format!(
+                        "mini_chunk row_count {} exceeds stripe row_count {row_count}",
+                        mc.row_count
+                    ),
+                });
+            }
+            let first_row = acc_rows;
+            acc_rows = acc_rows.checked_add(mc_rows).ok_or_else(|| StorageError::Corrupt {
+                kind: "StripeMiniChunk",
+                detail: format!(
+                    "cumulative mini_chunk rows overflowed stripe row_count {row_count}"
+                ),
+            })?;
+            if acc_rows > row_count {
+                return Err(StorageError::Corrupt {
+                    kind: "StripeMiniChunk",
+                    detail: format!(
+                        "cumulative mini_chunk rows {acc_rows} exceeds stripe row_count {row_count}"
+                    ),
+                });
+            }
+            let lo = unmatched_sorted.partition_point(|&r| (r as usize) < first_row);
+            let hi = unmatched_sorted.partition_point(|&r| (r as usize) < acc_rows);
+            let buf_idx = if mc.len > 0 && lo < hi {
+                if mc.uses_stripe_dict && meta.col_zstd_dict.is_empty() {
+                    need_stripe_dict = true;
+                }
+                let idx = ranges.len();
+                ranges.push((mc.offset, mc.len as usize));
+                Some(idx)
+            } else {
+                None
+            };
+            chunk_plans.push((first_row, mc_rows, lo, hi, buf_idx));
+        }
+        if acc_rows != row_count {
+            return Err(StorageError::Corrupt {
+                kind: "StripeMiniChunk",
+                detail: format!(
+                    "cumulative mini_chunk rows {acc_rows} does not match stripe row_count {row_count}"
+                ),
+            });
+        }
+        if ranges.is_empty() {
+            return Ok(());
+        }
+
+        let cached_stripe_dict = if need_stripe_dict && s_dir.zstd_dict_len > 0 {
+            self.cached_stripe_zstd_dict(stripe_idx)
+        } else {
+            None
+        };
+        let stripe_dict_range_idx =
+            if need_stripe_dict && s_dir.zstd_dict_len > 0 && cached_stripe_dict.is_none() {
+                let idx = ranges.len();
+                ranges.push((s_dir.zstd_dict_offset, s_dir.zstd_dict_len as usize));
+                Some(idx)
+            } else {
+                None
+            };
+        let raw_buffers = self.read_ranges_coalesced_parallel_with_prefetch(&ranges, prefetch)?;
+        let stripe_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
+            if let Some(cached) = cached_stripe_dict {
+                Some(cached)
+            } else if let Some(d_idx) = stripe_dict_range_idx {
+                Some(self.cache_stripe_zstd_dict(
+                    stripe_idx as usize,
+                    &raw_buffers[d_idx],
+                    s_dir.zstd_dict_uncomp_len as usize,
+                )?)
+            } else {
+                None
+            };
+        let col_dict_arc: Option<Arc<zstd::dict::DecoderDictionary<'static>>> =
+            if !meta.col_zstd_dict.is_empty() {
+                Some(self.get_or_build_col_zstd_dict(
+                    stripe_idx as usize,
+                    col_path,
+                    &meta.col_zstd_dict,
+                )?)
+            } else {
+                None
+            };
+        let mut stripe_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &stripe_dict_arc {
+            Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                dict.as_ref(),
+            )?),
+            None => None,
+        };
+        let mut col_decompressor: Option<zstd::bulk::Decompressor<'_>> = match &col_dict_arc {
+            Some(dict) => Some(zstd::bulk::Decompressor::with_prepared_dictionary(
+                dict.as_ref(),
+            )?),
+            None => None,
+        };
+
+        for (mc, (first_row, mc_rows, lo, hi, buf_idx)) in
+            meta.mini_chunks.iter().zip(chunk_plans.into_iter())
+        {
+            let Some(b_idx) = buf_idx else {
+                continue;
+            };
+            verify_xxh3_checksum("StripeMiniChunk", mc.xxh3_64, &raw_buffers[b_idx])?;
+            let chunk_unmatched = &unmatched_sorted[lo..hi];
+            if mc.codec == ColumnCodec::SkeletonRefZstd {
+                scan_one_skr_chunk(
+                    &raw_buffers[b_idx],
+                    first_row,
+                    mc_rows,
+                    chunk_unmatched,
+                    matched,
+                )?;
+            } else {
+                // Mixed fallback mini-chunk (e.g. `ZstdStrings`, `ClpZstd`, `FsstZstd`,
+                // `DictZstdStrings` when `SkeletonRefZstd` lost the plain-Zstd race on this chunk).
+                let dec = if !mc.uses_stripe_dict {
+                    None
+                } else if col_decompressor.is_some() {
+                    col_decompressor.as_mut()
+                } else {
+                    stripe_decompressor.as_mut()
+                };
+                let (col, _) = decode_column_chunk_with_time_elision(
+                    mc.codec,
+                    meta.dtype,
+                    mc.uncompressed_len,
+                    mc_rows,
+                    false,
+                    false,
+                    &meta.fsst_sym_table,
+                    dec,
+                    &raw_buffers[b_idx],
+                )?;
+                // Fable R1 P1-1: handle ALL possible decoded `ColumnValues` variants on mixed
+                // fallback mini-chunks (including `Ipv4Zstd` -> `ColumnValues::Ipv4`, where
+                // `col.as_str(at)` returns `None`!).
+                match &col.values {
+                    ColumnValues::String(vals) => {
+                        for &r in chunk_unmatched {
+                            let at = r as usize - first_row;
+                            if col.is_present(at)
+                                && vals.get(at).is_some_and(|s| match_str(s.as_str()))
+                            {
+                                matched[r as usize] = true;
+                            }
+                        }
+                    }
+                    ColumnValues::DictStrings { dict, codes } => {
+                        let dict_hits: Vec<bool> =
+                            dict.iter().map(|s| match_str(s.as_str())).collect();
+                        if dict_hits.iter().any(|&h| h) {
+                            for &r in chunk_unmatched {
+                                let at = r as usize - first_row;
+                                if col.is_present(at)
+                                    && codes
+                                        .get(at)
+                                        .and_then(|&c| dict_hits.get(c as usize))
+                                        .copied()
+                                        .unwrap_or(false)
+                                {
+                                    matched[r as usize] = true;
+                                }
+                            }
+                        }
+                    }
+                    ColumnValues::Ipv4(ips) => {
+                        let mut ip_buf = [0u8; 15];
+                        for &r in chunk_unmatched {
+                            let at = r as usize - first_row;
+                            if col.is_present(at)
+                                && ips.get(at).is_some_and(|&ip| {
+                                    match_str(crate::storage::dremel::format_ipv4_buf(
+                                        ip,
+                                        &mut ip_buf,
+                                    ))
+                                })
+                            {
+                                matched[r as usize] = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        for &r in chunk_unmatched {
+                            let at = r as usize - first_row;
+                            if col.is_present(at) && match_str(&col.value_as_string(at)) {
+                                matched[r as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -4556,6 +5970,7 @@ impl SegmentReader {
                     chunk_meta.codec,
                     chunk_meta.dtype,
                     chunk_meta.uncompressed_len,
+                    total_elems,
                     chunk_meta.is_polymorphic,
                     &chunk_meta.fsst_sym_table,
                     None,
@@ -4604,6 +6019,7 @@ impl SegmentReader {
                                 mc.codec,
                                 chunk_meta.dtype,
                                 mc.uncompressed_len,
+                                mc.row_count as usize,
                                 chunk_meta.is_polymorphic,
                                 &chunk_meta.fsst_sym_table,
                                 col_decompressor.as_mut(),
@@ -4619,6 +6035,7 @@ impl SegmentReader {
                                 mc.codec,
                                 chunk_meta.dtype,
                                 mc.uncompressed_len,
+                                mc.row_count as usize,
                                 chunk_meta.is_polymorphic,
                                 &chunk_meta.fsst_sym_table,
                                 dec,
@@ -4869,7 +6286,10 @@ impl SegmentReader {
         }
     }
 
-    /// Zero-I/O check whether `id` may live inside this segment (checks stripe `id_ranges` + ID filter).
+    /// Zero-I/O check whether `id` may live inside this segment (checks segment `id_filter`,
+    /// per-stripe `BinaryFuse16` `stripe_id_filters`, and stripe `id_ranges`, with conservative
+    /// empty-range & non-monotonic fallback matching [`Self::may_contain_id_in_stripe`] and
+    /// [`Self::fetch_raw_event_by_id`]).
     pub fn may_contain_id(&self, id: &[u8; 16]) -> bool {
         let h = xxh3_64_with_seed(id, SEED_ID_FILTER);
         if let Some(seg_filter) = &self.id_filter {
@@ -4879,6 +6299,14 @@ impl SegmentReader {
         }
         let mut any_in_range = false;
         for (s_idx, s_dir) in self.footer.stripes.iter().enumerate() {
+            if s_dir.id_ranges.is_empty() {
+                if let Some(Some(sf)) = self.stripe_id_filters.get(s_idx) {
+                    if !sf.contains_hash(h) {
+                        continue;
+                    }
+                }
+                return true;
+            }
             let in_range = s_dir
                 .id_ranges
                 .iter()
@@ -4894,16 +6322,80 @@ impl SegmentReader {
             }
             return true;
         }
-        // Mirror `fetch_raw_event_by_id` fallback for legacy segments whose reparsed IDs were
-        // non-monotonic (where `id_ranges` stored first/last instead of true min/max).
-        if !any_in_range && self.id_filter.is_some() {
-            for s_idx in 0..self.footer.stripes.len() {
-                if let Some(Some(sf)) = self.stripe_id_filters.get(s_idx) {
+        // Mirror `may_contain_id_in_stripe` / `fetch_raw_event_by_id` fallback for legacy segments
+        // whose reparsed IDs were non-monotonic (where `id_ranges` stored first/last instead of
+        // true min/max). `self.id_filter` and `self.stripe_id_filters[s_idx]` are mutually
+        // exclusive on writer-produced segments (`writer.rs:4547-4589`), so handle BOTH cleanly!
+        for s_idx in 0..self.footer.stripes.len() {
+            match self.stripe_id_filters.get(s_idx).and_then(Option::as_ref) {
+                Some(sf) => {
                     if sf.contains_hash(h) {
                         return true;
                     }
                 }
+                None => {
+                    if !any_in_range && self.id_filter.is_some() {
+                        // `self.id_filter` already confirmed `contains_hash(h)` above!
+                        return true;
+                    }
+                }
             }
+        }
+        false
+    }
+
+    /// Zero-I/O check whether `id` may live inside stripe `stripe_idx` (checks segment `id_filter`,
+    /// per-stripe `BinaryFuse16` `stripe_id_filters`, and stripe `id_ranges`, with conservative
+    /// empty-range & non-monotonic fallback matching [`Self::may_contain_id`]).
+    pub fn may_contain_id_in_stripe(&self, stripe_idx: u32, id: &[u8; 16]) -> bool {
+        let s_idx = stripe_idx as usize;
+        let Some(s_dir) = self.footer.stripes.get(s_idx) else {
+            return false;
+        };
+        let h = xxh3_64_with_seed(id, SEED_ID_FILTER);
+        if let Some(seg_filter) = &self.id_filter {
+            if !seg_filter.contains_hash(h) {
+                return false;
+            }
+        }
+        let stripe_sf = self.stripe_id_filters.get(s_idx).and_then(Option::as_ref);
+        if let Some(sf) = stripe_sf {
+            if !sf.contains_hash(h) {
+                return false;
+            }
+        }
+        if s_dir.id_ranges.is_empty() {
+            return true;
+        }
+        let in_range = s_dir
+            .id_ranges
+            .iter()
+            .any(|(_, _, _, min_id, max_id)| id >= min_id && id <= max_id);
+        if in_range {
+            return true;
+        }
+        // Mirror `may_contain_id` / `fetch_raw_event_by_id` fallback for legacy non-monotonic
+        // reparsed segments where `id_ranges` stored first/last instead of true min/max:
+        // - If this stripe has a per-stripe `BinaryFuse16` that matched `h`, check whether ANY
+        //   stripe matched both range and filter (if none did, this stripe is a valid fallback!).
+        // - If this stripe has no per-stripe filter and `self.id_filter` matched `h`, fall back
+        //   when no stripe matched `id_ranges`.
+        let any_candidate_in_range = self.footer.stripes.iter().enumerate().any(|(idx, sd)| {
+            let range_ok = sd.id_ranges.is_empty()
+                || sd
+                    .id_ranges
+                    .iter()
+                    .any(|(_, _, _, min_id, max_id)| id >= min_id && id <= max_id);
+            if !range_ok {
+                return false;
+            }
+            match self.stripe_id_filters.get(idx).and_then(Option::as_ref) {
+                Some(sf) => sf.contains_hash(h),
+                None => true,
+            }
+        });
+        if !any_candidate_in_range && (stripe_sf.is_some() || self.id_filter.is_some()) {
+            return true;
         }
         false
     }
@@ -4938,7 +6430,9 @@ impl SegmentReader {
                 crate::types::StripeRowMask::AllHidden => continue,
                 crate::types::StripeRowMask::AllVisible => {
                     for (col_name, col_meta) in &s_dir.columns {
-                        let elided = col_meta.has_msg_eq_raw || col_meta.has_uid_eq_id;
+                        let elided = col_meta.has_msg_eq_raw
+                            || col_meta.has_uid_eq_id
+                            || col_meta.has_time_eq_event_time;
                         if col_name.starts_with('_')
                             || (col_meta.null_count == Some(s_dir.row_count) && !elided)
                         {
@@ -4974,7 +6468,9 @@ impl SegmentReader {
                     }
                     let mut probe_cols: Vec<&str> = Vec::new();
                     for (col_name, col_meta) in &s_dir.columns {
-                        let elided = col_meta.has_msg_eq_raw || col_meta.has_uid_eq_id;
+                        let elided = col_meta.has_msg_eq_raw
+                            || col_meta.has_uid_eq_id
+                            || col_meta.has_time_eq_event_time;
                         if col_name.starts_with('_')
                             || visible.contains(col_name)
                             || (col_meta.null_count == Some(s_dir.row_count) && !elided)
@@ -5181,18 +6677,29 @@ impl SegmentReader {
                         ranges.push((sb.data_offset, sb.data_len as usize));
                     }
                 }
-                // Include ONLY the target chunk (`sb_idx` or `mb_idx`) for any Zone-0 hunt column!
+                // Include ONLY the overlapping chunk(s) for any Zone-0 contiguous column
+                // (`mc.offset < compact_offset`: hunt FSST columns + greedy `SkeletonRefZstd`
+                // `raw_data`/`message` chunks, `P1-A`), plus any single-chunk column placed
+                // outside `compact_offset..compact_end`!
+                let mb_row_start = mb.row_start as usize;
+                let mb_row_end = mb.row_start.saturating_add(mb.row_count) as usize;
+                let compact_end = s_dir.compact_offset.saturating_add(s_dir.compact_len as u64);
                 for meta in s_dir.columns.values() {
-                    let mc_opt = if meta.is_super_chunked {
-                        sb_idx.and_then(|si| meta.mini_chunks.get(si))
-                    } else {
-                        meta.mini_chunks.get(mb_idx)
-                    };
-                    if let Some(mc) = mc_opt {
-                        if mc.len > 0 && mc.offset < s_dir.compact_offset {
-                            ranges.push((mc.offset, mc.len as usize));
+                    if meta.mini_chunks.is_empty() {
+                        if meta.len > 0
+                            && (meta.offset < s_dir.compact_offset || meta.offset >= compact_end)
+                        {
+                            ranges.push((meta.offset, meta.len as usize));
                         }
+                        continue;
                     }
+                    push_overlapping_zone0_mini_chunk_ranges(
+                        meta,
+                        s_dir.compact_offset,
+                        mb_row_start,
+                        mb_row_end,
+                        &mut ranges,
+                    )?;
                 }
 
                 let bufs = self.read_ranges_coalesced_parallel(&ranges)?;
@@ -5217,6 +6724,7 @@ impl SegmentReader {
                     id_mc.codec,
                     id_meta.dtype,
                     id_mc.uncompressed_len,
+                    id_mc.row_count as usize,
                     id_meta.is_polymorphic,
                     &id_meta.fsst_sym_table,
                     None,
@@ -5272,6 +6780,7 @@ impl SegmentReader {
                 id_meta.codec,
                 id_meta.dtype,
                 id_meta.uncompressed_len,
+                s_dir.row_count as usize,
                 id_meta.is_polymorphic,
                 &id_meta.fsst_sym_table,
                 None,
@@ -5330,6 +6839,7 @@ impl SegmentReader {
                     id_mc.codec,
                     id_meta.dtype,
                     id_mc.uncompressed_len,
+                    id_mc.row_count as usize,
                     id_meta.is_polymorphic,
                     &id_meta.fsst_sym_table,
                     None,
@@ -5587,6 +7097,62 @@ fn find_id_in_ranges(
     None
 }
 
+/// Locate the `(chunk_idx, chunk_row_start, &MiniChunkMeta)` owning `row_idx` using exact
+/// cumulative `mc.row_count` (sound across fixed Zone-2 mini-chunks, fixed Zone-3 super-chunks,
+/// and variable-sized contiguous greedy Zone-0 `SkeletonRefZstd` chunks — `P1-A`).
+#[inline]
+fn find_mini_chunk_for_row(
+    mini_chunks: &[crate::storage::writer::MiniChunkMeta],
+    row_idx: usize,
+) -> Result<(usize, usize, &crate::storage::writer::MiniChunkMeta)> {
+    let mut acc = 0usize;
+    for (idx, mc) in mini_chunks.iter().enumerate() {
+        let next = acc
+            .checked_add(mc.row_count as usize)
+            .ok_or_else(|| StorageError::Corrupt {
+                kind: "MiniBlock",
+                detail: "cumulative mini_chunk row_count overflow".into(),
+            })?;
+        if row_idx < next {
+            return Ok((idx, acc, mc));
+        }
+        acc = next;
+    }
+    Err(StorageError::Corrupt {
+        kind: "MiniBlock",
+        detail: format!("row_idx {row_idx} out of bounds for mini_chunks total rows {acc}"),
+    })
+}
+
+/// Push compressed byte ranges for all `mini_chunks` of `meta` overlapping `[row_start..row_end)`
+/// that reside in Zone 0 (`mc.offset < compact_offset`, `P1-A`).
+#[inline]
+fn push_overlapping_zone0_mini_chunk_ranges(
+    meta: &ColumnChunkMeta,
+    compact_offset: u64,
+    row_start: usize,
+    row_end: usize,
+    ranges: &mut Vec<(u64, usize)>,
+) -> Result<()> {
+    let mut acc = 0usize;
+    for mc in &meta.mini_chunks {
+        let next = acc
+            .checked_add(mc.row_count as usize)
+            .ok_or_else(|| StorageError::Corrupt {
+                kind: "MiniBlock",
+                detail: "cumulative mini_chunk row_count overflow".into(),
+            })?;
+        if next > row_start && acc < row_end && mc.len > 0 && mc.offset < compact_offset {
+            ranges.push((mc.offset, mc.len as usize));
+        }
+        acc = next;
+        if acc >= row_end {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn reconstruct_row_from_loaded(
     reader: &SegmentReader,
     s_idx: usize,
@@ -5603,7 +7169,7 @@ fn reconstruct_row_from_loaded(
         .unwrap_or(0);
     let mb_row_end = mb_idx
         .and_then(|i| s_dir.mini_blocks.get(i))
-        .map(|mb| (mb.row_start + mb.row_count) as usize)
+        .map(|mb| mb.row_start.saturating_add(mb.row_count) as usize)
         .unwrap_or(s_dir.row_count as usize);
     let sb_row_start = sb_idx
         .and_then(|i| s_dir.super_blocks.get(i))
@@ -5611,7 +7177,7 @@ fn reconstruct_row_from_loaded(
         .unwrap_or(0);
     let sb_row_end = sb_idx
         .and_then(|i| s_dir.super_blocks.get(i))
-        .map(|sb| (sb.row_start + sb.row_count) as usize)
+        .map(|sb| sb.row_start.saturating_add(sb.row_count) as usize)
         .unwrap_or(s_dir.row_count as usize);
 
     // Reuse memoized per-stripe Zstd DecoderDictionary if already built, otherwise parse ONCE from
@@ -5648,30 +7214,17 @@ fn reconstruct_row_from_loaded(
                     meta.codec,
                     meta.dtype,
                     meta.uncompressed_len,
+                    s_dir.row_count as usize,
                     meta.is_polymorphic,
+                    meta.has_time_eq_event_time,
                     &meta.fsst_sym_table,
                     None,
                     chunk_slice,
                     row_idx,
                 )
             } else {
-                let (idx, base_row_start) = if meta.is_super_chunked {
-                    let si = sb_idx.ok_or_else(|| StorageError::Corrupt {
-                        kind: "SuperBlock",
-                        detail: "missing super_block index for super-chunked column".into(),
-                    })?;
-                    (si, sb_row_start)
-                } else {
-                    let mi = mb_idx.ok_or_else(|| StorageError::Corrupt {
-                        kind: "MiniBlock",
-                        detail: "missing mini_block index for mini-chunked column".into(),
-                    })?;
-                    (mi, mb_row_start)
-                };
-                let mc = meta.mini_chunks.get(idx).ok_or_else(|| StorageError::Corrupt {
-                    kind: "MiniBlock",
-                    detail: format!("mini_chunk index {idx} out of bounds"),
-                })?;
+                let (_, base_row_start, mc) =
+                    find_mini_chunk_for_row(&meta.mini_chunks, row_idx)?;
                 if mc.len == 0 {
                     return Ok((None, false));
                 }
@@ -5699,7 +7252,9 @@ fn reconstruct_row_from_loaded(
                         mc.codec,
                         meta.dtype,
                         mc.uncompressed_len,
+                        mc.row_count as usize,
                         meta.is_polymorphic,
+                        meta.has_time_eq_event_time,
                         &meta.fsst_sym_table,
                         col_dec.as_mut(),
                         mc_slice,
@@ -5715,7 +7270,9 @@ fn reconstruct_row_from_loaded(
                         mc.codec,
                         meta.dtype,
                         mc.uncompressed_len,
+                        mc.row_count as usize,
                         meta.is_polymorphic,
+                        meta.has_time_eq_event_time,
                         &meta.fsst_sym_table,
                         dec,
                         mc_slice,
@@ -5738,9 +7295,26 @@ fn reconstruct_row_from_loaded(
         }
     }
 
-    // 2. Decode all scalar payload columns for `row_idx` (256-row mini-blocks for heavy cols!).
+    // 2. Decode all scalar payload columns for `row_idx` in strict 4-pass dependency order:
+    //    - Pass 1: physical columns (+ `has_uid_eq_id` from `id`, `has_time_eq_event_time` from `_event_time_ms`)
+    //    - Pass 2: `CloneElision` & `FdElision` (reconstructed from Pass-1 source/key values)
+    //    - Pass 3: `SkeletonRefZstd` (`raw_data`, non-`msg_eq_raw` `message` from Pass-1/2 values)
+    //    - Pass 4: `message` with `has_msg_eq_raw` (hydrated from `raw_data`)
     let mut msg_needs_raw = false;
     let mut raw_data_str: Option<String> = None;
+    let mut decoded_row_vals: HashMap<&str, Option<Value>> =
+        HashMap::with_capacity(s_dir.columns.len());
+    let mut pass2_elisions: Vec<(&str, &ColumnChunkMeta)> = Vec::new();
+    let mut pass3_skeletons: Vec<(&str, &ColumnChunkMeta)> = Vec::new();
+
+    let is_chunk_skeleton_ref = |meta: &ColumnChunkMeta| -> Result<bool> {
+        if meta.mini_chunks.is_empty() {
+            Ok(meta.codec == ColumnCodec::SkeletonRefZstd)
+        } else {
+            let (_, _, mc) = find_mini_chunk_for_row(&meta.mini_chunks, row_idx)?;
+            Ok(mc.len > 0 && mc.codec == ColumnCodec::SkeletonRefZstd)
+        }
+    };
 
     for (col_path, chunk_meta) in &s_dir.columns {
         if matches!(
@@ -5758,6 +7332,26 @@ fn reconstruct_row_from_loaded(
             continue;
         }
 
+        if chunk_meta.has_time_eq_event_time && col_path != "time" {
+            return Err(StorageError::Corrupt {
+                kind: "TimeEqEventTime",
+                detail: format!(
+                    "column '{col_path}' has has_time_eq_event_time set (only valid on 'time')"
+                ),
+            });
+        }
+        if matches!(
+            chunk_meta.codec,
+            ColumnCodec::CloneElision | ColumnCodec::FdElision
+        ) {
+            pass2_elisions.push((col_path.as_str(), chunk_meta));
+            continue;
+        }
+        if is_chunk_skeleton_ref(chunk_meta)? {
+            pass3_skeletons.push((col_path.as_str(), chunk_meta));
+            continue;
+        }
+
         let (opt_val, dedup_bit) = decode_col_cell(col_path, chunk_meta)?;
 
         if col_path == "metadata.uid" && chunk_meta.has_uid_eq_id && dedup_bit {
@@ -5766,13 +7360,34 @@ fn reconstruct_row_from_loaded(
                 .hyphenated()
                 .encode_lower(&mut buf)
                 .to_string();
-            insert_dotted(&mut root_map, col_path, Value::String(s));
+            let v = Value::String(s);
+            decoded_row_vals.insert(col_path.as_str(), Some(v.clone()));
+            insert_dotted(&mut root_map, col_path, v);
+            continue;
+        }
+        if col_path == "time" && chunk_meta.has_time_eq_event_time && dedup_bit {
+            let Some(ev_meta) = s_dir.columns.get(COL_EVENT_TIME_MS) else {
+                return Err(StorageError::Corrupt {
+                    kind: "TimeEqEventTime",
+                    detail: "time column has has_time_eq_event_time but _event_time_ms is missing"
+                        .into(),
+                });
+            };
+            let (Some(ev_val), _) = decode_col_cell(COL_EVENT_TIME_MS, ev_meta)? else {
+                return Err(StorageError::Corrupt {
+                    kind: "TimeEqEventTime",
+                    detail: format!("_event_time_ms value missing for elided time row {row_idx}"),
+                });
+            };
+            decoded_row_vals.insert(col_path.as_str(), Some(ev_val.clone()));
+            insert_dotted(&mut root_map, col_path, ev_val);
             continue;
         }
         if col_path == "message" && chunk_meta.has_msg_eq_raw && dedup_bit {
             msg_needs_raw = true;
             continue;
         }
+        decoded_row_vals.insert(col_path.as_str(), opt_val.clone());
         if let Some(val) = opt_val {
             if col_path == "raw_data" {
                 if let Value::String(ref s) = val {
@@ -5780,6 +7395,212 @@ fn reconstruct_row_from_loaded(
                 }
             }
             insert_dotted(&mut root_map, col_path, val);
+        }
+    }
+
+    // Pass 2: `CloneElision` & `FdElision` single-row reconstruction.
+    let stripe_rows = s_dir.row_count as usize;
+    for (col_path, chunk_meta) in pass2_elisions {
+        if !chunk_meta.mini_chunks.is_empty() || chunk_meta.is_polymorphic {
+            return Err(StorageError::Corrupt {
+                kind: "CloneFdElision",
+                detail: format!(
+                    "elided column '{col_path}' must be single-chunk and non-polymorphic"
+                ),
+            });
+        }
+        if chunk_meta.ref_columns.len() != 1 {
+            return Err(StorageError::Corrupt {
+                kind: "CloneFdElision",
+                detail: format!(
+                    "elided column '{col_path}' expected 1 ref_column, found {}",
+                    chunk_meta.ref_columns.len()
+                ),
+            });
+        }
+        let ref_col = chunk_meta.ref_columns[0].as_str();
+        let Some(ref_meta) = s_dir.columns.get(ref_col) else {
+            return Err(StorageError::Corrupt {
+                kind: "CloneFdElision",
+                detail: format!(
+                    "elided column '{col_path}' references missing source column '{ref_col}'"
+                ),
+            });
+        };
+        // P2-3: Enforce depth-1 invariant identically to `collect_stripe_column_closure` so a
+        // crafted alphabetically-ordered depth-2 chain fails closed instead of hydrating.
+        if matches!(
+            ref_meta.codec,
+            ColumnCodec::CloneElision | ColumnCodec::FdElision | ColumnCodec::SkeletonRefZstd
+        ) {
+            return Err(StorageError::Corrupt {
+                kind: "CloneFdElision",
+                detail: format!(
+                    "elided column '{col_path}' violates depth-1 invariant: source '{ref_col}' uses {:?}",
+                    ref_meta.codec
+                ),
+            });
+        }
+        let src_val = if let Some(v) = decoded_row_vals.get(ref_col) {
+            v.clone()
+        } else {
+            // System column like `_event_time_ms` or `class_uid` not decoded in Pass 1 loop.
+            let (v, _) = decode_col_cell(ref_col, ref_meta)?;
+            decoded_row_vals.insert(ref_col, v.clone());
+            v
+        };
+        let chunk_slice = loaded.slice_for(chunk_meta.offset, chunk_meta.len as usize)?;
+        verify_xxh3_checksum("StripeColumnChunk", chunk_meta.xxh3_64, chunk_slice)?;
+
+        let reconstructed: Option<Value> = match chunk_meta.codec {
+            ColumnCodec::CloneElision => match chunk_meta.dtype {
+                ColumnDtype::String => {
+                    let src_str: Option<&str> = match src_val.as_ref() {
+                        Some(Value::String(s)) => Some(s.as_str()),
+                        None => None,
+                        Some(_) => {
+                            return Err(StorageError::Corrupt {
+                                kind: "CloneElision",
+                                detail: format!(
+                                    "string CloneElision '{col_path}' source '{ref_col}' is not a String"
+                                ),
+                            });
+                        }
+                    };
+                    let mut decoded = crate::storage::clone_fd::decode_str_clone_bytes_for_rows(
+                        chunk_slice,
+                        stripe_rows,
+                        &[row_idx as u32],
+                        |_| Ok(src_str.map(std::borrow::Cow::Borrowed)),
+                    )?;
+                    decoded.pop().and_then(|(_, v)| v).map(Value::String)
+                }
+                ColumnDtype::Int64 => {
+                    let src_i64: Option<i64> = match src_val.as_ref() {
+                        Some(v) => Some(v.as_i64().ok_or_else(|| StorageError::Corrupt {
+                            kind: "CloneElision",
+                            detail: format!(
+                                "i64 CloneElision '{col_path}' source '{ref_col}' is not an Int64"
+                            ),
+                        })?),
+                        None => None,
+                    };
+                    let mut decoded = crate::storage::clone_fd::decode_i64_clone_bytes_for_rows(
+                        chunk_slice,
+                        stripe_rows,
+                        &[row_idx as u32],
+                        |_| Ok(src_i64),
+                    )?;
+                    decoded.pop().and_then(|(_, v)| v).map(Value::from)
+                }
+                other => {
+                    return Err(StorageError::Corrupt {
+                        kind: "CloneElision",
+                        detail: format!("unsupported CloneElision dtype {other:?} on '{col_path}'"),
+                    });
+                }
+            },
+            ColumnCodec::FdElision => {
+                if chunk_meta.dtype != ColumnDtype::String {
+                    return Err(StorageError::Corrupt {
+                        kind: "FdElision",
+                        detail: format!(
+                            "FdElision column '{col_path}' expected String dtype, got {:?}",
+                            chunk_meta.dtype
+                        ),
+                    });
+                }
+                let key_i64: Option<i64> = match src_val.as_ref() {
+                    Some(v) => Some(v.as_i64().ok_or_else(|| StorageError::Corrupt {
+                        kind: "FdElision",
+                        detail: format!(
+                            "FdElision '{col_path}' key column '{ref_col}' is not an Int64"
+                        ),
+                    })?),
+                    None => None,
+                };
+                let mut decoded = crate::storage::clone_fd::decode_fd_column_for_rows(
+                    chunk_slice,
+                    stripe_rows,
+                    &[row_idx as u32],
+                    |_| Ok(key_i64),
+                )?;
+                decoded.pop().and_then(|(_, v)| v).map(Value::String)
+            }
+            _ => unreachable!(),
+        };
+
+        decoded_row_vals.insert(col_path, reconstructed.clone());
+        if let Some(val) = reconstructed {
+            insert_dotted(&mut root_map, col_path, val);
+        }
+    }
+
+    // Pass 3: `SkeletonRefZstd` single-row reconstruction (`PreparedSkeletonRef::decode_row`).
+    for (col_path, chunk_meta) in pass3_skeletons {
+        if chunk_meta.is_polymorphic || chunk_meta.dtype != ColumnDtype::String {
+            return Err(StorageError::Corrupt {
+                kind: "SkeletonRefZstd",
+                detail: format!(
+                    "SkeletonRefZstd invalid for '{col_path}' dtype={:?} poly={}",
+                    chunk_meta.dtype, chunk_meta.is_polymorphic
+                ),
+            });
+        }
+        let (chunk_slice, expected_rows, rel_row) = if chunk_meta.mini_chunks.is_empty() {
+            let s = loaded.slice_for(chunk_meta.offset, chunk_meta.len as usize)?;
+            verify_xxh3_checksum("StripeColumnChunk", chunk_meta.xxh3_64, s)?;
+            (s, stripe_rows, row_idx)
+        } else {
+            let (_, base_row_start, mc) =
+                find_mini_chunk_for_row(&chunk_meta.mini_chunks, row_idx)?;
+            let s = loaded.slice_for(mc.offset, mc.len as usize)?;
+            verify_xxh3_checksum("StripeMiniChunk", mc.xxh3_64, s)?;
+            (s, mc.row_count as usize, row_idx - base_row_start)
+        };
+        let prepared =
+            crate::storage::skeleton_ref::PreparedSkeletonRef::open(chunk_slice)?;
+        if prepared.row_count() != expected_rows {
+            return Err(StorageError::Corrupt {
+                kind: "SkeletonRefZstd",
+                detail: format!(
+                    "SkeletonRefZstd column '{col_path}' row_count {} != expected {expected_rows}",
+                    prepared.row_count()
+                ),
+            });
+        }
+        let mut ref_strings: Vec<Option<String>> =
+            Vec::with_capacity(prepared.col_ref_table().paths.len());
+        for ref_path in &prepared.col_ref_table().paths {
+            let Some(ref_meta) = s_dir.columns.get(ref_path.as_str()) else {
+                return Err(StorageError::Corrupt {
+                    kind: "SkeletonRefZstd",
+                    detail: format!(
+                        "SkeletonRefZstd column '{col_path}' references missing column '{ref_path}'"
+                    ),
+                });
+            };
+            let v_opt = if let Some(existing) = decoded_row_vals.get(ref_path.as_str()) {
+                existing.clone()
+            } else {
+                let (v, _) = decode_col_cell(ref_path, ref_meta)?;
+                v
+            };
+            ref_strings.push(v_opt.and_then(|v| match v {
+                Value::String(s) => Some(s),
+                other => Some(other.to_string()),
+            }));
+        }
+        let single_lookup = SingleRowColRefLookup {
+            paths: &prepared.col_ref_table().paths,
+            values: &ref_strings,
+            target_row: rel_row,
+        };
+        if let Some(s) = prepared.decode_row(rel_row, &single_lookup)? {
+            if col_path == "raw_data" {
+                raw_data_str = Some(s.clone());
+            }
+            insert_dotted(&mut root_map, col_path, Value::String(s));
         }
     }
 
@@ -5854,6 +7675,11 @@ fn reconstruct_row_from_loaded(
         // Decode ONLY the leaf columns (and ONLY the mini-block / super-block slice for Zone-2/3 leaves!).
         // Map stores `(col, elem_base_offset)` where `elem_base_offset` is `0` for Zone-1 compact
         // leaves, `mb_elem_start` for Zone-2 mini-blocked leaves, and `sb_elem_start` for Zone-3 super-blocks.
+        let total_arr_elems = level_offsets
+            .last()
+            .and_then(|v| v.last())
+            .copied()
+            .unwrap_or(0) as usize;
         let mut decoded_leaves: BTreeMap<&str, (ColumnData, usize)> = BTreeMap::new();
         for (child_name, child_meta) in &arr_dir.columns {
             if child_meta.mini_chunks.is_empty() {
@@ -5863,6 +7689,7 @@ fn reconstruct_row_from_loaded(
                     child_meta.codec,
                     child_meta.dtype,
                     child_meta.uncompressed_len,
+                    total_arr_elems,
                     child_meta.is_polymorphic,
                     &child_meta.fsst_sym_table,
                     None,
@@ -5913,6 +7740,7 @@ fn reconstruct_row_from_loaded(
                             mc.codec,
                             child_meta.dtype,
                             mc.uncompressed_len,
+                            mc.row_count as usize,
                             child_meta.is_polymorphic,
                             &child_meta.fsst_sym_table,
                             col_dec.as_mut(),
@@ -5928,6 +7756,7 @@ fn reconstruct_row_from_loaded(
                             mc.codec,
                             child_meta.dtype,
                             mc.uncompressed_len,
+                            mc.row_count as usize,
                             child_meta.is_polymorphic,
                             &child_meta.fsst_sym_table,
                             dec,
@@ -6317,16 +8146,76 @@ fn split_polymorphic_envelope<'a>(raw: &'a [u8], is_polymorphic: bool) -> Result
 }
 
 /// Fast single-row cell extractor from one compressed column chunk: returns `(Option<Value>, dedup_bit)`.
+#[allow(clippy::too_many_arguments)]
 fn decode_single_row_value(
     codec: ColumnCodec,
     dtype: ColumnDtype,
     uncompressed_len: u32,
+    expected_rows: usize,
     is_polymorphic: bool,
+    has_time_eq_event_time: bool,
     fsst_sym_table: &[u8],
     decompressor: Option<&mut zstd::bulk::Decompressor<'_>>,
     compressed: &[u8],
     row_idx: usize,
 ) -> Result<(Option<Value>, bool)> {
+    if has_time_eq_event_time
+        && (codec != ColumnCodec::ZstdBinary || dtype != ColumnDtype::Int64 || is_polymorphic)
+    {
+        return Err(StorageError::Corrupt {
+            kind: "TimeEqEventTime",
+            detail: format!(
+                "has_time_eq_event_time invalid for codec={codec:?} dtype={dtype:?} poly={is_polymorphic}"
+            ),
+        });
+    }
+    if codec.is_self_framed() {
+        if is_polymorphic {
+            return Err(StorageError::Corrupt {
+                kind: "SelfFramedCodec",
+                detail: format!("codec {codec:?} cannot be polymorphic"),
+            });
+        }
+        return match codec {
+            ColumnCodec::Fixed16DeltaZstd => {
+                if dtype != ColumnDtype::Fixed16 {
+                    return Err(StorageError::Corrupt {
+                        kind: "Fixed16DeltaZstd",
+                        detail: format!("expected Fixed16 dtype, got {dtype:?}"),
+                    });
+                }
+                let ids = crate::storage::id_codec::decode_fixed16_ids(compressed, expected_rows)?;
+                let val = ids
+                    .get(row_idx)
+                    .map(|b| Value::String(uuid::Uuid::from_bytes(*b).hyphenated().to_string()));
+                Ok((val, false))
+            }
+            ColumnCodec::UuidZstd => {
+                if dtype != ColumnDtype::String {
+                    return Err(StorageError::Corrupt {
+                        kind: "UuidZstd",
+                        detail: format!("expected String dtype, got {dtype:?}"),
+                    });
+                }
+                let mut vals =
+                    crate::storage::uuid_codec::decode_uuid_column(compressed, expected_rows)?;
+                let val = vals
+                    .get_mut(row_idx)
+                    .and_then(Option::take)
+                    .map(Value::String);
+                Ok((val, false))
+            }
+            ColumnCodec::SkeletonRefZstd | ColumnCodec::CloneElision | ColumnCodec::FdElision => {
+                Err(StorageError::Corrupt {
+                    kind: "DependentCodec",
+                    detail: format!(
+                        "codec {codec:?} requires dependency hydration context for single-row decode"
+                    ),
+                })
+            }
+            _ => unreachable!(),
+        };
+    }
     let raw = match decompressor {
         Some(dec) => zstd_decompress_with_dict_bounded(dec, compressed, uncompressed_len as usize)?,
         None => zstd_decompress_bounded(compressed, uncompressed_len as usize)?,
@@ -6354,16 +8243,27 @@ fn decode_single_row_value(
             (col.to_json_value(row_idx), dedup)
         }
         ColumnCodec::ZstdBinary => {
-            let col = match dtype {
-                ColumnDtype::Int64 => decode_i64_col(inner)?,
-                ColumnDtype::UInt64 => decode_u64_col(inner)?,
-                ColumnDtype::Float64 => decode_f64_col(inner)?,
-                ColumnDtype::Bool => decode_bool_col(inner)?,
-                ColumnDtype::Fixed16 => decode_fixed16_col(inner)?,
-                ColumnDtype::String => decode_plain_strings(inner)?.0,
-            };
-            (col.to_json_value(row_idx), false)
+            if has_time_eq_event_time {
+                let (col, dedup_bm) = decode_i64_col_with_dedup(inner, true)?;
+                let dedup = dedup_bm.as_ref().is_some_and(|bm| bm.get(row_idx));
+                (col.to_json_value(row_idx), dedup)
+            } else {
+                let col = match dtype {
+                    ColumnDtype::Int64 => decode_i64_col(inner)?,
+                    ColumnDtype::UInt64 => decode_u64_col(inner)?,
+                    ColumnDtype::Float64 => decode_f64_col(inner)?,
+                    ColumnDtype::Bool => decode_bool_col(inner)?,
+                    ColumnDtype::Fixed16 => decode_fixed16_col(inner)?,
+                    ColumnDtype::String => decode_plain_strings(inner)?.0,
+                };
+                (col.to_json_value(row_idx), false)
+            }
         }
+        ColumnCodec::Fixed16DeltaZstd
+        | ColumnCodec::SkeletonRefZstd
+        | ColumnCodec::UuidZstd
+        | ColumnCodec::CloneElision
+        | ColumnCodec::FdElision => unreachable!("handled above as self-framed"),
     };
 
     if let (Some(jt), Some(Value::String(s))) = (maybe_jt, &opt_val) {
@@ -6391,15 +8291,100 @@ fn decode_selected_rows(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_column_chunk(
     codec: ColumnCodec,
     dtype: ColumnDtype,
     uncompressed_len: u32,
+    expected_rows: usize,
     is_polymorphic: bool,
     fsst_sym_table: &[u8],
     decompressor: Option<&mut zstd::bulk::Decompressor<'_>>,
     compressed: &[u8],
 ) -> Result<(ColumnData, Option<PresenceBitmap>)> {
+    decode_column_chunk_with_time_elision(
+        codec,
+        dtype,
+        uncompressed_len,
+        expected_rows,
+        is_polymorphic,
+        false,
+        fsst_sym_table,
+        decompressor,
+        compressed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_column_chunk_with_time_elision(
+    codec: ColumnCodec,
+    dtype: ColumnDtype,
+    uncompressed_len: u32,
+    expected_rows: usize,
+    is_polymorphic: bool,
+    has_time_eq_event_time: bool,
+    fsst_sym_table: &[u8],
+    decompressor: Option<&mut zstd::bulk::Decompressor<'_>>,
+    compressed: &[u8],
+) -> Result<(ColumnData, Option<PresenceBitmap>)> {
+    if has_time_eq_event_time
+        && (codec != ColumnCodec::ZstdBinary || dtype != ColumnDtype::Int64 || is_polymorphic)
+    {
+        return Err(StorageError::Corrupt {
+            kind: "TimeEqEventTime",
+            detail: format!(
+                "has_time_eq_event_time invalid for codec={codec:?} dtype={dtype:?} poly={is_polymorphic}"
+            ),
+        });
+    }
+    if codec.is_self_framed() {
+        if is_polymorphic {
+            return Err(StorageError::Corrupt {
+                kind: "SelfFramedCodec",
+                detail: format!("codec {codec:?} cannot be polymorphic"),
+            });
+        }
+        return match codec {
+            ColumnCodec::Fixed16DeltaZstd => {
+                if dtype != ColumnDtype::Fixed16 {
+                    return Err(StorageError::Corrupt {
+                        kind: "Fixed16DeltaZstd",
+                        detail: format!("expected Fixed16 dtype, got {dtype:?}"),
+                    });
+                }
+                let ids = crate::storage::id_codec::decode_fixed16_ids(compressed, expected_rows)?;
+                let n = ids.len();
+                Ok((
+                    ColumnData {
+                        presence: PresenceBitmap::new_all_true(n),
+                        values: ColumnValues::Fixed16(ids),
+                        json_types: None,
+                    },
+                    None,
+                ))
+            }
+            ColumnCodec::UuidZstd => {
+                if dtype != ColumnDtype::String {
+                    return Err(StorageError::Corrupt {
+                        kind: "UuidZstd",
+                        detail: format!("expected String dtype, got {dtype:?}"),
+                    });
+                }
+                let opt_strs =
+                    crate::storage::uuid_codec::decode_uuid_column(compressed, expected_rows)?;
+                Ok((opt_strings_to_column_data(opt_strs), None))
+            }
+            ColumnCodec::SkeletonRefZstd | ColumnCodec::CloneElision | ColumnCodec::FdElision => {
+                Err(StorageError::Corrupt {
+                    kind: "DependentCodec",
+                    detail: format!(
+                        "codec {codec:?} cannot be decoded without stripe dependency context"
+                    ),
+                })
+            }
+            _ => unreachable!(),
+        };
+    }
     let raw = match decompressor {
         Some(dec) => zstd_decompress_with_dict_bounded(dec, compressed, uncompressed_len as usize)?,
         None => zstd_decompress_bounded(compressed, uncompressed_len as usize)?,
@@ -6414,21 +8399,982 @@ fn decode_column_chunk(
         ColumnCodec::ClpZstd => decode_clp_strings(inner)?,
         ColumnCodec::ZstdStrings => decode_plain_strings(inner)?,
         ColumnCodec::ZstdBinary => {
-            let col = match dtype {
-                ColumnDtype::Int64 => decode_i64_col(inner)?,
-                ColumnDtype::UInt64 => decode_u64_col(inner)?,
-                ColumnDtype::Float64 => decode_f64_col(inner)?,
-                ColumnDtype::Bool => decode_bool_col(inner)?,
-                ColumnDtype::Fixed16 => decode_fixed16_col(inner)?,
-                ColumnDtype::String => decode_plain_strings(inner)?.0,
-            };
-            (col, None)
+            if has_time_eq_event_time {
+                decode_i64_col_with_dedup(inner, true)?
+            } else {
+                let col = match dtype {
+                    ColumnDtype::Int64 => decode_i64_col(inner)?,
+                    ColumnDtype::UInt64 => decode_u64_col(inner)?,
+                    ColumnDtype::Float64 => decode_f64_col(inner)?,
+                    ColumnDtype::Bool => decode_bool_col(inner)?,
+                    ColumnDtype::Fixed16 => decode_fixed16_col(inner)?,
+                    ColumnDtype::String => decode_plain_strings(inner)?.0,
+                };
+                (col, None)
+            }
         }
+        ColumnCodec::Fixed16DeltaZstd
+        | ColumnCodec::SkeletonRefZstd
+        | ColumnCodec::UuidZstd
+        | ColumnCodec::CloneElision
+        | ColumnCodec::FdElision => unreachable!("handled above as self-framed"),
     };
     if let Some(jt) = maybe_jt {
         col.json_types = Some(jt.to_vec());
     }
     Ok((col, dedup))
+}
+
+/// Expand `unique_paths` into a strict topological post-order list of `(col_path, meta)` pairs
+/// covering all transitive same-stripe dependencies (`has_msg_eq_raw -> raw_data`,
+/// `has_uid_eq_id -> _id`, `has_time_eq_event_time -> _event_time_ms`,
+/// `CloneElision`/`FdElision` -> `ref_columns[0]`, `SkeletonRefZstd` -> `ref_columns`).
+///
+/// Fails closed with `StorageError::Corrupt` on cycles, missing required dependency columns,
+/// or depth-1 violations on `CloneElision` / `FdElision`.
+fn collect_stripe_column_closure<'a>(
+    s_dir: &'a StripeDirectory,
+    unique_paths: &[&str],
+) -> Result<Vec<(&'a str, &'a ColumnChunkMeta)>> {
+    // 0 = unvisited, 1 = visiting (active stack), 2 = done
+    let mut state: HashMap<&'a str, u8> = HashMap::with_capacity(unique_paths.len() * 2);
+    let mut order: Vec<(&'a str, &'a ColumnChunkMeta)> = Vec::with_capacity(unique_paths.len() + 4);
+
+    fn visit<'a>(
+        s_dir: &'a StripeDirectory,
+        col_key: &'a str,
+        state: &mut HashMap<&'a str, u8>,
+        order: &mut Vec<(&'a str, &'a ColumnChunkMeta)>,
+    ) -> Result<()> {
+        match state.get(col_key).copied() {
+            Some(2) => return Ok(()),
+            Some(1) => {
+                return Err(StorageError::Corrupt {
+                    kind: "ColumnDependency",
+                    detail: format!("cyclic same-stripe column dependency involving '{col_key}'"),
+                });
+            }
+            _ => {}
+        }
+        let Some((stored_key, meta)) = s_dir.columns.get_key_value(col_key) else {
+            return Ok(());
+        };
+        let key_ref = stored_key.as_str();
+        state.insert(key_ref, 1);
+
+        // 1-bit elision dependencies
+        if key_ref == "message" && meta.has_msg_eq_raw {
+            if let Some((rk, _)) = s_dir.columns.get_key_value("raw_data") {
+                visit(s_dir, rk.as_str(), state, order)?;
+            }
+        }
+        if key_ref == "metadata.uid" && meta.has_uid_eq_id {
+            let Some((ik, _)) = s_dir.columns.get_key_value(COL_ID) else {
+                return Err(StorageError::Corrupt {
+                    kind: "UidEqId",
+                    detail: "metadata.uid has has_uid_eq_id but _id column is missing".into(),
+                });
+            };
+            visit(s_dir, ik.as_str(), state, order)?;
+        }
+        if key_ref == "time" && meta.has_time_eq_event_time {
+            let Some((ek, _)) = s_dir.columns.get_key_value(COL_EVENT_TIME_MS) else {
+                return Err(StorageError::Corrupt {
+                    kind: "TimeEqEventTime",
+                    detail: "time has has_time_eq_event_time but _event_time_ms column is missing"
+                        .into(),
+                });
+            };
+            visit(s_dir, ek.as_str(), state, order)?;
+        }
+
+        // `CloneElision` & `FdElision`: strict 1-hop source/key dependency
+        if matches!(meta.codec, ColumnCodec::CloneElision | ColumnCodec::FdElision) {
+            if meta.ref_columns.len() != 1 {
+                return Err(StorageError::Corrupt {
+                    kind: "CloneFdElision",
+                    detail: format!(
+                        "column '{key_ref}' ({:?}) expected 1 ref_column, found {}",
+                        meta.codec,
+                        meta.ref_columns.len()
+                    ),
+                });
+            }
+            let src = meta.ref_columns[0].as_str();
+            let Some((sk, src_meta)) = s_dir.columns.get_key_value(src) else {
+                return Err(StorageError::Corrupt {
+                    kind: "CloneFdElision",
+                    detail: format!(
+                        "column '{key_ref}' ({:?}) references missing source column '{src}'",
+                        meta.codec
+                    ),
+                });
+            };
+            if matches!(
+                src_meta.codec,
+                ColumnCodec::CloneElision | ColumnCodec::FdElision | ColumnCodec::SkeletonRefZstd
+            ) {
+                return Err(StorageError::Corrupt {
+                    kind: "CloneFdElision",
+                    detail: format!(
+                        "column '{key_ref}' violates depth-1 invariant: source '{src}' uses {:?}",
+                        src_meta.codec
+                    ),
+                });
+            }
+            visit(s_dir, sk.as_str(), state, order)?;
+        }
+
+        // `SkeletonRefZstd`: pull all `ref_columns` (both whole-stripe & super-chunked!)
+        let has_skel = meta.codec == ColumnCodec::SkeletonRefZstd
+            || meta
+                .mini_chunks
+                .iter()
+                .any(|mc| mc.len > 0 && mc.codec == ColumnCodec::SkeletonRefZstd);
+        if has_skel {
+            for r in &meta.ref_columns {
+                let Some((rk, _)) = s_dir.columns.get_key_value(r.as_str()) else {
+                    return Err(StorageError::Corrupt {
+                        kind: "SkeletonRefZstd",
+                        detail: format!(
+                            "SkeletonRefZstd column '{key_ref}' references missing column '{r}'"
+                        ),
+                    });
+                };
+                visit(s_dir, rk.as_str(), state, order)?;
+            }
+        }
+
+        state.insert(key_ref, 2);
+        order.push((key_ref, meta));
+        Ok(())
+    }
+
+    for &path in unique_paths {
+        if let Some((stored_key, _)) = s_dir.columns.get_key_value(path) {
+            visit(s_dir, stored_key.as_str(), &mut state, &mut order)?;
+        }
+    }
+    Ok(order)
+}
+
+fn opt_strings_to_column_data(opt_strs: Vec<Option<String>>) -> ColumnData {
+    let n = opt_strs.len();
+    let mut presence = PresenceBitmap::new_all_false(n);
+    let mut vals = Vec::with_capacity(n);
+    for (i, opt) in opt_strs.into_iter().enumerate() {
+        match opt {
+            Some(s) => {
+                presence.set(i, true);
+                vals.push(s);
+            }
+            None => vals.push(String::new()),
+        }
+    }
+    ColumnData {
+        presence,
+        values: ColumnValues::String(vals),
+        json_types: None,
+    }
+}
+
+fn opt_i64s_to_column_data(opt_vals: Vec<Option<i64>>) -> ColumnData {
+    let n = opt_vals.len();
+    let mut presence = PresenceBitmap::new_all_false(n);
+    let mut vals = Vec::with_capacity(n);
+    for (i, opt) in opt_vals.into_iter().enumerate() {
+        match opt {
+            Some(v) => {
+                presence.set(i, true);
+                vals.push(v);
+            }
+            None => vals.push(0),
+        }
+    }
+    ColumnData {
+        presence,
+        values: ColumnValues::Int64(vals),
+        json_types: None,
+    }
+}
+
+fn column_to_opt_i64s(col: &ColumnData, row_count: usize, col_name: &str) -> Result<Vec<Option<i64>>> {
+    let ColumnValues::Int64(vals) = &col.values else {
+        return Err(StorageError::Corrupt {
+            kind: "ColumnType",
+            detail: format!("dependency column '{col_name}' expected Int64, got {:?}", col.dtype()),
+        });
+    };
+    if vals.len() != row_count || col.presence.len != row_count {
+        return Err(StorageError::Corrupt {
+            kind: "ColumnLength",
+            detail: format!(
+                "dependency column '{col_name}' len ({}/{}) != row_count {row_count}",
+                vals.len(),
+                col.presence.len
+            ),
+        });
+    }
+    Ok((0..row_count)
+        .map(|i| col.presence.get(i).then_some(vals[i]))
+        .collect())
+}
+
+fn column_to_opt_cows<'a>(
+    col: &'a ColumnData,
+    row_count: usize,
+    col_name: &str,
+) -> Result<Vec<Option<std::borrow::Cow<'a, str>>>> {
+    if col.presence.len != row_count || col.len() != row_count {
+        return Err(StorageError::Corrupt {
+            kind: "ColumnLength",
+            detail: format!(
+                "dependency column '{col_name}' len ({}/{}) != row_count {row_count}",
+                col.len(),
+                col.presence.len
+            ),
+        });
+    }
+    match &col.values {
+        ColumnValues::String(v) => Ok((0..row_count)
+            .map(|i| col.presence.get(i).then(|| std::borrow::Cow::Borrowed(v[i].as_str())))
+            .collect()),
+        ColumnValues::DictStrings { dict, codes } => {
+            let mut out = Vec::with_capacity(row_count);
+            for i in 0..row_count {
+                if !col.presence.get(i) {
+                    out.push(None);
+                    continue;
+                }
+                let code = codes[i] as usize;
+                let s = dict.get(code).ok_or_else(|| StorageError::Corrupt {
+                    kind: "DictZstdStrings",
+                    detail: format!("dict code {code} out of bounds in dependency column '{col_name}'"),
+                })?;
+                out.push(Some(std::borrow::Cow::Borrowed(s.as_str())));
+            }
+            Ok(out)
+        }
+        ColumnValues::Ipv4(v) => Ok((0..row_count)
+            .map(|i| {
+                col.presence
+                    .get(i)
+                    .then(|| std::borrow::Cow::Owned(std::net::Ipv4Addr::from(v[i]).to_string()))
+            })
+            .collect()),
+        _ => Err(StorageError::Corrupt {
+            kind: "ColumnType",
+            detail: format!(
+                "dependency column '{col_name}' expected String/Ipv4/Dict, got {:?}",
+                col.dtype()
+            ),
+        }),
+    }
+}
+
+fn decode_clone_elision_column(
+    col_path: &str,
+    meta: &ColumnChunkMeta,
+    bytes: &[u8],
+    decoded_map: &BTreeMap<String, ColumnData>,
+    row_count: usize,
+) -> Result<ColumnData> {
+    if meta.ref_columns.len() != 1 {
+        return Err(StorageError::Corrupt {
+            kind: "CloneElision",
+            detail: format!(
+                "CloneElision column '{col_path}' expected 1 ref_column, found {}",
+                meta.ref_columns.len()
+            ),
+        });
+    }
+    let src_name = meta.ref_columns[0].as_str();
+    let Some(src_col) = decoded_map.get(src_name) else {
+        return Err(StorageError::Corrupt {
+            kind: "CloneElision",
+            detail: format!(
+                "CloneElision column '{col_path}' missing hydrated source column '{src_name}'"
+            ),
+        });
+    };
+    match meta.dtype {
+        ColumnDtype::String => {
+            let cows = column_to_opt_cows(src_col, row_count, src_name)?;
+            let refs: Vec<Option<&str>> = cows.iter().map(|c| c.as_deref()).collect();
+            let decoded = crate::storage::clone_fd::decode_str_clone_bytes(bytes, &refs)?;
+            Ok(opt_strings_to_column_data(decoded))
+        }
+        ColumnDtype::Int64 => {
+            let src_i64 = column_to_opt_i64s(src_col, row_count, src_name)?;
+            let decoded = crate::storage::clone_fd::decode_i64_clone_bytes(bytes, &src_i64)?;
+            Ok(opt_i64s_to_column_data(decoded))
+        }
+        other => Err(StorageError::Corrupt {
+            kind: "CloneElision",
+            detail: format!("unsupported CloneElision dtype {other:?} on '{col_path}'"),
+        }),
+    }
+}
+
+fn column_str_at<'a>(
+    col: &'a ColumnData,
+    row_idx: usize,
+    col_name: &str,
+) -> Result<Option<std::borrow::Cow<'a, str>>> {
+    if !col.presence.get(row_idx) {
+        return Ok(None);
+    }
+    match &col.values {
+        ColumnValues::String(v) => Ok(Some(std::borrow::Cow::Borrowed(v[row_idx].as_str()))),
+        ColumnValues::DictStrings { dict, codes } => {
+            let code = codes[row_idx] as usize;
+            let s = dict.get(code).ok_or_else(|| StorageError::Corrupt {
+                kind: "DictZstdStrings",
+                detail: format!("dict code {code} out of bounds in dependency column '{col_name}'"),
+            })?;
+            Ok(Some(std::borrow::Cow::Borrowed(s.as_str())))
+        }
+        ColumnValues::Ipv4(v) => Ok(Some(std::borrow::Cow::Owned(
+            std::net::Ipv4Addr::from(v[row_idx]).to_string(),
+        ))),
+        _ => Err(StorageError::Corrupt {
+            kind: "ColumnType",
+            detail: format!(
+                "dependency column '{col_name}' expected String/Ipv4/Dict, got {:?}",
+                col.dtype()
+            ),
+        }),
+    }
+}
+
+fn column_i64_at(col: &ColumnData, row_idx: usize, col_name: &str) -> Result<Option<i64>> {
+    if !col.presence.get(row_idx) {
+        return Ok(None);
+    }
+    match &col.values {
+        ColumnValues::Int64(v) => Ok(Some(v[row_idx])),
+        ColumnValues::UInt64(v) => i64::try_from(v[row_idx])
+            .map(Some)
+            .map_err(|_| StorageError::Corrupt {
+                kind: "ColumnType",
+                detail: format!("dependency column '{col_name}' u64 overflows i64"),
+            }),
+        _ => Err(StorageError::Corrupt {
+            kind: "ColumnType",
+            detail: format!(
+                "dependency column '{col_name}' expected Int64/UInt64, got {:?}",
+                col.dtype()
+            ),
+        }),
+    }
+}
+
+fn decode_clone_elision_column_for_rows(
+    col_path: &str,
+    meta: &ColumnChunkMeta,
+    bytes: &[u8],
+    decoded_map: &BTreeMap<String, ColumnData>,
+    row_count: usize,
+    selected_rows: &[u32],
+) -> Result<ColumnData> {
+    if meta.ref_columns.len() != 1 {
+        return Err(StorageError::Corrupt {
+            kind: "CloneElision",
+            detail: format!(
+                "CloneElision column '{col_path}' expected 1 ref_column, found {}",
+                meta.ref_columns.len()
+            ),
+        });
+    }
+    let src_name = meta.ref_columns[0].as_str();
+    let Some(src_col) = decoded_map.get(src_name) else {
+        return Err(StorageError::Corrupt {
+            kind: "CloneElision",
+            detail: format!(
+                "CloneElision column '{col_path}' missing hydrated source column '{src_name}'"
+            ),
+        });
+    };
+    if src_col.presence.len != row_count || src_col.len() != row_count {
+        return Err(StorageError::Corrupt {
+            kind: "ColumnLength",
+            detail: format!(
+                "dependency column '{src_name}' len ({}/{}) != row_count {row_count}",
+                src_col.len(),
+                src_col.presence.len
+            ),
+        });
+    }
+    match meta.dtype {
+        ColumnDtype::String => {
+            let pairs = crate::storage::clone_fd::decode_str_clone_bytes_for_rows(
+                bytes,
+                row_count,
+                selected_rows,
+                |ri| column_str_at(src_col, ri, src_name),
+            )?;
+            let mut presence = PresenceBitmap::new_all_false(row_count);
+            let mut vals = vec![String::new(); row_count];
+            for (r, v_opt) in pairs {
+                if let Some(s) = v_opt {
+                    let ri = r as usize;
+                    presence.set(ri, true);
+                    vals[ri] = s;
+                }
+            }
+            Ok(ColumnData {
+                presence,
+                values: ColumnValues::String(vals),
+                json_types: None,
+            })
+        }
+        ColumnDtype::Int64 => {
+            let pairs = crate::storage::clone_fd::decode_i64_clone_bytes_for_rows(
+                bytes,
+                row_count,
+                selected_rows,
+                |ri| column_i64_at(src_col, ri, src_name),
+            )?;
+            let mut presence = PresenceBitmap::new_all_false(row_count);
+            let mut vals = vec![0i64; row_count];
+            for (r, v_opt) in pairs {
+                if let Some(v) = v_opt {
+                    let ri = r as usize;
+                    presence.set(ri, true);
+                    vals[ri] = v;
+                }
+            }
+            Ok(ColumnData {
+                presence,
+                values: ColumnValues::Int64(vals),
+                json_types: None,
+            })
+        }
+        other => Err(StorageError::Corrupt {
+            kind: "CloneElision",
+            detail: format!("unsupported CloneElision dtype {other:?} on '{col_path}'"),
+        }),
+    }
+}
+
+fn decode_fd_elision_column_for_rows(
+    col_path: &str,
+    meta: &ColumnChunkMeta,
+    bytes: &[u8],
+    decoded_map: &BTreeMap<String, ColumnData>,
+    row_count: usize,
+    selected_rows: &[u32],
+) -> Result<ColumnData> {
+    if meta.dtype != ColumnDtype::String {
+        return Err(StorageError::Corrupt {
+            kind: "FdElision",
+            detail: format!(
+                "FdElision column '{col_path}' expected String dtype, got {:?}",
+                meta.dtype
+            ),
+        });
+    }
+    if meta.ref_columns.len() != 1 {
+        return Err(StorageError::Corrupt {
+            kind: "FdElision",
+            detail: format!(
+                "FdElision column '{col_path}' expected 1 ref_column, found {}",
+                meta.ref_columns.len()
+            ),
+        });
+    }
+    let key_name = meta.ref_columns[0].as_str();
+    let Some(key_col) = decoded_map.get(key_name) else {
+        return Err(StorageError::Corrupt {
+            kind: "FdElision",
+            detail: format!(
+                "FdElision column '{col_path}' missing hydrated key column '{key_name}'"
+            ),
+        });
+    };
+    if key_col.presence.len != row_count || key_col.len() != row_count {
+        return Err(StorageError::Corrupt {
+            kind: "ColumnLength",
+            detail: format!(
+                "dependency column '{key_name}' len ({}/{}) != row_count {row_count}",
+                key_col.len(),
+                key_col.presence.len
+            ),
+        });
+    }
+    let pairs = crate::storage::clone_fd::decode_fd_column_for_rows(
+        bytes,
+        row_count,
+        selected_rows,
+        |ri| column_i64_at(key_col, ri, key_name),
+    )?;
+    let mut presence = PresenceBitmap::new_all_false(row_count);
+    let mut vals = vec![String::new(); row_count];
+    for (r, v_opt) in pairs {
+        if let Some(s) = v_opt {
+            let ri = r as usize;
+            presence.set(ri, true);
+            vals[ri] = s;
+        }
+    }
+    Ok(ColumnData {
+        presence,
+        values: ColumnValues::String(vals),
+        json_types: None,
+    })
+}
+
+fn decode_fd_elision_column(
+    col_path: &str,
+    meta: &ColumnChunkMeta,
+    bytes: &[u8],
+    decoded_map: &BTreeMap<String, ColumnData>,
+    row_count: usize,
+) -> Result<ColumnData> {
+    if meta.dtype != ColumnDtype::String {
+        return Err(StorageError::Corrupt {
+            kind: "FdElision",
+            detail: format!("FdElision column '{col_path}' expected String dtype, got {:?}", meta.dtype),
+        });
+    }
+    if meta.ref_columns.len() != 1 {
+        return Err(StorageError::Corrupt {
+            kind: "FdElision",
+            detail: format!(
+                "FdElision column '{col_path}' expected 1 ref_column, found {}",
+                meta.ref_columns.len()
+            ),
+        });
+    }
+    let key_name = meta.ref_columns[0].as_str();
+    let Some(key_col) = decoded_map.get(key_name) else {
+        return Err(StorageError::Corrupt {
+            kind: "FdElision",
+            detail: format!("FdElision column '{col_path}' missing hydrated key column '{key_name}'"),
+        });
+    };
+    let keys = column_to_opt_i64s(key_col, row_count, key_name)?;
+    let decoded = crate::storage::clone_fd::decode_fd_column(bytes, &keys)?;
+    Ok(opt_strings_to_column_data(decoded))
+}
+
+#[cfg(test)]
+pub(crate) static TEST_SKELETON_REF_SPARSE_FORMATTED_CELLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static TEST_SKELETON_KW_COLREF_LOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+enum LoadedRefCol<'a> {
+    Strings(&'a PresenceBitmap, &'a [String]),
+    Dict(&'a PresenceBitmap, &'a [String], &'a [u16]),
+    Owned(Vec<Option<String>>),
+    SparseOwned(HashMap<usize, String>),
+}
+
+struct LoadedStripeColRefLookup<'a> {
+    paths: &'a [String],
+    cols: Vec<LoadedRefCol<'a>>,
+    row_offset: usize,
+    chunk_rows: usize,
+}
+
+impl<'a> LoadedStripeColRefLookup<'a> {
+    fn build(
+        paths: &'a [String],
+        decoded_map: &'a BTreeMap<String, ColumnData>,
+        row_offset: usize,
+        chunk_rows: usize,
+        local_rows: Option<&[u32]>,
+    ) -> Result<Self> {
+        let end = row_offset
+            .checked_add(chunk_rows)
+            .ok_or_else(|| StorageError::Corrupt {
+                kind: "SkeletonRefZstd",
+                detail: "chunk row_offset + chunk_rows overflow".into(),
+            })?;
+        let mut cols = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(col) = decoded_map.get(path.as_str()) else {
+                return Err(StorageError::Corrupt {
+                    kind: "SkeletonRefZstd",
+                    detail: format!("SkeletonRefZstd missing referenced column '{path}'"),
+                });
+            };
+            if col.presence.len < end || col.len() < end {
+                return Err(StorageError::Corrupt {
+                    kind: "SkeletonRefZstd",
+                    detail: format!(
+                        "SkeletonRefZstd referenced column '{path}' len {} < needed {end}",
+                        col.len()
+                    ),
+                });
+            }
+            match &col.values {
+                ColumnValues::String(v) => cols.push(LoadedRefCol::Strings(&col.presence, v)),
+                ColumnValues::DictStrings { dict, codes } => {
+                    cols.push(LoadedRefCol::Dict(&col.presence, dict, codes))
+                }
+                ColumnValues::Ipv4(v) => {
+                    let mut ip_buf = [0u8; 15];
+                    if let Some(sel) = local_rows {
+                        // P2-A: Sparse selective decode — format strictly O(|local_rows|) Ipv4 cells!
+                        let mut sparse = HashMap::with_capacity(sel.len());
+                        for &r in sel {
+                            let ri = r as usize;
+                            if ri < chunk_rows && !sparse.contains_key(&ri) {
+                                let abs = row_offset + ri;
+                                if col.presence.get(abs) {
+                                    #[cfg(test)]
+                                    TEST_SKELETON_REF_SPARSE_FORMATTED_CELLS
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    sparse.insert(
+                                        ri,
+                                        crate::storage::dremel::format_ipv4_buf(
+                                            v[abs],
+                                            &mut ip_buf,
+                                        )
+                                        .to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                        cols.push(LoadedRefCol::SparseOwned(sparse));
+                    } else {
+                        let mut owned = Vec::with_capacity(chunk_rows);
+                        for i in row_offset..end {
+                            owned.push(col.presence.get(i).then(|| {
+                                crate::storage::dremel::format_ipv4_buf(v[i], &mut ip_buf)
+                                    .to_owned()
+                            }));
+                        }
+                        cols.push(LoadedRefCol::Owned(owned));
+                    }
+                }
+                _ => {
+                    if let Some(sel) = local_rows {
+                        // P2-A: Sparse selective decode — format strictly O(|local_rows|) cells!
+                        let mut sparse = HashMap::with_capacity(sel.len());
+                        for &r in sel {
+                            let ri = r as usize;
+                            if ri < chunk_rows && !sparse.contains_key(&ri) {
+                                let abs = row_offset + ri;
+                                if let Some(v) = col.to_json_value(abs) {
+                                    #[cfg(test)]
+                                    TEST_SKELETON_REF_SPARSE_FORMATTED_CELLS
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let s = match v {
+                                        Value::String(s) => s,
+                                        other => other.to_string(),
+                                    };
+                                    sparse.insert(ri, s);
+                                }
+                            }
+                        }
+                        cols.push(LoadedRefCol::SparseOwned(sparse));
+                    } else {
+                        let mut owned = Vec::with_capacity(chunk_rows);
+                        for i in row_offset..end {
+                            owned.push(col.to_json_value(i).map(|v| match v {
+                                Value::String(s) => s,
+                                other => other.to_string(),
+                            }));
+                        }
+                        cols.push(LoadedRefCol::Owned(owned));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            paths,
+            cols,
+            row_offset,
+            chunk_rows,
+        })
+    }
+}
+
+impl crate::storage::skeleton_ref::ColRefLookup for LoadedStripeColRefLookup<'_> {
+    #[inline]
+    fn column_count(&self) -> usize {
+        self.cols.len()
+    }
+
+    #[inline]
+    fn column_path(&self, col_idx: usize) -> Option<&str> {
+        self.paths.get(col_idx).map(String::as_str)
+    }
+
+    #[inline]
+    fn get_col_value(&self, col_idx: usize, row_idx: usize) -> Option<&str> {
+        if row_idx >= self.chunk_rows {
+            return None;
+        }
+        match self.cols.get(col_idx)? {
+            LoadedRefCol::Strings(pres, vals) => {
+                let abs = self.row_offset + row_idx;
+                pres.get(abs).then(|| vals[abs].as_str())
+            }
+            LoadedRefCol::Dict(pres, dict, codes) => {
+                let abs = self.row_offset + row_idx;
+                if pres.get(abs) {
+                    dict.get(codes[abs] as usize).map(String::as_str)
+                } else {
+                    None
+                }
+            }
+            LoadedRefCol::Owned(vals) => vals.get(row_idx).and_then(|v| v.as_deref()),
+            LoadedRefCol::SparseOwned(map) => map.get(&row_idx).map(String::as_str),
+        }
+    }
+}
+
+struct SingleRowColRefLookup<'a> {
+    paths: &'a [String],
+    values: &'a [Option<String>],
+    target_row: usize,
+}
+
+impl crate::storage::skeleton_ref::ColRefLookup for SingleRowColRefLookup<'_> {
+    #[inline]
+    fn column_count(&self) -> usize {
+        self.values.len()
+    }
+
+    #[inline]
+    fn column_path(&self, col_idx: usize) -> Option<&str> {
+        self.paths.get(col_idx).map(String::as_str)
+    }
+
+    #[inline]
+    fn get_col_value(&self, col_idx: usize, row_idx: usize) -> Option<&str> {
+        if row_idx != self.target_row {
+            return None;
+        }
+        self.values.get(col_idx).and_then(|v| v.as_deref())
+    }
+}
+
+fn decode_skeleton_ref_chunk_all(
+    bytes: &[u8],
+    chunk_rows: usize,
+    row_offset: usize,
+    decoded_map: &BTreeMap<String, ColumnData>,
+) -> Result<ColumnData> {
+    let prepared = crate::storage::skeleton_ref::PreparedSkeletonRef::open(bytes)?;
+    if prepared.row_count() != chunk_rows {
+        return Err(StorageError::Corrupt {
+            kind: "SkeletonRefZstd",
+            detail: format!(
+                "SkeletonRefZstd chunk row_count {} != expected {chunk_rows}",
+                prepared.row_count()
+            ),
+        });
+    }
+    let lookup = LoadedStripeColRefLookup::build(
+        &prepared.col_ref_table().paths,
+        decoded_map,
+        row_offset,
+        chunk_rows,
+        None,
+    )?;
+    let decoded = prepared.decode_all(&lookup)?;
+    Ok(opt_strings_to_column_data(decoded))
+}
+
+fn decode_skeleton_ref_chunk_for_rows(
+    bytes: &[u8],
+    chunk_rows: usize,
+    row_offset: usize,
+    local_rows: &[u32],
+    decoded_map: &BTreeMap<String, ColumnData>,
+) -> Result<ColumnData> {
+    let prepared = crate::storage::skeleton_ref::PreparedSkeletonRef::open(bytes)?;
+    if prepared.row_count() != chunk_rows {
+        return Err(StorageError::Corrupt {
+            kind: "SkeletonRefZstd",
+            detail: format!(
+                "SkeletonRefZstd chunk row_count {} != expected {chunk_rows}",
+                prepared.row_count()
+            ),
+        });
+    }
+    let lookup = LoadedStripeColRefLookup::build(
+        &prepared.col_ref_table().paths,
+        decoded_map,
+        row_offset,
+        chunk_rows,
+        Some(local_rows),
+    )?;
+    let mut presence = PresenceBitmap::new_all_false(chunk_rows);
+    let mut vals = vec![String::new(); chunk_rows];
+    for (ri, s) in prepared.decode_selected_rows(&lookup, local_rows)? {
+        presence.set(ri, true);
+        vals[ri] = s;
+    }
+    Ok(ColumnData {
+        presence,
+        values: ColumnValues::String(vals),
+        json_types: None,
+    })
+}
+
+fn hydrate_msg_eq_raw_col(
+    msg_col: &mut ColumnData,
+    eq_bm: &PresenceBitmap,
+    raw_col_ref: Option<&ColumnData>,
+    row_count: usize,
+    selected_rows: Option<&[u32]>,
+) -> Result<()> {
+    let Some(raw_col) = raw_col_ref else {
+        return Ok(());
+    };
+    if let Some(msg_vals) = msg_col.materialize_plain_strings_mut() {
+        let limit = row_count.min(msg_vals.len()).min(raw_col.len());
+        match selected_rows {
+            Some(rows) => {
+                for &r in rows {
+                    let i = r as usize;
+                    if i < limit && eq_bm.get(i) {
+                        if let Some(s) = raw_col.as_str(i) {
+                            msg_vals[i] = s.to_string();
+                        }
+                    }
+                }
+            }
+            None => {
+                for i in 0..limit {
+                    if eq_bm.get(i) {
+                        if let Some(s) = raw_col.as_str(i) {
+                            msg_vals[i] = s.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hydrate_uid_eq_id_col(
+    uid_col: &mut ColumnData,
+    eq_bm: &PresenceBitmap,
+    id_col_ref: Option<&ColumnData>,
+    row_count: usize,
+    selected_rows: Option<&[u32]>,
+) -> Result<()> {
+    let Some(ColumnData {
+        presence: id_pres,
+        values: ColumnValues::Fixed16(ids),
+        ..
+    }) = id_col_ref
+    else {
+        return Err(StorageError::Corrupt {
+            kind: "UidEqId",
+            detail: "metadata.uid column has has_uid_eq_id but _id Fixed16 column is missing".into(),
+        });
+    };
+    let Some(uid_vals) = uid_col.materialize_plain_strings_mut() else {
+        return Err(StorageError::Corrupt {
+            kind: "UidEqId",
+            detail: "metadata.uid column with has_uid_eq_id is not a String column".into(),
+        });
+    };
+    let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    let limit = row_count.min(uid_vals.len()).min(eq_bm.len);
+    match selected_rows {
+        Some(rows) => {
+            for &r in rows {
+                let i = r as usize;
+                if i < limit && eq_bm.get(i) {
+                    if i >= ids.len() || !id_pres.get(i) {
+                        return Err(StorageError::Corrupt {
+                            kind: "UidEqId",
+                            detail: format!("_id missing at elided metadata.uid row {i}"),
+                        });
+                    }
+                    let s = uuid::Uuid::from_bytes(ids[i])
+                        .hyphenated()
+                        .encode_lower(&mut buf);
+                    uid_vals[i] = s.to_string();
+                }
+            }
+        }
+        None => {
+            for i in 0..limit {
+                if eq_bm.get(i) {
+                    if i >= ids.len() || !id_pres.get(i) {
+                        return Err(StorageError::Corrupt {
+                            kind: "UidEqId",
+                            detail: format!("_id missing at elided metadata.uid row {i}"),
+                        });
+                    }
+                    let s = uuid::Uuid::from_bytes(ids[i])
+                        .hyphenated()
+                        .encode_lower(&mut buf);
+                    uid_vals[i] = s.to_string();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hydrate_time_eq_event_time_col(
+    time_col: &mut ColumnData,
+    eq_bm: &PresenceBitmap,
+    ev_col_ref: Option<&ColumnData>,
+    row_count: usize,
+    selected_rows: Option<&[u32]>,
+) -> Result<()> {
+    let Some(ColumnData {
+        presence: ev_pres,
+        values: ColumnValues::Int64(ev_vals),
+        ..
+    }) = ev_col_ref
+    else {
+        return Err(StorageError::Corrupt {
+            kind: "TimeEqEventTime",
+            detail: "time column has has_time_eq_event_time but _event_time_ms Int64 column is missing".into(),
+        });
+    };
+    let ColumnValues::Int64(time_vals) = &mut time_col.values else {
+        return Err(StorageError::Corrupt {
+            kind: "TimeEqEventTime",
+            detail: "time column with has_time_eq_event_time is not Int64".into(),
+        });
+    };
+    let limit = row_count.min(time_vals.len()).min(eq_bm.len);
+    match selected_rows {
+        Some(rows) => {
+            for &r in rows {
+                let i = r as usize;
+                if i < limit && eq_bm.get(i) {
+                    if i >= ev_vals.len() || !ev_pres.get(i) {
+                        return Err(StorageError::Corrupt {
+                            kind: "TimeEqEventTime",
+                            detail: format!("_event_time_ms missing at elided time row {i}"),
+                        });
+                    }
+                    time_vals[i] = ev_vals[i];
+                }
+            }
+        }
+        None => {
+            for i in 0..limit {
+                if eq_bm.get(i) {
+                    if i >= ev_vals.len() || !ev_pres.get(i) {
+                        return Err(StorageError::Corrupt {
+                            kind: "TimeEqEventTime",
+                            detail: format!("_event_time_ms missing at elided time row {i}"),
+                        });
+                    }
+                    time_vals[i] = ev_vals[i];
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_unmapped_tail_split(raw: &[u8]) -> Result<ColumnData> {
@@ -6997,6 +9943,7 @@ mod tests {
                 uncompressed_len: id_raw.len() as u32,
                 has_msg_eq_raw: false,
                 has_uid_eq_id: false,
+                has_time_eq_event_time: false,
                 is_polymorphic: false,
                 mini_chunks: vec![MiniChunkMeta {
                     codec: ColumnCodec::ZstdBinary,
@@ -7015,6 +9962,7 @@ mod tests {
                 max_u64: None,
                 small_int_mask: None,
                 null_count: None,
+                ref_columns: Vec::new(),
             },
         );
         columns.insert(
@@ -7027,6 +9975,7 @@ mod tests {
                 uncompressed_len: msg_raw.len() as u32,
                 has_msg_eq_raw: false,
                 has_uid_eq_id: false,
+                has_time_eq_event_time: false,
                 is_polymorphic: false,
                 mini_chunks: vec![MiniChunkMeta {
                     codec: ColumnCodec::ZstdStrings,
@@ -7045,6 +9994,7 @@ mod tests {
                 max_u64: None,
                 small_int_mask: None,
                 null_count: None,
+                ref_columns: Vec::new(),
             },
         );
         columns.insert(
@@ -7057,6 +10007,7 @@ mod tests {
                 uncompressed_len: cmd_raw.len() as u32,
                 has_msg_eq_raw: false,
                 has_uid_eq_id: false,
+                has_time_eq_event_time: false,
                 is_polymorphic: false,
                 mini_chunks: vec![MiniChunkMeta {
                     codec: ColumnCodec::ZstdStrings,
@@ -7075,6 +10026,7 @@ mod tests {
                 max_u64: None,
                 small_int_mask: None,
                 null_count: None,
+                ref_columns: Vec::new(),
             },
         );
 
@@ -7089,6 +10041,7 @@ mod tests {
                 uncompressed_len: arr_val_raw.len() as u32,
                 has_msg_eq_raw: false,
                 has_uid_eq_id: false,
+                has_time_eq_event_time: false,
                 is_polymorphic: false,
                 mini_chunks: vec![MiniChunkMeta {
                     codec: ColumnCodec::ZstdStrings,
@@ -7107,6 +10060,7 @@ mod tests {
                 max_u64: None,
                 small_int_mask: None,
                 null_count: None,
+                ref_columns: Vec::new(),
             },
         );
         let mut arrays = BTreeMap::new();
@@ -7122,6 +10076,7 @@ mod tests {
                     uncompressed_len: arr_off_raw.len() as u32,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -7132,6 +10087,7 @@ mod tests {
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 }],
                 columns: arr_cols,
             },
@@ -7833,8 +10789,9 @@ mod tests {
             u64::from_le_bytes(orig_bytes[trailer_start..trailer_start + 8].try_into().unwrap());
         let data_prefix = orig_bytes[..orig_footer_offset as usize].to_vec();
 
-        // Re-pack segment with a tampered footer while preserving data chunks.
+        // Re-pack segment with a tampered v2 JSON footer while preserving data chunks.
         let repack = |mut footer: crate::storage::SegmentFooter| -> SegmentReader {
+            footer.format_version = SEGMENT_FORMAT_VERSION;
             footer.footer_xxh3 = None;
             let footer_json = serde_json::to_vec(&footer).unwrap();
             let comp = zstd::bulk::compress(&footer_json, 3).unwrap();
@@ -8121,8 +11078,9 @@ mod tests {
             );
         }
 
-        // 4. Legacy segment (`seg_raw_filter_len == 0`) gracefully returns `true` in 0 I/O.
+        // 4. Legacy v2 segment (`seg_raw_filter_len == 0`) gracefully returns `true` in 0 I/O.
         let mut legacy_footer = reader.footer().clone();
+        legacy_footer.format_version = SEGMENT_FORMAT_VERSION;
         legacy_footer.seg_raw_filter_offset = 0;
         legacy_footer.seg_raw_filter_len = 0;
         legacy_footer.seg_raw_filter_xxh3_64 = None;
@@ -8325,6 +11283,7 @@ mod tests {
             .unwrap()
             .mini_chunks[3]
             .row_count = 999; // cumulative 256+256+256+999 != 1024
+        bad_footer.format_version = SEGMENT_FORMAT_VERSION;
         bad_footer.footer_xxh3 = None;
         let bad_json =
             crate::storage::writer::append_footer_checksum(serde_json::to_vec(&bad_footer).unwrap());
@@ -8955,6 +11914,7 @@ mod tests {
                 uncompressed_len: raw_plain.len() as u32,
                 has_msg_eq_raw: false,
                 has_uid_eq_id: false,
+                has_time_eq_event_time: false,
                 is_polymorphic: false,
                 mini_chunks: vec![crate::storage::writer::MiniChunkMeta {
                     codec: ColumnCodec::ZstdStrings,
@@ -8973,6 +11933,7 @@ mod tests {
                 max_u64: None,
                 small_int_mask: None,
                 null_count: None,
+                ref_columns: Vec::new(),
             },
         );
         let v3_dict_footer = SegmentFooter {
@@ -9463,6 +12424,7 @@ mod tests {
         let clean_reader =
             SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes))).unwrap();
         let mut legacy_footer = clean_reader.footer().clone();
+        legacy_footer.format_version = SEGMENT_FORMAT_VERSION;
         legacy_footer.meta.enrichment_provenance = bloated_prov;
         legacy_footer.footer_xxh3 = None;
         let json_bytes = serde_json::to_vec(&legacy_footer).unwrap();
@@ -9820,11 +12782,27 @@ mod tests {
             wire_bytes: 128,
             matched_rule_ids: Vec::new(),
         };
+        let rec2 = OcsfRecord {
+            id: crate::types::mint_uuidv8(ts + 1_000, 1007, 1, 2),
+            event_time_ms: ts + 1_000,
+            ingest_time_ms: ts + 1_000,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".into(),
+            payload: json!({
+                "class_uid": 1007,
+                "process": { "name": "legacy_needle_proc_2.exe" }
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
         let (seg_bytes, _) = SegmentWriter::write_to_vec(
-            vec![rec],
+            vec![rec, rec2],
             WriterConfig {
                 segment_id: "rc4_legacy_unverified_raw_tok".into(),
                 tenant_id: "tenant-legacy".into(),
+                stripe_rows: 1, // 2 stripes -> emits segment-level `seg_raw_filter`
                 ..Default::default()
             },
         )
@@ -10110,5 +13088,516 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nan6525_p02_single_stripe_elides_seg_raw_filter_cuts_size_piggybacks_zero_gets_and_error_propagates() {
+        use crate::query::gear1::QueryEngine;
+        use crate::query::npl::parse_and_optimize;
+        use crate::storage::object_store::{
+            CachedObjectSource, InMemoryObjectStore, ObjectStore, SimulatedS3Store,
+        };
+        use crate::storage::writer::{SegmentWriter, WriterConfig};
+        use crate::types::{OcsfRecord, OcsfVersion, RbacScope};
+        use serde_json::json;
+
+        let base_ts: i64 = 1_792_000_000_000;
+        let target_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let records: Vec<OcsfRecord> = (0..512u64)
+            .map(|i| {
+                let ts = base_ts + (i as i64) * 1_000;
+                // Span IPv4 range [10.0.0.1, 203.0.113.200] so absent 198.51.100.77 passes zone map
+                // and MUST be pruned by `stripes[0].raw_token_filter`!
+                let ip = if i == 0 {
+                    "10.0.0.1".to_string()
+                } else if i == 511 {
+                    "203.0.113.200".to_string()
+                } else if i == 137 {
+                    "45.155.205.233".to_string()
+                } else {
+                    format!("10.1.{}.{}", (i / 256) % 256, i % 256)
+                };
+                let user = if i == 137 {
+                    "needle_single_stripe_user".to_string()
+                } else {
+                    format!("user_{i:04}")
+                };
+                let hash = if i == 137 {
+                    target_sha.to_string()
+                } else {
+                    format!("{i:064x}")
+                };
+                let payload = json!({
+                    "class_uid": 1007,
+                    "category_uid": 1,
+                    "activity_id": 1,
+                    "status_id": 1,
+                    "src_endpoint": { "ip": ip },
+                    "actor": { "user": { "name": user } },
+                    "process": {
+                        "name": format!("proc_{}.exe", i % 16),
+                        "cmd_line": format!("proc_{}.exe --token-tok{i:04} --arg-val{i:04}", i % 16),
+                        "file": { "hashes": { "sha256": hash } }
+                    },
+                    "unmapped": { "rare_tag": if i == 137 { "SingleStripeNeedleTagXYZ".to_string() } else { format!("tag_{i}") } }
+                });
+                let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+                OcsfRecord {
+                    id: crate::types::mint_uuidv8(ts, 1007, 1, i + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 5,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "windows_sysmon".into(),
+                    payload,
+                    wire_bytes,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+
+        // 1. Single-stripe default (SEG3) vs single-stripe v2 vs multi-stripe default (SEG3).
+        let (single_v3_bytes, single_v3_meta) = SegmentWriter::write_to_vec(
+            records.clone(),
+            WriterConfig {
+                segment_id: "nan6525-single-v3".into(),
+                tenant_id: "t-p02".into(),
+                stripe_rows: 8_192,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (single_v2_bytes, _) = SegmentWriter::write_to_vec(
+            records.clone(),
+            WriterConfig {
+                segment_id: "nan6525-single-v2".into(),
+                tenant_id: "t-p02".into(),
+                stripe_rows: 8_192,
+                ..Default::default()
+            }
+            .with_format_version(SEGMENT_FORMAT_VERSION),
+        )
+        .unwrap();
+        let (multi_v3_bytes, multi_v3_meta) = SegmentWriter::write_to_vec(
+            records.clone(),
+            WriterConfig {
+                segment_id: "nan6525-multi-v3".into(),
+                tenant_id: "t-p02".into(),
+                stripe_rows: 256,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(single_v3_meta.stripe_count, 1);
+        assert_eq!(multi_v3_meta.stripe_count, 2);
+        assert_eq!(
+            single_v3_meta.section_bytes.values().sum::<u64>(),
+            single_v3_meta.segment_file_bytes
+        );
+
+        let single_v3_rdr = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(single_v3_bytes.clone())))
+                .unwrap(),
+        );
+        let single_v2_rdr = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(single_v2_bytes.clone())))
+                .unwrap(),
+        );
+        let multi_v3_rdr = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(multi_v3_bytes.clone())))
+                .unwrap(),
+        );
+        single_v3_rdr.verify_checksum().unwrap();
+        single_v2_rdr.verify_checksum().unwrap();
+        multi_v3_rdr.verify_checksum().unwrap();
+
+        // Single-stripe elides `seg_raw_filter`; multi-stripe preserves it!
+        assert_eq!(single_v3_rdr.footer().format_version, SEGMENT_FORMAT_VERSION_V3);
+        assert_eq!(single_v2_rdr.footer().format_version, SEGMENT_FORMAT_VERSION);
+        assert_eq!(single_v3_rdr.footer().seg_raw_filter_offset, 0);
+        assert_eq!(single_v3_rdr.footer().seg_raw_filter_len, 0);
+        assert_eq!(single_v3_rdr.footer().seg_raw_filter_xxh3_64, None);
+        assert!(single_v3_rdr.read_segment_raw_token_filter().unwrap().is_none());
+        assert_eq!(single_v2_rdr.footer().seg_raw_filter_len, 0);
+
+        assert!(multi_v3_rdr.footer().seg_raw_filter_len > 0);
+        assert!(multi_v3_rdr.footer().seg_raw_filter_xxh3_64.is_some());
+        assert!(multi_v3_rdr.read_segment_raw_token_filter().unwrap().is_some());
+
+        // Single-stripe elides the exact duplicate Fuse16 size (~multi_v3 seg_raw_filter_len) AND
+        // SEG3 shrinks the footer vs v2 JSON!
+        let saved_fuse16_bytes = multi_v3_rdr.footer().seg_raw_filter_len as usize;
+        assert!(
+            single_v3_bytes.len() < single_v2_bytes.len(),
+            "SEG3 default ({} B) must be smaller than v2 JSON ({} B)",
+            single_v3_bytes.len(),
+            single_v2_bytes.len()
+        );
+        eprintln!(
+            "[NAN-6525 P0.2/P0.3] 512-row single-stripe: v2={} B, v3(SEG3)={} B (footer delta={} B), elided dup Fuse16={} B, stripe0_filter={} B",
+            single_v2_bytes.len(),
+            single_v3_bytes.len(),
+            single_v2_bytes.len().saturating_sub(single_v3_bytes.len()),
+            saved_fuse16_bytes,
+            single_v3_rdr.footer().stripes[0].filter_len
+        );
+
+        // 2. Remote S3/R2 `open_source` piggybacks `stripes[0]`'s filter blob inside the initial
+        //    tail GET -> 0 extra GETs for both `read_stripe_filters(0)` AND absent-needle Gear-1 pruning!
+        let backing = Arc::new(InMemoryObjectStore::new());
+        let obj_meta = backing.put("seg/nan6525_single.seg", &single_v3_bytes).unwrap();
+        let s3 = Arc::new(SimulatedS3Store::new(backing, Duration::ZERO).with_real_sleep(false));
+        let src: Arc<dyn crate::storage::object_store::SegmentByteSource> = Arc::new(
+            CachedObjectSource::from_meta(s3.clone(), None, obj_meta),
+        );
+        s3.reset_telemetry();
+        let remote_single = Arc::new(SegmentReader::open_source(src).unwrap());
+        assert_eq!(s3.range_gets(), 1, "single-stripe open_source must open in 1 tail GET");
+        assert!(
+            remote_single.is_stripe_filters_cached(0),
+            "open_source must piggyback stripes[0].filter into global StripeFilterCache"
+        );
+
+        s3.reset_telemetry();
+        let f0 = remote_single.read_stripe_filters(0).unwrap();
+        assert_eq!(s3.range_gets(), 0, "piggybacked stripe 0 filter must require 0 extra GETs");
+        assert!(f0.may_contain_value("45.155.205.233"));
+        assert!(!f0.may_contain_value("198.51.100.77"));
+
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+        let absent_plan =
+            parse_and_optimize(r#"src_endpoint.ip = "198.51.100.77" | stats count"#).unwrap();
+        s3.reset_telemetry();
+        let (absent_res, absent_stats) = engine
+            .execute_plan(&absent_plan, &[Arc::clone(&remote_single)], &rbac)
+            .unwrap();
+        assert_eq!(absent_res.rows[0]["count"].as_u64(), Some(0));
+        assert_eq!(absent_stats.stripes_pruned_fuse, 1, "absent IP must be pruned by stripe 0 filter");
+        assert_eq!(
+            s3.range_gets(),
+            0,
+            "absent-needle Gear-1 prune on tail-piggybacked single-stripe remote segment must issue 0 extra GETs"
+        );
+
+        // 3. Exact search parity across single-stripe v3, single-stripe v2, and multi-stripe v3:
+        //    zero false negatives and zero dropped rows!
+        for (query, expected_count) in [
+            (r#"src_endpoint.ip = "45.155.205.233" | stats count"#, 1u64),
+            (r#"actor.user.name = "needle_single_stripe_user" | stats count"#, 1u64),
+            (&format!(r#"process.file.hashes.sha256 = "{target_sha}" | stats count"#), 1u64),
+            (r#"unmapped.rare_tag = "SingleStripeNeedleTagXYZ" | stats count"#, 1u64),
+            (r#"process.cmd_line = "*tok0137*" | stats count"#, 1u64),
+            (r#"NOT (src_endpoint.ip = "45.155.205.233") | stats count"#, 511u64),
+            (r#"* | stats count"#, 512u64),
+        ] {
+            let plan = parse_and_optimize(query).unwrap();
+            let (r_s3, _) = engine.execute_plan(&plan, &[Arc::clone(&remote_single)], &rbac).unwrap();
+            let (r_s2, _) = engine.execute_plan(&plan, &[Arc::clone(&single_v2_rdr)], &rbac).unwrap();
+            let (r_m3, _) = engine.execute_plan(&plan, &[Arc::clone(&multi_v3_rdr)], &rbac).unwrap();
+            assert_eq!(r_s3.rows[0]["count"].as_u64(), Some(expected_count), "single v3 `{query}`");
+            assert_eq!(r_s2.rows[0]["count"].as_u64(), Some(expected_count), "single v2 `{query}`");
+            assert_eq!(r_m3.rows[0]["count"].as_u64(), Some(expected_count), "multi v3 `{query}`");
+        }
+
+        // Verify dropping `remote_single` actually evicts its tail-piggybacked `(rid, 0)` entry
+        // from `global_stripe_filter_cache()` (no orphaned cache retention on Drop).
+        let rid = remote_single.reader_instance_id();
+        assert!(
+            global_stripe_filter_cache().contains(rid, 0),
+            "piggybacked stripe 0 filter must be resident in global_stripe_filter_cache before Drop"
+        );
+        drop(remote_single);
+        assert!(
+            !global_stripe_filter_cache().contains(rid, 0),
+            "dropping SegmentReader must evict tail-piggybacked (rid, 0) from global_stripe_filter_cache"
+        );
+
+        // 4. Corrupt stripe filter / truncated footer MUST propagate errors cleanly (never silent
+        //    empty results and never caching corrupt piggybacked filter bytes!).
+        let mut corrupt_filter_buf = single_v3_bytes.clone();
+        let s0_off = single_v3_rdr.footer().stripes[0].filter_offset as usize;
+        corrupt_filter_buf[s0_off + 2] ^= 0xFF;
+        let corrupt_rdr = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(corrupt_filter_buf)))
+                .unwrap(),
+        );
+        assert!(
+            !corrupt_rdr.is_stripe_filters_cached(0),
+            "corrupt stripe 0 filter must NOT be cached by tail piggyback"
+        );
+        assert!(
+            matches!(corrupt_rdr.read_stripe_filters(0), Err(StorageError::Corrupt { .. })),
+            "reading corrupt stripe 0 filter must return StorageError::Corrupt"
+        );
+        let corrupt_query_res =
+            engine.execute_plan(&absent_plan, &[Arc::clone(&corrupt_rdr)], &rbac);
+        assert!(
+            corrupt_query_res.is_err(),
+            "Gear-1 query probing corrupt stripe 0 filter must propagate error (never silent empty result)"
+        );
+
+        let truncated_buf = single_v3_bytes[..single_v3_bytes.len() - 10].to_vec();
+        assert!(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(truncated_buf))).is_err(),
+            "truncated segment footer/trailer must fail cleanly on open"
+        );
+    }
+
+    #[test]
+    fn nan6525_p02_stripe_filter_cache_insert_if_absent_no_evict_tight_cap_boundary() {
+        use crate::storage::filter::{FuseFilter, StripeFilters};
+
+        let f1 = Arc::new(StripeFilters {
+            raw_token_filter: FuseFilter::build(vec![11, 22, 33, 44, 55, 66]),
+            trigram_filter: FuseFilter::build(vec![101, 202, 303, 404, 505, 606]),
+        });
+        let f2 = Arc::new(StripeFilters {
+            raw_token_filter: FuseFilter::build(vec![77, 88, 99, 111, 122, 133]),
+            trigram_filter: FuseFilter::build(vec![707, 808, 909, 1010, 1111, 1212]),
+        });
+        let filter_bytes = f1.estimated_heap_bytes().max(1);
+        let cache = StripeFilterCache::new(filter_bytes);
+
+        // Room available before first insert; oversized entry rejected immediately.
+        assert!(cache.has_room_for(1, 0, filter_bytes));
+        assert!(!cache.has_room_for(1, 0, filter_bytes + 1));
+        assert!(!cache.insert_if_absent_no_evict(
+            99,
+            0,
+            Arc::clone(&f1),
+            filter_bytes + 1,
+        ));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(cache.evictions(), 0);
+
+        // 1st insert fits exactly at cap and succeeds.
+        assert!(cache.insert_if_absent_no_evict(1, 0, Arc::clone(&f1), filter_bytes));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_bytes(), filter_bytes);
+        assert!(cache.current_bytes() <= cache.max_bytes());
+        assert!(cache.contains(1, 0));
+        assert_eq!(cache.evictions(), 0);
+        assert!(!cache.has_room_for(2, 0, 1));
+
+        // 2nd distinct key MUST fail without evicting the 1st entry.
+        assert!(!cache.insert_if_absent_no_evict(2, 0, Arc::clone(&f2), filter_bytes));
+        assert_eq!(cache.evictions(), 0);
+        assert!(cache.contains(1, 0));
+        assert!(!cache.contains(2, 0));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_bytes(), filter_bytes);
+        assert!(cache.current_bytes() <= cache.max_bytes());
+
+        // Duplicate key (even with room on a larger cap) MUST return false without double-counting
+        // `current_bytes` or pushing duplicate `by_reader` entries.
+        let wide_cache = StripeFilterCache::new(filter_bytes * 4);
+        assert!(wide_cache.insert_if_absent_no_evict(7, 0, Arc::clone(&f1), filter_bytes));
+        assert!(!wide_cache.insert_if_absent_no_evict(7, 0, Arc::clone(&f2), filter_bytes));
+        assert_eq!(wide_cache.len(), 1);
+        assert_eq!(wide_cache.current_bytes(), filter_bytes);
+        assert_eq!(wide_cache.evictions(), 0);
+        {
+            let shard = wide_cache.shard_for(7, 0);
+            let guard = shard.lru.lock().unwrap();
+            assert_eq!(
+                guard.by_reader.get(&7).map(Vec::len),
+                Some(1),
+                "duplicate insert_if_absent_no_evict must not push duplicate by_reader entries"
+            );
+        }
+
+        // Evicting reader 1 frees capacity and restores `has_room_for`.
+        cache.evict_reader(1);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.current_bytes(), 0);
+        assert!(!cache.contains(1, 0));
+        assert!(cache.has_room_for(2, 0, filter_bytes));
+        assert!(cache.insert_if_absent_no_evict(2, 0, Arc::clone(&f2), filter_bytes));
+        assert!(cache.contains(2, 0));
+        assert_eq!(cache.current_bytes(), filter_bytes);
+    }
+
+    /// NAN-6526 Fable P1-1: `SegmentReader::may_contain_id` MUST never falsely return `false` on:
+    /// 1. Single-stripe / single-source segments (`id_filter = Some`, `stripe_id_filters = [None]`)
+    ///    with non-monotonic reparsed `id_ranges` or empty `id_ranges`.
+    /// 2. Multi-stripe / multi-source segments (`id_filter = None`, `stripe_id_filters = [Some(..)]`)
+    ///    with non-monotonic reparsed `id_ranges` (including when another stripe's range overlaps!)
+    ///    or empty `id_ranges`.
+    #[test]
+    fn nan_6526_fable_p1_1_may_contain_id_non_monotonic_and_empty_ranges_zero_fn() {
+        let make_rec = |seed: u64, stid: u16| -> OcsfRecord {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(1_775_800_000_000u64 + seed).to_be_bytes());
+            id[8..].copy_from_slice(&(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_be_bytes());
+            OcsfRecord {
+                id,
+                event_time_ms: 1_775_800_000_000 + (seed as i64) * 1_000,
+                ingest_time_ms: 1_775_800_000_100 + (seed as i64) * 1_000,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: stid,
+                source_type: format!("src_{stid}"),
+                wire_bytes: 96,
+                payload: json!({
+                    "class_uid": 1007,
+                    "metadata": { "uid": uuid::Uuid::from_bytes(id).to_string() },
+                    "device": { "hostname": format!("h-{seed}") }
+                }),
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        let absent_id = make_rec(999_999, 1).id;
+
+        // --- Case 1: Single-stripe single-source (`id_filter = Some`, `stripe_id_filters = [None]`) ---
+        let single_recs: Vec<OcsfRecord> = (1..=8u64).map(|n| make_rec(n, 1)).collect();
+        let target_single = single_recs[3].id;
+        let (b_single, _) = SegmentWriter::write_to_vec(
+            single_recs,
+            WriterConfig {
+                segment_id: "p1-single".into(),
+                tenant_id: "t1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r_single =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_single))).unwrap();
+        assert!(r_single.id_filter.is_some());
+        assert!(r_single.stripe_id_filters[0].is_none());
+
+        // (1a) Non-monotonic `id_ranges` excluding `target_single`!
+        let lo = [0u8; 16];
+        let hi = [0u8; 16];
+        r_single.footer.stripes[0].id_ranges = vec![(1, 0, 8, lo, hi)];
+        assert!(
+            r_single.may_contain_id(&target_single),
+            "single-source non-monotonic id_ranges MUST still return true via id_filter fallback"
+        );
+        assert!(r_single.may_contain_id_in_stripe(0, &target_single));
+        assert!(!r_single.may_contain_id(&absent_id));
+        assert!(!r_single.may_contain_id_in_stripe(0, &absent_id));
+
+        // (1b) Empty `id_ranges`!
+        r_single.footer.stripes[0].id_ranges.clear();
+        assert!(r_single.may_contain_id(&target_single));
+        assert!(r_single.may_contain_id_in_stripe(0, &target_single));
+        assert!(!r_single.may_contain_id(&absent_id));
+
+        // --- Case 2: Multi-stripe multi-source (`id_filter = None`, `stripe_id_filters = [Some(..)]`) ---
+        // SegmentWriter sorts by `(source_type_id, event_time_ms, id)`, so the 10 `stid = 1` rows
+        // (even `n`) land in stripe 0 and the 10 `stid = 2` rows (odd `n`) land in stripe 1.
+        let mut multi_recs: Vec<OcsfRecord> = Vec::new();
+        for n in 1..=20u64 {
+            multi_recs.push(make_rec(n, if n % 2 == 0 { 1 } else { 2 }));
+        }
+        let target_s1 = multi_recs[14].id; // n = 15 -> stid = 2 -> stripe 1
+        let (b_multi, _) = SegmentWriter::write_to_vec(
+            multi_recs,
+            WriterConfig {
+                segment_id: "p1-multi".into(),
+                tenant_id: "t1".into(),
+                stripe_rows: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r_multi =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_multi))).unwrap();
+        assert!(r_multi.id_filter.is_none());
+        assert_eq!(r_multi.stripe_count(), 2);
+        assert!(r_multi.stripe_id_filters[0].is_some());
+        assert!(r_multi.stripe_id_filters[1].is_some());
+        assert!(r_multi.may_contain_id_in_stripe(1, &target_s1));
+        assert!(!r_multi.may_contain_id_in_stripe(0, &target_s1));
+
+        // (2a) Non-monotonic `id_ranges` where NEITHER stripe's range covers `target_s1`!
+        r_multi.footer.stripes[0].id_ranges = vec![(1, 0, 10, lo, hi)];
+        r_multi.footer.stripes[1].id_ranges = vec![(1, 0, 10, lo, hi)];
+        assert!(
+            r_multi.may_contain_id(&target_s1),
+            "multi-source non-monotonic id_ranges MUST still return true via stripe_id_filters fallback"
+        );
+        assert!(r_multi.may_contain_id_in_stripe(1, &target_s1));
+        assert!(!r_multi.may_contain_id_in_stripe(0, &target_s1));
+        assert!(!r_multi.may_contain_id(&absent_id));
+
+        // (2b) Non-monotonic `id_ranges` where stripe 0's range overlaps `target_s1` (sf0 rejects!)
+        //      while stripe 1's range excludes `target_s1` (sf1 accepts!) -> MUST STILL RETURN TRUE!
+        r_multi.footer.stripes[0].id_ranges = vec![(1, 0, 10, [0u8; 16], [0xFFu8; 16])];
+        r_multi.footer.stripes[1].id_ranges = vec![(1, 0, 10, lo, hi)];
+        assert!(
+            r_multi.may_contain_id(&target_s1),
+            "overlapping non-matching stripe 0 range MUST NOT suppress stripe 1 fallback"
+        );
+        assert!(r_multi.may_contain_id_in_stripe(1, &target_s1));
+        assert!(!r_multi.may_contain_id_in_stripe(0, &target_s1));
+
+        // (2c) Empty `id_ranges` on both stripes!
+        r_multi.footer.stripes[0].id_ranges.clear();
+        r_multi.footer.stripes[1].id_ranges.clear();
+        assert!(r_multi.may_contain_id(&target_s1));
+        assert!(r_multi.may_contain_id_in_stripe(1, &target_s1));
+        assert!(!r_multi.may_contain_id_in_stripe(0, &target_s1));
+        assert!(!r_multi.may_contain_id(&absent_id));
+    }
+
+    /// NAN-6526 Fable P2-1: A malformed segment setting `has_time_eq_event_time = true` on a
+    /// non-`"time"` Int64 column MUST fail loudly with `StorageError::Corrupt { kind: "TimeEqEventTime" }`
+    /// across full reads, selected-row reads, and single-row `fetch_raw_event_by_id` (never silently
+    /// returning `0i64`!).
+    #[test]
+    fn nan_6526_fable_p2_1_time_elision_flag_on_non_time_column_fails_loudly() {
+        let rec = OcsfRecord {
+            id: [0x42u8; 16],
+            event_time_ms: 1_775_900_000_000,
+            ingest_time_ms: 1_775_900_000_100,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".into(),
+            wire_bytes: 96,
+            payload: json!({
+                "class_uid": 1007,
+                "time": 1_775_900_000_000i64,
+                "process": { "pid": 4242 }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let (bytes, _) = SegmentWriter::write_to_vec(
+            vec![rec.clone()],
+            WriterConfig {
+                segment_id: "p2-non-time-flag".into(),
+                tenant_id: "t1".into(),
+                ..Default::default()
+            }
+            .with_format_version(crate::storage::SEGMENT_FORMAT_VERSION_V3),
+        )
+        .unwrap();
+        let mut reader =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap();
+        reader
+            .footer
+            .stripes[0]
+            .columns
+            .get_mut("process.pid")
+            .expect("process.pid column present")
+            .has_time_eq_event_time = true;
+
+        assert!(matches!(
+            reader.read_stripe_columns(0, &["process.pid"]),
+            Err(StorageError::Corrupt { kind: "TimeEqEventTime", .. })
+        ));
+        assert!(matches!(
+            reader.read_stripe_columns_for_rows(0, &["process.pid"], &[0]),
+            Err(StorageError::Corrupt { kind: "TimeEqEventTime", .. })
+        ));
+        assert!(matches!(
+            reader.fetch_raw_event_by_id(&rec.id),
+            Err(StorageError::Corrupt { kind: "TimeEqEventTime", .. })
+        ));
     }
 }

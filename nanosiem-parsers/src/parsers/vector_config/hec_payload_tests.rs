@@ -1133,19 +1133,29 @@ const JSON_PAYLOAD_NAN5891: &str = include_str!("testdata/v2_0_36_nan5891_json_p
 /// Values that depend on the run (`now()`), replaced so two runs compare.
 fn without_now(v: &mut Value) {
     let now = chrono::Utc::now();
-    let (ms, today) = (now.timestamp_millis(), now.format("%Y-%m-%d").to_string());
+    let ms = now.timestamp_millis();
+    // Yesterday too: midnight UTC can pass between the run and this check (NAN-6538).
+    let days = [now, now - chrono::Duration::days(1)].map(|t| t.format("%Y-%m-%d").to_string());
     match v {
         Value::Object(o) => {
             o.remove("id");
             o.values_mut().for_each(without_now)
         }
         Value::Array(a) => a.iter_mut().for_each(without_now),
-        Value::String(s) if s.contains(&today) => *s = "<now>".into(),
+        Value::String(s) if days.iter().any(|d| s.contains(d)) => *s = "<now>".into(),
         Value::Number(n) if n.as_i64().is_some_and(|i| (i - ms).abs() < 86_400_000 || (i - ms / 1000).abs() < 86_400) => {
             *v = json!("<now>")
         }
         _ => {}
     }
+}
+
+#[test]
+fn a_timestamp_from_just_before_midnight_is_still_now() {
+    let before = chrono::Utc::now() - chrono::Duration::days(1);
+    let mut v = json!({ "at": before.format("%Y-%m-%dT23:59:59.819212093Z").to_string(), "time": "2026-11-12T10:00:00Z" });
+    without_now(&mut v);
+    assert_eq!(v, json!({ "at": "<now>", "time": "2026-11-12T10:00:00Z" }));
 }
 
 /// Runs `stages` after `normalize` on one source event; a stage that aborts

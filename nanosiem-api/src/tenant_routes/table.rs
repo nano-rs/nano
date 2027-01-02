@@ -36,6 +36,13 @@ pub const TENANT_ROUTES: &[TenantRoutes] = &[
     },
     TenantRoutes {
         access: Scoped,
+        reason: "Reads and updates per-tenant NRT Entity Fusion & AI Wake settings pinned to the caller's authoritative tenant (NAN-6533).",
+        routes: &[
+            "GET|PUT /api/hunts/nrt-settings",
+        ],
+    },
+    TenantRoutes {
+        access: Scoped,
         reason: "Checks the rule: a tenant caller reaches only rules pinned to its own tenant.",
         routes: &[
             "GET /api/calibration/summary",
@@ -950,6 +957,7 @@ pub const TENANT_ROUTES: &[TenantRoutes] = &[
             "POST /api/cases/{id}/closure-summary/draft",
             "GET /api/cases/{id}/duplicates",
             "GET /api/cases/{id}/entity-graph",
+            "GET /api/cases/{id}/fusion-timeline",
             "POST /api/cases/{id}/escalate",
             "POST /api/cases/{id}/handoff",
             "POST /api/cases/{id}/handoff/{handoff_id}/accept",

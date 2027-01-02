@@ -87,7 +87,13 @@ export { FieldValueMenu };
 
 type SearchResult = RawEvent;
 
-import type { DisplayType } from '@/lib/api/types';
+import type {
+  CloudDossierResponse,
+  CloudOverviewResponse,
+  DisplayType,
+  QueryWarning,
+} from '@/lib/api/types';
+import type { DeepScanController } from './deep-scan';
 import { toast } from 'sonner';
 import { nplExactEquals } from '@/lib/npl-quote';
 // NAN-2209: the single regex-aware base-search extractor. SearchResults
@@ -172,6 +178,12 @@ interface SearchResultsProps {
   /** NAN-6162: notifies the Search page when an event row is selected/deselected
       so pivt can display "Looking at the event at HH:MM:SS". */
   onSelectedEventChange?: (event: SearchResult | null) => void;
+  /** Structured backend warnings for the active search response (NAN-6510). */
+  warnings?: QueryWarning[];
+  /** True when the active results came from an opt-in async deep_scan job (NAN-6510). */
+  resultDeepScanned?: boolean;
+  /** Opt-in async full-scan controller for interactive view truncation banners (NAN-6510). */
+  deepScan?: DeepScanController;
 }
 
 // Flatten object for CSV export
@@ -321,6 +333,9 @@ export function SearchResults({
   fieldsCount,
   onExpandFields,
   onSelectedEventChange,
+  warnings,
+  resultDeepScanned = false,
+  deepScan,
 }: SearchResultsProps) {
   // NAN-5328: free-text terms vs field-scoped terms, parsed once per query.
   const isOcsf = useIsOcsfOptional();
@@ -861,6 +876,9 @@ export function SearchResults({
               prevalenceFilter={assetPrevalenceFilter}
               timeRange={timeRange}
               onFetchLog={onFetchLog}
+              warnings={warnings}
+              deepScan={deepScan}
+              deepScanned={resultDeepScanned}
             />
           ) : effectiveDisplayType === 'cloud' || results[0]?.fields?._display_type === 'cloud' ? (
             // Cloud: overview (NAN-394) when no principal is scoped, otherwise
@@ -872,21 +890,32 @@ export function SearchResults({
               <CloudPrincipalDossier
                 principal={results[0].fields._cloud_principal as string}
                 account={(results[0].fields._cloud_account as string | null) ?? null}
+                provider={(results[0].fields._cloud_provider as string | null) ?? null}
                 timeRange={timeRange}
                 query={executedQuery ?? query}
                 fieldsCount={fieldsCollapsed ? fieldsCount : undefined}
                 onExpandFields={onExpandFields}
                 onAddToQuery={onAddToQuery}
                 onSetQuery={onSetQuery}
+                initialDossier={(results[0]?.fields?._cloud_dossier as CloudDossierResponse | undefined) ?? null}
+                warnings={warnings}
+                deepScan={deepScan}
+                deepScanned={resultDeepScanned}
               />
             ) : (
               <CloudOverviewView
+                account={(results[0]?.fields?._cloud_account as string | null) ?? null}
+                provider={(results[0]?.fields?._cloud_provider as string | null) ?? null}
                 timeRange={timeRange}
                 query={executedQuery ?? query}
                 fieldsCount={fieldsCollapsed ? fieldsCount : undefined}
                 onExpandFields={onExpandFields}
                 onAddToQuery={onAddToQuery}
                 onSetQuery={onSetQuery}
+                initialOverview={(results[0]?.fields?._cloud_overview as CloudOverviewResponse | undefined) ?? null}
+                warnings={warnings}
+                deepScan={deepScan}
+                deepScanned={resultDeepScanned}
               />
             )
           ) : effectiveDisplayType === 'lateral' || results[0]?.fields?._display_type === 'lateral' ? (
@@ -897,6 +926,9 @@ export function SearchResults({
               onAddToQuery={onAddToQuery}
               fieldsCount={fieldsCollapsed ? fieldsCount : undefined}
               onExpandFields={onExpandFields}
+              warnings={warnings}
+              deepScan={deepScan}
+              deepScanned={resultDeepScanned}
             />
           ) : effectiveDisplayType === 'retro' || results[0]?.fields?._display_type === 'retro' ? (
             // IOC retro-hunt for `ioc=… | retro` (NAN-1580). The marker row carries
@@ -913,6 +945,8 @@ export function SearchResults({
               onSetQuery={onSetQuery}
               onSetQueryWithTime={onSetQueryWithTime}
               onAddToQuery={onAddToQuery}
+              deepScan={deepScan}
+              deepScanned={resultDeepScanned}
             />
           ) : effectiveDisplayType === 'baseline' || results[0]?.fields?._display_type === 'baseline' ? (
             // Entity baseline for `… | baseline` (NAN-1868/1873). Unlike the marker
@@ -926,6 +960,9 @@ export function SearchResults({
               fieldsCollapsed={fieldsCollapsed}
               fieldsCount={fieldsCount}
               onExpandFields={onExpandFields}
+              warnings={warnings}
+              deepScan={deepScan}
+              deepScanned={resultDeepScanned}
             />
           ) : effectiveDisplayType === 'services' || results[0]?.fields?._display_type === 'services' ? (
             // Observability services overview for `| services`. Marker row carries

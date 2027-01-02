@@ -972,6 +972,7 @@ impl AnonymizationService {
             async_mode: false,
             priority: None,
             dataset: Some(dataset.to_string()),
+            deep_scan: None,
         };
         with_gdpr_tenant(normalize_gdpr_tenant_id(tenant), svc.search(req, scope))
             .await
@@ -3492,6 +3493,7 @@ mod ocsf_anonymization_tests {
                     display_type: None,
                     column_order: None,
                     truncated: false,
+                    deep_scan: None,
                 })
             }
 
@@ -3750,6 +3752,7 @@ mod ocsf_anonymization_tests {
                     display_type: None,
                     column_order: None,
                     truncated: false,
+                    deep_scan: None,
                 })
             }
             async fn get_field_stats(&self, _: &str, _: &TimeRangeInput, _: Option<&[String]>, _: Option<&str>, _: &ScopeSet) -> Result<FieldStatsOutcome, SearchError> { unimplemented!() }
@@ -3836,6 +3839,7 @@ mod ocsf_anonymization_tests {
                     async_mode: false,
                     priority: None,
                     dataset: Some("logs".to_string()),
+                    deep_scan: None,
                 },
                 &ScopeSet::unrestricted(),
             ),

@@ -171,13 +171,13 @@ enum Cmd {
         /// Maximum total WAL bytes on disk before ingest backpressure activates (default: 2 GiB; env: `NANO_OCSF_MAX_WAL_BYTES`).
         #[arg(long)]
         max_wal_bytes: Option<u64>,
-        /// Cold-tier object store provider (`none` | `local` | `s3` | `r2` | `rustfs`; default: `none` = 100% NVMe-only; env: `NANO_COLD_TIER_PROVIDER`).
+        /// Cold-tier object store provider (`none` | `local` | `s3` | `gcs` | `azure` | `r2` | `rustfs` | `oci`; default: `none` = 100% NVMe-only; env: `NANO_COLD_TIER_PROVIDER`).
         #[arg(long)]
         cold_tier_provider: Option<String>,
-        /// Cold-tier URI (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, or endpoint URL; env: `NANO_COLD_TIER_URI`).
+        /// Cold-tier URI (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `oci://...`, or endpoint URL; env: `NANO_COLD_TIER_URI`).
         #[arg(long)]
         cold_tier_uri: Option<String>,
-        /// Cold-tier S3-compatible endpoint (e.g. `http://127.0.0.1:9000` for latest RustFS or `https://<account>.r2.cloudflarestorage.com` for R2; env: `NANO_COLD_TIER_ENDPOINT`).
+        /// Cold-tier S3-compatible endpoint (e.g. `http://127.0.0.1:9000` for latest RustFS or `https://<account>.r2.cloudflarestorage.com` for R2; built from `NANO_COLD_TIER_OCI_NAMESPACE` and the region for OCI; env: `NANO_COLD_TIER_ENDPOINT`).
         #[arg(long)]
         cold_tier_endpoint: Option<String>,
         /// Cold-tier bucket name (env: `NANO_COLD_TIER_BUCKET`).
@@ -186,10 +186,10 @@ enum Cmd {
         /// Cold-tier logical key prefix inside the bucket/directory (env: `NANO_COLD_TIER_PREFIX`).
         #[arg(long)]
         cold_tier_prefix: Option<String>,
-        /// Cold-tier signing region (default: `us-east-1` for S3/RustFS, `auto` for R2; env: `NANO_COLD_TIER_REGION`).
+        /// Cold-tier signing region (default: `us-east-1` for S3/RustFS, `auto` for R2; required for OCI; env: `NANO_COLD_TIER_REGION`).
         #[arg(long)]
         cold_tier_region: Option<String>,
-        /// Force path-style S3 addressing (default: `true` for RustFS, R2, and custom endpoints; env: `NANO_COLD_TIER_PATH_STYLE`).
+        /// Force path-style S3 addressing (default: `true` for RustFS, R2, OCI, and custom endpoints; env: `NANO_COLD_TIER_PATH_STYLE`).
         #[arg(long)]
         cold_tier_path_style: Option<bool>,
         /// Hot NVMe window in days before aged L2 segments offload to cold storage (env: `NANO_COLD_TIER_HOT_DAYS`).
@@ -347,7 +347,7 @@ enum Cmd {
         /// Distributed segment catalog URL (`postgres://...` or `memory://local`; env: `NANO_CATALOG_URL`).
         #[arg(long)]
         catalog_url: Option<String>,
-        /// Object store URI (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `gs://...`, `az://...`; env: `NANO_OBJECT_STORE_URI` / `NANO_COLD_TIER_BUCKET_URI` / `NANO_COLD_TIER_URI`).
+        /// Object store URI (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `oci://...`, `gs://...`, `az://...`; env: `NANO_OBJECT_STORE_URI` / `NANO_COLD_TIER_BUCKET_URI` / `NANO_COLD_TIER_URI`).
         #[arg(long)]
         object_store_uri: Option<String>,
         /// Optional logical object key prefix inside the bucket/directory (env: `NANO_OBJECT_STORE_PREFIX` / `NANO_COLD_TIER_PREFIX`).
@@ -356,7 +356,7 @@ enum Cmd {
         /// Scan and validate all objects without mutating the catalog.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs`; env: `NANO_COLD_TIER_PROVIDER`).
+        /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs` | `oci`; env: `NANO_COLD_TIER_PROVIDER`).
         #[arg(long)]
         cold_tier_provider: Option<String>,
         /// Optional S3-compatible endpoint override (env: `NANO_COLD_TIER_ENDPOINT`).
@@ -382,7 +382,7 @@ enum Cmd {
         /// Rolling prevalence lookback window in days (default: `30`, clamped to `1..=90`).
         #[arg(long, default_value_t = DEFAULT_BACKFILL_WINDOW_DAYS)]
         window_days: u32,
-        /// Optional object store URL (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `gs://...`, `az://...`; alias: `--object-store-uri`; env: `NANO_OBJECT_STORE_URL` / `NANO_OBJECT_STORE_URI` / `NANO_COLD_TIER_BUCKET_URI` / `NANO_COLD_TIER_URI`).
+        /// Optional object store URL (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `oci://...`, `gs://...`, `az://...`; alias: `--object-store-uri`; env: `NANO_OBJECT_STORE_URL` / `NANO_OBJECT_STORE_URI` / `NANO_COLD_TIER_BUCKET_URI` / `NANO_COLD_TIER_URI`).
         #[arg(long, alias = "object-store-uri")]
         object_store_url: Option<String>,
         /// Optional logical object key prefix inside the bucket/directory (alias: `--prefix`; env: `NANO_OBJECT_STORE_KEY_PREFIX` / `NANO_OBJECT_STORE_PREFIX` / `NANO_COLD_TIER_PREFIX`).
@@ -394,7 +394,7 @@ enum Cmd {
         /// Scan segments and report stats without writing local snapshots or uploading to object storage.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs`; env: `NANO_COLD_TIER_PROVIDER`).
+        /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs` | `oci`; env: `NANO_COLD_TIER_PROVIDER`).
         #[arg(long)]
         cold_tier_provider: Option<String>,
         /// Optional S3-compatible endpoint override (env: `NANO_COLD_TIER_ENDPOINT`).
@@ -2091,6 +2091,32 @@ where
     })
 }
 
+/// Refuse to start a multi-VM writer on a store that ignores `If-Match` / `If-None-Match`.
+///
+/// Oracle's S3 Compatibility API reference does not list conditional PUT headers, and writers that
+/// share a catalog would overwrite each other without them. A check that cannot finish (network or
+/// credentials) only warns: the same problem also fails every upload, loudly and with retries, so
+/// it must not keep an ingest node from buffering to its WAL.
+async fn require_conditional_writes(store: Arc<dyn nano_spool::storage::ObjectStore>) -> Result<()> {
+    use nano_spool::storage::{verify_conditional_writes, ConditionalWriteSupport};
+    match tokio::task::spawn_blocking(move || verify_conditional_writes(store.as_ref()))
+        .await
+        .context("conditional-write check task")?
+    {
+        Ok(ConditionalWriteSupport::Enforced) => {
+            println!("Object store enforces conditional writes (If-Match / If-None-Match)");
+            Ok(())
+        }
+        Ok(ConditionalWriteSupport::Ignored(reason)) => bail!(
+            "the object store does not enforce conditional writes ({reason}); multi-VM nodes sharing it could overwrite each other's data, so this node will not start"
+        ),
+        Err(err) => {
+            eprintln!("WARN: could not check object-store conditional writes on startup: {err}");
+            Ok(())
+        }
+    }
+}
+
 async fn execute_rebuild_catalog(
     resolved: &ResolvedRebuildCatalog,
 ) -> Result<CatalogRebuildReport> {
@@ -2589,7 +2615,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
             let ver: String = conn.query_row("SELECT version()", [], |r| r.get(0))?;
             println!(
                 "nano-spool ready | embedded MIT DuckDB: {ver} | OCSF-Seg v{} (stripe={} rows) | Packfile v{}",
-                nano_spool::storage::SEGMENT_FORMAT_VERSION,
+                nano_spool::storage::configured_segment_format_version(),
                 nano_spool::storage::DEFAULT_STRIPE_ROWS,
                 nano_spool::storage::PACKFILE_FORMAT_VERSION
             );
@@ -2968,6 +2994,12 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                     .object_store
                     .build_object_store()?
                     .context("build multi-VM object store")?;
+                if multivm_cfg.object_store.provider
+                    == nano_spool::storage::object_store::ColdTierProvider::Oci
+                    && matches!(eff_role, NodeRole::Ingest | NodeRole::Compactor)
+                {
+                    require_conditional_writes(Arc::clone(&store)).await?;
+                }
                 let catalog = multivm_cfg.connect_catalog().await?;
                 let uri_base = multivm_cfg.canonical_uri_base();
 
@@ -3250,6 +3282,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                                 .with_sink_buffer(Arc::clone(flusher.buffer_budget())),
                             )
                         };
+                        let ingest_shard_id = nano_spool::types::resolve_ingest_shard_id();
                         let vector_native_metrics = Arc::new(VectorV2Metrics::new());
                         let syslog_handle: Option<SyslogListenerHandle> =
                             if eff_syslog_udp_addr.is_some() || eff_syslog_tcp_addr.is_some() {
@@ -3265,6 +3298,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                                             udp_workers: eff_syslog_udp_workers,
                                             default_timezone: eff_syslog_timezone.clone(),
                                             allow_cidrs: eff_syslog_allow_cidrs.clone(),
+                                            shard_id: ingest_shard_id,
                                             pause_gate: Arc::clone(&pause_gate),
                                             startup_hydrated: Some(Arc::clone(
                                                 &control_plane_hydrated,
@@ -3303,6 +3337,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                                     tls_key_path: None,
                                     default_timezone: eff_syslog_timezone.clone(),
                                     allow_cidrs: eff_syslog_allow_cidrs.clone(),
+                                    shard_id: ingest_shard_id,
                                     pause_gate: Arc::clone(&pause_gate),
                                     startup_hydrated: Some(Arc::clone(&control_plane_hydrated)),
                                     disk_pressure: Some(Arc::clone(
@@ -3471,7 +3506,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                             None
                         };
                         let mut server_cfg = IngestServerConfig {
-                            shard_id: 0,
+                            shard_id: ingest_shard_id,
                             enricher: enricher.clone(),
                             enrichment_grant,
                             enrichment_reload_handler: feed_watcher
@@ -3678,6 +3713,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                         let vector_v2_handle: Option<VectorV2ListenerHandle> =
                             if let Some(vn_addr) = eff_vector_native_addr {
                                 let mut vn_cfg = VectorV2Config::new(vn_addr);
+                                vn_cfg.shard_id = ingest_shard_id;
                                 vn_cfg.crt_file = eff_vector_native_crt.clone();
                                 vn_cfg.key_file = eff_vector_native_key.clone();
                                 vn_cfg.ca_file = eff_vector_native_ca.clone();
@@ -4453,6 +4489,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                     default_cfg.max_inflight_bytes,
                 ))
             };
+            let ingest_shard_id = nano_spool::types::resolve_ingest_shard_id();
             let vector_native_metrics = Arc::new(VectorV2Metrics::new());
             let disk_pressure_opt = pipeline_handle
                 .as_ref()
@@ -4471,6 +4508,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                                 udp_workers: eff_syslog_udp_workers,
                                 default_timezone: eff_syslog_timezone.clone(),
                                 allow_cidrs: eff_syslog_allow_cidrs.clone(),
+                                shard_id: ingest_shard_id,
                                 pause_gate: Arc::clone(&pause_gate),
                                 disk_pressure: disk_pressure_opt.clone(),
                                 enricher: enricher.clone(),
@@ -4504,6 +4542,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                         tls_key_path: None,
                         default_timezone: eff_syslog_timezone.clone(),
                         allow_cidrs: eff_syslog_allow_cidrs.clone(),
+                        shard_id: ingest_shard_id,
                         pause_gate: Arc::clone(&pause_gate),
                         disk_pressure: disk_pressure_opt.clone(),
                         enricher: enricher.clone(),
@@ -4557,7 +4596,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
                 handler
             });
             let mut server_cfg = IngestServerConfig {
-                shard_id: 0,
+                shard_id: ingest_shard_id,
                 enricher: enricher.clone(),
                 enrichment_grant,
                 enrichment_reload_handler: feed_watcher
@@ -4679,6 +4718,7 @@ async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Resul
             let vector_v2_handle: Option<VectorV2ListenerHandle> =
                 if let Some(vn_addr) = eff_vector_native_addr {
                     let mut vn_cfg = VectorV2Config::new(vn_addr);
+                    vn_cfg.shard_id = ingest_shard_id;
                     vn_cfg.crt_file = eff_vector_native_crt.clone();
                     vn_cfg.key_file = eff_vector_native_key.clone();
                     vn_cfg.ca_file = eff_vector_native_ca.clone();

@@ -17,12 +17,14 @@ use crate::ingest::fingerprint::{
 };
 pub use crate::ingest::residual_spill::{CompiledResidualSpill, CompiledVrlProgram};
 use crate::ingest::shape_catalog::{ShapeCatalogBatch, SourceShapeCatalog};
-use crate::types::{mint_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
+use crate::types::{mint_monotonic_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
+#[cfg(test)]
+use crate::types::mint_uuidv8;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -123,25 +125,11 @@ const LARGE_VRL_BYTES: usize = 8 * 1024;
 /// hot-swapping never allocates hundreds of boxed function definitions on every call.
 static VRL_STDLIB: LazyLock<Vec<Box<dyn Function>>> = LazyLock::new(ocsf_forge::safe_vrl_functions);
 
-// Fast lock-free thread-local SplitMix64 PRNG for minting the 62-bit tail of UUIDv8
-// without syscall or mutex overhead on the ingest hot path.
 thread_local! {
-    static RNG_STATE: Cell<u64> = Cell::new(rand::random::<u64>() | 1);
     static TL_VRL_RUNTIME: RefCell<VrlRuntime> = RefCell::new(VrlRuntime::default());
 }
 
-#[inline]
-fn next_rand62() -> u64 {
-    RNG_STATE.with(|cell| {
-        let mut z = cell.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
-        cell.set(z);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (z ^ (z >> 31)) & 0x3FFF_FFFF_FFFF_FFFF
-    })
-}
-
-/// Raw `parser.yaml` schema from `../parsers/parsers-ocsf/*/parser.yaml`.
+/// Raw `parser.yaml` schema from `deploy/parsers-ocsf/*/parser.yaml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ParserYaml {
     pub name: String,
@@ -5248,7 +5236,7 @@ impl ParserRegistry {
         if clamped != rec.event_time_ms {
             let old_uid = uuid::Uuid::from_bytes(rec.id).to_string();
             rec.event_time_ms = clamped;
-            rec.id = mint_uuidv8(clamped, rec.class_uid, shard_id, next_rand62());
+            rec.id = mint_monotonic_uuidv8(clamped, rec.class_uid, shard_id);
             let new_uid = uuid::Uuid::from_bytes(rec.id).to_string();
             if let Some(md) = rec
                 .payload
@@ -5939,7 +5927,7 @@ impl ParserRegistry {
                     }
                 }
 
-                let id = mint_uuidv8(event_time_ms, class_uid, shard_id, next_rand62());
+                let id = mint_monotonic_uuidv8(event_time_ms, class_uid, shard_id);
                 unify_metadata_uid(&mut payload, &id, &effective_raw, direct_ocsf_seed.is_none());
                 self.enforce_raw_data_truncation(&mut payload, policy);
 
@@ -6198,7 +6186,7 @@ impl ParserRegistry {
         };
         set_metadata_log_source(&mut payload, &source_type);
 
-        let id = mint_uuidv8(event_time_ms, class_uid, shard_id, next_rand62());
+        let id = mint_monotonic_uuidv8(event_time_ms, class_uid, shard_id);
         unify_metadata_uid(&mut payload, &id, raw, false);
         self.enforce_raw_data_truncation(&mut payload, policy);
 
@@ -6319,7 +6307,7 @@ impl ParserRegistry {
 
         let event_time_ms =
             self.enforce_clock_skew(&mut payload, candidate_time_ms, ingest_time_ms, policy);
-        let id = mint_uuidv8(event_time_ms, 0, shard_id, next_rand62());
+        let id = mint_monotonic_uuidv8(event_time_ms, 0, shard_id);
         let uid_str = uuid::Uuid::from_bytes(id).to_string();
         if let Some(md) = payload
             .as_object_mut()
@@ -6423,7 +6411,7 @@ impl ParserRegistry {
 
         let event_time_ms =
             self.enforce_clock_skew(&mut payload, candidate_time_ms, ingest_time_ms, policy);
-        let id = mint_uuidv8(event_time_ms, 0, shard_id, next_rand62());
+        let id = mint_monotonic_uuidv8(event_time_ms, 0, shard_id);
         let uid_str = uuid::Uuid::from_bytes(id).to_string();
         if let Some(md) = payload
             .as_object_mut()

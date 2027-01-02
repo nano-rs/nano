@@ -134,7 +134,24 @@ import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { useNotebookCapture } from '@/enterprise/contexts/NotebookContext';
 import { loadPinnedSearchIds, subscribePinnedSearchIds } from '@/components/search/pinned-searches';
-import { TimelineVisualization, FieldsPanel, FIELD_STATS_PINNED_COLUMNS, SearchResults, SearchQueryInput, type SearchQueryInputRef, SavedQueriesPalette, SearchJobsModal, DatasetSelector, type FieldStat } from '@/components/search';
+import {
+  TimelineVisualization,
+  FieldsPanel,
+  FIELD_STATS_PINNED_COLUMNS,
+  SearchResults,
+  SearchQueryInput,
+  type SearchQueryInputRef,
+  SavedQueriesPalette,
+  SearchJobsModal,
+  DatasetSelector,
+  type FieldStat,
+} from '@/components/search';
+import { DeepScanActionControl } from '@/components/search/InteractiveTruncationBanner';
+import { useDeepScanJob } from '@/components/search/useDeepScanJob';
+import {
+  INTERACTIVE_TRUNCATION_WARNING_CODES_BY_VIEW,
+  isInteractiveDeepScanDisplayType,
+} from '@/components/search/deep-scan';
 import { SaveQueryDialog, type SaveQueryValues } from '@/components/search/SaveQueryDialog';
 import { registerSearchAnalysisSource, startSearchAnalysis, MAX_ANALYZE_ROWS, NO_SEARCH_TO_ANALYZE, type SearchAnalysisContext } from '@/enterprise/components/pivt/drafts/search-analysis';
 import { openPivtPanel } from '@/enterprise/components/pivt/commands/router';
@@ -427,6 +444,9 @@ export function Search() {
   const searchResultsRef = useRef<SearchResult[]>([]);
   useEffect(() => { searchResultsRef.current = searchResults; }, [searchResults]);
   const [searchError, setSearchError] = useState<ApiError | null>(null);
+  const [searchWarnings, setSearchWarnings] = useState<import('@/lib/api/types').QueryWarning[]>([]);
+  const [resultDeepScanned, setResultDeepScanned] = useState(false);
+  const [searchRunRevision, setSearchRunRevision] = useState(0);
   const [isCorrectingQuery, setIsCorrectingQuery] = useState(false);
   // Monotonic token to drop stale api.correctQuery() responses after a newer
   // search starts or the user dismisses/applies an error suggestion.
@@ -1566,7 +1586,9 @@ export function Search() {
       setSearchResultCache(cacheKey, cacheEntry);
     }
 
-    // Handle query warnings
+    // Handle query warnings & deep-scan state (NAN-6510)
+    setSearchWarnings(response.warnings ?? []);
+    setResultDeepScanned(response.deep_scan === true);
     if (response.warnings && response.warnings.length > 0) {
       const errorWarning = response.warnings.find(w => w.severity === 'error');
       const warningWarning = response.warnings.find(w => w.severity === 'warning');
@@ -1589,6 +1611,8 @@ export function Search() {
           impact: mainWarning.impact
         }
       });
+    } else {
+      setSearchError(null);
     }
 
     // Request AI best practices review for complex queries
@@ -1859,7 +1883,9 @@ export function Search() {
           costScore: data.cost_score ?? null,
           hasWarnings: !!(data.warnings && data.warnings.length > 0),
         };
-        // Handle warnings
+        // Handle warnings & deep-scan state (NAN-6510)
+        setSearchWarnings(data.warnings ?? []);
+        setResultDeepScanned(data.deep_scan === true);
         if (data.warnings && data.warnings.length > 0) {
           const errorWarning = data.warnings.find(w => w.severity === 'error');
           const warningWarning = data.warnings.find(w => w.severity === 'warning');
@@ -2077,6 +2103,9 @@ export function Search() {
     queryCorrectionSeqRef.current += 1;
     setIsCorrectingQuery(false);
     setSearchError(null);
+    setSearchWarnings([]);
+    setResultDeepScanned(false);
+    if (!append) setSearchRunRevision((r) => r + 1);
     setQueryReviewSuggestions([]);
     setLimitWarningDismissed(false);
     // NAN-6454: dock the centered pre-search bar on the first real search run.
@@ -2287,6 +2316,8 @@ export function Search() {
       }
       
       // Handle query warnings by converting them to errors for consistent display
+      setSearchWarnings(response.warnings ?? []);
+      setResultDeepScanned(response.deep_scan === true);
       if (response.warnings && response.warnings.length > 0) {
         // Find the most severe warning to display as the main error
         const errorWarning = response.warnings.find(w => w.severity === 'error');
@@ -2297,6 +2328,7 @@ export function Search() {
         setSearchError({
           code: mainWarning.code,
           message: mainWarning.message,
+          warningSeverity: mainWarning.severity as 'info' | 'warning' | 'error',
           // Create a minimal details object for warnings
           details: {
             position: 0,
@@ -3420,6 +3452,9 @@ export function Search() {
         // the next scroll skipped pages or paged the old background job.
         const drillController = beginResultSet(resultSetRefs);
         setSearchError(null);
+        setSearchWarnings([]);
+        setResultDeepScanned(false);
+        setSearchRunRevision((r) => r + 1);
         setIsSearching(true);
         // Don't clear histogram here - keep showing previous data while loading
 
@@ -3457,6 +3492,8 @@ export function Search() {
             .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${i}`));
           
           setSearchResults(results);
+          setSearchWarnings(response.warnings ?? []);
+          setResultDeepScanned(response.deep_scan === true);
           // NAN-6140: row expansion / Rarity follow the dataset these rows came from.
           setExecutedDataset(dataset);
           // Use total_count from backend, but handle fallback for failed count queries
@@ -3612,6 +3649,26 @@ export function Search() {
   // run started with, so the chart, field panel and rarity fetches share the
   // window the rows were read from.
   const apiTimeRange = useMemo(() => resolveRunTimeRange(runScope, timeRange), [runScope, timeRange]);
+
+  // NAN-6510: opt-in async full scan (`deep_scan: true`) triggered from
+  // interactive investigation view truncation banners (`| asset`, `| baseline`,
+  // `| lateral`, `| retro`, `| cloud`).
+  const deepScanTargetQuery = executedQuery || query;
+  const deepScan = useDeepScanJob({
+    query: deepScanTargetQuery,
+    timeRange: apiTimeRange,
+    dataset: executedDataset,
+    runRevision: searchRunRevision,
+    resultDeepScanned,
+    onComplete: (result) => {
+      const targetQuery = deepScanTargetQuery;
+      const mode: 'piped' | 'sql' = executedModeRef.current;
+      const isAgg = checkIfAggregateQuery(targetQuery);
+      processAsyncJobResult(result, targetQuery, timeRange, mode, isAgg, executedDataset);
+      queryClient.invalidateQueries({ queryKey: ['search-jobs'] });
+    },
+    onOpenJobs: () => setJobsModalOpen(true),
+  });
   // NAN-3254: while tailing, the chart's window slides to now so the buckets
   // the tail appends are not clipped. Same span as the picker. Only the plot
   // reads this; rarity / artifact fetches stay keyed on `apiTimeRange`.
@@ -4227,6 +4284,9 @@ export function Search() {
           userToggledFieldsPanel.current = false;
           setHasSearched(true);
           setSearchError(null);
+          setSearchWarnings([]);
+          setResultDeepScanned(false);
+          setSearchRunRevision((r) => r + 1);
           setCachedResultsTimestamp(cached.cachedAt);
           setTimeout(() => {
             isRestoringFromHistory.current = false;
@@ -4260,6 +4320,9 @@ export function Search() {
         setIsAggregateQuery(false);
         setHasSearched(false);
         setSearchError(null);
+        setSearchWarnings([]);
+        setResultDeepScanned(false);
+        setSearchRunRevision((r) => r + 1);
         setLimitWarningDismissed(false);
         setCachedResultsTimestamp(null);
         if (currentUrlMode !== 'natural') {
@@ -4331,7 +4394,47 @@ export function Search() {
   const warningRowCount = isAggregateQuery ? peakRowsScanned : displayTotalCount;
   const showLimitWarning =
     warningRowCount >= 1_000_000 && !isSearching && hasSearched && !limitWarningDismissed;
-  const showErrorOrWarning = !!searchError || showLimitWarning;
+  const activeInteractiveDisplayType =
+    displayType ?? (searchResults[0]?.fields?._display_type as import('@/lib/api/types').DisplayType | undefined);
+  const activeViewTruncationCodes = isInteractiveDeepScanDisplayType(activeInteractiveDisplayType)
+    ? INTERACTIVE_TRUNCATION_WARNING_CODES_BY_VIEW[activeInteractiveDisplayType]
+    : null;
+  const inlineBannerCoversSearchError = Boolean(
+    searchError &&
+      searchError.warningSeverity !== 'error' &&
+      typeof searchError.code === 'string' &&
+      activeViewTruncationCodes?.has(searchError.code) &&
+      searchResults.length > 0,
+  );
+  // If an interactive truncation warning co-occurs with a non-truncation or
+  // error-severity warning, keep the inline view banner for the truncation
+  // warning while still surfacing the secondary warning in the top drawer.
+  const secondaryNonTruncationWarning = inlineBannerCoversSearchError
+    ? searchWarnings.find(
+        (w) => w.severity === 'error' || !activeViewTruncationCodes?.has(w.code),
+      )
+    : undefined;
+  const drawerError: ApiError | null = inlineBannerCoversSearchError
+    ? secondaryNonTruncationWarning
+      ? {
+          code: secondaryNonTruncationWarning.code,
+          message: secondaryNonTruncationWarning.message,
+          warningSeverity: secondaryNonTruncationWarning.severity as 'info' | 'warning' | 'error',
+          details: {
+            position: 0,
+            line: 1,
+            column: 1,
+            expected: [],
+            suggestions: secondaryNonTruncationWarning.suggestion
+              ? [{ description: secondaryNonTruncationWarning.suggestion, replacement: '' }]
+              : [],
+            formatted: secondaryNonTruncationWarning.message,
+            impact: secondaryNonTruncationWarning.impact,
+          },
+        }
+      : null
+    : searchError;
+  const showErrorOrWarning = !!drawerError || showLimitWarning;
   const drawerVisible = showErrorOrWarning && !(docked && isDockTransitioning);
 
   // NAN-1598: for two-phase modes that adopt the phase-2 reporter, drive the
@@ -4478,6 +4581,9 @@ export function Search() {
     setHasSearched(false);
     setLinkedRunPending(false);
     setSearchError(null);
+    setSearchWarnings([]);
+    setResultDeepScanned(false);
+    setSearchRunRevision((r) => r + 1);
     setLimitWarningDismissed(false);
     setCachedResultsTimestamp(null);
     setShortUrlId(null);
@@ -5010,14 +5116,14 @@ export function Search() {
             without competing with results below. */}
         <div
           data-testid={drawerVisible ? 'search-error-drawer' : undefined}
-          data-error-code={searchError?.code}
-          data-severity={searchError ? (searchError.warningSeverity ?? 'error') : 'warning'}
+          data-error-code={drawerError?.code}
+          data-severity={drawerError ? (drawerError.warningSeverity ?? 'error') : 'warning'}
           className="px-5 py-2.5 rounded-b-md border-t border-border/40 flex items-center gap-3"
           style={{
             background: `color-mix(in srgb, ${
-              searchError?.code === 'PARSE_ERROR' || searchError?.code === 'EMPTY_QUERY' || searchError?.code === 'VALIDATION_ERROR'
+              drawerError?.code === 'PARSE_ERROR' || drawerError?.code === 'EMPTY_QUERY' || drawerError?.code === 'VALIDATION_ERROR'
                 ? 'var(--destructive)'
-                : searchError?.warningSeverity === 'info'
+                : drawerError?.warningSeverity === 'info'
                 ? 'var(--primary)'
                 : 'var(--warning)'
             } 4%, var(--card))`,
@@ -5030,14 +5136,14 @@ export function Search() {
           <span
             className="flex-shrink-0 flex items-center"
             title={
-              searchError?.code === 'PARSE_ERROR' ? 'Syntax Error'
-              : searchError?.code === 'EMPTY_QUERY' ? 'Empty Query'
-              : searchError?.code === 'VALIDATION_ERROR' ? 'Query Blocked'
-              : searchError?.warningSeverity === 'info' ? 'Info'
+              drawerError?.code === 'PARSE_ERROR' ? 'Syntax Error'
+              : drawerError?.code === 'EMPTY_QUERY' ? 'Empty Query'
+              : drawerError?.code === 'VALIDATION_ERROR' ? 'Query Blocked'
+              : drawerError?.warningSeverity === 'info' ? 'Info'
               : 'Warning'
             }
           >
-            {searchError?.warningSeverity === 'info' ? (
+            {drawerError?.warningSeverity === 'info' ? (
               <Info
                 className="w-4 h-4"
                 style={{ color: 'color-mix(in srgb, var(--primary) 70%, transparent)' }}
@@ -5047,7 +5153,7 @@ export function Search() {
                 className="w-4 h-4"
                 style={{
                   color: `color-mix(in srgb, ${
-                    searchError?.code === 'PARSE_ERROR' || searchError?.code === 'EMPTY_QUERY' || searchError?.code === 'VALIDATION_ERROR'
+                    drawerError?.code === 'PARSE_ERROR' || drawerError?.code === 'EMPTY_QUERY' || drawerError?.code === 'VALIDATION_ERROR'
                       ? 'var(--destructive)'
                       : 'var(--warning)'
                   } 70%, transparent)`,
@@ -5056,10 +5162,10 @@ export function Search() {
             )}
           </span>
           <div className="flex-1 min-w-0">
-            {searchError ? (
+            {drawerError ? (
               <>
                 {(() => {
-                  const aiSuggestion = searchError.details?.suggestions?.find(s => s.description && s.replacement);
+                  const aiSuggestion = drawerError.details?.suggestions?.find(s => s.description && s.replacement);
                   if (aiSuggestion) {
                     return (
                       <div className="flex items-center gap-2 flex-wrap">
@@ -5088,8 +5194,8 @@ export function Search() {
                   return (
                     <>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span data-testid="search-error-message" className="text-sm text-muted-foreground">{searchError.message}</span>
-                        {isLookupAllowlistRefusal(searchError.message) && (
+                        <span data-testid="search-error-message" className="text-sm text-muted-foreground">{drawerError.message}</span>
+                        {isLookupAllowlistRefusal(drawerError.message) && (
                           <RouterLink
                             to={LOOKUP_URLS_SETTINGS_PATH}
                             className="text-xs font-mono text-primary hover:underline"
@@ -5098,9 +5204,9 @@ export function Search() {
                           </RouterLink>
                         )}
                       </div>
-                      {searchError.details?.suggestions && searchError.details.suggestions.length > 0 && (
+                      {drawerError.details?.suggestions && drawerError.details.suggestions.length > 0 && (
                         <div className="flex flex-wrap items-center gap-2 mt-2">
-                          {searchError.details.suggestions.map((suggestion, index) => (
+                          {drawerError.details.suggestions.map((suggestion, index) => (
                             suggestion.replacement ? (
                               <Button
                                 key={index}
@@ -5118,6 +5224,15 @@ export function Search() {
                           ))}
                         </div>
                       )}
+                      {typeof drawerError.code === 'string' &&
+                        activeViewTruncationCodes?.has(drawerError.code) && (
+                          <DeepScanActionControl
+                            deepScan={deepScan}
+                            deepScanned={resultDeepScanned}
+                            stillTruncated
+                            className="mt-1.5"
+                          />
+                        )}
                       {isCorrectingQuery && (
                         <div className="flex items-center gap-1.5 mt-2 text-xs text-muted-foreground">
                           <LoadingIcon variant="tail" className="w-3 h-3 text-ai" />
@@ -5155,7 +5270,7 @@ export function Search() {
           <Button
             data-testid="search-error-dismiss"
             aria-label="Dismiss"
-            onClick={() => { if (searchError) { setSearchError(null); } else { setLimitWarningDismissed(true); } }}
+            onClick={() => { if (drawerError) { setSearchError(null); } else { setLimitWarningDismissed(true); } }}
             variant="ghost"
             size="icon-xs"
             className="shrink-0 text-muted-foreground hover:text-foreground"
@@ -5682,6 +5797,9 @@ export function Search() {
                     onRefreshCache={() => { setCachedResultsTimestamp(null); handleSearch(1, false, undefined, undefined, undefined, false); }}
                     fieldsCollapsed={showFieldsPanel && !fieldsPanelExpanded}
                     fieldsCount={fieldStats.length}
+                    warnings={searchWarnings}
+                    resultDeepScanned={resultDeepScanned}
+                    deepScan={deepScan}
                     onExpandFields={() => {
                       if (isMobile) {
                         setMobileFieldsOpen(true);

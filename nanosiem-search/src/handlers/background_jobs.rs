@@ -73,7 +73,6 @@ impl<S: Sync> axum::extract::FromRequestParts<S> for AcceptAsync {
 /// behind it. The `| ai` call is bounded in the search service instead
 /// (`ai_pipe_guard`), so the interactive request finishes on its own. A query
 /// that does not parse keeps the hand-off (the search fails fast either way).
-#[cfg(test)]
 pub(crate) fn handoff_eligible(query: &str) -> bool {
     handoff_eligible_parsed(nanosiem_core::query::parse_query(query).ok().as_ref())
 }
@@ -131,6 +130,7 @@ pub(crate) async fn submit_job(
         )?;
     }
     let mut sanitized_request = request.clone();
+    sanitized_request.deep_scan = sanitized_request.deep_scan.filter(|&v| v);
     if sanitized_request
         .priority
         .as_deref()
@@ -227,7 +227,12 @@ pub(crate) async fn load_readable_job(
     }
 
     let job = load_owned_job(state, auth, public_id).await?;
-    let visible = job.result_visible_under(scope.deny_set());
+    let visible = job.result_visible_under(scope.deny_set())
+        && !(scope.signals_denied()
+            && nanosiem_core::search::touches_signals_dataset(
+                job.request.dataset.as_deref(),
+                &job.request.query,
+            ));
     if !visible {
         tracing::warn!(
             job_id = %public_id,
@@ -237,6 +242,26 @@ pub(crate) async fn load_readable_job(
         return Err(not_found(public_id));
     }
     Ok(job)
+}
+
+/// Returns `true` when any stored ClickHouse background-job row carries an
+/// embedded `_cloud_overview` that was (or could have been) computed with
+/// `detections:view` signal anomalies included (`_cloud_signals_included != false`).
+///
+/// Used on ClickHouse job-read paths to enforce post-run `detections:view`
+/// revocation fail-closed without blocking signal-free `| cloud` deep scans
+/// run by callers who never had `detections:view` (NAN-6510).
+pub(crate) fn rows_contain_cloud_signals(rows: &[serde_json::Value]) -> bool {
+    rows.iter().any(|row| {
+        row.get("_cloud_signals_included")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            || (row.get("_cloud_overview").is_some()
+                && row
+                    .get("_cloud_signals_included")
+                    .and_then(|v| v.as_bool())
+                    != Some(false))
+    })
 }
 
 /// Load a durable job the caller owns (or any job for `settings:system`),
@@ -335,6 +360,14 @@ pub async fn submit_search_job(
         if let Some(ref nano) = state.nano_ocsf {
             nano.lane_controller().record_elevation_denied();
         }
+    }
+    // NAN-6510: normalize `deep_scan: Some(false)` → `None` and explicitly
+    // reject `| ai` + `deep_scan: true` with the same message as `POST /api/search`.
+    request.deep_scan = request.deep_scan.filter(|&v| v);
+    if request.deep_scan == Some(true) && !handoff_eligible(&request.query) {
+        return Err(SearchError::BadRequest(
+            "`| ai` searches cannot use deep_scan background mode".to_string(),
+        ));
     }
     super::search::enforce_ai_query_policy(&state, &request.query, "search_job").await?;
     let scope = super::search::effective_scope(&auth);
@@ -448,6 +481,16 @@ pub async fn get_search_job_results(
         .results_page(&job, page.offset.unwrap_or(0), page.limit.unwrap_or(500))
         .await
         .map_err(SearchError::from)?;
+    if super::search::effective_scope(&auth).signals_denied()
+        && rows_contain_cloud_signals(&page.rows)
+    {
+        tracing::warn!(
+            job_id = %job_id,
+            user_id = %auth.claims.sub,
+            "Background search job results hidden: caller lacks detections:view for embedded cloud signals"
+        );
+        return Err(not_found(&job_id));
+    }
     if uses_identity {
         let dropped = crate::drop_gdpr_matching_rows_for_tenant(
             &mut page.rows,
@@ -613,6 +656,7 @@ mod r2_2_identity_enrichment_tests {
             async_mode: true,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let priv_user = uuid::Uuid::now_v7();
@@ -703,6 +747,7 @@ mod r2_2_identity_enrichment_tests {
             async_mode: true,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // Plain settled job submitted with `allow_identity_enrichment = true` must NOT be reused
@@ -906,6 +951,7 @@ mod r2_2_identity_enrichment_tests {
             async_mode: true,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let projected_id_req = SearchRequest {
             query: "class_uid=4001 | resolve_identity src_endpoint.ip | table src_endpoint.ip, identity_name"

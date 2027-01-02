@@ -321,7 +321,7 @@ impl SignalProcessor {
             watermark: Arc::new(RwLock::new(ProcessorWatermark::default())),
             running: Arc::new(AtomicBool::new(false)),
             case_grouping: Arc::new(NoopCaseGroupingHook),
-            case_storm_breaker: CaseStormBreaker::from_env(),
+            case_storm_breaker: CaseStormBreaker::from_env().with_pg_pool(pg_pool.clone()),
             system_health: Some(nanosiem_core::system_health::SystemHealthRepository::new(pg_pool)),
             default_tenant_id: None,
             shadow_investigation: Arc::new(NoopShadowInvestigationHook),
@@ -1483,11 +1483,23 @@ impl SignalProcessor {
             }
 
             if let Err(e) = finding_logger
-                .log_detection_match(&rule, &events_vec, true, risk_result)
+                .log_detection_match(&rule, &events_vec, true, risk_result.clone())
                 .await
             {
                 error!(rule_id = %rule.id, "Real-time bake-in: log_detection_match failed: {}", e);
             }
+            // NAN-6532 (P0-1 + P0-4): Best-effort append-only fan-out to entity_fusion_inbox
+            // carrying resolved rule visibility, groups, and real F-34 origin sources.
+            enqueue_ch_signal_to_fusion_inbox(
+                dual_pool.postgres(),
+                rule_repo,
+                &rule,
+                signal,
+                &risk_result,
+                &events_vec,
+                None,
+            )
+            .await;
             return Ok(SignalOutcome::Processed);
         }
 
@@ -1705,7 +1717,7 @@ impl SignalProcessor {
 
         // Log finding for analytics with the unified risk result (computed above).
         if let Err(e) = finding_logger
-            .log_alert(&rule, &alert, true, risk_result)
+            .log_alert(&rule, &alert, true, risk_result.clone())
             .await
         {
             error!(
@@ -1715,6 +1727,24 @@ impl SignalProcessor {
             );
             // Don't fail the whole signal processing
         }
+
+        // NAN-6532 (P0-1 + P0-4): Best-effort append-only fan-out to entity_fusion_inbox
+        // carrying resolved rule visibility, groups, and real F-34 origin sources.
+        let alert_events = alert
+            .matched_events
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        enqueue_ch_signal_to_fusion_inbox(
+            dual_pool.postgres(),
+            rule_repo,
+            &rule,
+            signal,
+            &risk_result,
+            alert_events,
+            Some(alert.id),
+        )
+        .await;
 
         Ok(SignalOutcome::Processed)
     }
@@ -2167,6 +2197,105 @@ impl SignalProcessor {
                 1.0
             }
         }
+    }
+}
+
+/// NAN-6532 (P0-1 + P0-4): Best-effort append-only fan-out of real-time ClickHouse
+/// signals (`RuleMode::Live` and `RuleMode::Alerting`) into `entity_fusion_inbox`,
+/// preserving resolved `detection_rules.case_visibility`, `detection_rule_case_groups`,
+/// and real F-34 origin source types.
+async fn enqueue_ch_signal_to_fusion_inbox(
+    pool: &sqlx::PgPool,
+    rule_repo: &DetectionRuleRepository,
+    rule: &DetectionRule,
+    signal: &ClickHouseSignal,
+    risk_result: &RiskResult,
+    events: &[serde_json::Value],
+    alert_id: Option<Uuid>,
+) {
+    let group_ids: Vec<Uuid> = if rule.case_visibility.eq_ignore_ascii_case("group") {
+        rule_repo
+            .get_case_groups(rule.id)
+            .await
+            .map(|gs| gs.into_iter().map(|g| g.id).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let first_event = events
+        .first()
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut origin_sources = nanosiem_core::fusion::extract_real_origin_sources(&first_event);
+    if let Ok(meta_val) = serde_json::from_str::<serde_json::Value>(&signal.metadata) {
+        for st in nanosiem_core::fusion::extract_real_origin_sources(&meta_val) {
+            if !origin_sources.contains(&st) {
+                origin_sources.push(st);
+            }
+        }
+    }
+
+    let class_uid = first_event.get("class_uid").and_then(|v| v.as_i64());
+    let event_code = first_event
+        .pointer("/metadata/event_code")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let sensor_id = nanosiem_core::fusion::evaluate_curated_stateless_event(&first_event)
+        .map(|s| s.id.to_string());
+    // NAN-6312 (R3 P1-1): ClickHouse is single-tenant — NEVER trust spoofable
+    // payload `metadata.tenant_uid` (e.g. Entra Azure AD GUIDs); always use the
+    // authoritative deployment tenant ID!
+    let tenant_id = nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
+
+    let origin_id = if signal.matched_log_id != Uuid::nil() {
+        signal.matched_log_id.to_string()
+    } else {
+        signal.id.to_string()
+    };
+    let evidence_id = alert_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| signal.id.to_string());
+    let severity = match rule.severity {
+        nanosiem_core::models::Severity::Critical => 5,
+        nanosiem_core::models::Severity::High => 4,
+        nanosiem_core::models::Severity::Medium => 3,
+        nanosiem_core::models::Severity::Low => 2,
+        nanosiem_core::models::Severity::Informational => 1,
+    };
+
+    let entry = nanosiem_core::fusion::FusionInboxInsert {
+        tenant_id,
+        rule_id: Some(rule.id),
+        rule_name: rule.name.clone(),
+        sensor_id,
+        producer_lineage: "ch_mv_signal".to_string(),
+        event_time: signal.timestamp,
+        arrival_time: Utc::now(),
+        origin_id,
+        evidence_id,
+        class_uid,
+        event_code,
+        severity,
+        entity_type: None,
+        entity_key: (!risk_result.entity.trim().is_empty()
+            && !risk_result.entity.eq_ignore_ascii_case("unknown"))
+        .then(|| risk_result.entity.clone()),
+        case_visibility: rule.case_visibility.clone(),
+        case_group_ids: group_ids,
+        origin_source_types: origin_sources,
+        payload_json: first_event,
+    };
+    if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(pool.clone())
+        .enqueue_inbox_entry(&entry)
+        .await
+    {
+        debug!(
+            rule_id = %rule.id,
+            signal_id = %signal.id,
+            error = %format!("{err:#}"),
+            "Best-effort real-time ClickHouse signal fan-out to entity_fusion_inbox failed"
+        );
     }
 }
 

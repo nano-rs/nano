@@ -15,11 +15,6 @@ use crate::auth::ScopeSet;
 use crate::baseline::{self, BaselineSpans};
 use crate::search::query_processing::BaselineCommandInfo;
 
-/// Current window (the analyst's search range) is capped so `<wide range> |
-/// baseline` can't become a full scan — baseline scans this window PLUS the
-/// lookback.
-pub(crate) const MAX_BASELINE_CURRENT_DAYS: i64 = 7;
-
 /// Upper bound on the `window=` lookback. The new-to-entity check scans raw logs
 /// per dimension (~0.3–0.8 GiB/entity at 7d), so an unbounded window is a
 /// request-level DoS vector; and values large enough to overflow
@@ -85,12 +80,16 @@ impl SearchService {
             )));
         }
 
+        let deep_scan = self.allow_deep_scan;
+        let max_current_days = super::deep_scan::baseline_current_max_days(deep_scan);
+        let row_cap = super::deep_scan::baseline_new_to_entity_row_cap(deep_scan);
+
         // Bound the scan. Backstop only (NAN-2022): core_search clamps the current window
         // end-anchored upstream before calling this, so a wide range never reaches here in
         // practice. Kept as defense-in-depth for any future direct caller.
-        if (time_range.end - time_range.start).num_days() > MAX_BASELINE_CURRENT_DAYS {
+        if (time_range.end - time_range.start).num_days() > max_current_days {
             return Err(SearchError::SqlValidationError(format!(
-                "| baseline current window is limited to {MAX_BASELINE_CURRENT_DAYS} days — narrow \
+                "| baseline current window is limited to {max_current_days} days — narrow \
                  your time range. Baseline scans this window PLUS the lookback used for the \
                  new-value comparison."
             )));
@@ -171,7 +170,7 @@ impl SearchService {
                         &fields,
                         spans.new_start,
                         spans.incident_end,
-                        baseline::NEW_TO_ENTITY_ROW_CAP,
+                        row_cap,
                     )
                     .await?;
                 firsts.extend(rows);
@@ -188,7 +187,7 @@ impl SearchService {
                 dimensions.push(baseline::parse_dimension_firsts(
                     dim.label,
                     dim_rows,
-                    baseline::NEW_TO_ENTITY_ROW_CAP,
+                    row_cap,
                     spans.incident_start,
                     summary.coverage,
                 ));
@@ -417,6 +416,7 @@ mod live_tests {
             async_mode: false,
             priority: Some("interactive".to_string()),
             dataset: None,
+            deep_scan: None,
         }
     }
 

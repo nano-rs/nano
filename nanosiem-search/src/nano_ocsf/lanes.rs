@@ -142,25 +142,29 @@ impl QueryLane {
         match lane {
             SearchLane::Priority0 => Self::Priority0,
             SearchLane::Interactive => Self::Interactive,
-            SearchLane::HeavyLongHaul => Self::Background,
+            SearchLane::Background | SearchLane::HeavyLongHaul => Self::Background,
         }
     }
 
     /// Map this [`QueryLane`] to its default synchronous DuckDB [`SearchLane`].
     ///
-    /// Note: `Background` synchronous ad-hoc queries stay on `SearchLane::Interactive`
-    /// (512MB RAM cap) unless explicitly launched through `NanoBackgroundJobs` on
-    /// `SearchLane::HeavyLongHaul` so ad-hoc analytics queries cannot amplify per-query
-    /// DuckDB memory. Both `InteractiveTierA` and `InteractiveFastWave` execute on the
-    /// interactive query engine (`SearchLane::Interactive`).
+    /// NAN-6531: `Background` synchronous queries MUST NEVER fall back onto
+    /// `SearchLane::Interactive` (`global_duckdb_concurrency_gate()`) where hunts,
+    /// sensors, and background sweeps could starve interactive analyst searches.
+    /// Instead they route to `SearchLane::Background`, which keeps bounded
+    /// interactive RAM (`512MB` default, never amplifying to `HeavyLongHaul`'s
+    /// `2GB`) while executing strictly on the dedicated background DuckDB gate
+    /// (`heavy_duckdb_concurrency_gate()`) and pool (`heavy_duckdb_pool()`).
+    /// Both `InteractiveTierA` and `InteractiveFastWave` execute on
+    /// `SearchLane::Interactive`.
     #[inline]
     pub const fn default_search_lane(self) -> SearchLane {
         match self {
             Self::Priority0 => SearchLane::Priority0,
-            Self::InteractiveTierA
-            | Self::InteractiveFastWave
-            | Self::Interactive
-            | Self::Background => SearchLane::Interactive,
+            Self::InteractiveTierA | Self::InteractiveFastWave | Self::Interactive => {
+                SearchLane::Interactive
+            }
+            Self::Background => SearchLane::Background,
         }
     }
 }
@@ -744,7 +748,7 @@ pub fn resolve_inprocess_lanes(priority: Option<&str>) -> (QueryLane, SearchLane
     match priority {
         Some(raw) if is_priority0_priority(raw) => (QueryLane::Priority0, SearchLane::Priority0),
         Some(raw) if is_background_priority(raw) => {
-            (QueryLane::Background, SearchLane::Interactive)
+            (QueryLane::Background, SearchLane::Background)
         }
         _ => (QueryLane::Interactive, SearchLane::Interactive),
     }
@@ -872,14 +876,14 @@ pub fn resolve_http_lanes(
     let requested_background = request_priority.is_some_and(is_background_priority)
         || header_lane.is_some_and(is_background_priority);
     if requested_background {
-        let query_lane = if is_internal_authenticated {
-            QueryLane::Background
+        let (query_lane, search_lane) = if is_internal_authenticated {
+            (QueryLane::Background, SearchLane::Background)
         } else {
-            QueryLane::Interactive
+            (QueryLane::Interactive, SearchLane::Interactive)
         };
         return ResolvedHttpLanes {
             query_lane,
-            search_lane: SearchLane::Interactive,
+            search_lane,
             admission_priority: QueryPriority::Analytics,
             downgraded_from_priority0: false,
         };
@@ -2036,8 +2040,8 @@ mod tests {
             assert!(is_background_priority(bg), "expected Background for {bg}");
             assert_eq!(
                 resolve_inprocess_lanes(Some(bg)),
-                (QueryLane::Background, SearchLane::Interactive),
-                "in-process resolution for {bg}"
+                (QueryLane::Background, SearchLane::Background),
+                "in-process resolution for {bg} must never fall back to SearchLane::Interactive"
             );
         }
 
@@ -2075,9 +2079,11 @@ mod tests {
         assert_eq!(untrusted_bg.admission_priority, QueryPriority::Analytics);
         assert!(!untrusted_bg.downgraded_from_priority0);
 
-        // Authenticated internal caller requesting `analytics` MAY use Background.
+        // Authenticated internal caller requesting `analytics` MAY use Background
+        // and MUST stay isolated on `SearchLane::Background` (never `Interactive`).
         let trusted_bg = resolve_http_lanes(Some("analytics"), &empty, true);
         assert_eq!(trusted_bg.query_lane, QueryLane::Background);
+        assert_eq!(trusted_bg.search_lane, SearchLane::Background);
         assert_eq!(trusted_bg.admission_priority, QueryPriority::Analytics);
 
         // 1c. METRICS_AUTH_TOKEN must NEVER authorize Priority 0 elevation!
@@ -2548,6 +2554,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let int_err = backend
             .execute_search(&interactive_req, &scope)
@@ -2598,6 +2605,225 @@ mod tests {
         assert_eq!(headroom.priority0.inflight, 0);
 
         drop(held_duck_permits);
+    }
+
+    #[tokio::test]
+    async fn nan6531_background_duckdb_never_acquires_interactive_duckdb_permit() {
+        use chrono::{Duration as ChronoDuration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::search::admission::{with_query_class, QueryClass};
+        use nanosiem_core::search::TimeRangeInput;
+
+        use crate::nano_ocsf::NanoOcsfBackend;
+
+        // 1. Pure lane/gate/pool isolation invariants: Background NEVER maps onto
+        //    Interactive's DuckDB gate (`global_duckdb_concurrency_gate`) or pools.
+        assert_eq!(QueryLane::Background.default_search_lane(), SearchLane::Background);
+        assert_eq!(QueryLane::from_search_lane(SearchLane::Background), QueryLane::Background);
+        assert!(
+            !Arc::ptr_eq(
+                SearchLane::Background.duckdb_gate(),
+                SearchLane::Interactive.duckdb_gate()
+            ),
+            "SearchLane::Background must NEVER share Interactive's DuckDB gate"
+        );
+        assert!(
+            Arc::ptr_eq(
+                SearchLane::Background.duckdb_gate(),
+                heavy_duckdb_concurrency_gate()
+            ),
+            "SearchLane::Background must use the dedicated background DuckDB gate"
+        );
+        assert!(!std::ptr::eq(
+            SearchLane::Background.duckdb_pool(),
+            SearchLane::Interactive.duckdb_pool()
+        ));
+        assert!(!std::ptr::eq(
+            SearchLane::Background.cold_parquet_pool(),
+            SearchLane::Interactive.cold_parquet_pool()
+        ));
+
+        let dir = TestDir::new("nan6531_bg_duckdb_isolation");
+        let now_ms = Utc::now().timestamp_millis();
+        let stid = deterministic_source_type_id("okta");
+        let make_rec = |seq: u64, user: &str, offset_ms: i64| {
+            let ts = now_ms - offset_ms;
+            let payload = serde_json::json!({
+                "class_uid": 3002,
+                "category_uid": 3,
+                "activity_id": 1,
+                "type_uid": 300201,
+                "severity_id": 1,
+                "status_id": 2,
+                "time": ts,
+                "metadata": { "version": "1.10.0", "product": { "name": "Okta" } },
+                "user": { "name": user },
+                "src_endpoint": { "ip": "203.0.113.77" },
+                "message": "Failed login"
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts, 3002, stid, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: stid,
+                source_type: "okta".to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        let coord = ManifestCoordinator::open(dir.path()).expect("manifest");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("auth_bg_test.seg"),
+            vec![
+                make_rec(1, "Bob@Corp.Local", 5_000),
+                make_rec(2, "bob@corp.local", 2_000),
+            ],
+            WriterConfig {
+                segment_id: "auth_bg_test".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("write segment");
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "auth_bg_test.seg".to_string(), "l0"),
+                None,
+            )
+            .expect("commit segment");
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open(dir.path())
+                .expect("open backend")
+                .with_lane_config(QueryLaneConfig {
+                    priority0_max_concurrent: 2,
+                    interactive_max_concurrent: 1,
+                    background_max_concurrent: 2,
+                    wait_timeout: Duration::from_millis(80),
+                }),
+        );
+        assert!(
+            Arc::ptr_eq(
+                backend.engine_for_lane(SearchLane::Background).duckdb_gate(),
+                heavy_duckdb_concurrency_gate()
+            ),
+            "background_engine must bind to the dedicated background DuckDB gate"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                backend.engine_for_lane(SearchLane::Background).duckdb_gate(),
+                SearchLane::Interactive.duckdb_gate()
+            ),
+            "background_engine must NEVER bind to Interactive's DuckDB gate"
+        );
+
+        // 2. Saturate 100% of Interactive admission AND 100% of Interactive DuckDB permits!
+        let _int_lane = backend
+            .lane_controller()
+            .acquire(QueryLane::Interactive, None)
+            .await
+            .unwrap();
+        let int_duck_gate = SearchLane::Interactive.duckdb_gate();
+        let mut held_int_duck = Vec::new();
+        while let Some(p) = int_duck_gate.try_acquire() {
+            held_int_duck.push(p);
+        }
+        assert_eq!(int_duck_gate.active_count(), int_duck_gate.max_concurrent());
+
+        let scope = ScopeSet::unrestricted();
+        let range = TimeRangeInput::new(
+            Utc::now() - ChronoDuration::minutes(10),
+            Utc::now() + ChronoDuration::minutes(1),
+        );
+
+        // 3. Synchronous `priority = "background"` DuckDB-pushdown query (`eval lower(...)`
+        //    forces Gear-2 DuckDB!) MUST succeed while Interactive DuckDB is 100% held,
+        //    proving it NEVER acquires an Interactive DuckDB permit.
+        let bg_req = SearchRequest {
+            query: "class_uid=3002 | eval u=lower(user.name) | stats count by u".to_string(),
+            time_range: range.clone(),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: Some("background".to_string()),
+            dataset: None,
+            deep_scan: None,
+        };
+        let bg_resp = backend
+            .execute_search(&bg_req, &scope)
+            .await
+            .expect("Background DuckDB query must succeed without acquiring Interactive DuckDB permits");
+        assert_eq!(bg_resp.results.len(), 1);
+        assert_eq!(bg_resp.results[0]["u"], "bob@corp.local");
+        assert_eq!(bg_resp.results[0]["count"], 2);
+        assert_eq!(int_duck_gate.active_count(), int_duck_gate.max_concurrent());
+
+        // 4. `QueryClass::Agent` queries (priority: None, clamped to QueryLane::Background)
+        //    MUST also clamp their DuckDB execution to SearchLane::Background and succeed
+        //    without acquiring Interactive DuckDB permits!
+        let mut agent_req = bg_req;
+        agent_req.priority = None;
+        let agent_resp = with_query_class(QueryClass::Agent, backend.execute_search(&agent_req, &scope))
+            .await
+            .expect("QueryClass::Agent DuckDB query must never steal Interactive DuckDB permits");
+        assert_eq!(agent_resp.results.len(), 1);
+        assert_eq!(agent_resp.results[0]["count"], 2);
+
+        // 5. Fable P1-4: Companion endpoints (`field_values` under `QueryClass::Agent` and
+        //    `scan_scoped_prevalence` under `with_active_search_lane(SearchLane::Background, ...)`)
+        //    MUST route through `engine_for_lane(SearchLane::Background)` and succeed while
+        //    100% of Interactive admission AND Interactive DuckDB permits are held!
+        let fv_req = crate::handlers::FieldValuesRequest {
+            field: "user.name".to_string(),
+            query: "class_uid=3002".to_string(),
+            start: range.start,
+            end: range.end,
+            limit: 10,
+            dataset: None,
+        };
+        let fv_resp = with_query_class(
+            QueryClass::Agent,
+            backend.field_values(&fv_req, &scope),
+        )
+        .await
+        .expect("QueryClass::Agent field_values must route via background_engine, never Interactive DuckDB");
+        assert!(!fv_resp.values.is_empty());
+
+        let snap = backend.current_live_snapshot();
+        let rbac = backend.scope_set_to_rbac_for_snapshot(&scope, &snap);
+        let prev_scan = with_active_search_lane(SearchLane::Background, || {
+            backend.scan_scoped_prevalence(
+                &snap,
+                &rbac,
+                &scope,
+                None,
+                range.start.timestamp_millis(),
+                range.end.timestamp_millis(),
+            )
+        })
+        .expect("Background scan_scoped_prevalence must route via background_engine");
+        let _ = prev_scan;
+
+        let headroom = backend.lane_headroom_snapshot();
+        assert_eq!(headroom.interactive.inflight, 1);
+        assert!(headroom.background.admitted_total >= 3);
+        assert_eq!(headroom.background.inflight, 0);
+
+        drop(held_int_duck);
     }
 
     #[test]
@@ -2742,6 +2968,7 @@ mod tests {
             async_mode: false,
             priority: Some(PRIORITY_0_VALUE.to_string()),
             dataset: None,
+            deep_scan: None,
         };
         let retro_resp = backend
             .execute_search(&retro_req, &ScopeSet::unrestricted())

@@ -45,6 +45,8 @@ export interface RetroMarker {
   indicator: string | null;
   feed: string | null;
   feedArg: string | null;
+  /** Pre-computed RetroResponse embedded by an opt-in async deep_scan job (NAN-6510). */
+  embeddedResponse: RetroResponse | null;
 }
 
 /** Extract the retro marker from the initial /api/search marker row. */
@@ -54,7 +56,12 @@ export function readRetroMarker(fields: Record<string, unknown> | undefined): Re
   const indicator = (fields?._retro_indicator as string | null) ?? null;
   const feed = (fields?._retro_feed as string | null) ?? null;
   const feedArg = (fields?._retro_feed_arg as string | null) ?? null;
-  return { submode, axis, indicator, feed, feedArg };
+  const rawEmbedded = fields?._retro_response;
+  const embeddedResponse =
+    rawEmbedded && typeof rawEmbedded === 'object' && 'submode' in (rawEmbedded as Record<string, unknown>)
+      ? (rawEmbedded as RetroResponse)
+      : null;
+  return { submode, axis, indicator, feed, feedArg, embeddedResponse };
 }
 
 // ── Module-level page-0 cache + in-flight dedup (NAN-1594) ──────────────────
@@ -292,6 +299,7 @@ export function useRetro(
             partial: norm.partial || prev.partial || undefined,
             rows_truncated: norm.rows_truncated || prev.rows_truncated || undefined,
             indicators_truncated: norm.indicators_truncated || prev.indicators_truncated || undefined,
+            deep_scan: norm.deep_scan ?? prev.deep_scan,
             warnings: norm.warnings ?? prev.warnings,
           };
         });
@@ -307,18 +315,33 @@ export function useRetro(
     [query, timeRange, marker.axis, isPaged]
   );
 
-  // Reset + load whenever the query / axis / window changes.
+  // Reset + load whenever the query / axis / window changes, or hydrate in-place
+  // when an async `deep_scan` job embedded the full `_retro_response` (NAN-6510).
   useEffect(() => {
     offsetRef.current = 0;
+    if (marker.embeddedResponse) {
+      ++reqSeq.current;
+      setData(normalize(marker.embeddedResponse));
+      setCacheMeta(null);
+      setError(null);
+      setLoading(false);
+      setLoadingMore(false);
+      return;
+    }
     fetchPage(0, false, isLiveRun);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, marker.axis, timeRange?.start, timeRange?.end]);
+  }, [query, marker.axis, marker.embeddedResponse, timeRange?.start, timeRange?.end]);
 
   const loadMore = useCallback(() => {
     if (loadingMore || loading) return;
     if (!data?.has_more) return;
-    fetchPage(offsetRef.current + PAGE_SIZE, true);
-  }, [data?.has_more, loadingMore, loading, fetchPage]);
+    // Derive the next offset from actual loaded rows rather than
+    // `offsetRef + PAGE_SIZE`, because embedded deep-scan responses can carry
+    // 100–500 initial rows (NAN-6510).
+    const loadedCount = Array.isArray(data.rows) ? data.rows.length : 0;
+    const nextOffset = loadedCount > 0 ? loadedCount : offsetRef.current + PAGE_SIZE;
+    fetchPage(nextOffset, true);
+  }, [data?.has_more, data?.rows, loadingMore, loading, fetchPage]);
 
   // NAN-1595: force a live re-fetch of page-0, bypassing client + server caches.
   const refresh = useCallback(() => {

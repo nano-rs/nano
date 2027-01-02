@@ -959,6 +959,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let open_ds = backend
             .execute_search(&req, &open)
@@ -1004,6 +1005,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("signals".to_string()),
+            deep_scan: None,
         };
         let sig_res = backend
             .execute_search(&sig_req, &open)

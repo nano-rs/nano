@@ -15,6 +15,9 @@ import { lateralFilter, lateralNodeKey, rewriteLateralSeed, stripLateralCommand 
 import { addSearchFilter } from '@/lib/npl-pipeline';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import type { SemanticField } from '@/lib/schema-fields';
+import type { QueryWarning } from '@/lib/api/types';
+import { InteractiveViewTruncationBanner } from '../InteractiveTruncationBanner';
+import type { DeepScanController } from '../deep-scan';
 import type {
   LateralBand,
   LateralEdge,
@@ -43,6 +46,9 @@ interface LateralViewProps {
   onAddToQuery?: (field: string, value: string, exclude: boolean) => void;
   fieldsCount?: number;
   onExpandFields?: () => void;
+  warnings?: QueryWarning[];
+  deepScan?: DeepScanController;
+  deepScanned?: boolean;
 }
 
 function asString(v: unknown): string {
@@ -152,6 +158,9 @@ export function LateralView({
   onAddToQuery,
   fieldsCount,
   onExpandFields,
+  warnings,
+  deepScan,
+  deepScanned = false,
 }: LateralViewProps) {
   const meta = results.find((r) => r.fields?._display_type === 'lateral');
   // NAN-3077: a progressive answer is a pending marker; this view streams the
@@ -340,6 +349,9 @@ export function LateralView({
     }
   };
 
+  const lateralTruncated =
+    graph.summary.truncated === true || meta?.fields?._lateral_truncated === true;
+
   return (
     // Bounded height so the SVG canvas scrolls internally instead of pushing
     // the page. Tall enough for a 4-hop graph plus an open method dropdown
@@ -367,6 +379,23 @@ export function LateralView({
         onSetEdgeColor={setEdgeColor}
         fieldsCount={fieldsCount}
         onExpandFields={onExpandFields}
+      />
+
+      <InteractiveViewTruncationBanner
+        view="lateral"
+        warnings={warnings}
+        truncatedFallback={
+          lateralTruncated
+            ? {
+                headline: 'Lateral graph truncated at interactive cap',
+                detail: deepScanned
+                  ? 'Deep-scan hop or edge safety ceilings were reached; deeper hops may be incomplete.'
+                  : 'Interactive hop or edge scan limits were reached; deeper hops may be incomplete.',
+              }
+            : null
+        }
+        deepScan={deepScan}
+        deepScanned={deepScanned}
       />
 
       <LateralReasoningBand

@@ -1198,7 +1198,7 @@ fn gate_4_cold_365d_packfiles_and_200_bare_uuidv8_at_45ms_rtt() {
             nano_spool::storage::PACKFILE_FORMAT_VERSION,
             "expected OCSFPK02 v3"
         );
-        assert!(pf.header().seg_summary_blob_len > 0, "expected BinaryFuse16 seg summary");
+        assert!(pf.header().seg_summary_blob_len > 0, "expected a seg summary");
         assert!(pf.header().trigram_blob_len > 0, "expected non-empty trigram_blob");
     }
 
@@ -1231,9 +1231,12 @@ fn gate_4_cold_365d_packfiles_and_200_bare_uuidv8_at_45ms_rtt() {
         .map(|r| r["device.hostname"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(got_hosts, exp_rare_hosts);
+    // All 48 segments have one stripe, so the packfile reuses that stripe's BinaryFuse8 filter as
+    // the segment summary (NAN-6525): about 1 in 256 of the 45 others passes by chance. The data is
+    // seeded and two do. A summary that stopped pruning would scan all 48.
     assert!(
-        (3..=4).contains(&hstats.stripes_scanned),
-        "expected 3 true stripes (+ <=1 BinaryFuse16 FP), scanned {}",
+        (3..=5).contains(&hstats.stripes_scanned),
+        "expected 3 true stripes (+ <=2 BinaryFuse8 FPs), scanned {}",
         hstats.stripes_scanned
     );
     let hunt_network_ms = network_ms_at_45ms_rtt(|rtt| {

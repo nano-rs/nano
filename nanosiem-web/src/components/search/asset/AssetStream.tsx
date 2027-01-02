@@ -47,6 +47,16 @@ interface AssetStreamProps {
   identifierValue: string;
   identities: Record<string, unknown>[];
   timeRange: TimeRange | undefined;
+  /** Pre-computed events & pagination from an opt-in async deep_scan job (NAN-6510). */
+  initialEvents?: Record<string, unknown>[] | null;
+  initialPagination?: {
+    total_count: number;
+    offset: number;
+    limit: number;
+    has_more: boolean;
+    facets?: AssetEventsResponse['facets'];
+  } | null;
+  preferInitial?: boolean;
 }
 
 interface StreamEvent {
@@ -66,6 +76,9 @@ export function AssetStream({
   identifierValue,
   identities,
   timeRange,
+  initialEvents,
+  initialPagination,
+  preferInitial = false,
 }: AssetStreamProps) {
   const [data, setData] = useState<AssetEventsResponse | null>(null);
   const [events, setEvents] = useState<StreamEvent[]>([]);
@@ -134,6 +147,26 @@ export function AssetStream({
     pageAbort.current = controller;
     const signal = controller.signal;
     const myReq = ++reqRef.current;
+
+    // NAN-6510: hydrate page 0 directly from an async `deep_scan` job's lifted
+    // events & facets instead of overwriting them via the interactively capped
+    // `/api/search/asset-events` route.
+    if (preferInitial && Array.isArray(initialEvents) && initialPagination) {
+      setLoading(false);
+      setLoadingMore(false);
+      setPageError(null);
+      setData({
+        events: initialEvents as unknown as AssetEventsResponse['events'],
+        total_count: initialPagination.total_count,
+        offset: initialPagination.offset ?? 0,
+        limit: initialPagination.limit ?? PAGE_SIZE,
+        has_more: Boolean(initialPagination.has_more),
+        facets: initialPagination.facets ?? { source_type: [], event_kind: [], user: [] },
+      });
+      setEvents(initialEvents.map(normalizeEvent));
+      return () => { controller.abort(); if (reqRef.current === myReq) ++reqRef.current; };
+    }
+
     setLoading(true);
     setLoadingMore(false);
     setPageError(null);
@@ -162,7 +195,7 @@ export function AssetStream({
         setLoading(false);
       });
     return () => { controller.abort(); if (reqRef.current === myReq) ++reqRef.current; };
-  }, [identifierField, identifierValue, identities, timeRange?.start, timeRange?.end]);
+  }, [identifierField, identifierValue, identities, timeRange?.start, timeRange?.end, preferInitial, initialEvents, initialPagination]);
 
   const loadMore = async () => {
     if (!data || !data.has_more || !timeRange || loadingMore) return;
@@ -182,7 +215,17 @@ export function AssetStream({
       const resp = await api.getAssetEvents(req, { signal });
       if (myReq !== reqRef.current || signal.aborted) return;
       setEvents((prev) => [...prev, ...resp.events.map(normalizeEvent)]);
-      setData(resp);
+      setData((prev) => {
+        if (!preferInitial || !prev) return resp;
+        // NAN-6510: `/api/search/asset-events` continuation pages stay capped
+        // at interactive bounds; preserve the lifted deep-scan total_count and
+        // facets from the embedded hydration payload.
+        return {
+          ...resp,
+          total_count: Math.max(prev.total_count, resp.total_count),
+          facets: prev.facets,
+        };
+      });
     } catch (error) {
       if (myReq === reqRef.current && !signal.aborted) setPageError(error instanceof Error ? error.message : String(error));
     } finally {

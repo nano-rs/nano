@@ -1677,18 +1677,46 @@ impl NanoSignalEngine {
                         self.findings_outbox_maybe_rows
                             .store(true, Ordering::Release);
                     }
+                    let mut fusion_batch: Vec<nanosiem_core::fusion::FusionInboxInsert> =
+                        Vec::with_capacity(fresh_entries.len());
                     for (idx, created) in fresh_entries {
                         let it = items[idx].take().unwrap();
                         let match_count_i64 =
                             i64::try_from(it.plan.match_count.max(1)).unwrap_or(i64::MAX);
                         report.alerts_created += 1;
                         stats_batch.record_alerting(it.rule.id, today, match_count_i64, 1);
+                        if let Some(entry) = build_fusion_inbox_entry_from_nano_plan(
+                            &it.rule,
+                            &it.plan,
+                            rule_repo,
+                            hook_cache.as_ref(),
+                            "nanostore_tier0",
+                            Some(created.id),
+                        )
+                        .await
+                        {
+                            fusion_batch.push(entry);
+                        }
                         pending_hooks.push(PendingTier0Hook {
                             idx,
                             rule: it.rule,
                             alert: created,
                             is_fresh: true,
                         });
+                    }
+                    if !fusion_batch.is_empty() {
+                        if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(
+                            self.pg_pool.clone(),
+                        )
+                        .enqueue_inbox_batch(&fusion_batch)
+                        .await
+                        {
+                            tracing::debug!(
+                                count = fusion_batch.len(),
+                                error = %format!("{err:#}"),
+                                "Best-effort Tier-0 alert fan-out to entity_fusion_inbox failed"
+                            );
+                        }
                     }
                     // Duplicate alerts (ON CONFLICT DO NOTHING) run exact crash-recovery path.
                     fallback_alert_indices.extend(dup_indices);
@@ -1871,6 +1899,8 @@ impl NanoSignalEngine {
                         self.findings_outbox_maybe_rows
                             .store(true, Ordering::Release);
                     }
+                    let mut live_fusion_batch: Vec<nanosiem_core::fusion::FusionInboxInsert> =
+                        Vec::new();
                     for &idx in chunk_indices {
                         let it = items[idx].take().unwrap();
                         let match_count_i64 =
@@ -1879,6 +1909,18 @@ impl NanoSignalEngine {
                             NanoSignalOutcome::LiveMatchReady => {
                                 report.live_matches_recorded += 1;
                                 stats_batch.record_live(it.rule.id, today, match_count_i64);
+                                if let Some(entry) = build_fusion_inbox_entry_from_nano_plan(
+                                    &it.rule,
+                                    &it.plan,
+                                    rule_repo,
+                                    hook_cache.as_ref(),
+                                    "nanostore_tier0",
+                                    None,
+                                )
+                                .await
+                                {
+                                    live_fusion_batch.push(entry);
+                                }
                             }
                             NanoSignalOutcome::WindowDeduped => {
                                 report.window_deduped += 1;
@@ -1904,6 +1946,20 @@ impl NanoSignalEngine {
                             _ => {}
                         }
                         outcomes[idx] = Some(ApplyPlanOutcome::Committed);
+                    }
+                    if !live_fusion_batch.is_empty() {
+                        if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(
+                            self.pg_pool.clone(),
+                        )
+                        .enqueue_inbox_batch(&live_fusion_batch)
+                        .await
+                        {
+                            tracing::debug!(
+                                count = live_fusion_batch.len(),
+                                error = %format!("{err:#}"),
+                                "Best-effort Tier-0 live fan-out to entity_fusion_inbox failed"
+                            );
+                        }
                     }
                 }
             }
@@ -3484,6 +3540,7 @@ impl NanoSignalEngine {
                 ),
             }
         }
+        let mut pending_tier1_fusion: Vec<(DetectionRule, NanoSignalPlan, Option<Uuid>)> = Vec::new();
         while !remaining_indices.is_empty() {
             let mut deferred_indices: Vec<usize> = Vec::new();
             let mut wave_cooldown_guard = InflightCooldownKeysGuard {
@@ -3558,6 +3615,9 @@ impl NanoSignalEngine {
                             if !stored_live.contains(&idx) {
                                 buffer_review_events(&mut review_rows, rule, &plan.matched_events);
                             }
+                            // R2 P0-1: Snapshot Tier-1 Live plan BEFORE taking `finding_2004`
+                            // so NanoStore Tier-1 scheduled Live matches fan into `entity_fusion_inbox`.
+                            pending_tier1_fusion.push((rule.clone(), plan.clone(), None));
                             if let Some(finding) = plan.finding_2004.take() {
                                 pending_findings
                                     .entry(plan.tenant_id.clone())
@@ -3648,6 +3708,13 @@ impl NanoSignalEngine {
                                     item.rule,
                                     &item.plan.matched_events,
                                 );
+                                // R2 P0-1: Snapshot freshly persisted Tier-1 AlertReady plan
+                                // for append-only `entity_fusion_inbox` fan-out.
+                                pending_tier1_fusion.push((
+                                    item.rule.clone(),
+                                    item.plan.clone(),
+                                    Some(created_alert.id),
+                                ));
                                 if let Some(mut finding) = item.plan.finding_2004.take() {
                                     stamp_alert_uid_on_finding(&mut finding, created_alert.id);
                                     pending_findings
@@ -3725,6 +3792,13 @@ impl NanoSignalEngine {
                                         item.rule,
                                         &item.plan.matched_events,
                                     );
+                                    // R2 P0-1: Snapshot single-row fallback Tier-1 AlertReady plan
+                                    // for append-only `entity_fusion_inbox` fan-out.
+                                    pending_tier1_fusion.push((
+                                        item.rule.clone(),
+                                        item.plan.clone(),
+                                        Some(created_alert.id),
+                                    ));
                                     if let Some(mut finding) = item.plan.finding_2004.take() {
                                         stamp_alert_uid_on_finding(&mut finding, created_alert.id);
                                         pending_findings
@@ -3858,6 +3932,7 @@ impl NanoSignalEngine {
 
         // Dispatch case grouping, shadow investigation, and webhooks concurrently across
         // connected-component entity lanes using the shared PG-pool semaphore & cache.
+        let mut tier1_hook_cache: Option<BatchHookCache> = None;
         if !created_alerts_for_hooks.is_empty() {
             let pool_max_conns = self.pg_pool.options().get_max_connections();
             let hook_cache = BatchHookCache::preload(
@@ -3894,6 +3969,41 @@ impl NanoSignalEngine {
                 .buffer_unordered(concurrency)
                 .for_each(|()| async {})
                 .await;
+            tier1_hook_cache = Some(hook_cache);
+        }
+
+        // R2 P0-1: Best-effort append-only fan-out of Tier-1 Live + Alerting plans into
+        // `entity_fusion_inbox` carrying resolved rule visibility, groups, and real F-34 sources!
+        if !pending_tier1_fusion.is_empty() {
+            let mut fusion_batch = Vec::with_capacity(pending_tier1_fusion.len());
+            for (rule, plan, alert_id) in &pending_tier1_fusion {
+                if let Some(entry) = build_fusion_inbox_entry_from_nano_plan(
+                    rule,
+                    plan,
+                    &rule_repo,
+                    tier1_hook_cache.as_ref(),
+                    "nanostore_tier1",
+                    *alert_id,
+                )
+                .await
+                {
+                    fusion_batch.push(entry);
+                }
+            }
+            if !fusion_batch.is_empty() {
+                if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(
+                    self.pg_pool.clone(),
+                )
+                .enqueue_inbox_batch(&fusion_batch)
+                .await
+                {
+                    tracing::debug!(
+                        count = fusion_batch.len(),
+                        error = %format!("{err:#}"),
+                        "Best-effort Tier-1 fan-out to entity_fusion_inbox failed"
+                    );
+                }
+            }
         }
 
         // Design 2A: Tier-0 is already capped at ingest (600/min/rule); scheduled and
@@ -4392,6 +4502,20 @@ impl NanoSignalEngine {
                 return ApplyPlanOutcome::Committed;
             }
             NanoSignalOutcome::LiveMatchReady => {
+                let fusion_lineage = if opts.durable_outbox_before_commit {
+                    "nanostore_tier0"
+                } else {
+                    "nanostore_finding"
+                };
+                let pending_fusion_entry = build_fusion_inbox_entry_from_nano_plan(
+                    rule,
+                    &plan,
+                    rule_repo,
+                    hook_cache,
+                    fusion_lineage,
+                    None,
+                )
+                .await;
                 if opts.durable_outbox_before_commit {
                     let mut tx = match self.pg_pool.begin().await {
                         Ok(tx) => tx,
@@ -4540,6 +4664,20 @@ impl NanoSignalEngine {
                         tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update live daily stats");
                     }
                 }
+                if let Some(entry) = pending_fusion_entry {
+                    if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(
+                        self.pg_pool.clone(),
+                    )
+                    .enqueue_inbox_entry(&entry)
+                    .await
+                    {
+                        tracing::debug!(
+                            rule_id = %rule.id,
+                            error = %format!("{err:#}"),
+                            "Best-effort LiveMatchReady fan-out to entity_fusion_inbox failed"
+                        );
+                    }
+                }
                 return ApplyPlanOutcome::Committed;
             }
             NanoSignalOutcome::AlertReady => {}
@@ -4547,6 +4685,20 @@ impl NanoSignalEngine {
 
         // Alerting path: build bounded alert payload with RBAC provenance preserved.
         let new_alert = build_bounded_new_alert(rule, &plan, match_count_i64);
+        let fusion_lineage = if opts.durable_outbox_before_commit {
+            "nanostore_tier0"
+        } else {
+            "nanostore_finding"
+        };
+        let pending_fusion_entry = build_fusion_inbox_entry_from_nano_plan(
+            rule,
+            &plan,
+            rule_repo,
+            hook_cache,
+            fusion_lineage,
+            None,
+        )
+        .await;
 
         if opts.durable_outbox_before_commit {
             // P0-09 + P1-05 + NEW-P1-06: Serialize alert + review + finding outbox + hook
@@ -4662,6 +4814,22 @@ impl NanoSignalEngine {
                     if finding_inserted {
                         self.findings_outbox_maybe_rows
                             .store(true, Ordering::Release);
+                    }
+                    if let Some(mut entry) = pending_fusion_entry {
+                        entry.evidence_id = created_alert.id.to_string();
+                        if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(
+                            self.pg_pool.clone(),
+                        )
+                        .enqueue_inbox_entry(&entry)
+                        .await
+                        {
+                            tracing::debug!(
+                                rule_id = %rule.id,
+                                alert_id = %created_alert.id,
+                                error = %format!("{err:#}"),
+                                "Best-effort Tier-0 alert fan-out to entity_fusion_inbox failed"
+                            );
+                        }
                     }
                     if let Some(batch) = stats_batch.as_deref_mut() {
                         batch.record_alerting(rule.id, today, match_count_i64, 1);
@@ -4909,6 +5077,21 @@ impl NanoSignalEngine {
         let _ = self
             .dispatch_alert_hooks_with_cache(rule, rule_repo, &created_alert, false, hook_cache)
             .await;
+        if let Some(mut entry) = pending_fusion_entry {
+            entry.evidence_id = created_alert.id.to_string();
+            if let Err(err) =
+                nanosiem_core::fusion::EntityFusionRepository::new(self.pg_pool.clone())
+                    .enqueue_inbox_entry(&entry)
+                    .await
+            {
+                tracing::debug!(
+                    rule_id = %rule.id,
+                    alert_id = %created_alert.id,
+                    error = %format!("{err:#}"),
+                    "Best-effort Tier-1 alert fan-out to entity_fusion_inbox failed"
+                );
+            }
+        }
         ApplyPlanOutcome::Committed
     }
 
@@ -6641,5 +6824,149 @@ impl NanoSignalEngine {
         };
         self.store_findings_outbox_on(&mut conn, items).await
     }
+}
+
+/// NAN-6532 (P0-1 + P0-4): Build an append-only `entity_fusion_inbox` record from a
+/// `NanoSignalPlan` (covering Single-VM HTTP ring, Multi-VM PG Tier-0 drain, and
+/// Tier-1 scheduled alerts/findings), preserving exact `detection_rules.case_visibility`,
+/// `detection_rule_case_groups`, real F-34 `origin_source_types`, and matched event
+/// context for `3002`/`3003`/`6003` session attestation extraction.
+pub(super) async fn build_fusion_inbox_entry_from_nano_plan(
+    rule: &DetectionRule,
+    plan: &NanoSignalPlan,
+    rule_repo: &DetectionRuleRepository,
+    hook_cache: Option<&BatchHookCache>,
+    producer_lineage: &str,
+    alert_id: Option<Uuid>,
+) -> Option<nanosiem_core::fusion::FusionInboxInsert> {
+    let group_ids: Vec<Uuid> = if rule.case_visibility.eq_ignore_ascii_case("group") {
+        if let Some(cached) = hook_cache.and_then(|c| c.case_groups_by_rule.get(&rule.id)) {
+            cached.clone().unwrap_or_default()
+        } else {
+            rule_repo
+                .get_case_groups(rule.id)
+                .await
+                .map(|gs| gs.into_iter().map(|g| g.id).collect())
+                .unwrap_or_default()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let first_event = plan.matched_events.first();
+    let payload_json = match (&plan.finding_2004, first_event) {
+        (Some(finding), Some(ev)) => {
+            let mut merged = finding.clone();
+            if let Some(obj) = merged.as_object_mut() {
+                obj.entry("matched_event".to_string())
+                    .or_insert_with(|| ev.clone());
+            }
+            merged
+        }
+        (Some(finding), None) => finding.clone(),
+        (None, Some(ev)) => ev.clone(),
+        (None, None) => serde_json::json!({
+            "rule_name": rule.name,
+            "risk_entity": plan.risk_result.entity,
+        }),
+    };
+
+    let event_time = first_event
+        .and_then(|ev| {
+            ev.get("time")
+                .and_then(|v| v.as_i64())
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .or_else(|| {
+                    ev.get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.with_timezone(&Utc))
+                })
+        })
+        .or_else(|| {
+            plan.finding_2004
+                .as_ref()
+                .and_then(|f| f.get("time"))
+                .and_then(|v| v.as_i64())
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+        })
+        .unwrap_or_else(Utc::now);
+
+    let class_uid = first_event
+        .and_then(|ev| ev.get("class_uid"))
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            plan.finding_2004
+                .as_ref()
+                .and_then(|f| f.get("class_uid"))
+                .and_then(|v| v.as_i64())
+        });
+    let event_code = first_event
+        .and_then(|ev| ev.pointer("/metadata/event_code"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let sensor_id = first_event
+        .and_then(nanosiem_core::fusion::evaluate_curated_stateless_event)
+        .map(|s| s.id.to_string());
+
+    let origin_id = first_event
+        .and_then(|ev| {
+            ev.get("id")
+                .or_else(|| ev.get("_id"))
+                .or_else(|| ev.pointer("/metadata/uid"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(str::to_string)
+        .or_else(|| plan.dedup_hash.clone())
+        .unwrap_or_else(|| format!("nano:{}:{}", rule.id, event_time.timestamp_millis()));
+
+    let evidence_id = alert_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| origin_id.clone());
+
+    let severity = match plan.severity {
+        nanosiem_core::models::Severity::Critical => 5,
+        nanosiem_core::models::Severity::High => 4,
+        nanosiem_core::models::Severity::Medium => 3,
+        nanosiem_core::models::Severity::Low => 2,
+        nanosiem_core::models::Severity::Informational => 1,
+    };
+
+    let entity_type = match plan.risk_entity_type.trim().to_ascii_lowercase().as_str() {
+        "user" | "account" => Some("user".to_string()),
+        "host" | "device" | "hostname" => Some("device".to_string()),
+        "workload" | "pod" | "container" => Some("workload".to_string()),
+        "ip" | "ip_address" => Some("ip".to_string()),
+        _ => None,
+    };
+    let entity_key = (!plan.risk_result.entity.trim().is_empty()
+        && !plan.risk_result.entity.eq_ignore_ascii_case("unknown"))
+    .then(|| plan.risk_result.entity.clone());
+
+    Some(nanosiem_core::fusion::FusionInboxInsert {
+        tenant_id: plan
+            .tenant_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string()),
+        rule_id: Some(rule.id),
+        rule_name: rule.name.clone(),
+        sensor_id,
+        producer_lineage: producer_lineage.to_string(),
+        event_time,
+        arrival_time: Utc::now(),
+        origin_id,
+        evidence_id,
+        class_uid,
+        event_code,
+        severity,
+        entity_type,
+        entity_key,
+        case_visibility: rule.case_visibility.clone(),
+        case_group_ids: group_ids,
+        origin_source_types: plan.origin_source_types.clone(),
+        payload_json,
+    })
 }
 

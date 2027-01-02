@@ -110,11 +110,18 @@ it('re-resolves the hover window when hovered later', () => {
   }
 });
 
+// The hover text adds the year when the range is not in the current one, so the
+// clock is pinned to the range's year.
 it('keeps showing absolute times for a fixed range', () => {
-  render(<DateTimeRangePicker value={custom('2026-10-01T04:00:00Z', '2026-10-01T10:00:00Z')} onChange={() => {}} variant="search" />);
-  const trigger = screen.getByRole('button');
-  expect(trigger.textContent).toBe('Oct 1, 04:00 - Oct 1, 10:00 UTC');
-  expect(trigger.getAttribute('title')).toMatch(/^(Sep 30|Oct 1) \d\d:\d\d → Oct 1 \d\d:\d\d \S+$/);
+  vi.useFakeTimers({ now: new Date('2026-10-15T14:02:00Z') });
+  try {
+    render(<DateTimeRangePicker value={custom('2026-10-01T04:00:00Z', '2026-10-01T10:00:00Z')} onChange={() => {}} variant="search" />);
+    const trigger = screen.getByRole('button');
+    expect(trigger.textContent).toBe('Oct 1, 04:00 - Oct 1, 10:00 UTC');
+    expect(trigger.getAttribute('title')).toMatch(/^(Sep 30|Oct 1) \d\d:\d\d → Oct 1 \d\d:\d\d \S+$/);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('opens with the calendar expanded by default on desktop', () => {

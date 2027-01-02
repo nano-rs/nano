@@ -1914,7 +1914,7 @@ fn env_path_opt(var: &str) -> Option<PathBuf> {
 impl Default for IngestServerConfig {
     fn default() -> Self {
         Self {
-            shard_id: 0,
+            shard_id: crate::types::resolve_ingest_shard_id(),
             max_inflight_batches: env_usize_or(
                 "NANO_INGEST_MAX_INFLIGHT_BATCHES",
                 default_max_inflight_batches_for_host(),
@@ -12581,7 +12581,7 @@ async fn handle_internal_baseline_learn_only(
         .unwrap_or_else(|| format!("learn-only-{now_ms}-{}", req.records.len()));
 
     let mut ocsf_records = Vec::with_capacity(req.records.len());
-    for (idx, mut val) in req.records.into_iter().enumerate() {
+    for mut val in req.records {
         if !val.is_object() {
             continue;
         }
@@ -12617,7 +12617,7 @@ async fn handle_internal_baseline_learn_only(
             }
         }
         let wire_bytes = serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(256);
-        let id = crate::types::mint_uuidv8(ev_ts, class_uid, state.shard_id, (idx as u64) + 1);
+        let id = crate::types::mint_monotonic_uuidv8(ev_ts, class_uid, state.shard_id);
         ocsf_records.push(OcsfRecord {
             id,
             event_time_ms: ev_ts,
@@ -15174,8 +15174,7 @@ fn sanitize_untrusted_privileged_records(
         if claimed_2004 && unattributed_or_privileged {
             let old_uid = uuid::Uuid::from_bytes(rec.id).to_string();
             rec.class_uid = 0;
-            let rand62 = rand::random::<u64>() & 0x3FFF_FFFF_FFFF_FFFF;
-            rec.id = crate::types::mint_uuidv8(rec.event_time_ms, 0, shard_id, rand62);
+            rec.id = crate::types::mint_monotonic_uuidv8(rec.event_time_ms, 0, shard_id);
             let new_uid = uuid::Uuid::from_bytes(rec.id).to_string();
             if let JsonValue::Object(ref mut obj) = rec.payload {
                 obj.insert("class_uid".to_string(), JsonValue::from(0u32));

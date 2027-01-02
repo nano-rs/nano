@@ -41,6 +41,7 @@ fn request(query: &str) -> SearchRequest {
         async_mode: false,
         priority: None,
         dataset: None,
+        deep_scan: None,
     }
 }
 

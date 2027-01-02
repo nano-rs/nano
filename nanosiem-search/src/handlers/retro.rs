@@ -247,6 +247,7 @@ mod retro_cache_guard_tests {
             rows_truncated: None,
             partial: None,
             warnings: None,
+            deep_scan: None,
         }
     }
 

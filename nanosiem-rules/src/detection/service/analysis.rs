@@ -199,6 +199,7 @@ impl DetectionService {
             // NAN-1561: thread the rule's dataset so spans/metrics rules analyze
             // the right physical table.
             dataset: rule.dataset.clone(),
+            deep_scan: None,
         };
 
         let response = self
@@ -877,6 +878,7 @@ impl DetectionService {
             // metrics rules should be tested via the stepped tester, which is
             // dataset-aware.
             dataset: None,
+            deep_scan: None,
         };
 
         let response = self
@@ -1007,6 +1009,7 @@ impl DetectionService {
             // NAN-1561: threaded from the caller's rule dataset (None for the
             // ad-hoc query path, which has no rule and therefore queries logs).
             dataset,
+            deep_scan: None,
         };
 
         // NAN-2054: the CALLER's scope, threaded from the analysis entry point.

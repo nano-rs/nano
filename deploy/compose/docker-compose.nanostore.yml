@@ -85,13 +85,15 @@ x-internal-auth-env: &internal-auth-env
 
 x-cold-tier-env: &cold-tier-env
   # Default `none` = 100% local NVMe-only (zero external storage required).
-  # Supported cold providers: none | local | s3 | gcs | azure | r2 | rustfs
+  # Supported cold providers: none | local | s3 | gcs | azure | r2 | rustfs | oci
   NANO_COLD_TIER_PROVIDER: ${NANO_COLD_TIER_PROVIDER:-none}
   NANO_COLD_TIER_URI: ${NANO_COLD_TIER_URI:-}
   NANO_COLD_TIER_ENDPOINT: ${NANO_COLD_TIER_ENDPOINT:-}
   NANO_COLD_TIER_BUCKET: ${NANO_COLD_TIER_BUCKET:-}
   NANO_COLD_TIER_PREFIX: ${NANO_COLD_TIER_PREFIX:-}
   NANO_COLD_TIER_REGION: ${NANO_COLD_TIER_REGION:-}
+  # Oracle Cloud (provider=oci): with the region, builds the endpoint (`oci os ns get`)
+  NANO_COLD_TIER_OCI_NAMESPACE: ${NANO_COLD_TIER_OCI_NAMESPACE:-}
   NANO_COLD_TIER_PATH_STYLE: ${NANO_COLD_TIER_PATH_STYLE:-}
   NANO_COLD_TIER_HOT_DAYS: ${NANO_COLD_TIER_HOT_DAYS:-7}
   # Native nano/spool .seg (default: fastest queries, smallest storage) or opt-in "parquet"

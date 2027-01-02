@@ -32,6 +32,7 @@ fn request(query: &str) -> SearchRequest {
         async_mode: true,
         priority: Some("analytics".to_string()),
         dataset: None,
+        deep_scan: None,
     }
 }
 
@@ -98,6 +99,34 @@ fn identity_is_bound_to_query_time_owner_and_scope() {
     let mut other_dataset = base.clone();
     other_dataset.dataset = Some("spans".into());
     assert_ne!(h, identity_hash(&other_dataset, owner, &scope));
+
+    // deep_scan=false normalizes to None (identical identity); deep_scan=true is distinct
+    // so an opt-in full scan never attaches to a capped background job.
+    let mut deep_false = request("error");
+    deep_false.deep_scan = Some(false);
+    let deep_false_norm = normalize_job_request(&deep_false, 100);
+    assert_eq!(deep_false_norm.deep_scan, None);
+    assert_eq!(h, identity_hash(&deep_false_norm, owner, &scope));
+
+    let mut deep_true = request("error");
+    deep_true.deep_scan = Some(true);
+    let deep_true_norm = normalize_job_request(&deep_true, 100);
+    assert_eq!(deep_true_norm.deep_scan, Some(true));
+    assert_ne!(
+        h,
+        identity_hash(&deep_true_norm, owner, &scope),
+        "deep_scan=true must produce a distinct job identity"
+    );
+
+    // P0 (NAN-6510): `signals_denied` must partition ClickHouse background job
+    // identity so a user without `detections:view` never attaches to (or shares)
+    // a job computed with signals/anomalies included.
+    let signals_denied_scope = scope.with_signals_denied(true);
+    assert_ne!(
+        h,
+        identity_hash(&base, owner, &signals_denied_scope),
+        "signals_denied must produce a distinct job identity"
+    );
 }
 
 #[test]

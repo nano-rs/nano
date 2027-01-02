@@ -293,6 +293,7 @@ pub async fn get_tree_page(
         async_mode: false,
         priority: auth.agent_credential.then(|| "background".to_string()),
         dataset: Some("logs".into()),
+        deep_scan: None,
     };
     let scope = super::search::effective_scope(&auth);
     let priority = super::search::companion_query_priority(&auth);

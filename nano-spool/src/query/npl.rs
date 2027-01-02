@@ -3576,6 +3576,8 @@ pub struct CiCompiledFilter {
     pub inner: CompiledFilter,
     pub root: CiFilterNode,
     pub pruning: PruningPlan,
+    /// Sound L2/cold v1 pruning plan (for `SegmentFooter::trigram_index_version == 1`).
+    pub pruning_v1: PruningPlan,
     /// Sound extended v2 pruning plan (for `SegmentFooter::trigram_index_version >= 2`).
     pub pruning_v2: PruningPlan,
     /// Optional widened `CompiledFilter` when `expr_needs_pruning_widening(expr)` is true
@@ -3587,23 +3589,36 @@ impl CiCompiledFilter {
     pub fn compile(expr: &FilterExpr) -> Result<Self> {
         let inner = CompiledFilter::compile(expr)?;
         let root = CiFilterNode::from_compiled(&inner.root);
-        let (pruning, pruning_v2, widened_inner) = if expr_needs_pruning_widening(expr) {
-            let widened = widen_expr_for_sound_pruning(expr);
-            match CompiledFilter::compile(&widened) {
-                Ok(c) => {
-                    let p0 = c.pruning.clone();
-                    let p2 = c.pruning_v2.clone();
-                    (p0, p2, Some(c))
+        let (pruning, pruning_v1, pruning_v2, widened_inner) =
+            if expr_needs_pruning_widening(expr) {
+                let widened = widen_expr_for_sound_pruning(expr);
+                match CompiledFilter::compile(&widened) {
+                    Ok(c) => {
+                        let p0 = c.pruning.clone();
+                        let p1 = c.pruning_v1.clone();
+                        let p2 = c.pruning_v2.clone();
+                        (p0, p1, p2, Some(c))
+                    }
+                    Err(_) => (
+                        PruningPlan::AlwaysScan,
+                        PruningPlan::AlwaysScan,
+                        PruningPlan::AlwaysScan,
+                        None,
+                    ),
                 }
-                Err(_) => (PruningPlan::AlwaysScan, PruningPlan::AlwaysScan, None),
-            }
-        } else {
-            (inner.pruning.clone(), inner.pruning_v2.clone(), None)
-        };
+            } else {
+                (
+                    inner.pruning.clone(),
+                    inner.pruning_v1.clone(),
+                    inner.pruning_v2.clone(),
+                    None,
+                )
+            };
         Ok(Self {
             inner,
             root,
             pruning,
+            pruning_v1,
             pruning_v2,
             widened_inner,
         })
@@ -3632,6 +3647,8 @@ impl CiCompiledFilter {
     pub fn pruning_for_version(&self, trigram_index_version: u8) -> &PruningPlan {
         if trigram_index_version >= crate::storage::filter::TRIGRAM_INDEX_VERSION_V2 {
             &self.pruning_v2
+        } else if trigram_index_version >= crate::storage::filter::TRIGRAM_INDEX_VERSION_V1 {
+            &self.pruning_v1
         } else {
             &self.pruning
         }

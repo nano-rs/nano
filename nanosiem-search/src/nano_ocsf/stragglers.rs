@@ -5481,6 +5481,7 @@ impl NanoOcsfBackend {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let mut next_pinned = proven_view;
             let mut last_resp = None;
@@ -10140,6 +10141,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let res_pinned = backend
             .execute_search_sync_with_depth_and_pinned(

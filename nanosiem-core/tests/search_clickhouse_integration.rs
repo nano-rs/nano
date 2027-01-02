@@ -62,6 +62,7 @@ async fn test_search_service_with_clickhouse() {
         limit: Some(10),
         offset: None,
         include_sql: Some(true),
+        deep_scan: None,
     };
 
     match search_service
@@ -95,6 +96,7 @@ async fn test_search_service_with_clickhouse() {
         limit: Some(10),
         offset: None,
         include_sql: Some(true),
+        deep_scan: None,
     };
 
     match search_service
@@ -126,6 +128,7 @@ async fn test_search_service_with_clickhouse() {
         limit: Some(100),
         offset: None,
         include_sql: Some(true),
+        deep_scan: None,
     };
 
     match search_service
@@ -187,6 +190,7 @@ async fn test_search_service_with_clickhouse() {
         limit: Some(2),
         offset: Some(0),
         include_sql: Some(true),
+        deep_scan: None,
     };
 
     match search_service

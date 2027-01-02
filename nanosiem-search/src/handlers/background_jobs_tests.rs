@@ -108,6 +108,7 @@ async fn nan_6099_symmetric_tenant_gate_on_readable_and_owned_jobs() {
         async_mode: true,
         priority: None,
         dataset: None,
+        deep_scan: None,
     };
 
     let mk_auth = |sub: uuid::Uuid, tenant: Option<&str>, is_admin: bool| -> AuthContext {
@@ -194,6 +195,202 @@ async fn nan_6099_symmetric_tenant_gate_on_readable_and_owned_jobs() {
     assert!(load_owned_job(&state, &auth_a_admin, &job_a).await.is_ok());
     assert!(load_readable_job(&state, &auth_global_owner, &job_global).await.is_ok());
     assert!(load_owned_job(&state, &auth_global_admin, &job_global).await.is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// NAN-6510: security & DoS boundary tests for opt-in `deep_scan: true`.
+/// - Synchronous `POST /api/search` (`async_mode: false`) MUST reject `deep_scan: true` with 400.
+/// - SSE `POST /api/search/stream` MUST reject `deep_scan: true` with 400.
+/// - Agent API keys MUST NOT be allowed to submit `deep_scan: true` (even with `async_mode: true`).
+/// - Cache keys and durable background job dedup hashes MUST distinguish `deep_scan: true` from
+///   normal interactive/background jobs while keeping `None` == `Some(false)`.
+#[test]
+fn nan_6510_deep_scan_sync_sse_and_agent_guards() {
+    // Run on an 8 MiB stack thread because debug-build `search` / `search_stream`
+    // handler futures exceed Rust's default 2 MiB test-thread stack before boxing.
+    std::thread::Builder::new()
+        .name("nan_6510_guards".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(nan_6510_deep_scan_sync_sse_and_agent_guards_impl());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn nan_6510_deep_scan_sync_sse_and_agent_guards_impl() {
+    use axum::extract::{Extension, State};
+    use axum::http::HeaderMap;
+    use chrono::Utc;
+    use nanosiem_core::{DualPool, TimeRangeInput, auth::types::TokenClaims};
+    use std::sync::Arc;
+    use crate::{
+        AuthContext, AuthState, SearchState,
+        cache::{CacheBypass, SearchResultCache},
+        handlers::search::SearchBody,
+        nano_ocsf::NanoOcsfBackend,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "nan_6510_deep_scan_guards_{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+    let pool = DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/nanosiem").unwrap();
+    let state = SearchState::new_standalone(pool, AuthState::disabled(), Arc::clone(&backend)).await;
+
+    let now = Utc::now();
+    let base_req = SearchRequest {
+        query: r#"device.hostname="web-01" | asset"#.to_string(),
+        time_range: TimeRangeInput::new(
+            now - chrono::Duration::hours(24),
+            now,
+        ),
+        limit: Some(100),
+        offset: Some(0),
+        include_sql: None,
+        skip_histogram: true,
+        skip_field_stats: true,
+        use_cache: false,
+        table_view: false,
+        request_id: None,
+        async_mode: false,
+        priority: None,
+        dataset: None,
+        deep_scan: Some(true),
+    };
+
+    let analyst = AuthContext::from_jwt(TokenClaims {
+        sid: None,
+        iss: "nanosiem".to_string(),
+        aud: "nanosiem-search".to_string(),
+        sub: uuid::Uuid::now_v7(),
+        roles: vec![],
+        permissions: vec![permissions::SEARCH_EXECUTE.to_string()],
+        exp: i64::MAX,
+        iat: 0,
+        jti: uuid::Uuid::now_v7(),
+        purpose: "access".to_string(),
+    });
+
+    // 1. Sync POST /api/search rejects `deep_scan: true` with 400 BadRequest.
+    let sync_err = Box::pin(crate::handlers::search::search(
+        State(state.clone()),
+        Extension(analyst.clone()),
+        CacheBypass(false),
+        AcceptAsync(false),
+        HeaderMap::new(),
+        SearchBody { request: base_req.clone(), explicit_use_cache: None },
+    ))
+    .await
+    .expect_err("sync search must reject deep_scan=true");
+    assert_eq!(sync_err.status_code(), StatusCode::BAD_REQUEST);
+
+    // 2. SSE POST /api/search/stream rejects `deep_scan: true` with 400 BadRequest.
+    let sse_err = match Box::pin(crate::handlers::streaming::search_stream(
+        State(state.clone()),
+        Extension(analyst.clone()),
+        CacheBypass(false),
+        AcceptAsync(false),
+        HeaderMap::new(),
+        SearchBody { request: base_req.clone(), explicit_use_cache: None },
+    ))
+    .await
+    {
+        Ok(_) => panic!("SSE search_stream must reject deep_scan=true"),
+        Err(err) => err,
+    };
+    assert_eq!(sse_err.status_code(), StatusCode::BAD_REQUEST);
+
+    // 3. Agent credentials cannot run `deep_scan: true` even with `async_mode: true`.
+    let mut agent_auth = analyst.clone();
+    agent_auth.agent_credential = true;
+    let mut async_deep_req = base_req.clone();
+    async_deep_req.async_mode = true;
+    let agent_err = Box::pin(crate::handlers::search::search(
+        State(state.clone()),
+        Extension(agent_auth),
+        CacheBypass(false),
+        AcceptAsync(true),
+        HeaderMap::new(),
+        SearchBody { request: async_deep_req.clone(), explicit_use_cache: None },
+    ))
+    .await
+    .expect_err("agent credentials must not execute deep_scan=true");
+    assert_eq!(agent_err.status_code(), StatusCode::FORBIDDEN);
+
+    // 4. Cache identity key separates `deep_scan: true` from `None`/`Some(false)`.
+    let scope = crate::handlers::search::effective_scope(&analyst);
+    let mut normal_req = async_deep_req.clone();
+    normal_req.deep_scan = None;
+    let mut false_req = async_deep_req.clone();
+    false_req.deep_scan = Some(false);
+    let k_none = SearchResultCache::search_identity_key("search", &normal_req, &scope, &[]);
+    let k_false = SearchResultCache::search_identity_key("search", &false_req, &scope, &[]);
+    let k_deep = SearchResultCache::search_identity_key("search", &async_deep_req, &scope, &[]);
+    assert_eq!(k_none, k_false);
+    assert_ne!(k_none, k_deep);
+
+    // 5. Async durable background job accepts `deep_scan: true` and keeps distinct identity from
+    //    an identical non-deep background job (never attaches a deep scan to a capped job!).
+    let job_normal = submit_job(&state, &analyst, &normal_req, &scope, JobOrigin::Submitted)
+        .await
+        .expect("normal async job submits")
+        .job
+        .public_id();
+    let job_deep = submit_job(&state, &analyst, &async_deep_req, &scope, JobOrigin::Submitted)
+        .await
+        .expect("deep_scan async job submits")
+        .job
+        .public_id();
+    assert_ne!(
+        job_normal, job_deep,
+        "deep_scan=true job must never attach to a non-deep_scan background job"
+    );
+
+    // 6. POST /api/search/jobs explicitly rejects `| ai` + `deep_scan: true` with 400.
+    let mut ai_deep_req = async_deep_req.clone();
+    ai_deep_req.query = r#"* | ai prompt="Classify""#.to_string();
+    let ai_err = Box::pin(submit_search_job(
+        State(state.clone()),
+        Extension(analyst.clone()),
+        HeaderMap::new(),
+        SearchBody {
+            request: ai_deep_req,
+            explicit_use_cache: None,
+        },
+    ))
+    .await
+    .expect_err("POST /api/search/jobs must reject | ai + deep_scan=true");
+    assert_eq!(ai_err.status_code(), StatusCode::BAD_REQUEST);
+    assert!(
+        ai_err.to_string().contains("deep_scan"),
+        "expected deep_scan rejection message, got: {ai_err}"
+    );
+
+    // 7. ClickHouse cloud-signal revocation helper fails closed when `_cloud_overview`
+    //    is present without `_cloud_signals_included: false`.
+    assert!(rows_contain_cloud_signals(&[serde_json::json!({
+        "_cloud_overview": {},
+        "_cloud_signals_included": true
+    })]));
+    assert!(rows_contain_cloud_signals(&[serde_json::json!({
+        "_cloud_overview": {}
+    })]));
+    assert!(!rows_contain_cloud_signals(&[serde_json::json!({
+        "_cloud_overview": {},
+        "_cloud_signals_included": false
+    })]));
+    assert!(!rows_contain_cloud_signals(&[serde_json::json!({
+        "_display_type": "asset"
+    })]));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -757,6 +757,7 @@ impl PrettyPrint for Command {
             Command::Cloud {
                 group_by,
                 show_mfa,
+                provider,
                 principal,
                 account,
             } => {
@@ -766,6 +767,9 @@ impl PrettyPrint for Command {
                 }
                 if *show_mfa {
                     parts.push("show_mfa=true".to_string());
+                }
+                if let Some(prov) = provider {
+                    parts.push(format!("provider={}", npl_quoted_literal(prov)));
                 }
                 if let Some(p) = principal {
                     parts.push(format!("principal={}", npl_quoted_literal(p)));

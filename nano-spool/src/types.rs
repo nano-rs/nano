@@ -794,12 +794,310 @@ pub struct GateResult {
     pub metrics: BTreeMap<String, f64>,
 }
 
+/// Environment variable for explicitly pinning the 10-bit ingest `UUIDv8` `shard_id` (`0..=1023`).
+pub const NANO_INGEST_SHARD_ID_ENV: &str = "NANO_INGEST_SHARD_ID";
+
+/// Bit-width and mask for the 10-bit `shard_id` embedded inside RFC 9562 `UUIDv8` bits `66..76`.
+pub const UUIDV8_SHARD_ID_BITS: u32 = 10;
+pub const UUIDV8_SHARD_ID_MASK: u16 = 0x03FF;
+
+/// Bit-width and mask for the 52-bit tail embedded inside RFC 9562 `UUIDv8` bits `76..128`.
+pub const UUIDV8_TAIL52_BITS: u32 = 52;
+pub const UUIDV8_TAIL52_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+
+/// Monotonic 52-bit tail partition: top 16 bits = process-boot CSPRNG `boot_nonce`,
+/// bottom 36 bits = process-wide monotonic `AtomicU64` sequence (`68.7B` events per nonce).
+pub const UUIDV8_BOOT_NONCE_BITS: u32 = 16;
+pub const UUIDV8_SEQ36_BITS: u32 = 36;
+pub const UUIDV8_SEQ36_MASK: u64 = (1u64 << UUIDV8_SEQ36_BITS) - 1;
+
+/// Provenance of the resolved process-wide 10-bit ingest `UUIDv8` `shard_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestShardIdSource {
+    /// Explicit `NANO_INGEST_SHARD_ID` environment variable (`0..=1023`).
+    EnvVar,
+    /// Kubernetes StatefulSet pod ordinal parsed from the highest-precedence identity env var
+    /// (`POD_NAME` > `NANO_NODE_ID` > `HOSTNAME`).
+    StatefulSetOrdinal,
+    /// Process-scoped deterministic fallback hashed from `(hostname, pid, boot_entropy)`.
+    ProcessFallback,
+}
+
+impl IngestShardIdSource {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvVar => "env:NANO_INGEST_SHARD_ID",
+            Self::StatefulSetOrdinal => "k8s:statefulset_ordinal",
+            Self::ProcessFallback => "fallback:host_pid_entropy",
+        }
+    }
+}
+
+/// Returns `true` when `name` matches an AWS EC2 private IP hostname (`ip-A-B-C-D`), which ends
+/// in `-<octet>` but is NOT a Kubernetes StatefulSet pod ordinal.
+fn is_ec2_ip_hostname(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("ip-") else {
+        return false;
+    };
+    let mut count = 0usize;
+    for part in rest.split('-') {
+        if part.is_empty() || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+/// Parse a Kubernetes StatefulSet pod ordinal from a pod/host name (e.g. `"nano-spool-2"` ->
+/// `Some(2)`). Rejects FQDNs containing dots, leading-zero non-zero ordinals, EC2 `ip-A-B-C-D`
+/// hostnames, and Deployment/ReplicaSet alphanumeric suffixes.
+pub fn parse_statefulset_ordinal(name: &str) -> Option<u32> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('.')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        || is_ec2_ip_hostname(trimmed)
+    {
+        return None;
+    }
+    let (prefix, suffix) = trimmed.rsplit_once('-')?;
+    if prefix.is_empty()
+        || prefix.ends_with('-')
+        || !prefix.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if suffix.len() > 1 && suffix.starts_with('0') {
+        return None;
+    }
+    suffix.parse::<u32>().ok()
+}
+
+/// Resolve a unique 10-bit ingest `shard_id` (`0..=1023`) from an injectable environment lookup,
+/// process ID, and OS-CSPRNG boot entropy:
+/// 1. Explicit `NANO_INGEST_SHARD_ID` env var (`0..=1023`, masked to 10 bits if larger).
+/// 2. Pick the single highest-precedence non-empty (trimmed) identity from
+///    `POD_NAME` > `NANO_NODE_ID` > `HOSTNAME`. If that authoritative identity parses as a
+///    Kubernetes StatefulSet / numbered node ordinal (`ordinal % 1024`), use it directly so
+///    StatefulSet pods `0..1023` NEVER collide.
+/// 3. Otherwise go straight to a deterministic-per-process fallback hashing that authoritative
+///    identity (or non-empty `COMPUTERNAME` if none of the three is set), `pid`, and
+///    `boot_entropy` into `1..=1023` (never falling through from a Deployment `POD_NAME` to a
+///    numbered `hostNetwork` `HOSTNAME`, and disjoint from shard `0`).
+pub fn resolve_ingest_shard_id_from_lookup<F>(
+    lookup: F,
+    pid: u32,
+    boot_entropy: u64,
+) -> (u16, IngestShardIdSource)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup(NANO_INGEST_SHARD_ID_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match trimmed.parse::<u64>() {
+                Ok(val) => {
+                    let masked = (val as u16) & UUIDV8_SHARD_ID_MASK;
+                    if val > u64::from(UUIDV8_SHARD_ID_MASK) {
+                        tracing::warn!(
+                            raw = %trimmed,
+                            masked,
+                            "NANO_INGEST_SHARD_ID exceeds 10-bit range 0..=1023; masking to 10 bits"
+                        );
+                    }
+                    return (masked, IngestShardIdSource::EnvVar);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        raw = %trimmed,
+                        "ignoring invalid NANO_INGEST_SHARD_ID (expected integer 0..=1023)"
+                    );
+                }
+            }
+        }
+    }
+
+    let lookup_non_empty = |key: &str| -> Option<String> {
+        lookup(key).and_then(|val| {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    };
+
+    // Single authoritative identity (`POD_NAME` > `NANO_NODE_ID` > `HOSTNAME`): never fall through
+    // from a non-empty Deployment pod name to a numbered `hostNetwork` node `HOSTNAME`.
+    let authoritative_identity = ["POD_NAME", "NANO_NODE_ID", "HOSTNAME"]
+        .into_iter()
+        .find_map(lookup_non_empty);
+
+    if let Some(ref ident) = authoritative_identity {
+        if let Some(ordinal) = parse_statefulset_ordinal(ident) {
+            let shard_id = (ordinal % 1024) as u16;
+            return (shard_id, IngestShardIdSource::StatefulSetOrdinal);
+        }
+    }
+
+    let fallback_host = authoritative_identity.or_else(|| lookup_non_empty("COMPUTERNAME"));
+    let host_trimmed = fallback_host.as_deref().unwrap_or("");
+    let mut material = Vec::with_capacity(32 + host_trimmed.len() + 13);
+    material.extend_from_slice(b"nano-spool:ingest-shard-id:v1\0");
+    material.extend_from_slice(host_trimmed.as_bytes());
+    material.push(0);
+    material.extend_from_slice(&pid.to_le_bytes());
+    material.extend_from_slice(&boot_entropy.to_le_bytes());
+    let digest = xxhash_rust::xxh3::xxh3_64(&material);
+    let shard_id = ((digest % 1023) as u16) + 1;
+    (shard_id, IngestShardIdSource::ProcessFallback)
+}
+
+/// Resolve and cache the process-wide 10-bit ingest `UUIDv8` `shard_id` (`0..=1023`).
+///
+/// Logs the chosen `shard_id` and its provenance once via `tracing::info!` on first call so
+/// operators can verify multi-pod uniqueness across HTTP, Vector v2, Syslog, and OTLP listeners.
+pub fn resolve_ingest_shard_id() -> u16 {
+    static PROCESS_INGEST_SHARD_ID: std::sync::OnceLock<(u16, IngestShardIdSource)> =
+        std::sync::OnceLock::new();
+    let &(shard_id, _source) = PROCESS_INGEST_SHARD_ID.get_or_init(|| {
+        let pid = std::process::id();
+        let u = uuid::Uuid::new_v4().as_u128();
+        let boot_entropy = (u as u64) ^ ((u >> 64) as u64).rotate_left(17);
+        let pod_name = std::env::var("POD_NAME").ok();
+        let node_id = std::env::var("NANO_NODE_ID").ok();
+        let hostname = std::env::var("HOSTNAME").ok();
+        let (shard_id, source) =
+            resolve_ingest_shard_id_from_lookup(|k| std::env::var(k).ok(), pid, boot_entropy);
+        tracing::info!(
+            shard_id,
+            source = source.as_str(),
+            pid,
+            pod_name = ?pod_name,
+            node_id = ?node_id,
+            hostname = ?hostname,
+            "resolved process-wide 10-bit ingest UUIDv8 shard_id"
+        );
+        (shard_id, source)
+    });
+    shard_id & UUIDV8_SHARD_ID_MASK
+}
+
 /// Decoded routing metadata extracted in 0 ns from an RFC 9562 `UUIDv8` event ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UuidV8Routing {
     pub event_time_ms: i64,
     pub class_slot: u16,
     pub class_uid: u32,
+}
+
+/// Complete decoded fields of a monotonic RFC 9562 `UUIDv8` event ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UuidV8Parts {
+    pub event_time_ms: i64,
+    pub class_slot: u16,
+    pub class_uid: u32,
+    pub shard_id: u16,
+    pub boot_nonce: u16,
+    pub seq36: u64,
+}
+
+/// Pack `(boot_nonce: u16, seq36: u64)` into the 52-bit monotonic `UUIDv8` tail.
+#[inline]
+pub const fn pack_uuidv8_monotonic_tail52(boot_nonce: u16, seq36: u64) -> u64 {
+    ((boot_nonce as u64) << UUIDV8_SEQ36_BITS) | (seq36 & UUIDV8_SEQ36_MASK)
+}
+
+/// Unpack a 52-bit monotonic `UUIDv8` tail into `(boot_nonce: u16, seq36: u64)`.
+#[inline]
+pub const fn unpack_uuidv8_monotonic_tail52(tail52: u64) -> (u16, u64) {
+    let boot_nonce = ((tail52 >> UUIDV8_SEQ36_BITS) & 0xFFFF) as u16;
+    let seq36 = tail52 & UUIDV8_SEQ36_MASK;
+    (boot_nonce, seq36)
+}
+
+/// Lock-free monotonic 52-bit `UUIDv8` tail generator:
+/// - Top 16 bits: process-boot OS-CSPRNG `boot_nonce`
+/// - Bottom 36 bits: monotonic `AtomicU64` sequence (`68,719,476,736` events before wrap)
+///
+/// Storing the wrap epoch and 36-bit sequence in a single `AtomicU64` guarantees atomic,
+/// race-free `boot_nonce` rotation via carry on 36-bit wraparound with a single `fetch_add(1)`
+/// instruction (zero locks, zero CAS retries, bijection over all 65,536 16-bit nonces via odd
+/// Weyl multiplier `0x9E37`).
+pub struct MonotonicTail52Generator {
+    initial_nonce: u16,
+    counter: std::sync::atomic::AtomicU64,
+}
+
+impl MonotonicTail52Generator {
+    /// Odd golden-ratio multiplier coprime to `2^16`: guarantees all 65,536 rotated `boot_nonce`
+    /// values are visited once before repeating after `2^52` (~4.5e15) events.
+    const NONCE_ROTATE_STRIDE: u16 = 0x9E37;
+
+    /// Construct a new generator seeded with a fresh OS-CSPRNG 16-bit `boot_nonce`.
+    pub fn new_random() -> Self {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        let mut folded: u16 = 0;
+        for chunk in bytes.chunks_exact(2) {
+            folded ^= u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+        Self::with_initial_state(folded, 0)
+    }
+
+    /// Construct a generator with explicit `(initial_nonce, start_counter)` (for deterministic
+    /// unit tests including 36-bit wraparound verification).
+    pub const fn with_initial_state(initial_nonce: u16, start_counter: u64) -> Self {
+        Self {
+            initial_nonce,
+            counter: std::sync::atomic::AtomicU64::new(start_counter),
+        }
+    }
+
+    /// Mint the next 52-bit `(boot_nonce:16 | seq:36)` tail atomically.
+    #[inline]
+    pub fn next_tail52(&self) -> u64 {
+        let raw = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq36 = raw & UUIDV8_SEQ36_MASK;
+        let wrap_epoch = ((raw >> UUIDV8_SEQ36_BITS) & 0xFFFF) as u16;
+        let boot_nonce = self
+            .initial_nonce
+            .wrapping_add(wrap_epoch.wrapping_mul(Self::NONCE_ROTATE_STRIDE));
+        pack_uuidv8_monotonic_tail52(boot_nonce, seq36)
+    }
+
+    /// Mint a complete RFC 9562 `UUIDv8` using this generator's next monotonic 52-bit tail.
+    #[inline]
+    pub fn mint_uuidv8(&self, event_time_ms: i64, class_uid: u32, shard_id: u16) -> [u8; 16] {
+        mint_uuidv8(event_time_ms, class_uid, shard_id, self.next_tail52())
+    }
+}
+
+/// Process-wide lock-free monotonic 52-bit `UUIDv8` tail generator.
+fn process_monotonic_tail52_generator() -> &'static MonotonicTail52Generator {
+    static PROCESS_UUIDV8_MONOTONIC_GEN: std::sync::OnceLock<MonotonicTail52Generator> =
+        std::sync::OnceLock::new();
+    PROCESS_UUIDV8_MONOTONIC_GEN.get_or_init(MonotonicTail52Generator::new_random)
+}
+
+/// Return the next process-wide monotonic 52-bit `(boot_nonce:16 | seq:36)` tail for [`mint_uuidv8`].
+#[inline]
+pub fn next_uuidv8_monotonic_tail52() -> u64 {
+    process_monotonic_tail52_generator().next_tail52()
+}
+
+/// Mint a valid 128-bit RFC 9562 `UUIDv8` using the process-wide monotonic 52-bit tail
+/// (`boot_nonce:16 | seq:36`) and the caller's 10-bit `shard_id`.
+#[inline]
+pub fn mint_monotonic_uuidv8(event_time_ms: i64, class_uid: u32, shard_id: u16) -> [u8; 16] {
+    process_monotonic_tail52_generator().mint_uuidv8(event_time_ms, class_uid, shard_id)
 }
 
 /// Compact 12-bit slot encoding for OCSF `class_uid` inside RFC 9562 UUIDv8.
@@ -827,8 +1125,10 @@ pub fn slot_to_class_uid(slot: u16) -> Option<u32> {
 /// - Bits  48..52 : 4-bit version = `0b1000` (8)
 /// - Bits  52..64 : 12-bit `class_slot` (`class_uid_to_slot`)
 /// - Bits  64..66 : 2-bit RFC 9562 variant = `0b10`
-/// - Bits  66..128: 62-bit `(shard_id:10 | seq_or_rand:52)`
-pub fn mint_uuidv8(event_time_ms: i64, class_uid: u32, shard_id: u16, rand62: u64) -> [u8; 16] {
+/// - Bits  66..76 : 10-bit `shard_id` (`0..=1023`)
+/// - Bits  76..128: 52-bit `tail52` (monotonic `(boot_nonce:16 | seq:36)` via [`mint_monotonic_uuidv8`]
+///   or explicit caller-supplied 52-bit value for deterministic tests/deviations)
+pub fn mint_uuidv8(event_time_ms: i64, class_uid: u32, shard_id: u16, tail52: u64) -> [u8; 16] {
     let ts: u64 = (event_time_ms.max(0) as u64) & 0x0000_FFFF_FFFF_FFFF;
     let slot: u16 = class_uid_to_slot(class_uid) & 0x0FFF;
 
@@ -843,8 +1143,9 @@ pub fn mint_uuidv8(event_time_ms: i64, class_uid: u32, shard_id: u16, rand62: u6
     // version = 8 (top 4 bits) | top 4 bits of 12-bit class_slot
     b[6] = 0x80 | (((slot >> 8) & 0x0F) as u8);
     b[7] = (slot & 0xFF) as u8;
-    // variant = 10 (top 2 bits) | 10-bit shard_id + 52-bit seq/rand
-    let tail62: u64 = (((shard_id as u64) & 0x3FF) << 52) | (rand62 & 0x000F_FFFF_FFFF_FFFF);
+    // variant = 10 (top 2 bits) | 10-bit shard_id + 52-bit tail
+    let tail62: u64 = (((shard_id as u64) & u64::from(UUIDV8_SHARD_ID_MASK)) << UUIDV8_TAIL52_BITS)
+        | (tail52 & UUIDV8_TAIL52_MASK);
     let tail_with_var: u64 = 0x8000_0000_0000_0000 | (tail62 & 0x3FFF_FFFF_FFFF_FFFF);
     b[8..16].copy_from_slice(&tail_with_var.to_be_bytes());
     b
@@ -877,6 +1178,46 @@ pub fn decode_uuidv8(id: &[u8; 16]) -> Option<UuidV8Routing> {
         event_time_ms: ts as i64,
         class_slot: slot,
         class_uid,
+    })
+}
+
+/// Extract the 10-bit `shard_id` (`0..=1023`) from an RFC 9562 `UUIDv8` in 0 ns.
+#[inline]
+pub fn decode_uuidv8_shard_id(id: &[u8; 16]) -> Option<u16> {
+    if (id[6] >> 4) != 8 || (id[8] >> 6) != 0b10 {
+        return None;
+    }
+    Some((((id[8] & 0x3F) as u16) << 4) | ((id[9] >> 4) as u16))
+}
+
+/// Extract the 52-bit tail from an RFC 9562 `UUIDv8` in 0 ns.
+#[inline]
+pub fn decode_uuidv8_tail52(id: &[u8; 16]) -> Option<u64> {
+    if (id[6] >> 4) != 8 || (id[8] >> 6) != 0b10 {
+        return None;
+    }
+    let tail_with_var = u64::from_be_bytes([
+        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
+    ]);
+    Some(tail_with_var & UUIDV8_TAIL52_MASK)
+}
+
+/// Decode all routing and monotonic tail fields from an RFC 9562 `UUIDv8` in 0 ns.
+#[inline]
+pub fn decode_uuidv8_parts(id: &[u8; 16]) -> Option<UuidV8Parts> {
+    let routing = decode_uuidv8(id)?;
+    let tail_with_var = u64::from_be_bytes([
+        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
+    ]);
+    let shard_id = ((tail_with_var >> UUIDV8_TAIL52_BITS) & u64::from(UUIDV8_SHARD_ID_MASK)) as u16;
+    let (boot_nonce, seq36) = unpack_uuidv8_monotonic_tail52(tail_with_var & UUIDV8_TAIL52_MASK);
+    Some(UuidV8Parts {
+        event_time_ms: routing.event_time_ms,
+        class_slot: routing.class_slot,
+        class_uid: routing.class_uid,
+        shard_id,
+        boot_nonce,
+        seq36,
     })
 }
 
@@ -4425,6 +4766,306 @@ mod tests {
             }
             other => panic!("expected FuseAndCache, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_ingest_shard_id_env_statefulset_and_fallback() {
+        let lookup_map = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // 1. Explicit NANO_INGEST_SHARD_ID wins over POD_NAME & HOSTNAME (including 0 and 1023).
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("NANO_INGEST_SHARD_ID", "0"), ("POD_NAME", "nano-spool-7")]),
+                1234,
+                0xdead_beef
+            ),
+            (0, IngestShardIdSource::EnvVar)
+        );
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("NANO_INGEST_SHARD_ID", "1023")]),
+                1234,
+                0xdead_beef
+            ),
+            (1023, IngestShardIdSource::EnvVar)
+        );
+        // Out-of-range explicit env masks cleanly to 10 bits.
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("NANO_INGEST_SHARD_ID", "1029")]),
+                1234,
+                0xdead_beef
+            ),
+            (5, IngestShardIdSource::EnvVar)
+        );
+        // Invalid env var falls through cleanly to StatefulSet ordinal.
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("NANO_INGEST_SHARD_ID", "not-a-number"), ("HOSTNAME", "nano-spool-19")]),
+                1234,
+                0xdead_beef
+            ),
+            (19, IngestShardIdSource::StatefulSetOrdinal)
+        );
+
+        // 2. Kubernetes StatefulSet ordinals 0..1023 map bijectively with ZERO collisions!
+        let mut seen = std::collections::HashSet::with_capacity(1024);
+        for ord in 0..1024u32 {
+            let pod = format!("nano-spool-{ord}");
+            let (shard, src) = resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("HOSTNAME", &pod)]),
+                999,
+                42,
+            );
+            assert_eq!(src, IngestShardIdSource::StatefulSetOrdinal);
+            assert_eq!(shard, ord as u16);
+            assert!(seen.insert(shard), "StatefulSet pod {ord} collided on shard {shard}");
+        }
+        assert_eq!(seen.len(), 1024);
+        // POD_NAME takes precedence over NANO_NODE_ID and HOSTNAME when present.
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[
+                    ("POD_NAME", "nano-spool-2"),
+                    ("NANO_NODE_ID", "ingest-5"),
+                    ("HOSTNAME", "nano-spool-9"),
+                ]),
+                500,
+                1
+            ),
+            (2, IngestShardIdSource::StatefulSetOrdinal)
+        );
+        // Helm & Multi-VM Compose inject pod/node identity via NANO_NODE_ID (takes precedence
+        // over HOSTNAME, including when POD_NAME is unset or empty/whitespace).
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("NANO_NODE_ID", "ingest-1"), ("HOSTNAME", "a1b2c3d4e5f6")]),
+                500,
+                1
+            ),
+            (1, IngestShardIdSource::StatefulSetOrdinal)
+        );
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[
+                    ("POD_NAME", ""),
+                    ("NANO_NODE_ID", "nano-nanostore-ingest-0"),
+                    ("HOSTNAME", "k8s-worker-9"),
+                ]),
+                500,
+                1
+            ),
+            (0, IngestShardIdSource::StatefulSetOrdinal)
+        );
+        // Empty POD_NAME="" must NOT shadow HOSTNAME in either StatefulSet or ProcessFallback paths.
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("POD_NAME", "   "), ("HOSTNAME", "nano-spool-14")]),
+                500,
+                1
+            ),
+            (14, IngestShardIdSource::StatefulSetOrdinal)
+        );
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("POD_NAME", ""), ("HOSTNAME", "devbox")]),
+                4242,
+                0x1122_3344_5566_7788
+            ),
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("HOSTNAME", "devbox")]),
+                4242,
+                0x1122_3344_5566_7788
+            ),
+            "empty POD_NAME must not shadow HOSTNAME in ProcessFallback hash"
+        );
+        // Non-empty Deployment POD_NAME + numbered HOSTNAME (e.g. hostNetwork: true on k8s-worker-1)
+        // MUST NOT fall through to StatefulSetOrdinal(1); it goes straight to ProcessFallback
+        // hashing the authoritative POD_NAME.
+        let (dep_shard, dep_src) = resolve_ingest_shard_id_from_lookup(
+            lookup_map(&[
+                ("POD_NAME", "nano-spool-7f8b9c6d4-x9k2m"),
+                ("HOSTNAME", "k8s-worker-1"),
+            ]),
+            4242,
+            0x1122_3344_5566_7788,
+        );
+        assert_eq!(dep_src, IngestShardIdSource::ProcessFallback);
+        assert!((1..=1023).contains(&dep_shard));
+        assert_eq!(
+            (dep_shard, dep_src),
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("POD_NAME", "nano-spool-7f8b9c6d4-x9k2m")]),
+                4242,
+                0x1122_3344_5566_7788,
+            ),
+            "Deployment POD_NAME fallback must hash POD_NAME and ignore lower-precedence HOSTNAME"
+        );
+        // Same non-fallthrough invariant for Deployment NANO_NODE_ID + numbered HOSTNAME.
+        let (node_dep_shard, node_dep_src) = resolve_ingest_shard_id_from_lookup(
+            lookup_map(&[
+                ("NANO_NODE_ID", "nano-spool-7f8b9c6d4-x9k2m"),
+                ("HOSTNAME", "k8s-worker-1"),
+            ]),
+            4242,
+            0x1122_3344_5566_7788,
+        );
+        assert_eq!((node_dep_shard, node_dep_src), (dep_shard, dep_src));
+        // COMPUTERNAME is only used for ProcessFallback hashing (never parsed as StatefulSet ordinal).
+        let (win_shard, win_src) = resolve_ingest_shard_id_from_lookup(
+            lookup_map(&[("COMPUTERNAME", "WIN-NODE-3")]),
+            4242,
+            0x1122_3344_5566_7788,
+        );
+        assert_eq!(win_src, IngestShardIdSource::ProcessFallback);
+        assert!((1..=1023).contains(&win_shard));
+        // Ordinal >= 1024 wraps modulo 1024.
+        assert_eq!(
+            resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("POD_NAME", "nano-spool-1026")]),
+                500,
+                1
+            ),
+            (2, IngestShardIdSource::StatefulSetOrdinal)
+        );
+
+        // 3. Non-StatefulSet hostnames fall through to ProcessFallback in 1..=1023.
+        for non_sts in [
+            "nano-spool-7f8b9c6d4-x9k2m",
+            "nano-spool-02",
+            "ip-10-0-1-42",
+            "worker-1.corp.internal",
+            "devbox",
+            "-5",
+            "123-456",
+        ] {
+            assert_eq!(
+                parse_statefulset_ordinal(non_sts),
+                None,
+                "expected {non_sts:?} not to parse as StatefulSet ordinal"
+            );
+            let (shard_a, src_a) = resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("HOSTNAME", non_sts)]),
+                4242,
+                0x1122_3344_5566_7788,
+            );
+            let (shard_b, src_b) = resolve_ingest_shard_id_from_lookup(
+                lookup_map(&[("HOSTNAME", non_sts)]),
+                4242,
+                0x1122_3344_5566_7788,
+            );
+            assert_eq!(src_a, IngestShardIdSource::ProcessFallback);
+            assert_eq!(src_b, IngestShardIdSource::ProcessFallback);
+            assert_eq!(shard_a, shard_b, "fallback must be deterministic for same inputs");
+            assert!((1..=1023).contains(&shard_a), "fallback shard {shard_a} must be in 1..=1023");
+        }
+
+        // Process-wide cached resolver always returns a valid 10-bit shard_id and stays stable.
+        let s1 = resolve_ingest_shard_id();
+        let s2 = resolve_ingest_shard_id();
+        assert_eq!(s1, s2);
+        assert!(s1 <= UUIDV8_SHARD_ID_MASK);
+    }
+
+    #[test]
+    fn monotonic_uuidv8_layout_wraparound_rotation_and_concurrency() {
+        let ts_2027 = 1_800_000_000_123i64;
+        let gen = MonotonicTail52Generator::with_initial_state(0xA5C3, 0);
+
+        let id0 = gen.mint_uuidv8(ts_2027, 4001, 517);
+        let id1 = gen.mint_uuidv8(ts_2027 + 1, 201001, 517);
+        let id2 = gen.mint_uuidv8(ts_2027 + 1, 4001, 1023);
+
+        // RFC 9562 version=8 and variant=0b10 + exact routing/shard/nonce/seq extraction.
+        for (id, exp_ts, exp_cls, exp_shard, exp_seq) in [
+            (id0, ts_2027, 4001u32, 517u16, 0u64),
+            (id1, ts_2027 + 1, 201001u32, 517u16, 1u64),
+            (id2, ts_2027 + 1, 4001u32, 1023u16, 2u64),
+        ] {
+            let u = uuid::Uuid::from_bytes(id);
+            assert_eq!(u.get_version_num(), 8, "RFC 9562 version nibble must be 8");
+            assert_eq!(id[8] >> 6, 0b10, "RFC 9562 variant bits must be 0b10");
+            let routing = decode_uuidv8(&id).expect("valid UUIDv8 routing");
+            assert_eq!(routing.event_time_ms, exp_ts);
+            assert_eq!(routing.class_uid, exp_cls);
+            assert_eq!(routing.class_slot, class_uid_to_slot(exp_cls));
+            assert_eq!(decode_uuidv8_shard_id(&id), Some(exp_shard));
+            let parts = decode_uuidv8_parts(&id).expect("valid UUIDv8 parts");
+            assert_eq!(parts.event_time_ms, exp_ts);
+            assert_eq!(parts.class_uid, exp_cls);
+            assert_eq!(parts.shard_id, exp_shard);
+            assert_eq!(parts.boot_nonce, 0xA5C3);
+            assert_eq!(parts.seq36, exp_seq);
+            assert_eq!(
+                decode_uuidv8_tail52(&id),
+                Some(pack_uuidv8_monotonic_tail52(0xA5C3, exp_seq))
+            );
+        }
+
+        // Exact 36-bit wraparound boundary (68.7B events): boot_nonce rotates atomically & seq36 resets to 0.
+        let near_wrap = UUIDV8_SEQ36_MASK - 1;
+        let wrap_gen = MonotonicTail52Generator::with_initial_state(0x1234, near_wrap);
+        let w0 = decode_uuidv8_parts(&wrap_gen.mint_uuidv8(ts_2027, 4001, 7)).unwrap();
+        let w1 = decode_uuidv8_parts(&wrap_gen.mint_uuidv8(ts_2027, 4001, 7)).unwrap();
+        let w2 = decode_uuidv8_parts(&wrap_gen.mint_uuidv8(ts_2027, 4001, 7)).unwrap();
+        let w3 = decode_uuidv8_parts(&wrap_gen.mint_uuidv8(ts_2027, 4001, 7)).unwrap();
+        assert_eq!((w0.boot_nonce, w0.seq36), (0x1234, UUIDV8_SEQ36_MASK - 1));
+        assert_eq!((w1.boot_nonce, w1.seq36), (0x1234, UUIDV8_SEQ36_MASK));
+        assert_ne!(w2.boot_nonce, 0x1234, "boot_nonce MUST rotate on 36-bit wrap");
+        assert_eq!(w2.seq36, 0);
+        assert_eq!((w3.boot_nonce, w3.seq36), (w2.boot_nonce, 1));
+
+        // Verify bijection across all 65,536 wrap epochs (zero premature nonce collisions).
+        let mut nonces = std::collections::HashSet::with_capacity(65_536);
+        for epoch in 0..=u16::MAX {
+            let rotated = 0x1234u16.wrapping_add(epoch.wrapping_mul(0x9E37));
+            assert!(nonces.insert(rotated));
+        }
+        assert_eq!(nonces.len(), 65_536);
+
+        // Multi-threaded uniqueness & monotonicity across wrap boundary (8 threads x 2,048 IDs).
+        let shared_gen = Arc::new(MonotonicTail52Generator::with_initial_state(
+            0xBEEF,
+            UUIDV8_SEQ36_MASK - 1_000,
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let g = Arc::clone(&shared_gen);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut ids = Vec::with_capacity(2_048);
+                for _ in 0..2_048 {
+                    ids.push(g.mint_uuidv8(ts_2027, 4001, 3));
+                }
+                ids
+            }));
+        }
+        let mut all_ids = std::collections::HashSet::with_capacity(8 * 2_048);
+        for h in handles {
+            for id in h.join().unwrap() {
+                assert!(all_ids.insert(id), "concurrent mint collided across wrap boundary");
+            }
+        }
+        assert_eq!(all_ids.len(), 8 * 2_048);
+
+        // Process-wide helper emits valid RFC 9562 UUIDv8 with strictly distinct IDs.
+        let p0 = mint_monotonic_uuidv8(ts_2027, 3002, 11);
+        let p1 = mint_monotonic_uuidv8(ts_2027, 3002, 11);
+        assert_ne!(p0, p1);
+        assert_eq!(decode_uuidv8_shard_id(&p0), Some(11));
+        assert_eq!(decode_uuidv8_shard_id(&p1), Some(11));
+        let pp0 = decode_uuidv8_parts(&p0).unwrap();
+        let pp1 = decode_uuidv8_parts(&p1).unwrap();
+        assert_eq!(pp0.boot_nonce, pp1.boot_nonce);
+        assert!(pp1.seq36 > pp0.seq36);
     }
 }
 

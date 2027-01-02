@@ -98,12 +98,12 @@ const ADMIN_ONLY: &[&str] = &[
 /// field paths (`device.os.system.*`, `autonomous_system.number`), operator
 /// messages and comments, a vendor field path (`unmapped.system.version`), the raw-SQL validator's rejection tests, Okta event
 /// types (`system.api_token.create`, `system.idp.lifecycle.*`,
-/// `system.log_streaming.*`), the systemd cgroup `system.slice`, and a String
-/// method call (`tool_system.push_str`). ClickHouse has no such tables.
+/// `system.log_streaming.*`) and the systemd cgroup `system.slice`. ClickHouse
+/// has no such tables. Method calls (`system.len()`) are skipped by the scan.
 const NOT_READS: &[&str] = &[
-    "number", "name", "cpu", "memory", "network", "clone", "stack_trace",
+    "number", "name", "cpu", "memory", "network", "stack_trace",
     "distributed_ddl_queue",
-    "api_token", "idp", "log_streaming", "push_str", "slice", "version",
+    "api_token", "idp", "log_streaming", "slice", "version",
 ];
 
 fn grant_columns(stmt: &str) -> Option<(String, BTreeSet<String>)> {
@@ -432,6 +432,10 @@ fn system_tables_read_by_code() -> BTreeMap<String, Vec<String>> {
             let rel = path.strip_prefix(repo_root()).unwrap_or(&path).display().to_string();
             for re in [&literal, &helper] {
                 for c in re.captures_iter(src) {
+                    // `system.len()` is a method call on a variable, not a table.
+                    if src[c.get(1).unwrap().end()..].starts_with('(') {
+                        continue;
+                    }
                     out.entry(c[1].to_string()).or_default().push(rel.clone());
                 }
             }

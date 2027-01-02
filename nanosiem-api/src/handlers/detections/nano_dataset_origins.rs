@@ -55,6 +55,7 @@ async fn read_deviation_origins(
         priority: (lane == SearchLane::Priority0)
             .then(|| nanosiem_search::nano_ocsf::lanes::PRIORITY_DETECTION_VALUE.to_string()),
         dataset: Some("deviations".to_string()),
+        deep_scan: None,
     };
     // The engine looks at every source here: the result is a list of source names used
     // to hide the alert, and it is never returned to a caller.

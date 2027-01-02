@@ -1068,8 +1068,8 @@ class ApiClient {
     return this._search.searchStreamSSE(request, callbacks, opts);
   }
 
-  async getSearchJob(jobId: string): Promise<import('./types').SearchJobStatus> {
-    return this._search.getSearchJob(jobId);
+  async getSearchJob(jobId: string, signal?: AbortSignal): Promise<import('./types').SearchJobStatus> {
+    return this._search.getSearchJob(jobId, signal);
   }
 
   async cancelSearchJob(jobId: string): Promise<{ cancelled: boolean }> {
@@ -1937,6 +1937,10 @@ class ApiClient {
     request: import('./types').RecordShadowAiRulingRequest,
   ): Promise<import('./types').RecordShadowAiRulingResponse> {
     return this._cases.submitCaseAiRuling(caseId, request);
+  }
+
+  async getCaseFusionTimeline(caseId: string): Promise<import('./types').CaseFusionTimelineResponse> {
+    return this._cases.getCaseFusionTimeline(caseId);
   }
 
   // NAN-426 / NAN-427 — Queues + routing rules. Read methods (listQueues /

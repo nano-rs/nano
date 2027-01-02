@@ -101,6 +101,7 @@ impl Rows {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let found = self.backend.execute_search(&req, &ScopeSet::unrestricted()).await;
         let found = found.unwrap_or_else(|e| panic!("{query}: {e:?}"));

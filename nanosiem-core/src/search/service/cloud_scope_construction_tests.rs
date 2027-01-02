@@ -246,3 +246,35 @@ async fn a_signals_subsearch_needs_detections_view_in_the_cloud_cte() {
         .expect_err("signals without detections:view");
     assert!(matches!(err, SearchError::Forbidden(_)), "{err:?}");
 }
+
+/// NAN-6524 (P1-3): `build_cloud_base_cte` excludes internal nano SIEM audit rows
+/// (`source_type="audit"` / `cloud_provider="nano"`) by default, and opts back in
+/// when explicitly requested.
+#[tokio::test]
+async fn cloud_base_cte_excludes_internal_audit_by_default_unless_targeted() {
+    let svc = sql_only_service("ocsf");
+    let default_sql = svc
+        .build_cloud_base_cte(r#"metadata.log_source="mizan_cloud""#, &range(), &ScopeSet::unrestricted())
+        .expect("default cloud CTE");
+    assert!(
+        default_sql.contains("lower(source_type) != 'audit'")
+            && default_sql.contains("!= 'nano'"),
+        "expected default internal audit exclusion in cloud_base CTE:\n{default_sql}"
+    );
+
+    let audit_sql = svc
+        .build_cloud_base_cte(r#"metadata.log_source="audit""#, &range(), &ScopeSet::unrestricted())
+        .expect("explicit audit cloud CTE");
+    assert!(
+        !audit_sql.contains("lower(source_type) != 'audit'"),
+        "explicit audit filter must not exclude audit:\n{audit_sql}"
+    );
+
+    let nano_provider_sql = svc
+        .build_cloud_base_cte(r#"* | cloud provider=nano"#, &range(), &ScopeSet::unrestricted())
+        .expect("explicit nano provider cloud CTE");
+    assert!(
+        !nano_provider_sql.contains("lower(source_type) != 'audit'"),
+        "explicit provider=nano must not exclude audit:\n{nano_provider_sql}"
+    );
+}

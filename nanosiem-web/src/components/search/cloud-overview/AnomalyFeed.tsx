@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { CloudOverviewAnomaly, CloudRiskBand } from '@/lib/api/types';
+import { anomalyPivotTooltip } from './pivots';
 import { CloudCard, cloudSevTone, formatCloudTime } from './shared';
 
 type Filter = 'all' | CloudRiskBand;
@@ -52,7 +53,8 @@ export function AnomalyFeed({ anomalies, windowLabel, onOpen }: AnomalyFeedProps
             <button
               key={a.id}
               onClick={() => onOpen?.(a)}
-              className="w-full flex items-start gap-2.5 px-3 py-2 hover:bg-foreground/[0.03] text-left"
+              title={onOpen ? anomalyPivotTooltip(a) : undefined}
+              className="w-full flex items-start gap-2.5 px-3 py-2 hover:bg-foreground/[0.03] text-left cursor-pointer"
             >
               <span className={cn('mt-1 w-1.5 h-1.5 rounded-full shrink-0', tone.dot)} />
               <span

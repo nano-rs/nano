@@ -17,8 +17,8 @@ use nano_spool::ingest::deterministic_source_type_id;
 use nano_spool::query::gear1::QueryCancelContext;
 use nano_spool::query::gear2_duckdb::{
     compile_stages_to_duckdb_sql, ensure_cold_parquet_cached_pinned_gated,
-    filter_expr_to_duckdb_sql, read_cold_parquet_records, read_cold_parquet_records_limited,
-    shared_cold_lru_cache, stream_cold_parquet_records,
+    filter_expr_to_duckdb_sql, heavy_duckdb_concurrency_gate, read_cold_parquet_records,
+    read_cold_parquet_records_limited, shared_cold_lru_cache, stream_cold_parquet_records,
 };
 use nano_spool::query::{
     analyze_pure_meta_filter, filter_may_match_live_segment, is_header_only_stats_eligible,
@@ -687,13 +687,13 @@ async fn run_pg_listener_debounced_session(
 #[inline]
 pub(crate) fn max_limit_for_lane(lane: SearchLane) -> usize {
     match lane {
-        SearchLane::Interactive => MAX_RAW_LIMIT,
+        SearchLane::Interactive | SearchLane::Background => MAX_RAW_LIMIT,
         SearchLane::Priority0 | SearchLane::HeavyLongHaul => configured_nano_job_max_stored_rows(),
     }
 }
 
 /// Cgroup-RAM-aware cumulative JSON payload byte cap per returned search page:
-/// `16 MiB` interactive / Priority 0 and `64 MiB` HeavyLongHaul on `<= 5_120 MiB` containers.
+/// `16 MiB` interactive / Background / Priority 0 and `64 MiB` HeavyLongHaul on `<= 5_120 MiB` containers.
 #[inline]
 pub(crate) fn result_json_byte_cap_for_lane_and_mem_mib(
     lane: SearchLane,
@@ -703,7 +703,9 @@ pub(crate) fn result_json_byte_cap_for_lane_and_mem_mib(
     if mem_mib <= 5_120 {
         match lane {
             SearchLane::HeavyLongHaul => Some(64 * MIB),
-            SearchLane::Interactive | SearchLane::Priority0 => Some(16 * MIB),
+            SearchLane::Interactive | SearchLane::Background | SearchLane::Priority0 => {
+                Some(16 * MIB)
+            }
         }
     } else {
         None
@@ -904,7 +906,7 @@ pub(crate) fn effective_execution_deadline_for_lane(
             .max(configured_interactive_search_timeout())
             .saturating_add(StdDuration::from_secs(5)),
         SearchLane::Priority0 => configured_priority0_search_timeout(),
-        SearchLane::HeavyLongHaul => configured_background_search_timeout(),
+        SearchLane::Background | SearchLane::HeavyLongHaul => configured_background_search_timeout(),
     })
 }
 
@@ -964,7 +966,7 @@ impl ExecutionDeadlineGuard {
             match lane {
                 SearchLane::Interactive => "interactive",
                 SearchLane::Priority0 => "priority0",
-                SearchLane::HeavyLongHaul => "background",
+                SearchLane::Background | SearchLane::HeavyLongHaul => "background",
             }
         ))
     }
@@ -6481,6 +6483,7 @@ impl SingleVmBackgroundRefresher {
         store: &Arc<LiveOcsfStore>,
         engine: &Arc<QueryEngine>,
         priority0_engine: &Arc<QueryEngine>,
+        background_engine: &Arc<QueryEngine>,
         synced_prevalence_sha: &Arc<Mutex<Option<String>>>,
         interval: StdDuration,
     ) {
@@ -6499,6 +6502,7 @@ impl SingleVmBackgroundRefresher {
         let weak_store = Arc::downgrade(store);
         let weak_engine = Arc::downgrade(engine);
         let weak_p0 = Arc::downgrade(priority0_engine);
+        let weak_bg = Arc::downgrade(background_engine);
         let weak_sha = Arc::downgrade(synced_prevalence_sha);
         let join = handle.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -6516,6 +6520,7 @@ impl SingleVmBackgroundRefresher {
                 let stop_inner = Arc::clone(&stop_flag);
                 let eng_w = weak_engine.clone();
                 let p0_w = weak_p0.clone();
+                let bg_w = weak_bg.clone();
                 let sha_w = weak_sha.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if stop_inner.load(Ordering::Acquire) {
@@ -6523,10 +6528,13 @@ impl SingleVmBackgroundRefresher {
                     }
                     let _ = store_ref.refresh_if_changed_nonblocking_sidecars();
                     let snap = store_ref.snapshot();
-                    if let (Some(eng), Some(p0), Some(sha_lock)) =
-                        (eng_w.upgrade(), p0_w.upgrade(), sha_w.upgrade())
-                    {
-                        sync_prevalence_into_engines(&snap, &eng, &p0, &sha_lock);
+                    if let (Some(eng), Some(p0), Some(bg), Some(sha_lock)) = (
+                        eng_w.upgrade(),
+                        p0_w.upgrade(),
+                        bg_w.upgrade(),
+                        sha_w.upgrade(),
+                    ) {
+                        sync_prevalence_into_engines(&snap, &eng, &p0, &bg, &sha_lock);
                     }
                 })
                 .await;
@@ -6566,6 +6574,7 @@ fn sync_prevalence_into_engines(
     snap: &LiveStoreSnapshot,
     engine: &QueryEngine,
     priority0_engine: &QueryEngine,
+    background_engine: &QueryEngine,
     synced_prevalence_sha: &Mutex<Option<String>>,
 ) {
     let mut last_sha = synced_prevalence_sha
@@ -6575,9 +6584,11 @@ fn sync_prevalence_into_engines(
         if last_sha.is_some()
             || engine.prevalence_snapshot().is_some()
             || priority0_engine.prevalence_snapshot().is_some()
+            || background_engine.prevalence_snapshot().is_some()
         {
             engine.clear_prevalence_snapshot();
             priority0_engine.clear_prevalence_snapshot();
+            background_engine.clear_prevalence_snapshot();
             *last_sha = None;
         }
         return;
@@ -6592,11 +6603,15 @@ fn sync_prevalence_into_engines(
         .is_some_and(|e| Arc::ptr_eq(&e, prev))
         && priority0_engine
             .prevalence_snapshot()
-            .is_some_and(|p| Arc::ptr_eq(&p, prev));
+            .is_some_and(|p| Arc::ptr_eq(&p, prev))
+        && background_engine
+            .prevalence_snapshot()
+            .is_some_and(|b| Arc::ptr_eq(&b, prev));
     let changed = !ptr_same || last_sha.as_deref() != Some(composite_key.as_str());
     if changed {
         engine.hot_swap_prevalence_snapshot(Arc::clone(prev));
         priority0_engine.hot_swap_prevalence_snapshot(Arc::clone(prev));
+        background_engine.hot_swap_prevalence_snapshot(Arc::clone(prev));
         *last_sha = Some(composite_key);
     }
 }
@@ -6610,6 +6625,7 @@ pub struct NanoOcsfBackend {
     scratch_dir: PathBuf,
     _engine_spill_dir: Arc<ScopedTempDir>,
     _priority0_engine_spill_dir: Arc<ScopedTempDir>,
+    _background_engine_spill_dir: Arc<ScopedTempDir>,
     otel_store: Arc<RwLock<Option<Arc<OtelStore>>>>,
     otel_fallback_store: Arc<Mutex<Option<Arc<OtelStore>>>>,
     engine: Arc<QueryEngine>,
@@ -6617,6 +6633,10 @@ pub struct NanoOcsfBackend {
     /// and internal DuckDB connection pool so interactive console searches can never
     /// starve scheduled detections or tuning scorers.
     priority0_engine: Arc<QueryEngine>,
+    /// Dedicated Background `QueryEngine` bound to `heavy_duckdb_concurrency_gate()`
+    /// so synchronous background queries (hunts, detection trips, sensors, agents)
+    /// NEVER acquire Interactive DuckDB permits (NAN-6531).
+    background_engine: Arc<QueryEngine>,
     synced_prevalence_sha: Arc<Mutex<Option<String>>>,
     cached_prevalence_index: Arc<Mutex<Option<(String, Arc<PrevalenceSnapshotIndex>)>>>,
     multi_vm: Option<Arc<MultiVmCatalogState>>,
@@ -6904,9 +6924,9 @@ impl NanoOcsfBackend {
             .map(ScopedTempDir::from_lease)
             .unwrap_or_else(|_| ScopedTempDir::new(&spill_root, "cold_duckdb_p0_engine"));
         let p0_duckdb_config = DuckDbConfig {
-            memory_limit,
+            memory_limit: memory_limit.clone(),
             temp_directory: Some(p0_engine_spill_dir.path().to_path_buf()),
-            max_temp_directory_size: engine_max_temp,
+            max_temp_directory_size: engine_max_temp.clone(),
             threads,
             preserve_insertion_order: false,
             ..DuckDbConfig::default()
@@ -6916,6 +6936,22 @@ impl NanoOcsfBackend {
                 .with_duckdb_gate(p0_gate)
                 .with_unbounded_duckdb_wait(true),
         );
+
+        let bg_gate = Arc::clone(heavy_duckdb_concurrency_gate());
+        let bg_engine_spill_dir = scratch_quota
+            .try_acquire_pinned("heavy_duckdb_engine", engine_spill_bytes, false)
+            .map(ScopedTempDir::from_lease)
+            .unwrap_or_else(|_| ScopedTempDir::new(&spill_root, "heavy_duckdb_engine"));
+        let bg_duckdb_config = DuckDbConfig {
+            memory_limit,
+            temp_directory: Some(bg_engine_spill_dir.path().to_path_buf()),
+            max_temp_directory_size: engine_max_temp,
+            threads,
+            preserve_insertion_order: false,
+            ..DuckDbConfig::default()
+        };
+        let background_engine =
+            Arc::new(QueryEngine::new(bg_duckdb_config).with_duckdb_gate(bg_gate));
 
         let workload_monitor = Arc::new(WorkloadMonitor::new(scratch_dir.clone()));
         workload_monitor.start_sampler();
@@ -6972,6 +7008,7 @@ impl NanoOcsfBackend {
                     &store,
                     &engine,
                     &priority0_engine,
+                    &background_engine,
                     &synced_prevalence_sha,
                     interval,
                 );
@@ -6983,12 +7020,14 @@ impl NanoOcsfBackend {
             scratch_dir,
             _engine_spill_dir: Arc::new(engine_spill_dir),
             _priority0_engine_spill_dir: Arc::new(p0_engine_spill_dir),
+            _background_engine_spill_dir: Arc::new(bg_engine_spill_dir),
             otel_store: Arc::new(RwLock::new(otel_store)),
             otel_fallback_store: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             test_counts: Arc::default(),
             engine,
             priority0_engine,
+            background_engine,
             synced_prevalence_sha,
             cached_prevalence_index: Arc::new(Mutex::new(None)),
             multi_vm,
@@ -7236,10 +7275,11 @@ impl NanoOcsfBackend {
         };
         self.engine.set_prevalence_settings(updated);
         self.priority0_engine.set_prevalence_settings(updated);
+        self.background_engine.set_prevalence_settings(updated);
     }
 
     /// Atomically update both `rarity_threshold` and per-family tracking toggles (`hash`, `domain`, `ip`)
-    /// and propagate immediately to both `QueryEngine`s and `pipes.rs` runtime contexts.
+    /// and propagate immediately to all `QueryEngine`s and `pipes.rs` runtime contexts.
     pub fn set_prevalence_settings(
         &self,
         rarity_threshold: u64,
@@ -7259,6 +7299,7 @@ impl NanoOcsfBackend {
             .store(settings.pack(), Ordering::Release);
         self.engine.set_prevalence_settings(settings);
         self.priority0_engine.set_prevalence_settings(settings);
+        self.background_engine.set_prevalence_settings(settings);
     }
 
     /// Atomically update only the per-family prevalence tracking toggles (`hash`, `domain`, `ip`)
@@ -7290,6 +7331,7 @@ impl NanoOcsfBackend {
         };
         self.engine.set_prevalence_settings(updated);
         self.priority0_engine.set_prevalence_settings(updated);
+        self.background_engine.set_prevalence_settings(updated);
     }
 
     /// Return an atomic snapshot of the active runtime prevalence settings.
@@ -7369,6 +7411,7 @@ impl NanoOcsfBackend {
                     &self.store,
                     &self.engine,
                     &self.priority0_engine,
+                    &self.background_engine,
                     &self.synced_prevalence_sha,
                     interval,
                 );
@@ -9030,12 +9073,14 @@ impl NanoOcsfBackend {
         &self.engine
     }
 
-    /// Access the [`QueryEngine`] isolated to `lane` (`priority0_engine` with its own
-    /// reserved DuckDB gate/pool for `SearchLane::Priority0`, else `self.engine`).
+    /// Access the [`QueryEngine`] isolated to `lane` (`priority0_engine` for
+    /// `SearchLane::Priority0`, `background_engine` bound to `heavy_duckdb_concurrency_gate()`
+    /// for `SearchLane::Background` / `SearchLane::HeavyLongHaul`, else interactive `self.engine`).
     pub fn engine_for_lane(&self, lane: SearchLane) -> &Arc<QueryEngine> {
         match lane {
             SearchLane::Priority0 => &self.priority0_engine,
-            SearchLane::Interactive | SearchLane::HeavyLongHaul => &self.engine,
+            SearchLane::Interactive => &self.engine,
+            SearchLane::Background | SearchLane::HeavyLongHaul => &self.background_engine,
         }
     }
 
@@ -10341,6 +10386,7 @@ impl NanoOcsfBackend {
             snap,
             &self.engine,
             &self.priority0_engine,
+            &self.background_engine,
             &self.synced_prevalence_sha,
         );
     }
@@ -10683,6 +10729,13 @@ impl NanoOcsfBackend {
         // scoped reentrancy (`NAN-6196` Fable P2).
         let held_controller_id = self.lane_controller.id();
         let held_lane = lane_permit.lane();
+        // NAN-6531: Never allow a Background-admitted query (including `QueryClass::Agent`
+        // clamped queries) to fall back onto `SearchLane::Interactive` DuckDB permits.
+        let lane = if held_lane == QueryLane::Background && lane == SearchLane::Interactive {
+            SearchLane::Background
+        } else {
+            lane
+        };
         let inflight_guard = self.workload_monitor.track_inflight_query();
         // NAN-6196: Arm the execution-deadline watchdog strictly AFTER lane admission so queue
         // wait never eats execution time, while EVERY admitted path (DuckDB pushdown, signals,
@@ -10710,6 +10763,14 @@ impl NanoOcsfBackend {
                     view_req.time_range.end.to_rfc3339()
                 )));
             }
+            // NAN-6510: defense-in-depth — `deep_scan` may ONLY lift interactive view caps
+            // when executing on `SearchLane::HeavyLongHaul` (durable background search jobs).
+            view_req.deep_scan =
+                nanosiem_core::search::service::deep_scan::deep_scan_active(
+                    view_req.deep_scan,
+                    lane == SearchLane::HeavyLongHaul,
+                )
+                .then_some(true);
             // Spawn special views (`asset`, `tree`, `lateral`, `cloud`, `baseline`, `retro`)
             // on a lane- and cancel-scoped backend view while moving `lane_permit` +
             // `inflight_guard` into the spawned task, scoping `scope_held_query_lane` (so nested
@@ -11264,6 +11325,7 @@ impl NanoOcsfBackend {
             async_mode: false,
             priority: None,
             dataset: ds_str.clone(),
+            deep_scan: None,
         };
         let inherited_lane = current_active_search_lane().unwrap_or(self.default_search_lane);
         let inherited_timeout = current_active_search_remaining_timeout();
@@ -13370,6 +13432,7 @@ impl NanoOcsfBackend {
             display_type: Some(compiled.display_type),
             column_order,
             truncated,
+            deep_scan: None,
         })
     }
 
@@ -14106,6 +14169,7 @@ impl NanoOcsfBackend {
             display_type: Some(compiled.display_type),
             column_order,
             truncated,
+            deep_scan: None,
         })
     }
 
@@ -15433,6 +15497,7 @@ impl NanoOcsfBackend {
                 display_type: Some(compiled.display_type),
                 column_order,
                 truncated,
+                deep_scan: None,
             }));
         }
 
@@ -15560,6 +15625,8 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
+            let lane_engine = this.engine_for_lane(active_lane);
             let _lane_permit = lane_permit;
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
@@ -15743,7 +15810,7 @@ impl NanoOcsfBackend {
                     let segment_count = active_live.len();
                     let pruned_columns: Vec<String> = if plan.select_all_fields {
                         collect_authorized_scalar_columns_live(
-                            &this.engine,
+                            lane_engine,
                             &active_live,
                             &rbac,
                             Some(&unrewritten_partial_2004_ids),
@@ -15894,7 +15961,7 @@ impl NanoOcsfBackend {
 
                     let pruned_columns: Vec<String> = if plan.select_all_fields {
                         collect_authorized_scalar_columns(
-                            &this.engine,
+                            lane_engine,
                             &active_segs,
                             &rbac,
                             Some(&unrewritten_partial_2004_ids),
@@ -16362,6 +16429,8 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
+            let lane_engine = this.engine_for_lane(active_lane);
             let _lane_permit = lane_permit;
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
@@ -16377,6 +16446,7 @@ impl NanoOcsfBackend {
                     end_ms,
                     &scope,
                     tenant_owned.as_deref(),
+                    active_lane,
                 )?;
                 return Ok(compute_field_inventory_from_json_rows(&rows, eff_bucket));
             }
@@ -16676,7 +16746,7 @@ impl NanoOcsfBackend {
                                         live.open()
                                     };
                                     if let Ok(seg) = opened {
-                                        match this.engine.execute_plan_with_cancel(
+                                        match lane_engine.execute_plan_with_cancel(
                                             plan,
                                             std::slice::from_ref(&seg),
                                             &rbac,
@@ -16723,7 +16793,7 @@ impl NanoOcsfBackend {
                                         live.open()
                                     };
                                     if let Ok(seg) = opened {
-                                        match this.engine.execute_plan_with_cancel(
+                                        match lane_engine.execute_plan_with_cancel(
                                             &mixed_sample_plan,
                                             std::slice::from_ref(&seg),
                                             &rbac,
@@ -17015,7 +17085,7 @@ impl NanoOcsfBackend {
                                         continue;
                                     };
                                     let seg = &active_segs[seg_idx];
-                                    match this.engine.execute_plan_with_cancel(
+                                    match lane_engine.execute_plan_with_cancel(
                                         plan,
                                         std::slice::from_ref(seg),
                                         &rbac,
@@ -17053,7 +17123,7 @@ impl NanoOcsfBackend {
                                 }
                                 InventorySampleTask::MixedRbac(seg_idx) => {
                                     let seg = &active_segs[seg_idx];
-                                    match this.engine.execute_plan_with_cancel(
+                                    match lane_engine.execute_plan_with_cancel(
                                         &mixed_sample_plan,
                                         std::slice::from_ref(seg),
                                         &rbac,
@@ -17532,6 +17602,8 @@ impl NanoOcsfBackend {
             const COVERAGE_COLD_FALLBACK_SCAN_CAP: usize = 4_096;
             const COVERAGE_SCAN_TIME_BUDGET: StdDuration = StdDuration::from_secs(4);
 
+            let active_lane = lane_permit.lane().default_search_lane();
+            let lane_engine = this.engine_for_lane(active_lane);
             let _lane_permit = lane_permit;
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
@@ -17774,7 +17846,7 @@ impl NanoOcsfBackend {
                 };
                 match opened {
                     Ok(seg) => {
-                        match this.engine.execute_plan_with_cancel(
+                        match lane_engine.execute_plan_with_cancel(
                             &sample_plan,
                             std::slice::from_ref(&seg),
                             &rbac,
@@ -18137,6 +18209,8 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
+            let lane_engine = this.engine_for_lane(active_lane);
             let _lane_permit = lane_permit;
             #[cfg(test)]
             crate::agent_permit_tests::hold_worker(&this, &cancel_worker);
@@ -18156,6 +18230,7 @@ impl NanoOcsfBackend {
                     end_ms.unwrap_or_else(|| time_range.end.timestamp_millis()),
                     &scope,
                     tenant_owned.as_deref(),
+                    active_lane,
                 )?;
                 return Ok(compute_field_stats_from_json_rows(&rows, columns.as_deref()));
             }
@@ -18327,7 +18402,7 @@ impl NanoOcsfBackend {
                         }
                         _ => {
                             let discovered = collect_authorized_scalar_columns_live(
-                                &this.engine,
+                                lane_engine,
                                 &active_live,
                                 &rbac,
                                 None,
@@ -18510,7 +18585,7 @@ impl NanoOcsfBackend {
                         }
                         _ => {
                             let discovered = collect_authorized_scalar_columns(
-                                &this.engine,
+                                lane_engine,
                                 &active_segs,
                                 &rbac,
                                 None,
@@ -18663,6 +18738,8 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
+            let lane_engine = this.engine_for_lane(active_lane);
             let _lane_permit = lane_permit;
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
@@ -18680,6 +18757,7 @@ impl NanoOcsfBackend {
                     end_ms.unwrap_or_else(|| time_range.end.timestamp_millis()),
                     &scope,
                     tenant_owned.as_deref(),
+                    active_lane,
                 )?;
                 return Ok(compute_field_values_from_json_rows(&rows, &field_name, limit));
             }
@@ -18744,7 +18822,7 @@ impl NanoOcsfBackend {
                 }
                 let mut open_failures = LiveSegmentOpenFailures::default();
                 let res = this.execute_plan_over_live_with_gear2_fallback(
-                    &this.engine,
+                    lane_engine,
                     &top_plan,
                     &active_live,
                     &rbac,
@@ -18789,8 +18867,7 @@ impl NanoOcsfBackend {
                     false,
                 )?;
 
-                let (qres, _) = this
-                    .engine
+                let (qres, _) = lane_engine
                     .execute_plan_with_cancel(
                         &top_plan,
                         &active_segs,
@@ -18910,7 +18987,10 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
+            let lane_engine = this.engine_for_lane(active_lane);
             let _lane_permit = lane_permit;
+            with_active_search_lane(active_lane, || {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -19113,7 +19193,7 @@ impl NanoOcsfBackend {
                     }
                     let mut open_failures = LiveSegmentOpenFailures::default();
                     let res = this.execute_plan_over_live_with_gear2_fallback(
-                        &this.engine,
+                        lane_engine,
                         &sample_plan,
                         &active_live,
                         &rbac,
@@ -19159,8 +19239,7 @@ impl NanoOcsfBackend {
                         end_ms,
                         sample_plan,
                     );
-                    let (qres, _) = this
-                        .engine
+                    let (qres, _) = lane_engine
                         .execute_plan_with_cancel(
                             &sample_plan,
                             &active_segs,
@@ -19226,6 +19305,7 @@ impl NanoOcsfBackend {
                 buckets.into_scatter_data(rarity_threshold, product_state),
                 truncated,
             ))
+            })
         })
         .await;
         drop_cancel.disarm();
@@ -19264,7 +19344,9 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
             let _lane_permit = lane_permit;
+            with_active_search_lane(active_lane, || {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -19368,6 +19450,7 @@ impl NanoOcsfBackend {
                 parent_child_points,
                 rarity_threshold,
                 product_state,
+            })
             })
         })
         .await;
@@ -19490,7 +19573,9 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
             let _lane_permit = lane_permit;
+            with_active_search_lane(active_lane, || {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -19656,6 +19741,7 @@ impl NanoOcsfBackend {
             }
 
             Ok((results, state))
+            })
         })
         .await;
         drop_cancel.disarm();
@@ -19726,7 +19812,9 @@ impl NanoOcsfBackend {
         let mut drop_cancel = CancelTokenDropGuard::new(Some(cancel_token));
 
         let res = tokio::task::spawn_blocking(move || {
+            let active_lane = lane_permit.lane().default_search_lane();
             let _lane_permit = lane_permit;
+            with_active_search_lane(active_lane, || {
             if cancel_worker.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -19867,6 +19955,7 @@ impl NanoOcsfBackend {
             }
             let state = ready_product_state(prev_snap.built_at_ms, now, window_start);
             Ok((page, has_more, state))
+            })
         })
         .await;
         drop_cancel.disarm();
@@ -20038,6 +20127,8 @@ impl NanoOcsfBackend {
             .unwrap_or(&[]);
         // NEW-P1-3: Filter `class_uid = 2004` segments by `detections:view` + fail-closed origin
         // provenance BEFORE narrowing & scanning authorized artifacts!
+        let active_lane = current_active_search_lane().unwrap_or(self.default_search_lane);
+        let lane_engine = self.engine_for_lane(active_lane);
         let mut scoped_rbac = rbac.clone();
         let qres = if self.multi_vm.is_none() {
             let candidate_live = self.filter_live_segments_for_query_with_class_set(
@@ -20075,7 +20166,7 @@ impl NanoOcsfBackend {
             }
             let mut open_failures = LiveSegmentOpenFailures::default();
             let res = self.execute_plan_over_live_with_gear2_fallback(
-                &self.engine,
+                lane_engine,
                 &plan,
                 &active_live,
                 rbac,
@@ -20121,8 +20212,7 @@ impl NanoOcsfBackend {
                 end_ms,
                 plan,
             );
-            let (qres, _) = self
-                .engine
+            let (qres, _) = lane_engine
                 .execute_plan(&plan, &active_segs, rbac)
                 .map_err(|e| SearchError::QueryError(e.to_string()))?;
             qres
@@ -20249,6 +20339,7 @@ fn try_build_command_page_marker(query: &nanosiem_core::Query) -> Option<SearchR
         display_type: Some(display_type),
         column_order: None,
         truncated: false,
+        deep_scan: None,
     })
 }
 
@@ -21007,6 +21098,7 @@ impl NanoOcsfBackend {
         end_ms: i64,
         scope: &ScopeSet,
         tenant_id: Option<&str>,
+        lane: SearchLane,
     ) -> Result<Vec<Value>, SearchError> {
         let eff_tenant = tenant_id
             .map(str::trim)
@@ -21048,17 +21140,19 @@ impl NanoOcsfBackend {
                     async_mode: false,
                     priority: None,
                     dataset: Some(dataset.to_string()),
+                    deep_scan: None,
                 };
-                let mut rows = self
-                    .execute_signals_or_risk_dataset_sync_for_tenant(
+                let mut rows = with_active_search_lane(lane, || {
+                    self.execute_signals_or_risk_dataset_sync_for_tenant(
                         &req,
                         &base_only,
                         dataset,
                         scope,
                         0,
                         eff_tenant,
-                    )?
-                    .results;
+                    )
+                })?
+                .results;
                 if tenant_findings::is_limited(scope) {
                     rows.iter_mut().for_each(tenant_findings::keep_open_fields);
                 }
@@ -21089,6 +21183,7 @@ impl NanoOcsfBackend {
                     async_mode: false,
                     priority: None,
                     dataset: Some("deviations".to_string()),
+                    deep_scan: None,
                 };
                 let eff_start = parsed_start.unwrap_or(start_ms);
                 let eff_end = parsed_end.unwrap_or(end_ms);
@@ -21104,7 +21199,7 @@ impl NanoOcsfBackend {
                     0,
                     None,
                     eff_tenant,
-                    SearchLane::Interactive,
+                    lane,
                     None,
                     None,
                     None,
@@ -21780,7 +21875,7 @@ fn default_timeout_ms_for_lane(lane: SearchLane) -> u64 {
     let dur = match lane {
         SearchLane::Interactive => configured_interactive_search_timeout(),
         SearchLane::Priority0 => configured_priority0_search_timeout(),
-        SearchLane::HeavyLongHaul => configured_background_search_timeout(),
+        SearchLane::Background | SearchLane::HeavyLongHaul => configured_background_search_timeout(),
     };
     dur.as_millis() as u64
 }
@@ -22287,6 +22382,7 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
                     Some(sql_resp.columns)
                 },
                 truncated: sql_resp.truncated,
+                deep_scan: None,
             };
             if let Some(ref ledger) = view_ledger {
                 ledger.charge(estimate_search_response_bytes(&resp)).await?;
@@ -23375,6 +23471,7 @@ impl NanoBackgroundJobs {
                     display_type: None,
                     column_order: None,
                     truncated: false,
+                    deep_scan: None,
                 };
                 nanosiem_core::search::external_executor::redact_search_response_for_tenant(
                     &mut chunk_resp,
@@ -23772,6 +23869,9 @@ impl NanoBackgroundJobs {
         lp_set(&mut h, scope.artifact_deny_set());
         lp(&mut h, &[scope.signals_denied() as u8]);
         lp(&mut h, &[allow_identity_enrichment as u8]);
+        if request.deep_scan.unwrap_or(false) {
+            lp(&mut h, b"deep_scan=1");
+        }
         if let Some(tenant) = Self::limited_tenant(scope) {
             lp(&mut h, tenant.as_bytes());
         }
@@ -23817,6 +23917,9 @@ impl NanoBackgroundJobs {
         lp_set(&mut h, scope.artifact_deny_set());
         lp(&mut h, &[scope.signals_denied() as u8]);
         lp(&mut h, &[allow_identity_enrichment as u8]);
+        if request.deep_scan.unwrap_or(false) {
+            lp(&mut h, b"deep_scan=1");
+        }
         if let Some(tenant) = Self::limited_tenant(scope) {
             lp(&mut h, tenant.as_bytes());
         }
@@ -23904,6 +24007,7 @@ impl NanoBackgroundJobs {
         let now = Utc::now();
         let mut frozen = freeze_time_window(request, now).map_err(SearchError::from)?;
         frozen.time_range.validate().map_err(SearchError::from)?;
+        frozen.deep_scan = frozen.deep_scan.filter(|&v| v);
         // Refuse `| ai` on background job pool (matches core NAN-5277 policy).
         if let Ok(parsed) = nanosiem_core::query::parse_query_cached(&frozen.query) {
             if nanosiem_core::search::query_processing::extract_ai_command(&parsed).is_some() {
@@ -24354,9 +24458,9 @@ impl NanoBackgroundJobs {
                     let truncated = byte_capped
                         || (original_rows_len >= job_max_stored_rows
                             && resp.total_count > stored_row_count)
-                        || resp.warnings.as_ref().is_some_and(|ws| {
-                            ws.iter().any(|w| w.code.ends_with("_TRUNCATED"))
-                        });
+                        || nanosiem_core::search::compute_truncated_from_warnings(
+                            resp.warnings.as_deref(),
+                        );
                     let row_count = stored_row_count as i64;
 
                     let spill_res: Result<Result<NanoJobResultManifest, SearchError>, SearchError> =
@@ -27453,6 +27557,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Raw search with pagination, descending order, histogram, fields, and UUIDv8 id.
@@ -27865,6 +27970,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. `class_uid=1001 | table file.hashes.value | head 3` returns real hash values (not "")!
@@ -28049,6 +28155,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let res = backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -28166,6 +28273,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -28281,6 +28389,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: ds.map(str::to_string),
+            deep_scan: None,
         };
 
         let vis_uuid = uuid::Uuid::from_bytes(vis_id).to_string();
@@ -28573,6 +28682,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // A. T2.1 + T2.3: FunctionFilter + field-to-field + rich stats + rich eval
@@ -28974,6 +29084,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -29140,6 +29251,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scatter = backend.prevalence_artifacts(&req, &restricted).await.unwrap();
         assert!(
@@ -29506,6 +29618,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some(dataset.to_string()),
+            deep_scan: None,
         };
 
         let spans_beta = backend
@@ -29905,6 +30018,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scatter = backend
             .prevalence_artifacts(&star_req, &no_signals_scope)
@@ -30136,6 +30250,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         assert_ne!(
             NanoBackgroundJobs::identity_hash(&mk_req("c"), owner, Some("a|b"), &scope_open, false),
@@ -30606,6 +30721,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let total_rows = 2_505usize;
@@ -31074,6 +31190,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let res = backend
                 .execute_search(&req, &ScopeSet::unrestricted())
@@ -31181,6 +31298,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let insert_spilled_job =
@@ -31441,6 +31559,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. HeavyLongHaul lane MUST NOT clamp 50,000 down to 10,000!
@@ -31777,6 +31896,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Cold/empty mirror + catalog outage MUST fail closed (NOT return HTTP 200 empty!).
@@ -32653,6 +32773,7 @@ mod tests {
                         async_mode: false,
                         priority: None,
                         dataset: None,
+                        deep_scan: None,
                     },
                     &scope,
                 )
@@ -32743,6 +32864,7 @@ mod tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 },
                 &scope,
             )
@@ -33057,6 +33179,7 @@ mod scratch_lease_nesting_tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let t0 = std::time::Instant::now();
             let resp = backend
@@ -33092,6 +33215,7 @@ mod scratch_lease_nesting_tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let t0 = std::time::Instant::now();
             let resp = backend
@@ -33209,6 +33333,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         }
     }
 
@@ -34390,6 +34515,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // Tiny per-request budget (4 KiB) MUST reject a >128 KiB response with `ViewTooLarge`!
@@ -35117,6 +35243,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let unk_resp = backend.execute_search(&unk_req, &scope).await.unwrap();
         assert_eq!(unk_resp.results.len(), 1, "unknown activity_name must have 0% FN");
@@ -35138,6 +35265,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let q49_p1 = backend.execute_search(&q49_page1_req, &scope).await.unwrap();
         assert_eq!(q49_p1.total_count, 30, "exact total_count must remain 30 across pages");
@@ -35179,6 +35307,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let stats_p1 = backend.execute_search(&stats_page_req, &scope).await.unwrap();
         assert_eq!(stats_p1.total_count, 30, "exact stats group total_count must be 30");
@@ -35210,6 +35339,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let push_p1 = backend.execute_search(&push_page_req, &scope).await.unwrap();
         assert_eq!(push_p1.results.len(), 5);
@@ -35264,6 +35394,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let pub_resp = backend.execute_search(&pub_req, &scope).await.unwrap();
         assert_eq!(pub_resp.results.len(), 1);
@@ -35469,6 +35600,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let p1_resp = backend.execute_search(&page1_req, &scope).await.unwrap();
         assert!(
@@ -35505,6 +35637,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let est_resp = backend.execute_search(&est_req, &scope).await.unwrap();
         assert_eq!(est_resp.results.len(), 3);
@@ -35692,6 +35825,7 @@ mod ws3_multivm_cold_tier_tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 };
                 let resp = backend.execute_search(&req, &scope).await
                     .unwrap_or_else(|e| panic!("query `{q_owned}` failed: {e}"));
@@ -36322,6 +36456,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_ge = backend.execute_search(&req_ge, &scope).await.unwrap();
         assert_eq!(resp_ge.results.len(), 50);
@@ -36483,6 +36618,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // Bug #2: `* | sample 50 | stats count by class_uid` uses closed projection & no TopN sort!
@@ -36761,6 +36897,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -36899,6 +37036,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Corpus (5,050) > pool_cap (5,000) -> MUST emit POST_PIPELINE_SCAN_TRUNCATED!
@@ -36974,6 +37112,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // Part A: Pagination seam tie-breaking (`event_time_ms DESC, _id DESC`) across
@@ -37527,6 +37666,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let star_scatter = backend.prevalence_artifacts(&req, &scope).await.unwrap();
         assert_eq!(star_scatter.hash_points.len(), 1);
@@ -38053,6 +38193,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Cross-family array-hash `| join` across 20,001 Email + 20,000 Process (hot + cold):
@@ -38288,6 +38429,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let deny_secret = ScopeSet::from_denied(BTreeSet::from(["edr_secret".to_string()]));
@@ -38473,6 +38615,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp = backend
             .execute_search_with_cancel_tenant_lane_and_progress(
@@ -38949,6 +39092,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         for (q, expected_msg) in [
@@ -39147,6 +39291,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let full_resp = backend.execute_search(&full_req, &scope).await.unwrap();
         assert_eq!(
@@ -39245,6 +39390,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let resp_b64 = backend.execute_search(&req_b64, &scope).await.unwrap();
         assert_eq!(resp_b64.results.len(), 1);
@@ -39399,6 +39545,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // Default (ReadOnly / nal_* without enrichments:view): RESOLVE_IDENTITY_UNAVAILABLE, no directory data!
@@ -40181,6 +40328,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scope = ScopeSet::unrestricted();
 
@@ -40712,6 +40860,7 @@ mod ws3_multivm_cold_tier_tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let parsed = nanosiem_core::query::parse_query(q).expect("parse query");
             backend.classify_interactive_fast_class(&req, &parsed, &scope, None)
@@ -40855,6 +41004,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let head_resp = backend.execute_search(&head_req, &scope).await.unwrap();
         assert!(
@@ -41037,6 +41187,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Multi-bucket `* | timechart span=1s count` (and sub-second `span=1ms`) over a
@@ -41407,6 +41558,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".to_string()),
+            deep_scan: None,
         };
 
         // 1. Non-admin WITHOUT audit:view and WITHOUT per-source restrictions MUST see
@@ -41582,6 +41734,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".to_string()),
+            deep_scan: None,
         };
         let deny_hr = ScopeSet::from_denied(BTreeSet::from(["hr_audit".to_string()]));
 
@@ -41723,6 +41876,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".to_string()),
+            deep_scan: None,
         };
         let resp = backend
             .execute_search(&req, &ScopeSet::unrestricted())
@@ -41878,6 +42032,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".to_string()),
+            deep_scan: None,
         };
 
         // Normalized lowercase tenant ("acme") from `Tenant: Acme` JWT MUST match Multi-VM hot `"Acme"` segment.
@@ -41974,6 +42129,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".to_string()),
+            deep_scan: None,
         };
 
         // 1. `| head 1 | fields action, risk_level` MUST return ONLY `action` and `risk_level`
@@ -42229,6 +42385,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let search = |req: SearchRequest| {
             let (backend, scope) = (backend.clone(), scope.clone());
@@ -42450,6 +42607,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: ds.map(str::to_string),
+            deep_scan: None,
         };
 
         // 1. Exact GKE soak repro: `dataset=deviations deviation.baseline_version=1 | stats count() as hits by deviation.family`
@@ -42919,6 +43077,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let scope = ScopeSet::unrestricted();
         let res = tokio::time::timeout(
@@ -43123,6 +43282,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let ast = preprocess_and_parse_query(&req.query, None, now.timestamp_millis())
             .unwrap()
@@ -44227,6 +44387,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let prev_resp = backend.execute_search(&prev_req, &scope).await.unwrap();
         assert_eq!(prev_resp.results.len(), 1);
@@ -44336,6 +44497,7 @@ mod ws3_multivm_cold_tier_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let est = backend
             .preflight_cost_check(&plain_req, &scope, None)

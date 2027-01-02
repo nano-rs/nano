@@ -56,12 +56,16 @@ pub const SEG3_FOOTER_MAGIC: [u8; 4] = *b"SEG3";
 /// Fixed byte length of the `SEG3` envelope header.
 pub const SEG3_HEADER_LEN: usize = 60;
 
-/// Current `.seg` v3 binary footer writer revision.
-pub const SEG3_WRITER_REVISION: u32 = 1;
+/// Current `.seg` v3 binary footer writer revision:
+/// - `1`: initial `SEG3` binary envelope + out-of-line blob arena.
+/// - `2`: optional `COL_FLAG_TIME_EQ_EVENT_TIME` (1-bit `"time" == _event_time_ms` elision).
+pub const SEG3_WRITER_REVISION: u32 = 2;
 /// Newest `.seg` v3 binary footer revision this reader supports.
-pub const SEG3_READER_REVISION: u32 = 1;
-/// Oldest `.seg` v3 reader revision that can read segments emitted by this build.
+pub const SEG3_READER_REVISION: u32 = 2;
+/// Oldest `.seg` v3 reader revision that can read segments without `has_time_eq_event_time`.
 pub const SEG3_MIN_READER_REVISION: u32 = 1;
+/// Oldest `.seg` v3 reader revision that understands `COL_FLAG_TIME_EQ_EVENT_TIME` chunks.
+pub const SEG3_MIN_READER_REVISION_TIME_ELISION: u32 = 2;
 
 /// Envelope flag: out-of-line binary blob arena is Zstd-compressed.
 pub const SEG3_FLAG_BLOB_ARENA_ZSTD: u32 = 1 << 0;
@@ -104,6 +108,8 @@ const MAX_V3_TOTAL_ID_RANGES: usize = 2_097_152;
 const MAX_V3_TOTAL_MINI_BLOCKS: usize = 262_144;
 const MAX_V3_TOTAL_SUPER_BLOCKS: usize = 262_144;
 const MAX_V3_TOTAL_ARRAYS: usize = 262_144;
+pub const MAX_V3_REF_COLUMNS_PER_COL: usize = 256;
+const MAX_V3_TOTAL_REF_COLUMNS: usize = 2_097_152;
 
 // ColumnChunkMeta flag bits (`u16`).
 const COL_FLAG_MSG_EQ_RAW: u16 = 1 << 0;
@@ -118,7 +124,9 @@ const COL_FLAG_MIN_U64: u16 = 1 << 8;
 const COL_FLAG_MAX_U64: u16 = 1 << 9;
 const COL_FLAG_SMALL_INT_MASK: u16 = 1 << 10;
 const COL_FLAG_NULL_COUNT: u16 = 1 << 11;
-const COL_FLAGS_KNOWN_MASK: u16 = (1 << 12) - 1;
+const COL_FLAG_TIME_EQ_EVENT_TIME: u16 = 1 << 12;
+const COL_FLAG_REF_COLUMNS: u16 = 1 << 13;
+const COL_FLAGS_KNOWN_MASK: u16 = (1 << 14) - 1;
 
 // StripeDirectory flag bits (`u8`).
 const STRIPE_FLAG_XXH3_64: u8 = 1 << 0;
@@ -159,6 +167,7 @@ const MIN_BYTES_COL_CHUNK: usize = 6; // flags(2) + codec_dtype(1) + 3*varint(>=
 const MIN_BYTES_NAMED_COL: usize = 7; // StringId(>=1) + col_chunk(>=6)
 const MIN_BYTES_MINI_CHUNK: usize = 5; // codec_flags(1) + 4*varint(>=4)
 const MIN_BYTES_ARRAY_DIR: usize = 4; // 2*StringId(>=2) + 2*cnt(>=2)
+const MIN_BYTES_REF_COL: usize = 1; // StringId(>=1)
 
 #[inline]
 fn corrupt(detail: impl Into<String>) -> StorageError {
@@ -277,6 +286,7 @@ pub struct V3ColumnChunk {
     pub max_u64: Option<u64>,
     pub small_int_mask: Option<u64>,
     pub null_count: Option<u32>,
+    pub ref_columns: FlatSpan,
 }
 
 /// Compact flat `(interned_name_id, V3ColumnChunk)` entry.
@@ -371,6 +381,7 @@ pub struct SegV3Directory {
     pub super_blocks: Vec<SuperBlockDir>,
     pub stripe_source_type_ids: Vec<u16>,
     pub id_ranges: Vec<(u16, u32, u32, [u8; 16], [u8; 16])>,
+    pub col_ref_column_ids: Vec<u32>,
 }
 
 /// Result of single-pass `.seg` v3 decoding tailored for `SegmentReader::open_header` /
@@ -414,6 +425,11 @@ fn encode_codec(c: ColumnCodec) -> u8 {
         ColumnCodec::HexZstd => 5,
         ColumnCodec::UnmappedTailZstd => 6,
         ColumnCodec::ClpZstd => 7,
+        ColumnCodec::Fixed16DeltaZstd => 8,
+        ColumnCodec::SkeletonRefZstd => 9,
+        ColumnCodec::UuidZstd => 10,
+        ColumnCodec::CloneElision => 11,
+        ColumnCodec::FdElision => 12,
     }
 }
 
@@ -428,6 +444,11 @@ fn decode_codec(tag: u8) -> Result<ColumnCodec> {
         5 => Ok(ColumnCodec::HexZstd),
         6 => Ok(ColumnCodec::UnmappedTailZstd),
         7 => Ok(ColumnCodec::ClpZstd),
+        8 => Ok(ColumnCodec::Fixed16DeltaZstd),
+        9 => Ok(ColumnCodec::SkeletonRefZstd),
+        10 => Ok(ColumnCodec::UuidZstd),
+        11 => Ok(ColumnCodec::CloneElision),
+        12 => Ok(ColumnCodec::FdElision),
         other => Err(corrupt(format!("unknown ColumnCodec tag {other}"))),
     }
 }
@@ -984,14 +1005,18 @@ impl SegV3Directory {
         let mut super_blocks = Vec::new();
         let mut stripe_source_type_ids = Vec::new();
         let mut id_ranges = Vec::new();
+        let mut col_ref_column_ids = Vec::new();
         let mut total_columns = 0usize;
         let mut total_mini_blocks = 0usize;
         let mut total_super_blocks = 0usize;
         let mut total_arrays = 0usize;
 
-        let pack_col = |cm: &ColumnChunkMeta,
-                        arena: &mut BlobArenaBuilder,
-                        mini_chunks: &mut Vec<MiniChunkMeta>|
+        let mut any_v2710_feature = false;
+        let mut pack_col = |cm: &ColumnChunkMeta,
+                            str_tbl: &mut StringTableBuilder,
+                            arena: &mut BlobArenaBuilder,
+                            mini_chunks: &mut Vec<MiniChunkMeta>,
+                            col_ref_column_ids: &mut Vec<u32>|
          -> Result<V3ColumnChunk> {
             if cm.mini_chunks.len() > MAX_V3_MINI_CHUNKS_PER_COL {
                 return Err(corrupt("mini_chunks exceeds MAX_V3_MINI_CHUNKS_PER_COL"));
@@ -999,11 +1024,26 @@ impl SegV3Directory {
             if mini_chunks.len().saturating_add(cm.mini_chunks.len()) > MAX_V3_TOTAL_MINI_CHUNKS {
                 return Err(corrupt("total mini_chunks exceeds CF4 cap"));
             }
+            if cm.ref_columns.len() > MAX_V3_REF_COLUMNS_PER_COL {
+                return Err(corrupt("ref_columns exceeds MAX_V3_REF_COLUMNS_PER_COL"));
+            }
+            if col_ref_column_ids.len().saturating_add(cm.ref_columns.len())
+                > MAX_V3_TOTAL_REF_COLUMNS
+            {
+                return Err(corrupt("total ref_columns exceeds CF4 cap"));
+            }
             let mc_start = u32::try_from(mini_chunks.len())
                 .map_err(|_| corrupt("mini_chunks pool overflow"))?;
             let mc_len = u32::try_from(cm.mini_chunks.len())
                 .map_err(|_| corrupt("mini_chunks len overflow"))?;
             mini_chunks.extend_from_slice(&cm.mini_chunks);
+            let rc_start = u32::try_from(col_ref_column_ids.len())
+                .map_err(|_| corrupt("ref_columns pool overflow"))?;
+            let rc_len = u32::try_from(cm.ref_columns.len())
+                .map_err(|_| corrupt("ref_columns len overflow"))?;
+            for r in &cm.ref_columns {
+                col_ref_column_ids.push(str_tbl.intern(r)?);
+            }
             let fsst_sym_table = arena.push(&cm.fsst_sym_table)?;
             let col_zstd_dict = arena.push(&cm.col_zstd_dict)?;
 
@@ -1013,6 +1053,13 @@ impl SegV3Directory {
             }
             if cm.has_uid_eq_id {
                 flags |= COL_FLAG_UID_EQ_ID;
+            }
+            if cm.has_time_eq_event_time {
+                flags |= COL_FLAG_TIME_EQ_EVENT_TIME;
+                any_v2710_feature = true;
+            }
+            if crate::storage::writer::column_uses_v2710_features(cm) {
+                any_v2710_feature = true;
             }
             if cm.is_polymorphic {
                 flags |= COL_FLAG_POLYMORPHIC;
@@ -1044,6 +1091,9 @@ impl SegV3Directory {
             if cm.null_count.is_some() {
                 flags |= COL_FLAG_NULL_COUNT;
             }
+            if !cm.ref_columns.is_empty() {
+                flags |= COL_FLAG_REF_COLUMNS;
+            }
 
             Ok(V3ColumnChunk {
                 codec: cm.codec,
@@ -1063,6 +1113,10 @@ impl SegV3Directory {
                 max_u64: cm.max_u64,
                 small_int_mask: cm.small_int_mask,
                 null_count: cm.null_count,
+                ref_columns: FlatSpan {
+                    start: rc_start,
+                    len: rc_len,
+                },
             })
         };
 
@@ -1179,7 +1233,13 @@ impl SegV3Directory {
             }
             for (name, cm) in &s.columns {
                 let name_id = str_tbl.intern(name)?;
-                let chunk = pack_col(cm, &mut arena, &mut mini_chunks)?;
+                let chunk = pack_col(
+                    cm,
+                    &mut str_tbl,
+                    &mut arena,
+                    &mut mini_chunks,
+                    &mut col_ref_column_ids,
+                )?;
                 stripe_columns.push(V3NamedColumn { name_id, chunk });
             }
             let col_span = FlatSpan {
@@ -1210,7 +1270,13 @@ impl SegV3Directory {
                 let lvl_start = u32::try_from(array_level_chunks.len())
                     .map_err(|_| corrupt("array_level_chunks pool overflow"))?;
                 for lvl in &arr.level_offset_chunks {
-                    array_level_chunks.push(pack_col(lvl, &mut arena, &mut mini_chunks)?);
+                    array_level_chunks.push(pack_col(
+                        lvl,
+                        &mut str_tbl,
+                        &mut arena,
+                        &mut mini_chunks,
+                        &mut col_ref_column_ids,
+                    )?);
                 }
                 let lvl_span = FlatSpan {
                     start: lvl_start,
@@ -1229,7 +1295,13 @@ impl SegV3Directory {
                 }
                 for (child_name, cm) in &arr.columns {
                     let child_id = str_tbl.intern(child_name)?;
-                    let chunk = pack_col(cm, &mut arena, &mut mini_chunks)?;
+                    let chunk = pack_col(
+                        cm,
+                        &mut str_tbl,
+                        &mut arena,
+                        &mut mini_chunks,
+                        &mut col_ref_column_ids,
+                    )?;
                     array_leaf_columns.push(V3NamedColumn {
                         name_id: child_id,
                         chunk,
@@ -1281,9 +1353,18 @@ impl SegV3Directory {
             });
         }
 
-        let (writer_revision, min_reader_revision) =
+        let (writer_revision, base_min_reader_revision) =
             if footer.format_version != SEGMENT_FORMAT_VERSION_V3 {
-                (SEG3_WRITER_REVISION, SEG3_MIN_READER_REVISION)
+                // Preserve v2.7.10+ reader floor when converting a v2 footer (`min_reader_revision >= 4`,
+                // e.g. `has_time_eq_event_time` or `skip_uid_filter_tokens`) into a v3 SEG3 directory!
+                let mapped_min = if footer.min_reader_revision
+                    >= crate::storage::SEGMENT_MIN_READER_REVISION_TIME_ELISION
+                {
+                    SEG3_MIN_READER_REVISION_TIME_ELISION
+                } else {
+                    SEG3_MIN_READER_REVISION
+                };
+                (SEG3_WRITER_REVISION, mapped_min)
             } else {
                 (
                     if footer.writer_revision == 0 {
@@ -1298,6 +1379,11 @@ impl SegV3Directory {
                     },
                 )
             };
+        let min_reader_revision = if any_v2710_feature {
+            base_min_reader_revision.max(SEG3_MIN_READER_REVISION_TIME_ELISION)
+        } else {
+            base_min_reader_revision
+        };
 
         Ok(Self {
             format_version: SEGMENT_FORMAT_VERSION_V3,
@@ -1330,6 +1416,7 @@ impl SegV3Directory {
             super_blocks,
             stripe_source_type_ids,
             id_ranges,
+            col_ref_column_ids,
         })
     }
 
@@ -1443,7 +1530,8 @@ impl SegV3Directory {
                 self.id_ranges
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u16, u32, u32, [u8; 16], [u8; 16])>()),
-            );
+            )
+            .saturating_add(self.col_ref_column_ids.capacity().saturating_mul(4));
         bytes
     }
 
@@ -1799,6 +1887,7 @@ impl SegV3Directory {
         let mut flags = c.flags
             & (COL_FLAG_MSG_EQ_RAW
                 | COL_FLAG_UID_EQ_ID
+                | COL_FLAG_TIME_EQ_EVENT_TIME
                 | COL_FLAG_POLYMORPHIC
                 | COL_FLAG_SUPER_CHUNKED);
         let mcs = if c.mini_chunks.len > 0 {
@@ -1828,6 +1917,12 @@ impl SegV3Directory {
         if c.null_count.is_some() {
             flags |= COL_FLAG_NULL_COUNT;
         }
+        let rcs = if c.ref_columns.len > 0 {
+            flags |= COL_FLAG_REF_COLUMNS;
+            Some(c.ref_columns.slice(&self.col_ref_column_ids, "col.ref_columns")?)
+        } else {
+            None
+        };
 
         out.extend_from_slice(&flags.to_le_bytes());
         let packed = (encode_codec(c.codec) & 0x0F) | ((encode_dtype(c.dtype) & 0x0F) << 4);
@@ -1877,6 +1972,12 @@ impl SegV3Directory {
         if let Some(v) = c.null_count {
             write_varint_u32(v, out);
         }
+        if let Some(rcs) = rcs {
+            write_varint_u32(rcs.len() as u32, out);
+            for &id in rcs {
+                write_varint_u32(id, out);
+            }
+        }
         Ok(())
     }
 
@@ -1901,6 +2002,17 @@ impl SegV3Directory {
                     budget.copy_bytes(self.blob(c.fsst_sym_table)?, "col.fsst_sym_table")?;
                 let col_zstd_dict =
                     budget.copy_bytes(self.blob(c.col_zstd_dict)?, "col.col_zstd_dict")?;
+                let rc_ids = c
+                    .ref_columns
+                    .slice(&self.col_ref_column_ids, "col.ref_columns")?;
+                budget.charge_items(rc_ids.len(), std::mem::size_of::<String>(), "col.ref_columns")?;
+                let mut ref_columns = Vec::with_capacity(rc_ids.len());
+                for &id in rc_ids {
+                    ref_columns.push(budget.clone_string(
+                        resolve_string(&self.strings, id)?,
+                        "col.ref_columns",
+                    )?);
+                }
                 Ok(ColumnChunkMeta {
                     codec: c.codec,
                     dtype: c.dtype,
@@ -1909,6 +2021,7 @@ impl SegV3Directory {
                     uncompressed_len: c.uncompressed_len,
                     has_msg_eq_raw: (c.flags & COL_FLAG_MSG_EQ_RAW) != 0,
                     has_uid_eq_id: (c.flags & COL_FLAG_UID_EQ_ID) != 0,
+                    has_time_eq_event_time: (c.flags & COL_FLAG_TIME_EQ_EVENT_TIME) != 0,
                     is_polymorphic: (c.flags & COL_FLAG_POLYMORPHIC) != 0,
                     mini_chunks,
                     fsst_sym_table,
@@ -1919,6 +2032,7 @@ impl SegV3Directory {
                     max_u64: c.max_u64,
                     small_int_mask: c.small_int_mask,
                     null_count: c.null_count,
+                    ref_columns,
                 })
             };
 
@@ -2672,9 +2786,11 @@ fn read_mini_chunk(cur: &mut ByteCursor<'_>, strict_rev1: bool) -> Result<MiniCh
 
 fn read_column_chunk_hydrated(
     cur: &mut ByteCursor<'_>,
+    strings: &[String],
     arena: &[u8],
     strict_rev1: bool,
     total_mini_chunks: &mut usize,
+    total_ref_columns: &mut usize,
     budget: &mut HydrationBudget,
 ) -> Result<ColumnChunkMeta> {
     let flags = cur.read_u16()?;
@@ -2752,6 +2868,31 @@ fn read_column_chunk_hydrated(
     } else {
         None
     };
+    let ref_columns = if (flags & COL_FLAG_REF_COLUMNS) != 0 {
+        let rc_cnt = cur.read_checked_count(
+            "ref_columns",
+            MAX_V3_REF_COLUMNS_PER_COL,
+            MIN_BYTES_REF_COL,
+        )?;
+        let next_total = total_ref_columns
+            .checked_add(rc_cnt)
+            .ok_or_else(|| corrupt("total ref_columns overflow"))?;
+        if next_total > MAX_V3_TOTAL_REF_COLUMNS {
+            return Err(corrupt(format!(
+                "cumulative ref_columns {next_total} exceeds cap {MAX_V3_TOTAL_REF_COLUMNS}"
+            )));
+        }
+        budget.charge_items(rc_cnt, std::mem::size_of::<String>(), "col.ref_columns")?;
+        *total_ref_columns = next_total;
+        let mut rcs = Vec::with_capacity(rc_cnt);
+        for _ in 0..rc_cnt {
+            let sid = cur.read_varint_u32()?;
+            rcs.push(budget.clone_string(resolve_string(strings, sid)?, "col.ref_columns")?);
+        }
+        rcs
+    } else {
+        Vec::new()
+    };
 
     Ok(ColumnChunkMeta {
         codec,
@@ -2761,6 +2902,7 @@ fn read_column_chunk_hydrated(
         uncompressed_len,
         has_msg_eq_raw: (flags & COL_FLAG_MSG_EQ_RAW) != 0,
         has_uid_eq_id: (flags & COL_FLAG_UID_EQ_ID) != 0,
+        has_time_eq_event_time: (flags & COL_FLAG_TIME_EQ_EVENT_TIME) != 0,
         is_polymorphic: (flags & COL_FLAG_POLYMORPHIC) != 0,
         mini_chunks,
         fsst_sym_table,
@@ -2771,6 +2913,7 @@ fn read_column_chunk_hydrated(
         max_u64,
         small_int_mask,
         null_count,
+        ref_columns,
     })
 }
 
@@ -2989,6 +3132,7 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
     let mut super_blocks = Vec::new();
     let mut stripe_source_type_ids = Vec::new();
     let mut id_ranges = Vec::new();
+    let mut col_ref_column_ids = Vec::new();
     let mut total_id_ranges = 0usize;
     let mut total_columns = 0usize;
     let mut total_mini_blocks = 0usize;
@@ -2996,7 +3140,10 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
     let mut total_arrays = 0usize;
 
     let read_flat_chunk =
-        |cur: &mut ByteCursor<'_>, mini_chunks: &mut Vec<MiniChunkMeta>| -> Result<V3ColumnChunk> {
+        |cur: &mut ByteCursor<'_>,
+         mini_chunks: &mut Vec<MiniChunkMeta>,
+         col_ref_column_ids: &mut Vec<u32>|
+         -> Result<V3ColumnChunk> {
             let flags = cur.read_u16()?;
             if strict_rev1 && (flags & !COL_FLAGS_KNOWN_MASK) != 0 {
                 return Err(corrupt(format!(
@@ -3071,6 +3218,31 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
             } else {
                 None
             };
+            let ref_columns = if (flags & COL_FLAG_REF_COLUMNS) != 0 {
+                let rc_cnt = cur.read_checked_count(
+                    "ref_columns",
+                    MAX_V3_REF_COLUMNS_PER_COL,
+                    MIN_BYTES_REF_COL,
+                )?;
+                let next_total = col_ref_column_ids
+                    .len()
+                    .checked_add(rc_cnt)
+                    .ok_or_else(|| corrupt("total ref_columns overflow"))?;
+                if next_total > MAX_V3_TOTAL_REF_COLUMNS {
+                    return Err(corrupt("total ref_columns exceeds CF4 cap"));
+                }
+                let start = col_ref_column_ids.len() as u32;
+                col_ref_column_ids.reserve(rc_cnt);
+                for _ in 0..rc_cnt {
+                    col_ref_column_ids.push(check_str(cur.read_varint_u32()?)?);
+                }
+                FlatSpan {
+                    start,
+                    len: rc_cnt as u32,
+                }
+            } else {
+                FlatSpan::default()
+            };
 
             Ok(V3ColumnChunk {
                 codec,
@@ -3087,6 +3259,7 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
                 max_u64,
                 small_int_mask,
                 null_count,
+                ref_columns,
             })
         };
 
@@ -3244,7 +3417,7 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
                 if !seen_cols.insert(resolve_string(&strings, name_id)?) {
                     return Err(corrupt("duplicate column key in stripe.columns"));
                 }
-                let chunk = read_flat_chunk(&mut cur, &mut mini_chunks)?;
+                let chunk = read_flat_chunk(&mut cur, &mut mini_chunks, &mut col_ref_column_ids)?;
                 stripe_columns.push(V3NamedColumn { name_id, chunk });
             }
         }
@@ -3281,7 +3454,11 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
                 let lvl_start = array_level_chunks.len() as u32;
                 array_level_chunks.reserve(lvl_cnt);
                 for _ in 0..lvl_cnt {
-                    array_level_chunks.push(read_flat_chunk(&mut cur, &mut mini_chunks)?);
+                    array_level_chunks.push(read_flat_chunk(
+                        &mut cur,
+                        &mut mini_chunks,
+                        &mut col_ref_column_ids,
+                    )?);
                 }
 
                 let leaf_cnt = cur.read_checked_count(
@@ -3305,7 +3482,8 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
                     if !seen_leaves.insert(resolve_string(&strings, child_id)?) {
                         return Err(corrupt("duplicate leaf column key in array.columns"));
                     }
-                    let chunk = read_flat_chunk(&mut cur, &mut mini_chunks)?;
+                    let chunk =
+                        read_flat_chunk(&mut cur, &mut mini_chunks, &mut col_ref_column_ids)?;
                     array_leaf_columns.push(V3NamedColumn {
                         name_id: child_id,
                         chunk,
@@ -3407,6 +3585,7 @@ pub fn decode_v3_directory(envelope: &[u8]) -> Result<SegV3Directory> {
         super_blocks,
         stripe_source_type_ids,
         id_ranges,
+        col_ref_column_ids,
     })
 }
 
@@ -3723,6 +3902,7 @@ fn decode_v3_inner(
     let mut total_mini_blocks = 0usize;
     let mut total_super_blocks = 0usize;
     let mut total_arrays = 0usize;
+    let mut total_ref_columns = 0usize;
 
     for _ in 0..n_stripes {
         let s_flags = cur.read_u8()?;
@@ -3922,9 +4102,11 @@ fn decode_v3_inner(
             )?;
             let cm = read_column_chunk_hydrated(
                 &mut cur,
+                &strings,
                 arena,
                 strict_rev1,
                 &mut total_mini_chunks,
+                &mut total_ref_columns,
                 &mut budget,
             )?;
             if columns.insert(key, cm).is_some() {
@@ -3975,9 +4157,11 @@ fn decode_v3_inner(
             for _ in 0..lvl_cnt {
                 level_offset_chunks.push(read_column_chunk_hydrated(
                     &mut cur,
+                    &strings,
                     arena,
                     strict_rev1,
                     &mut total_mini_chunks,
+                    &mut total_ref_columns,
                     &mut budget,
                 )?);
             }
@@ -4008,9 +4192,11 @@ fn decode_v3_inner(
                 )?;
                 let cm = read_column_chunk_hydrated(
                     &mut cur,
+                    &strings,
                     arena,
                     strict_rev1,
                     &mut total_mini_chunks,
+                    &mut total_ref_columns,
                     &mut budget,
                 )?;
                 if child_cols.insert(ck, cm).is_some() {
@@ -4174,6 +4360,7 @@ mod tests {
                     uncompressed_len: 44_000,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: (0..4)
                         .map(|m| MiniChunkMeta {
@@ -4194,6 +4381,7 @@ mod tests {
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 },
             );
             columns.insert(
@@ -4206,6 +4394,7 @@ mod tests {
                     uncompressed_len: 1024,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -4216,6 +4405,7 @@ mod tests {
                     max_u64: Some(encode_i64_ordered(2)),
                     small_int_mask: Some((1u64 << 1) | (1u64 << 2)),
                     null_count: Some(0),
+                    ref_columns: Vec::new(),
                 },
             );
             columns.insert(
@@ -4228,6 +4418,7 @@ mod tests {
                     uncompressed_len: 8000,
                     has_msg_eq_raw: true,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: true,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -4238,6 +4429,7 @@ mod tests {
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 },
             );
             columns.insert(
@@ -4250,6 +4442,7 @@ mod tests {
                     uncompressed_len: 128,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: true,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -4260,6 +4453,7 @@ mod tests {
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 },
             );
 
@@ -4274,6 +4468,7 @@ mod tests {
                     uncompressed_len: 4096,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -4284,6 +4479,7 @@ mod tests {
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 },
             );
             let mut arrays = BTreeMap::new();
@@ -4299,6 +4495,7 @@ mod tests {
                         uncompressed_len: 1024,
                         has_msg_eq_raw: false,
                         has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
                         is_polymorphic: false,
                         mini_chunks: Vec::new(),
                         fsst_sym_table: Vec::new(),
@@ -4309,6 +4506,7 @@ mod tests {
                         max_u64: None,
                         small_int_mask: None,
                         null_count: None,
+                        ref_columns: Vec::new(),
                     }],
                     columns: arr_cols,
                 },
@@ -4761,14 +4959,15 @@ mod tests {
             Err(StorageError::Corrupt { .. })
         ));
 
-        // 13. Trailing unexpected bytes in rev-1 body -> Corrupt; in rev-2 with min_reader_rev=1 -> accepted!
+        // 13. Trailing unexpected bytes in known-rev body -> Corrupt; in future rev (`SEG3_READER_REVISION + 1`)
+        // with `min_reader_rev=1` -> accepted!
         let valid_dir = SegV3Directory::from_footer(&orig).unwrap();
         let mut body_with_extra = valid_dir.encode_body().unwrap();
         body_with_extra.extend_from_slice(b"future_optional_tlv");
-        let env_rev1_trailing = wrap_synthetic_v3_envelope(
+        let env_known_trailing = wrap_synthetic_v3_envelope(
             3,
             1,
-            1,
+            SEG3_READER_REVISION,
             0,
             &valid_dir.blob_arena,
             valid_dir.blob_arena.len() as u32,
@@ -4776,22 +4975,23 @@ mod tests {
             body_with_extra.len() as u32,
         );
         assert!(matches!(
-            decode_v3_footer(&env_rev1_trailing),
+            decode_v3_footer(&env_known_trailing),
             Err(StorageError::Corrupt { .. })
         ));
-        let env_rev2_additive = wrap_synthetic_v3_envelope(
+        let future_rev = SEG3_READER_REVISION + 1;
+        let env_future_additive = wrap_synthetic_v3_envelope(
             3,
             1,
-            2,
+            future_rev,
             0,
             &valid_dir.blob_arena,
             valid_dir.blob_arena.len() as u32,
             &body_with_extra,
             body_with_extra.len() as u32,
         );
-        let decoded_rev2 = decode_v3_footer(&env_rev2_additive).unwrap();
-        assert_eq!(decoded_rev2.writer_revision, 2);
-        assert_eq!(decoded_rev2.stripes.len(), orig.stripes.len());
+        let decoded_future = decode_v3_footer(&env_future_additive).unwrap();
+        assert_eq!(decoded_future.writer_revision, future_rev);
+        assert_eq!(decoded_future.stripes.len(), orig.stripes.len());
 
         // 14. Seeded deterministic fuzz over 200 random mutations of the valid v3 envelope -> 0 panics!
         let mut rng: u64 = 0x5EED_C0DE_1337_BEEF;
@@ -4884,6 +5084,7 @@ mod tests {
                         uncompressed_len: 1024,
                         has_msg_eq_raw: false,
                         has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
                         is_polymorphic: false,
                         mini_chunks: Vec::new(),
                         fsst_sym_table: Vec::new(),
@@ -4894,6 +5095,7 @@ mod tests {
                         max_u64: None,
                         small_int_mask: None,
                         null_count: None,
+                        ref_columns: Vec::new(),
                     },
                 );
             }
@@ -4971,6 +5173,7 @@ mod tests {
                 max_u64: None,
                 small_int_mask: None,
                 null_count: None,
+                ref_columns: FlatSpan::default(),
             };
             for i in 0..64u32 {
                 let name_id = dir.strings.len() as u32;
@@ -5332,6 +5535,7 @@ mod tests {
             let dec_col2 = &dec2.stripes[0].columns[&target_name];
             assert!(dec_col2.has_msg_eq_raw);
             assert!(dec_col2.has_uid_eq_id);
+            assert!(dec_col2.has_time_eq_event_time);
             assert!(dec_col2.is_polymorphic);
             assert!(dec_col2.is_super_chunked);
             assert!(dec_col2.mini_chunks.is_empty());

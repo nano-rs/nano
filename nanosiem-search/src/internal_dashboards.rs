@@ -637,6 +637,7 @@ async fn execute_internal_panel(
             display_type: None,
             column_order: (!sql_resp.columns.is_empty()).then_some(sql_resp.columns),
             truncated: sql_truncated,
+            deep_scan: None,
         };
         nanosiem_core::search::external_executor::redact_search_response_for_tenant(
             &mut resp,
@@ -968,6 +969,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let open = ScopeSet::unrestricted();
         let denied = ScopeSet::from_denied(["hr_payroll".to_string()].into_iter().collect());
@@ -1105,6 +1107,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             }),
             sql_query: None,
             time_range: tr.clone(),

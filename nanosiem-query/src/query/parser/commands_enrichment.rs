@@ -662,6 +662,7 @@ pub(super) fn cloud_command(input: &str) -> ParseResult<'_, Command> {
     let mut remaining = input;
     let mut group_by: Option<CloudGroupBy> = None;
     let mut show_mfa = false;
+    let mut provider: Option<String> = None;
     let mut principal: Option<String> = None;
     let mut account: Option<String> = None;
     let mut positional_consumed = false;
@@ -694,6 +695,14 @@ pub(super) fn cloud_command(input: &str) -> ParseResult<'_, Command> {
         {
             let (input, val) = field_name(input)?;
             show_mfa = val.to_lowercase() == "true";
+            remaining = input;
+        } else if let Ok((input, _)) =
+            tag_no_case::<_, _, nom::error::Error<&str>>("provider=").parse(remaining)
+        {
+            let (input, val) = alt((quoted_string, unquoted_string)).parse(input)?;
+            if !val.is_empty() {
+                provider = Some(val.to_string());
+            }
             remaining = input;
         } else if let Ok((input, _)) =
             tag_no_case::<_, _, nom::error::Error<&str>>("principal=").parse(remaining)
@@ -760,6 +769,7 @@ pub(super) fn cloud_command(input: &str) -> ParseResult<'_, Command> {
         Command::Cloud {
             group_by: group_by.unwrap_or_default(),
             show_mfa,
+            provider,
             principal,
             account,
         },

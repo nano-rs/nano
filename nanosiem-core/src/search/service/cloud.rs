@@ -403,6 +403,24 @@ impl SearchService {
             }
         }
 
+        // NAN-6524: exclude internal nano SIEM audit rows (`source_type="audit"` /
+        // `cloud.provider="nano"`) from `| cloud` and `cloud-events` unless the caller
+        // explicitly targeted them in the base query or `provider=nano`.
+        let (stage_provider, _) = super::cloud_overview::extract_cloud_stage_scope(Some(query_str));
+        let include_internal_audit = super::cloud_overview::query_explicitly_targets_audit(
+            Some(query_str),
+            stage_provider.as_deref(),
+        );
+        let sql = if !include_internal_audit {
+            let mut excl = vec!["lower(source_type) != 'audit'".to_string()];
+            if let Some(prov_col) = self.active_profile.udm_column_sql("cloud_provider") {
+                excl.push(format!("lower({prov_col}) != 'nano'"));
+            }
+            format!("SELECT * FROM ({sql}) WHERE {}", excl.join(" AND "))
+        } else {
+            sql
+        };
+
         Ok(format!("cloud_base AS ({})", sql))
     }
 
@@ -431,14 +449,16 @@ impl SearchService {
     ) -> Result<Vec<serde_json::Value>, SearchError> {
         use serde_json::json;
 
+        let deep_scan = self.allow_deep_scan;
+        let max_hours = super::deep_scan::cloud_view_max_hours(deep_scan);
         // Backstop only (NAN-2022): the `/api/search` path clamps the window end-anchored
         // upstream (core_search) before calling this, so a wide range never reaches here in
         // practice. Kept as defense-in-depth for any future direct caller.
-        let max_secs = Self::MAX_CLOUD_VIEW_HOURS * 3600;
+        let max_secs = max_hours * 3600;
         if (time_range.end - time_range.start).num_seconds() > max_secs {
             return Err(SearchError::SqlValidationError(format!(
                 "Cloud view queries are limited to {}h. Reduce your time range — cloud view runs heavy faceted aggregation across the full window and is meant for focused investigation, not bulk scans.",
-                Self::MAX_CLOUD_VIEW_HOURS
+                max_hours
             )));
         }
 
@@ -856,11 +876,19 @@ impl SearchService {
         }
 
         // Build response
+        let (stage_provider, stage_account) =
+            super::cloud_overview::extract_cloud_stage_scope(Some(cleaned_query));
+        let effective_provider = cloud_info.provider.clone().or(stage_provider);
+        let effective_account = cloud_info
+            .account
+            .clone()
+            .or(stage_account);
         let mut cloud_view = json!({
             "_display_type": "cloud",
             "_cloud_group_by": cloud_info.group_by.as_str(),
             "_cloud_principal": cloud_info.principal,
-            "_cloud_account": cloud_info.account,
+            "_cloud_account": effective_account,
+            "_cloud_provider": effective_provider,
             "_cloud_summary": summary,
             "_cloud_events": events,
             "_cloud_pagination": {
@@ -879,6 +907,57 @@ impl SearchService {
 
         if !user_activity.is_empty() {
             cloud_view["_cloud_user_activity"] = json!(user_activity);
+        }
+
+        // NAN-6510: on opt-in async deep_scan jobs, pre-compute and embed the full
+        // cloud dossier (when principal-scoped) or cloud overview over the lifted
+        // deep-scan window so the UI hydrates immediately without re-clamping.
+        // Propagate errors so cancelled / timed-out / OOM deep scans never return
+        // `deep_scan: true` with a silently missing payload.
+        if deep_scan {
+            let principal = cloud_info
+                .principal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(principal) = principal {
+                let empty_facets = super::cloud_dossier::CloudDossierFacetFilters::default();
+                let dossier = crate::search::view_memory::scoped_if_absent(
+                    "cloud_dossier",
+                    self.query_cloud_dossier(
+                        principal,
+                        effective_account.as_deref(),
+                        effective_provider.as_deref(),
+                        Some(cleaned_query),
+                        &empty_facets,
+                        time_range,
+                        scope,
+                    ),
+                )
+                .await?;
+                cloud_view["_cloud_dossier"] = serde_json::to_value(dossier).map_err(|e| {
+                    SearchError::SqlGenError(format!("Failed to serialize deep_scan cloud dossier: {e}"))
+                })?;
+            } else {
+                let overview = crate::search::view_memory::scoped_if_absent(
+                    "cloud_overview",
+                    self.query_cloud_overview(
+                        effective_provider.as_deref(),
+                        effective_account.as_deref(),
+                        Some(cleaned_query),
+                        time_range,
+                        scope,
+                    ),
+                )
+                .await?;
+                cloud_view["_cloud_overview"] = serde_json::to_value(overview).map_err(|e| {
+                    SearchError::SqlGenError(format!("Failed to serialize deep_scan cloud overview: {e}"))
+                })?;
+                // Fable P0-1: stamp whether signal anomalies/alerts were eligible under
+                // the execution scope so post-run `detections:view` revocation fails closed
+                // on background job reads without blocking signal-free deep scans.
+                cloud_view["_cloud_signals_included"] = json!(!scope.signals_denied());
+            }
         }
 
         tracing::info!(

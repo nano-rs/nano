@@ -344,6 +344,55 @@ impl AppState {
             }));
         }
 
+        // NAN-6532: Open-core zero-LLM cross-family entity fusion worker (5s tick while awake).
+        // Runs on BOTH ClickHouse (`signals` + `ocsf_logs` findings) and NanoStore
+        // (`nanostore_tier0_signals` + `nanostore_findings_outbox`) across all tiers.
+        {
+            let fusion_cfg = nanosiem_core::fusion::FusionWorkerConfig::from_env();
+            let backend = if self.nano_ocsf.is_some() {
+                nanosiem_core::fusion::FusionBackend::NanoStore {
+                    pool: self.pool.clone(),
+                }
+            } else {
+                nanosiem_core::fusion::FusionBackend::ClickHouse {
+                    dual_pool: self.dual_pool.clone(),
+                }
+            };
+            #[allow(unused_mut)]
+            let mut fusion_worker = nanosiem_core::fusion::EntityFusionWorker::new(
+                backend,
+                self.pool.clone(),
+                fusion_cfg.clone(),
+            )
+            .with_search_service(self.user_search_service.clone())
+            .with_leader_fence(self.leader_fence.clone());
+
+            #[cfg(feature = "enterprise")]
+            {
+                let case_grouping = super::schedulers::licensed_case_grouping_hook(
+                    nanosiem_enterprise::cases::case_grouping_hook(
+                        self.pool.clone(),
+                        self.dual_pool.clone(),
+                        self.shadow_investigation_service.clone(),
+                    ),
+                    self.license_status.clone(),
+                    self.detection_service.case_storm_breaker().clone(),
+                    self.pool.clone(),
+                    "entity_fusion_worker",
+                );
+                fusion_worker = fusion_worker.with_case_grouping(case_grouping);
+            }
+
+            tracing::info!(
+                node_id = %self.node_id,
+                mode = fusion_cfg.mode.as_str(),
+                tick_secs = fusion_cfg.tick_interval_secs,
+                backend = if self.nano_ocsf.is_some() { "nanostore" } else { "clickhouse" },
+                "Zero-LLM entity fusion worker started (leader-only, fenced)"
+            );
+            handles.push(fusion_worker.start(self.shutdown_token()));
+        }
+
         // Health monitoring can create notifications and perform paid AI
         // connectivity checks. Keep the entire check + transactional notify
         // path under leadership so replicas do not duplicate external work.

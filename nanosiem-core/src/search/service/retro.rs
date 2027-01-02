@@ -49,9 +49,6 @@ const RETRO_PREVALENCE_WINDOW_HOURS: i64 = 24;
 /// Default page size for list/pivot rollups.
 const RETRO_PAGE_SIZE: usize = 50;
 
-/// Hard cap on indicators expanded from a feed/list before aggregation.
-const RETRO_MAX_INDICATORS: usize = 1_000;
-
 /// Sample cap on indicator values surfaced per pivot row.
 const RETRO_PIVOT_INDICATOR_SAMPLE: usize = 8;
 
@@ -251,24 +248,27 @@ fn coalesce_identity_expr(profile: &dyn SchemaProfile, legs: &[(&str, bool)]) ->
 impl SearchService {
     /// Resolve the literal indicator set for a retro plan, pulling feed-sourced
     /// indicators from `custom_enrichment_results` when the term is a feed. The
-    /// returned list is lowercased + de-duplicated + capped.
+    /// returned list is lowercased + de-duplicated + capped; returns `(indicators, truncated)`.
     async fn resolve_retro_indicators(
         &self,
         plan: &RetroPlan,
-    ) -> Result<Vec<String>, SearchError> {
+        max_indicators: usize,
+    ) -> Result<(Vec<String>, bool), SearchError> {
         if !plan.values.is_empty() {
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
+            let mut truncated = false;
             for v in &plan.values {
                 let lv = v.to_lowercase();
                 if seen.insert(lv.clone()) {
+                    if out.len() >= max_indicators {
+                        truncated = true;
+                        break;
+                    }
                     out.push(lv);
                 }
-                if out.len() >= RETRO_MAX_INDICATORS {
-                    break;
-                }
             }
-            return Ok(out);
+            return Ok((out, truncated));
         }
 
         // Lookup-sourced (NAN-1581 Phase 6): pull indicator values from the named
@@ -282,47 +282,58 @@ impl SearchService {
             .await?;
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
+            let mut truncated = false;
             for v in resolved {
                 let lv = v.to_lowercase();
                 if !lv.is_empty() && seen.insert(lv.clone()) {
+                    if out.len() >= max_indicators {
+                        truncated = true;
+                        break;
+                    }
                     out.push(lv);
                 }
-                if out.len() >= RETRO_MAX_INDICATORS {
-                    break;
-                }
             }
-            return Ok(out);
+            return Ok((out, truncated));
         }
 
         // Feed-sourced: pull the indicator set from custom_enrichment_results.
         let feed = match &plan.feed {
             Some(f) => f,
-            None => return Ok(Vec::new()),
+            None => return Ok((Vec::new(), false)),
         };
         let clickhouse = match &self.ch_client {
             Some(ch) => ch,
-            None => return Ok(Vec::new()),
+            None => return Ok((Vec::new(), false)),
         };
 
+        let probe_limit = max_indicators.saturating_add(1);
         let sql = format!(
             "{} LIMIT {}",
             // Route the IOC feed subquery's source through the `_distributed`
             // wrapper on clusters (completeness across shards); single-node emits
             // the local name unchanged.
             ioc_feed_indicator_subquery(feed, self.table_names.is_clustered()),
-            RETRO_MAX_INDICATORS
+            probe_limit
         );
         match clickhouse.query(&sql).fetch_all::<String>().await {
             Ok(rows) => {
                 let mut seen = std::collections::HashSet::new();
-                Ok(rows
-                    .into_iter()
-                    .filter(|v| !v.is_empty() && seen.insert(v.clone()))
-                    .collect())
+                let mut out = Vec::new();
+                let mut truncated = false;
+                for v in rows {
+                    if !v.is_empty() && seen.insert(v.clone()) {
+                        if out.len() >= max_indicators {
+                            truncated = true;
+                            break;
+                        }
+                        out.push(v);
+                    }
+                }
+                Ok((out, truncated))
             }
             Err(e) => {
                 tracing::warn!("Retro feed indicator resolution failed: {}", e);
-                Ok(Vec::new())
+                Ok((Vec::new(), false))
             }
         }
     }
@@ -433,6 +444,15 @@ impl SearchService {
         req: RetroRequest,
         scope: &ScopeSet,
     ) -> Result<RetroResponse, SearchError> {
+        self.build_retro_view_with_caps(req, scope, false).await
+    }
+
+    pub(crate) async fn build_retro_view_with_caps(
+        &self,
+        req: RetroRequest,
+        scope: &ScopeSet,
+        deep_scan: bool,
+    ) -> Result<RetroResponse, SearchError> {
         req.time_range.validate()?;
 
         let (cleaned_query, _earliest, _latest) = super::extract_time_bounds(&req.query)?;
@@ -470,7 +490,9 @@ impl SearchService {
             req.time_range.start,
             req.time_range.end,
         ));
-        let indicators = self.resolve_retro_indicators(&plan).await?;
+        let max_indicators = super::deep_scan::retro_max_indicators(deep_scan);
+        let (indicators, indicators_truncated) =
+            self.resolve_retro_indicators(&plan, max_indicators).await?;
 
         // NAN-1801: render the deny-set ONCE; every logs scan below ANDs it.
         // The indicator-set resolution above is deliberately NOT scoped — it
@@ -522,6 +544,35 @@ impl SearchService {
         // it carries the caller's deny list — redact it for this caller.
         response.map(|mut r| {
             r.generated_sql = r.generated_sql.map(|s| s.redacted_for(scope));
+            if deep_scan {
+                r.deep_scan = Some(true);
+            }
+            if indicators_truncated {
+                r.indicators_truncated = Some(true);
+                r.partial = Some(true);
+                let msg = if deep_scan {
+                    format!(
+                        "Retro full scan reached the {max_indicators}-indicator safety ceiling; additional indicators were not searched"
+                    )
+                } else {
+                    format!(
+                        "Hunted only the first {max_indicators} indicators (more indicators available)"
+                    )
+                };
+                r.warnings
+                    .get_or_insert_with(Vec::new)
+                    .push(QueryWarningOutput {
+                        severity: "warning".to_string(),
+                        code: "RETRO_INDICATORS_TRUNCATED".to_string(),
+                        message: msg,
+                        suggestion: Some(
+                            "Split the indicator list into smaller hunts".to_string(),
+                        ),
+                        impact: Some(
+                            "Additional indicators beyond the cap were not searched".to_string(),
+                        ),
+                    });
+            }
             r
         })
     }
@@ -608,6 +659,7 @@ impl SearchService {
             rows_truncated: None,
             partial: None,
             warnings: None,
+            deep_scan: None,
         })
     }
 
@@ -836,6 +888,7 @@ impl SearchService {
             rows_truncated: None,
             partial: None,
             warnings: None,
+            deep_scan: None,
         })
     }
 
@@ -940,6 +993,7 @@ impl SearchService {
             rows_truncated: None,
             partial: None,
             warnings: None,
+            deep_scan: None,
         })
     }
 

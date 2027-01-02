@@ -3832,9 +3832,10 @@ pub fn execute_duckdb_pushdown(
 
 /// Execution resource lane isolating reserved Priority 0 detection/scorer queries
 /// (`priority0_duckdb_concurrency_gate` + `priority0_duckdb_pool`), short interactive
-/// console searches (`512MB` RAM + `global_duckdb_concurrency_gate`), and background /
-/// OOM-escalated long-haul searches (`2GB` RAM + `12GiB` NVMe spill +
-/// `heavy_duckdb_concurrency_gate`).
+/// console searches (`512MB` RAM + `global_duckdb_concurrency_gate`), synchronous
+/// background queries (`512MB` RAM + `heavy_duckdb_concurrency_gate` + `heavy_duckdb_pool`,
+/// NEVER stealing Interactive DuckDB permits — NAN-6531), and OOM-escalated / durable
+/// long-haul searches (`2GB` RAM + `12GiB` NVMe spill + `heavy_duckdb_concurrency_gate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchLane {
     /// Reserved Priority 0 lane for scheduled Tier-1 detections, tuning scorers,
@@ -3843,6 +3844,12 @@ pub enum SearchLane {
     Priority0,
     #[default]
     Interactive,
+    /// Dedicated background DuckDB lane for synchronous background queries (hunts,
+    /// detection trips, sensors, correlator, `QueryClass::Agent`). Keeps bounded
+    /// interactive RAM (`512MB` default) and bounded scratch while strictly routing
+    /// onto `heavy_duckdb_concurrency_gate()` / `heavy_duckdb_pool()` so background
+    /// traffic can NEVER acquire an Interactive DuckDB permit (NAN-6531).
+    Background,
     HeavyLongHaul,
 }
 
@@ -3852,29 +3859,29 @@ impl SearchLane {
         match self {
             Self::Priority0 => super::lanes::priority0_duckdb_concurrency_gate(),
             Self::Interactive => global_duckdb_concurrency_gate(),
-            Self::HeavyLongHaul => heavy_duckdb_concurrency_gate(),
+            Self::Background | Self::HeavyLongHaul => heavy_duckdb_concurrency_gate(),
         }
     }
 
     /// Return the reusable [`DuckDbConnectionPool`] bound to this execution lane
-    /// (strictly separating Priority0, Interactive, and HeavyLongHaul DuckDB configs!).
+    /// (strictly separating Priority0, Interactive, and Background/HeavyLongHaul DuckDB pools!).
     pub fn duckdb_pool(self) -> &'static DuckDbConnectionPool {
         match self {
             Self::Priority0 => super::lanes::priority0_duckdb_pool(),
             Self::Interactive => interactive_duckdb_pool(),
-            Self::HeavyLongHaul => heavy_duckdb_pool(),
+            Self::Background | Self::HeavyLongHaul => heavy_duckdb_pool(),
         }
     }
 
     /// Return the cold Parquet [`DuckDbConnectionPool`] bound to this execution lane,
-    /// keeping `Priority0` and `HeavyLongHaul` isolated from `cold_parquet_duckdb_pool()`
-    /// so heavy `bg_duckdb_memory_limit` connections never pollute the interactive cold pool
-    /// (Carbon #480 #2).
+    /// keeping `Priority0`, `Background`, and `HeavyLongHaul` isolated from
+    /// `cold_parquet_duckdb_pool()` so background or heavy connections never pollute
+    /// the interactive cold pool (Carbon #480 #2, NAN-6531).
     pub(crate) fn cold_parquet_pool(self) -> &'static DuckDbConnectionPool {
         match self {
             Self::Priority0 => super::lanes::priority0_duckdb_pool(),
             Self::Interactive => cold_parquet_duckdb_pool(),
-            Self::HeavyLongHaul => heavy_duckdb_pool(),
+            Self::Background | Self::HeavyLongHaul => heavy_duckdb_pool(),
         }
     }
 }
@@ -4570,14 +4577,29 @@ fn decode_hot_stripe_task_with_row_addr_seg(
     let s_dir = &seg.footer().stripes[task.stripe_idx as usize];
     let proven_true = pushdown_stripe_filter_proven_true(scan_filter, seg, s_dir);
 
-    // Stripe BinaryFuse8 pruning (skipped when header metadata already proves every row matches!).
+    // Stripe `id_filter` (0-I/O) + BinaryFuse8 pruning (skipped when header metadata already
+    // proves every row matches!).
     if !proven_true {
+        let pruning_cf = compiled_filter.pruning_compiled();
+        let seg_may_spill = seg.may_have_spilled_root_columns();
+        if !pruning_cf.may_match_stripe_id_filter_zero_io(seg, s_dir, seg_may_spill) {
+            if let Some(t) = telemetry {
+                t.record_stripe(0, 0);
+            }
+            return Ok(HotStripeDecodeOutcome::Pruned);
+        }
         if let Ok(filters) = seg.read_stripe_filters(s_dir.stripe_idx) {
-            let may_hit = nano_spool::query::filter_eval::eval_stripe_pruning_with_schema(
+            let may_hit = nano_spool::query::filter_eval::eval_stripe_pruning_with_schema_for_segment(
                 s_dir,
-                compiled_filter.pruning_compiled(),
+                pruning_cf,
                 &filters,
                 seg.trigram_index_version(),
+                seg_may_spill,
+            ) && pruning_cf.may_match_stripe_id_filter_with_filters(
+                seg,
+                s_dir,
+                &filters,
+                seg_may_spill,
             );
             if !may_hit {
                 if let Some(t) = telemetry {
@@ -7394,14 +7416,29 @@ fn scan_hot_stripe_raw_pass1(
         });
     }
 
-    // Stripe BinaryFuse8 pruning (skipped when header metadata already proves every row matches).
+    // Stripe `id_filter` (0-I/O) + BinaryFuse8 pruning (skipped when header metadata already
+    // proves every row matches).
     if !proven_true {
+        let pruning_cf = compiled_filter.pruning_compiled();
+        let seg_may_spill = seg.may_have_spilled_root_columns();
+        if !pruning_cf.may_match_stripe_id_filter_zero_io(seg, s_dir, seg_may_spill) {
+            if let Some(t) = telemetry {
+                t.record_stripe(0, 0);
+            }
+            return Ok(FedHotPass1Outcome::Pruned);
+        }
         if let Ok(filters) = seg.read_stripe_filters(s_dir.stripe_idx) {
-            let may_hit = nano_spool::query::filter_eval::eval_stripe_pruning_with_schema(
+            let may_hit = nano_spool::query::filter_eval::eval_stripe_pruning_with_schema_for_segment(
                 s_dir,
-                compiled_filter.pruning_compiled(),
+                pruning_cf,
                 &filters,
                 seg.trigram_index_version(),
+                seg_may_spill,
+            ) && pruning_cf.may_match_stripe_id_filter_with_filters(
+                seg,
+                s_dir,
+                &filters,
+                seg_may_spill,
             );
             if !may_hit {
                 if let Some(t) = telemetry {
@@ -21014,6 +21051,7 @@ mod tests {
                             async_mode: false,
                             priority: None,
                             dataset: None,
+                            deep_scan: None,
                         },
                         &scope,
                     )

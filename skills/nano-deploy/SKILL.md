@@ -165,6 +165,7 @@ Pick the path, then follow that reference step by step:
 | 3-node HA (ClickHouse Compose role split) | [references/multi-node-ha.md](references/multi-node-ha.md) |
 | No single point of failure (6+ hosts, any one may die) | [references/full-ha.md](references/full-ha.md) |
 | PostgreSQL + Valkey failover (2-3 postgres hosts) | [references/postgres-ha.md](references/postgres-ha.md) |
+| Oracle Cloud: Arm VM or OKE | [references/cloud-oci.md](references/cloud-oci.md) |
 | Kubernetes (ClickHouse Helm) | [references/helm.md](references/helm.md) |
 | N VMs, full HA (existing VMs, or AWS, Azure, GCP) | [references/cloud-vm.md](references/cloud-vm.md); new cloud VMs also [cloud-aws.md](references/cloud-aws.md), [cloud-azure.md](references/cloud-azure.md) or [cloud-gcp.md](references/cloud-gcp.md) |
 

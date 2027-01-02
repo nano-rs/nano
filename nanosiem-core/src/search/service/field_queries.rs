@@ -651,6 +651,7 @@ impl SearchService {
             display_type: Some(DisplayType::Events),
             column_order: None, // UDM field queries don't have column order
             truncated,
+            deep_scan: None,
         })
     }
 

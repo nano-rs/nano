@@ -473,6 +473,7 @@ pub(crate) async fn validate_rewritten_query_inner(
         async_mode: false,
         priority: None,
         dataset: Some("logs".to_string()),
+        deep_scan: None,
     };
 
     let started = Instant::now();

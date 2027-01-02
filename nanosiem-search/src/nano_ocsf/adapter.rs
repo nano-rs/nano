@@ -2162,7 +2162,7 @@ fn collect_object_origin_fields(
     }
 }
 
-fn extract_row_origin_source_types_map(row: &BTreeMap<String, serde_json::Value>) -> Vec<String> {
+pub(crate) fn extract_row_origin_source_types_map(row: &BTreeMap<String, serde_json::Value>) -> Vec<String> {
     let mut out = BTreeSet::new();
     // Canonical OCSF 1.10.0 provenance (`NAN-6085` zero-unmapped signals) FIRST:
     if let Some(v) = row.get("finding_info.data_sources") {
@@ -13046,6 +13046,7 @@ mod tests {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let resp = backend.execute_search(&req, &scope).await.unwrap();
             assert_eq!(resp.results.len(), 1, "expected 1 class_uid group for `{q}`");
@@ -14233,6 +14234,7 @@ mod tests {
             async_mode: false,
             dataset: ds.map(str::to_string),
             priority: None,
+            deep_scan: None,
         };
 
         let unrestricted = ScopeSet::unrestricted();

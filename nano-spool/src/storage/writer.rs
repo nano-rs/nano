@@ -22,11 +22,13 @@
 use crate::storage::dremel::{
     compute_promoted_non_unmapped_paths, compute_shredded_unmapped_paths, encode_stripe,
     ColumnData, ColumnDtype, ColumnValues, PresenceBitmap, PromotedNonUnmapped, Xxh3BuildHasher,
-    COL_ID, MAX_ARRAY_DIR_COLS, UNMAPPED_TAIL_COLUMN,
+    COL_EVENT_TIME_MS, COL_ID, COL_JSON_META, COL_SOURCE_TYPE, COL_SOURCE_TYPE_ID,
+    MAX_ARRAY_DIR_COLS, UNMAPPED_TAIL_COLUMN,
 };
 use crate::storage::filter::{
-    is_legacy_trigram_indexed_path, FuseFilter, StripeFilters, MAX_STRIPE_RAW_TOKEN_KEYS,
-    MAX_STRIPE_TRIGRAM_KEYS, TRIGRAM_INDEX_VERSION_V2,
+    is_legacy_trigram_indexed_path, FuseFilter, StripeFilterBuildOptions, StripeFilters,
+    MAX_STRIPE_RAW_TOKEN_KEYS, MAX_STRIPE_TRIGRAM_KEYS, TRIGRAM_INDEX_VERSION_V1,
+    TRIGRAM_INDEX_VERSION_V2,
 };
 use crate::storage::{
     zstd_decode_stream_bounded, Result, Sha256Hasher, StorageError, DEFAULT_MINI_BLOCK_ROWS,
@@ -274,6 +276,14 @@ fn clamp_json_value(val: &mut Value, max_str_bytes: usize, max_collection_len: u
     changed
 }
 
+/// Sanitize a single record using the exact `single_row_cap` that [`SegmentWriter`] /
+/// [`StreamingSegmentWriter`] will apply, stripping `INTERNAL_TENANT_META_KEY` and clamping
+/// oversized payloads (`> single_row_cap`) BEFORE hashing into a `MultisetRecordDigest` (`P2-1`).
+pub(crate) fn sanitize_record_for_config(rec: &mut OcsfRecord, cfg: &WriterConfig) {
+    rec.strip_internal_tenant_id();
+    let _ = sanitize_oversize_record(rec, segment_single_row_cap(cfg));
+}
+
 /// Guard a single oversized `OcsfRecord` gracefully before stripe encoding so a giant row
 /// (e.g. a 70 MiB `raw_data` or huge array) is safely truncated with explicit provenance markers
 /// (`unmapped._nano_truncated = true`) instead of producing an unreadable `> 64 MiB` chunk.
@@ -346,7 +356,7 @@ pub(crate) const JSONB_IPV4: u8 = 10;
 pub(crate) const JSONB_HEX_LOWER: u8 = 11;
 
 /// Physical compression codec tag per column chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnCodec {
     /// Typed numeric/bool/Fixed16/offsets binary payload + Zstd.
     ZstdBinary,
@@ -364,6 +374,50 @@ pub enum ColumnCodec {
     UnmappedTailZstd,
     /// Self-contained CLP (Compressed Log Processor) template + typed-variable-slot codec + Zstd.
     ClpZstd,
+    /// Adaptive 16-byte fixed-width `_id` codec (`ID16`, `NAN-6527`, self-framed).
+    Fixed16DeltaZstd,
+    /// Byte-exact JSON skeleton + non-JSON template + `COL_REF` codec (`SKR1`, `NAN-6528`, self-framed).
+    SkeletonRefZstd,
+    /// Binary 16-byte RFC 4122 UUID column codec (`UUDZ`, `NAN-6529`, self-framed).
+    UuidZstd,
+    /// Intra-stripe exact/derived clone elision (`CLN1`, `NAN-6529`, self-framed).
+    CloneElision,
+    /// Intra-stripe functional-dependency table elision (`FDE1`, `NAN-6529`, self-framed).
+    FdElision,
+}
+
+impl ColumnCodec {
+    /// Returns `true` for `v2.7.10` codecs that require `min_reader_revision >= 2` (`SEG3`) /
+    /// `>= 4` (`v2`) so `v2.7.9` readers fail closed with `NewerFormat`.
+    #[inline]
+    pub const fn requires_v2710_reader(self) -> bool {
+        matches!(
+            self,
+            Self::Fixed16DeltaZstd
+                | Self::SkeletonRefZstd
+                | Self::UuidZstd
+                | Self::CloneElision
+                | Self::FdElision
+        )
+    }
+
+    /// Returns `true` for codecs whose wire bytes are self-framed (carrying their own magic,
+    /// header, bounds, and internal Zstd compression) rather than wrapped in outer raw Zstd.
+    #[inline]
+    pub const fn is_self_framed(self) -> bool {
+        self.requires_v2710_reader()
+    }
+}
+
+/// Returns `true` iff `m` uses any `v2.7.10` column codec, elision flag, or `ref_columns` metadata.
+#[inline]
+pub(crate) fn column_uses_v2710_features(m: &ColumnChunkMeta) -> bool {
+    m.has_time_eq_event_time
+        || m.codec.requires_v2710_reader()
+        || !m.ref_columns.is_empty()
+        || m.mini_chunks
+            .iter()
+            .any(|mc| mc.codec.requires_v2710_reader())
 }
 
 /// Sub-stripe 256-row mini-chunk descriptor for heavy or hunt columns.
@@ -655,6 +709,10 @@ pub struct ColumnChunkMeta {
     pub has_msg_eq_raw: bool,
     /// True if this `metadata.uid` column uses 1-bit `uid_eq_id` elision referencing `_id` (`UUIDv8`).
     pub has_uid_eq_id: bool,
+    /// True if this `"time"` (`Int64`) column uses 1-bit `time_eq_event_time` elision referencing
+    /// `_event_time_ms` (keeping `_event_time_ms` intact and reconstructing identical `"time"` on read).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_time_eq_event_time: bool,
     /// True if this column encodes per-cell `JTYPE_*` polymorphic tags (`0 B` when false).
     #[serde(default)]
     pub is_polymorphic: bool,
@@ -701,6 +759,12 @@ pub struct ColumnChunkMeta {
     /// or non-zone-mapped columns). Enables sound `Neq` / `Eq("")` pruning ONLY when `Some(0)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub null_count: Option<u32>,
+    /// Referenced same-stripe dependency column paths:
+    /// - `CloneElision`: `[source_col]` (len == 1, strictly physical un-elided source).
+    /// - `FdElision`: `[key_col]` (len == 1, strictly physical `Int64` key column).
+    /// - `SkeletonRefZstd`: union of `ColRefTable::paths` across the chunk(s) for 1-GET prefetch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_columns: Vec<String>,
 }
 
 /// Directory entry for one nested array-of-structs (or array-of-primitives) in a stripe.
@@ -859,9 +923,11 @@ pub struct SegmentFooter {
     /// (`None` on legacy segments).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seg_raw_filter_xxh3_64: Option<u64>,
-    /// Trigram index schema version for per-stripe `trigram_filter` (`0` = legacy segments
-    /// indexing ONLY the 13 `LEGACY_TRIGRAM_HUNT_PATHS`; `2` = ALL string leaves + extended
-    /// `TRIGRAM_HUNT_PATHS` + `Keyword` trigram pruning, with `MatchAll` cap fallback).
+    /// Trigram index schema version for per-stripe `trigram_filter`:
+    /// - `0`: legacy segments indexing ONLY the 13 `LEGACY_TRIGRAM_HUNT_PATHS`
+    /// - `1`: L2/cold filter-diet segments indexing the 19 extended `TRIGRAM_HUNT_PATHS` (+ compat
+    ///   aliases) — N-1 safe on `v2.7.9` readers (`1 < 2` falls back to 13 legacy paths, 0% FN!)
+    /// - `2`: hot L0/L1 segments indexing ALL string leaves + `Keyword` trigrams (with `MatchAll` cap)
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub trigram_index_version: u8,
     /// Per-stripe `xxh3_64` payload checksums indexed by `stripe_idx` (mirrors
@@ -916,6 +982,13 @@ impl SegmentFooter {
 /// statistic has no meaning for a text column, so older readers ignore it.
 const ARRAYS_AS_JSON_MARK: u64 = 1 << 63;
 
+/// Set as `small_int_mask` of `metadata.uid` in a stripe where `has_uid_eq_id == true` AND
+/// **100%** of present `metadata.uid` rows match canonical `UUIDv8(_id)` (zero non-elided vendor
+/// UID strings). That statistic has no meaning for a `String` column, so older `v2.7.9` readers
+/// ignore it cleanly, while `v2.7.10+` readers prune `metadata.uid = "<uuid>"` via `id_filter` /
+/// `id_ranges` in 0 I/O without loading `StripeFilters`.
+pub(crate) const ALL_UID_EQ_ID_MARK: u64 = 1 << 62;
+
 impl StripeDirectory {
     /// Whether an array of this stripe, or a field of one, was kept as JSON because the stripe had
     /// too many array columns (f065). The array directory does not list such fields.
@@ -924,6 +997,22 @@ impl StripeDirectory {
             .get(UNMAPPED_TAIL_COLUMN)
             .is_some_and(|m| m.small_int_mask == Some(ARRAYS_AS_JSON_MARK))
     }
+
+    /// Whether every present `metadata.uid` row in this stripe was elided via `uid_eq_id`
+    /// (zero non-elided vendor UID strings in `metadata.uid`).
+    #[inline]
+    pub fn all_metadata_uid_eq_id(&self) -> bool {
+        self.columns.get("metadata.uid").is_some_and(|m| {
+            m.has_uid_eq_id
+                && !m.is_polymorphic
+                && m.dtype == ColumnDtype::String
+                && m.small_int_mask == Some(ALL_UID_EQ_ID_MARK)
+        })
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -1119,6 +1208,7 @@ impl From<LegacyColumnChunkMetaV1> for ColumnChunkMeta {
             uncompressed_len: v.uncompressed_len,
             has_msg_eq_raw: v.has_msg_eq_raw,
             has_uid_eq_id: v.has_uid_eq_id,
+            has_time_eq_event_time: false,
             is_polymorphic: v.is_polymorphic,
             mini_chunks: v.mini_chunks.into_iter().map(Into::into).collect(),
             fsst_sym_table: v.fsst_sym_table,
@@ -1129,6 +1219,7 @@ impl From<LegacyColumnChunkMetaV1> for ColumnChunkMeta {
             max_u64: None,
             small_int_mask: None,
             null_count: None,
+            ref_columns: Vec::new(),
         }
     }
 }
@@ -1277,55 +1368,174 @@ impl From<&SegmentFooter> for LegacySegmentFooterV1 {
     }
 }
 
-/// Environment variable opt-in for `.seg` writer format version (`"2"` [default, Phase A N-1
-/// rolling-upgrade safe] or `"3"` [compact zero-`unsafe` binary footer + out-of-line blob arena]).
+/// Environment variable selecting `.seg` writer format version (`"3"` [default, compact
+/// zero-`unsafe` binary footer + out-of-line blob arena, readable by `v2.7.9+` with
+/// `SEG3_MIN_READER_REVISION = 1`] or `"2"` [legacy Zstd JSON footer override for testing/rollback]).
 pub const NANO_SEG_FORMAT_VERSION_ENV: &str = "NANO_SEG_FORMAT_VERSION";
 
 /// Parse an optional `NANO_SEG_FORMAT_VERSION` value into a supported writer format version
-/// (`2` default; `"3"` / `"v3"` enables `.seg` v3).
+/// (`3` default; `"2"` / `"v2"` selects legacy `.seg` v2 JSON footers).
 pub(crate) fn parse_segment_format_version_env(raw: Option<&str>) -> u32 {
     match raw.map(str::trim) {
-        Some("3" | "v3" | "V3") => SEGMENT_FORMAT_VERSION_V3,
-        Some("2" | "v2" | "V2") | None | Some("") => SEGMENT_FORMAT_VERSION,
+        Some("3" | "v3" | "V3") | None | Some("") => SEGMENT_FORMAT_VERSION_V3,
+        Some("2" | "v2" | "V2") => SEGMENT_FORMAT_VERSION,
         Some(other) => {
             tracing::warn!(
                 env = NANO_SEG_FORMAT_VERSION_ENV,
                 value = other,
-                default = SEGMENT_FORMAT_VERSION,
-                "ignoring unrecognized NANO_SEG_FORMAT_VERSION; falling back to v2"
+                default = SEGMENT_FORMAT_VERSION_V3,
+                "ignoring unrecognized NANO_SEG_FORMAT_VERSION; falling back to v3"
             );
-            SEGMENT_FORMAT_VERSION
+            SEGMENT_FORMAT_VERSION_V3
         }
     }
 }
 
-/// Resolve the default `.seg` writer format version from `NANO_SEG_FORMAT_VERSION`
-/// (defaults to `2` for Phase A N-1 rolling-upgrade safety).
 /// Resolve the active `.seg` writer format version from `NANO_SEG_FORMAT_VERSION`.
 ///
-/// Defaults strictly to `2` (Phase A N-1 safe).
-///
-/// **Rollback warning (Phase A opt-in):** Once `NANO_SEG_FORMAT_VERSION=3` writes `.seg` v3
-/// objects, rolling the cluster back to a pre-v3 (`N-1`) binary is **unsafe** if a catalog
-/// restore or `rebuild-catalog` runs: pre-v3 builds cannot read `SEG3` envelopes, so their
-/// orphan sweeper may treat uncataloged v3 objects as partial uploads. Do not enable v3 writes
-/// on production fleets until every reader/compactor/sweeper replica supports v3 and a release
-/// stop is recorded in `deploy/release/upgrade-policy.json` (Phase B).
+/// Defaults to `3` (`SEGMENT_FORMAT_VERSION_V3`, compact `SEG3` binary footer with
+/// `SEG3_MIN_READER_REVISION = 1`, readable by `v2.7.9+`). Set `NANO_SEG_FORMAT_VERSION=2` to
+/// emit legacy v2 Zstd-JSON footers for testing or rollback.
 pub fn configured_segment_format_version() -> u32 {
-    let ver = parse_segment_format_version_env(
+    parse_segment_format_version_env(
         std::env::var(NANO_SEG_FORMAT_VERSION_ENV).ok().as_deref(),
-    );
-    if ver == SEGMENT_FORMAT_VERSION_V3 {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
+    )
+}
+
+/// Rolling-upgrade compatibility switch (`NANO_SPOOL_LEGACY_V279_WRITER=1`):
+/// when enabled during a rolling upgrade from `v2.7.9`, keeps `uid_eq_id` UUID tokens indexed in
+/// `raw_token_filter`, keeps full-JSON `trigram_index_version = 2` on L2/cold segments, and
+/// disables `has_time_eq_event_time` elision so every segment written by `v2.7.10` remains 100%
+/// readable by `v2.7.9` readers with `min_reader_revision = 1` and 0 missed hits.
+pub const NANO_SPOOL_LEGACY_V279_WRITER_ENV: &str = "NANO_SPOOL_LEGACY_V279_WRITER";
+
+/// Environment override for the L2/cold compacted segment trigram index version
+/// (`NANO_SPOOL_L2_TRIGRAM_VERSION=1|2`, default `1` = 19 `TRIGRAM_HUNT_PATHS`).
+/// Forced to `2` whenever `NANO_SPOOL_LEGACY_V279_WRITER=1`.
+pub const NANO_SPOOL_L2_TRIGRAM_VERSION_ENV: &str = "NANO_SPOOL_L2_TRIGRAM_VERSION";
+
+/// Environment override controlling whether `uid_eq_id` UUID tokens are omitted from
+/// `raw_token_filter` (`NANO_SPOOL_SKIP_UID_FILTER_TOKENS=0|1`, default `true` on L2/cold and
+/// `false` on hot L0/L1). Forced to `false` whenever `NANO_SPOOL_LEGACY_V279_WRITER=1`.
+pub const NANO_SPOOL_SKIP_UID_FILTER_TOKENS_ENV: &str = "NANO_SPOOL_SKIP_UID_FILTER_TOKENS";
+
+pub(crate) fn parse_bool_env(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on") =>
+        {
+            true
+        }
+        Some(v) if v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+            || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        _ => default,
+    }
+}
+
+/// Returns `true` when `NANO_SPOOL_LEGACY_V279_WRITER=1` is set for rolling upgrades from `v2.7.9`.
+pub fn legacy_v279_writer_enabled() -> bool {
+    parse_bool_env(
+        std::env::var(NANO_SPOOL_LEGACY_V279_WRITER_ENV)
+            .ok()
+            .as_deref(),
+        false,
+    )
+}
+
+pub(crate) fn parse_l2_trigram_version_env(raw: Option<&str>, legacy_v279: bool) -> u8 {
+    if legacy_v279 {
+        return TRIGRAM_INDEX_VERSION_V2;
+    }
+    match raw.map(str::trim) {
+        Some("1" | "v1" | "V1") | None | Some("") => TRIGRAM_INDEX_VERSION_V1,
+        Some("2" | "v2" | "V2") => TRIGRAM_INDEX_VERSION_V2,
+        Some(other) => {
             tracing::warn!(
-                env = NANO_SEG_FORMAT_VERSION_ENV,
-                format_version = ver,
-                "NANO_SEG_FORMAT_VERSION=3 opt-in enabled: rollback to pre-v3 binaries is unsafe once v3 segments are written (pre-v3 rebuild-catalog/orphan-sweeper cannot read SEG3 footers); ensure all fleet nodes support v3 before enabling"
+                env = NANO_SPOOL_L2_TRIGRAM_VERSION_ENV,
+                value = other,
+                default = TRIGRAM_INDEX_VERSION_V1,
+                "ignoring unrecognized NANO_SPOOL_L2_TRIGRAM_VERSION; falling back to v1 (19 hunt paths)"
             );
+            TRIGRAM_INDEX_VERSION_V1
+        }
+    }
+}
+
+/// Resolve the active L2/cold `trigram_index_version` from `NANO_SPOOL_L2_TRIGRAM_VERSION`
+/// (defaults to `1`, forced to `2` when `NANO_SPOOL_LEGACY_V279_WRITER=1`).
+pub fn configured_l2_trigram_version() -> u8 {
+    parse_l2_trigram_version_env(
+        std::env::var(NANO_SPOOL_L2_TRIGRAM_VERSION_ENV)
+            .ok()
+            .as_deref(),
+        legacy_v279_writer_enabled(),
+    )
+}
+
+pub(crate) fn parse_skip_uid_filter_tokens_env(
+    raw: Option<&str>,
+    is_l2_or_cold: bool,
+    legacy_v279: bool,
+) -> bool {
+    if legacy_v279 {
+        return false;
+    }
+    match raw.map(str::trim) {
+        None | Some("") => is_l2_or_cold,
+        Some(val) => parse_bool_env(Some(val), is_l2_or_cold),
+    }
+}
+
+/// Resolve whether `uid_eq_id` UUID tokens should be omitted from `raw_token_filter`
+/// (`NANO_SPOOL_SKIP_UID_FILTER_TOKENS`, defaulting `true` on L2/cold and `false` on hot L0/L1;
+/// forced `false` when `NANO_SPOOL_LEGACY_V279_WRITER=1`).
+pub fn configured_skip_uid_filter_tokens(is_l2_or_cold: bool) -> bool {
+    parse_skip_uid_filter_tokens_env(
+        std::env::var(NANO_SPOOL_SKIP_UID_FILTER_TOKENS_ENV)
+            .ok()
+            .as_deref(),
+        is_l2_or_cold,
+        legacy_v279_writer_enabled(),
+    )
+}
+
+/// Resolved per-stripe filter-diet & column-elision options derived from [`WriterConfig`] and
+/// target on-disk `format_version` (NAN-6526 / NAN-6530).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripeWriteOptions {
+    /// Target `SegmentFooter::trigram_index_version` (`0` = 13 legacy paths; `1` = 19 extended
+    /// `TRIGRAM_HUNT_PATHS` on L2/cold; `2` = full-JSON v2 on hot L0/L1).
+    pub trigram_index_version: u8,
+    /// When `true`, skip indexing `uid_eq_id` UUID tokens into `raw_token_filter`.
+    pub skip_uid_filter_tokens: bool,
+    /// When `true`, elide `"time"` rows equal to `_event_time_ms` via 1-bit `has_time_eq_event_time`.
+    pub elide_time_eq_event_time: bool,
+    /// When `true`, activate `v2.7.10` P1 codecs (`Fixed16DeltaZstd`, `SkeletonRefZstd`,
+    /// `UuidZstd`, `CloneElision`, `FdElision`) on eligible non-polymorphic columns (disabled on
+    /// `NANO_SPOOL_LEGACY_V279_WRITER=1` and `v1` format).
+    pub enable_v2710_codecs: bool,
+    /// Cold-archive-only domain-sort indicator (NEVER set on hot/warm L0/L1/L2!).
+    pub cold_domain_sort: bool,
+}
+
+#[inline]
+fn validate_writer_trigram_version(version: u8) -> Result<u8> {
+    if version > TRIGRAM_INDEX_VERSION_V2 {
+        return Err(StorageError::Corrupt {
+            kind: "WriterConfig",
+            detail: format!(
+                "invalid trigram_index_version {version}: must be <= {TRIGRAM_INDEX_VERSION_V2} (N-1 v2.7.9 readers treat >= 2 as full-JSON v2)"
+            ),
         });
     }
-    ver
+    Ok(version)
 }
 
 #[inline]
@@ -1336,7 +1546,8 @@ fn validate_writer_format_version(version: u32) -> Result<u32> {
     }
 }
 
-/// Configuration for writing an immutable `OCSF-Seg` segment (`v2` default; `v3` opt-in).
+/// Configuration for writing an immutable `OCSF-Seg` segment (`v3` default; `v2` override via
+/// `NANO_SEG_FORMAT_VERSION=2` or `with_format_version(2)`).
 #[derive(Debug, Clone)]
 pub struct WriterConfig {
     pub segment_id: String,
@@ -1361,9 +1572,9 @@ pub struct WriterConfig {
     pub fast_l1: bool,
     pub raw_ocsf_chunk_bytes: usize,
     pub train_raw_ocsf_dict: bool,
-    /// On-disk `.seg` format version (`2` = self-describing Zstd JSON footer [default, N-1
-    /// rolling-upgrade safe]; `3` = compact zero-`unsafe` binary footer + out-of-line binary
-    /// blob arena). Defaults to `configured_segment_format_version()` (`NANO_SEG_FORMAT_VERSION`).
+    /// On-disk `.seg` format version (`3` = compact zero-`unsafe` binary footer + out-of-line
+    /// binary blob arena [default]; `2` = self-describing Zstd JSON footer override). Defaults to
+    /// `configured_segment_format_version()` (`NANO_SEG_FORMAT_VERSION`).
     pub format_version: u32,
     /// Optional override for `SegmentMeta.path` when writing to an in-memory buffer.
     pub logical_path: Option<String>,
@@ -1374,6 +1585,30 @@ pub struct WriterConfig {
     /// `"builtin:<sha8>"`) recorded ONCE in `SegmentFooter` (`0` bytes/row overhead). Only
     /// entries whose `source_type_id` actually appears in the segment are persisted.
     pub parser_revisions: BTreeMap<u16, String>,
+    /// Target per-stripe `SegmentFooter::trigram_index_version`:
+    /// - `2` (default on hot L0/L1 segments): full-JSON v2 trigrams for fast live bare-substring hunts.
+    /// - `1` (default on L2/cold via [`Self::with_l2_cold_filter_diet`]): 19 extended
+    ///   `TRIGRAM_HUNT_PATHS`, safe N-1 on `v2.7.9` readers (`1 < 2`).
+    /// - `0`: 13 legacy paths only.
+    pub trigram_index_version: u8,
+    /// Skip indexing `uid_eq_id` UUID tokens into `raw_token_filter` (`false` by default on hot
+    /// L0/L1; `true` by default on L2/cold via [`Self::with_l2_cold_filter_diet`]; forced `false`
+    /// when `NANO_SPOOL_LEGACY_V279_WRITER=1`). Non-equal vendor `metadata.uid` values are ALWAYS
+    /// still indexed.
+    pub skip_uid_filter_tokens: bool,
+    /// Elide `"time"` (`Int64`) rows equal to `_event_time_ms` via 1-bit `has_time_eq_event_time`
+    /// (`_event_time_ms` is NEVER elided). Enabled by default unless `NANO_SPOOL_LEGACY_V279_WRITER=1`.
+    pub elide_time_eq_event_time: bool,
+    /// Enable `v2.7.10` P1 compression codecs (`Fixed16DeltaZstd`, `SkeletonRefZstd`, `UuidZstd`,
+    /// `CloneElision`, `FdElision`). Default `false` on hot L0/L1 writers (keeping hot ingest CPU
+    /// & `segment_bytes_pin` bit-identical); enabled on L2/cold via [`Self::with_l2_cold_filter_diet`]
+    /// unless `NANO_SPOOL_LEGACY_V279_WRITER=1`.
+    pub enable_v2710_codecs: bool,
+    /// Strictly cold-archive-only domain-sort flag (set ONLY by `cold_pack.rs` and cold GDPR
+    /// rewrites; NEVER enabled on hot/warm L0/L1/L2!). Preserves caller's cold domain-sorted
+    /// order (while still enforcing contiguous `source_type_id` runs) and builds per-stripe &
+    /// per-mini-block ID filters when multi-stripe/multi-mini-block.
+    pub cold_domain_sort: bool,
 }
 
 impl WriterConfig {
@@ -1391,10 +1626,81 @@ impl WriterConfig {
         }
         self
     }
+
+    /// Builder helper selecting `SegmentFooter::trigram_index_version` (`0`, `1`, or `2`).
+    pub fn with_trigram_index_version(mut self, trigram_index_version: u8) -> Self {
+        self.trigram_index_version = trigram_index_version;
+        self
+    }
+
+    /// Builder helper enabling or disabling `uid_eq_id` token omission from `raw_token_filter`.
+    pub fn with_skip_uid_filter_tokens(mut self, skip: bool) -> Self {
+        self.skip_uid_filter_tokens = skip;
+        self
+    }
+
+    /// Builder helper enabling or disabling `has_time_eq_event_time` elision on `"time"`.
+    pub fn with_elide_time_eq_event_time(mut self, elide: bool) -> Self {
+        self.elide_time_eq_event_time = elide;
+        self
+    }
+
+    /// Builder helper enabling or disabling `v2.7.10` P1 codecs (`Fixed16DeltaZstd`,
+    /// `SkeletonRefZstd`, `UuidZstd`, `CloneElision`, `FdElision`).
+    pub fn with_v2710_codecs(mut self, enable: bool) -> Self {
+        self.enable_v2710_codecs = enable && !legacy_v279_writer_enabled();
+        self
+    }
+
+    /// Crate-internal builder helper for cold-archive-only domain-sorted segments.
+    /// NEVER call on hot/warm L0/L1/L2!
+    pub(crate) fn with_cold_domain_sort(mut self, enabled: bool) -> Self {
+        self.cold_domain_sort = enabled;
+        self
+    }
+
+    /// Apply the NAN-6526 + NAN-6530 safe N-1 L2/cold filter-diet & P1 codec profile:
+    /// - `trigram_index_version = configured_l2_trigram_version()` (default `1` = 19 hunt paths;
+    ///   `NANO_SPOOL_L2_TRIGRAM_VERSION=1|2`; forced `2` if `NANO_SPOOL_LEGACY_V279_WRITER=1`).
+    /// - `skip_uid_filter_tokens = configured_skip_uid_filter_tokens(true)` (default `true`;
+    ///   `NANO_SPOOL_SKIP_UID_FILTER_TOKENS=0|1`; forced `false` if `NANO_SPOOL_LEGACY_V279_WRITER=1`).
+    /// - `elide_time_eq_event_time = !legacy_v279_writer_enabled()`.
+    /// - `enable_v2710_codecs = !legacy_v279_writer_enabled()`.
+    pub fn with_l2_cold_filter_diet(mut self) -> Self {
+        let legacy_v279 = legacy_v279_writer_enabled();
+        self.trigram_index_version = configured_l2_trigram_version();
+        self.skip_uid_filter_tokens = configured_skip_uid_filter_tokens(true);
+        self.elide_time_eq_event_time = !legacy_v279;
+        self.enable_v2710_codecs = !legacy_v279;
+        self
+    }
+
+    /// Resolve and validate [`StripeWriteOptions`] for `format_version`.
+    pub fn stripe_write_options(&self, format_version: u32) -> Result<StripeWriteOptions> {
+        let trigram_ver = validate_writer_trigram_version(self.trigram_index_version)?;
+        if format_version == SEGMENT_FORMAT_VERSION_V1 {
+            return Ok(StripeWriteOptions {
+                trigram_index_version: 0,
+                skip_uid_filter_tokens: false,
+                elide_time_eq_event_time: false,
+                enable_v2710_codecs: false,
+                cold_domain_sort: self.cold_domain_sort,
+            });
+        }
+        let legacy_v279 = legacy_v279_writer_enabled();
+        Ok(StripeWriteOptions {
+            trigram_index_version: trigram_ver,
+            skip_uid_filter_tokens: self.skip_uid_filter_tokens && !legacy_v279,
+            elide_time_eq_event_time: self.elide_time_eq_event_time && !legacy_v279,
+            enable_v2710_codecs: self.enable_v2710_codecs && !legacy_v279,
+            cold_domain_sort: self.cold_domain_sort,
+        })
+    }
 }
 
 impl Default for WriterConfig {
     fn default() -> Self {
+        let legacy_v279 = legacy_v279_writer_enabled();
         Self {
             segment_id: "seg-0".to_string(),
             tenant_id: "default".to_string(),
@@ -1410,6 +1716,11 @@ impl Default for WriterConfig {
             logical_path: None,
             enrichment_provenance: Vec::new(),
             parser_revisions: BTreeMap::new(),
+            trigram_index_version: TRIGRAM_INDEX_VERSION_V2,
+            skip_uid_filter_tokens: configured_skip_uid_filter_tokens(false),
+            elide_time_eq_event_time: !legacy_v279,
+            enable_v2710_codecs: false,
+            cold_domain_sort: false,
         }
     }
 }
@@ -1750,17 +2061,35 @@ impl SegmentWriter {
             let _ = sanitize_oversize_record(rec, single_row_cap);
         }
 
-        // 1. Sort records by `(source_type_id, event_time_ms, id)` for contiguous RBAC range skips,
-        //    tight delta timestamps, and monotonic sorted `id` runs inside every stripe!
-        records.sort_unstable_by(segment_record_order);
+        // 1. Sort records by canonical `(source_type_id, event_time_ms, id)` on ALL hot/warm
+        //    segments for contiguous RBAC range skips, tight delta timestamps, and sorted `id`
+        //    runs inside every stripe. Cold-archive domain-sorted segments (`cold_domain_sort`)
+        //    preserve caller's `(class_uid, source_type_id, primary_domain_key, event_time_ms, id)`
+        //    order while validating non-decreasing `source_type_id` runs.
+        if !cfg.cold_domain_sort {
+            records.sort_unstable_by(segment_record_order);
+        } else {
+            for win in records.windows(2) {
+                if win[1].source_type_id < win[0].source_type_id {
+                    return Err(StorageError::Corrupt {
+                        kind: "SegmentWriter",
+                        detail: format!(
+                            "cold_domain_sort records out of source_type_id order: {} after {}",
+                            win[1].source_type_id, win[0].source_type_id
+                        ),
+                    });
+                }
+            }
+        }
 
+        let stripe_opts = cfg.stripe_write_options(format_version)?;
         let plan = BatchPlan::new(
             &records.iter().collect::<Vec<_>>(),
             &cfg,
             collect_sidecar,
             collect_behavior,
         )?;
-        let mut st = StripeWriteState::begin(writer, format_version)?;
+        let mut st = StripeWriteState::begin(writer, format_version, stripe_opts)?;
 
         // Convert `records` to a `VecDeque` (`O(1)` zero-copy move) so each 8,192-row stripe is
         // drained and its `OcsfRecord` ASTs are freed immediately after compressing to `sink` (`FP-1`).
@@ -1794,6 +2123,7 @@ impl SegmentWriter {
             return Err(StorageError::EmptySegment);
         }
         let format_version = validate_writer_format_version(cfg.format_version)?;
+        let stripe_opts = cfg.stripe_write_options(format_version)?;
         let single_row_cap = segment_single_row_cap(&cfg);
         let changed: Vec<(usize, OcsfRecord)> = records
             .iter()
@@ -1812,11 +2142,25 @@ impl SegmentWriter {
         for (i, rec) in &changed {
             rows[*i] = rec;
         }
-        rows.sort_by(|a, b| segment_record_order(a, b));
+        if !cfg.cold_domain_sort {
+            rows.sort_by(|a, b| segment_record_order(a, b));
+        } else {
+            for w in rows.windows(2) {
+                if w[0].source_type_id > w[1].source_type_id {
+                    return Err(StorageError::Corrupt {
+                        kind: "ColdDomainSortOrder",
+                        detail: format!(
+                            "cold_domain_sort records out of source_type_id order: {} after {}",
+                            w[1].source_type_id, w[0].source_type_id
+                        ),
+                    });
+                }
+            }
+        }
 
         let plan = BatchPlan::new(&rows, &cfg, false, collect_behavior)?;
         let out = Vec::with_capacity(estimated_segment_bytes(records));
-        let mut st = StripeWriteState::begin(out, format_version)?;
+        let mut st = StripeWriteState::begin(out, format_version, stripe_opts)?;
         for (s_idx, &(start, end)) in plan.stripe_ranges.iter().enumerate() {
             plan.write_stripe(&mut st, &cfg, s_idx, &rows[start..end])?;
         }
@@ -1924,7 +2268,8 @@ impl BatchPlan {
         }
 
         let stripe_count = stripe_ranges.len();
-        let need_per_stripe_id_filter = stripe_count > 1 && acc.source_type_ranges.len() > 1;
+        let need_per_stripe_id_filter =
+            stripe_count > 1 && (acc.source_type_ranges.len() > 1 || cfg.cold_domain_sort);
 
         Ok(Self {
             acc,
@@ -2041,6 +2386,7 @@ pub struct StreamingSegmentWriter {
     class_uid: Option<u32>,
     ocsf_version: Option<OcsfVersion>,
     last_key: Option<(u16, i64, [u8; 16])>,
+    lossless_digest: Option<crate::storage::cold_pack::MultisetRecordDigest>,
     finished: bool,
 }
 
@@ -2062,10 +2408,12 @@ impl StreamingSegmentWriter {
             }
         }
         let format_version = validate_writer_format_version(cfg.format_version)?;
+        let stripe_opts = cfg.stripe_write_options(format_version)?;
         let file = File::create(path_ref)?;
         let state = match StripeWriteState::begin(
             BufWriter::with_capacity(STREAMING_WRITER_BUF_BYTES, file),
             format_version,
+            stripe_opts,
         ) {
             Ok(st) => st,
             Err(err) => {
@@ -2092,8 +2440,18 @@ impl StreamingSegmentWriter {
             class_uid: None,
             ocsf_version: None,
             last_key: None,
+            lossless_digest: None,
             finished: false,
         })
+    }
+
+    /// Enable mandatory post-sanitize [`MultisetRecordDigest`] tracking on this streaming writer
+    /// so [`Self::finish_and_verify_lossless`] verifies the exact post-sanitization record multiset
+    /// via full `SegmentReader` read-back before the caller renames or uploads the file (`P2-1`).
+    pub(crate) fn with_lossless_digest(mut self, enabled: bool) -> Self {
+        self.lossless_digest =
+            enabled.then(crate::storage::cold_pack::MultisetRecordDigest::new);
+        self
     }
 
     /// Use one segment-wide non-`unmapped` promotion set for every stripe (see
@@ -2154,7 +2512,10 @@ impl StreamingSegmentWriter {
             return 0;
         };
         let pending_est = (self.pending_bytes as u64) / 2;
-        let seg_raw_filter_est = if st.seg_raw_keys_overflowed {
+        let final_stripes = st.stripes.len() + usize::from(!self.pending.is_empty());
+        let seg_raw_filter_est = if final_stripes <= 1 {
+            0
+        } else if st.seg_raw_keys_overflowed {
             16
         } else {
             ((st.seg_raw_keys.len() as u64).saturating_mul(2)).min(5 * 1024 * 1024)
@@ -2226,11 +2587,21 @@ impl StreamingSegmentWriter {
         }
         let key = (rec.source_type_id, rec.event_time_ms, rec.id);
         if let Some(last) = self.last_key {
-            if key < last {
+            let out_of_order = if self.cfg.cold_domain_sort {
+                key.0 < last.0
+            } else {
+                key < last
+            };
+            if out_of_order {
                 return Err(StorageError::Corrupt {
                     kind: "StreamingSegmentWriter",
                     detail: format!(
-                        "records out of (source_type_id, event_time_ms, id) order: {:?} after {:?}",
+                        "records out of {} order: {:?} after {:?}",
+                        if self.cfg.cold_domain_sort {
+                            "cold source_type_id"
+                        } else {
+                            "(source_type_id, event_time_ms, id)"
+                        },
                         (key.0, key.1),
                         (last.0, last.1)
                     ),
@@ -2238,6 +2609,9 @@ impl StreamingSegmentWriter {
             }
         }
         self.last_key = Some(key);
+        if let Some(ref mut digest) = self.lossless_digest {
+            digest.observe(&rec);
+        }
         let wb = self
             .acc
             .as_mut()
@@ -2305,8 +2679,8 @@ impl StreamingSegmentWriter {
         self.flush_pending_stripe()?;
         let state = self.state.take().expect("state present");
         let acc = self.acc.take().expect("accumulator present");
-        let need_per_stripe_id_filter =
-            state.stripes.len() > 1 && acc.source_type_ranges.len() > 1;
+        let need_per_stripe_id_filter = state.stripes.len() > 1
+            && (acc.source_type_ranges.len() > 1 || self.cfg.cold_domain_sort);
         let (writer, meta, sidecar, _beh, sha) = finish_segment(
             state,
             acc,
@@ -2323,6 +2697,28 @@ impl StreamingSegmentWriter {
         file.sync_all()?;
         self.finished = true;
         Ok((meta, sidecar.unwrap_or_default(), sha))
+    }
+
+    /// Like [`Self::finish`], plus mandatory full `SegmentReader` read-back verification against
+    /// the post-sanitize [`MultisetRecordDigest`] when [`Self::with_lossless_digest`] was enabled.
+    /// Removes the unfinished file on verification failure so callers never publish corrupt bytes.
+    pub(crate) fn finish_and_verify_lossless(
+        mut self,
+    ) -> Result<(SegmentMeta, SegmentPrevalenceSidecar, [u8; 32])> {
+        let expected_digest = self.lossless_digest.take();
+        let out_path = self.path.clone();
+        let finished = self.finish()?;
+        if let Some(ref expected) = expected_digest {
+            if let Err(err) =
+                crate::storage::cold_pack::verify_segment_file_lossless_against_expected(
+                    &out_path, expected,
+                )
+            {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(err);
+            }
+        }
+        Ok(finished)
     }
 }
 
@@ -2512,6 +2908,7 @@ impl SegmentAccum {
 /// the batch `SegmentWriter` and [`StreamingSegmentWriter`]).
 struct StripeWriteState<W: Write> {
     sink: SegmentWriteSink<W>,
+    stripe_opts: StripeWriteOptions,
     sec_id_col: u64,
     sec_typed_cols: u64,
     sec_hunt_fsst: u64,
@@ -2526,16 +2923,20 @@ struct StripeWriteState<W: Write> {
     buffered_stripe_filters_bytes: u64,
     seg_raw_keys: Vec<u64>,
     seg_raw_keys_overflowed: bool,
+    /// True iff at least one stripe omitted `uid_eq_id` UUID tokens from `raw_token_filter`
+    /// (requires `v2.7.10+` `IdFilterPlan` reader routing -> bumps `min_reader_revision`).
+    any_uid_tokens_skipped: bool,
 }
 
 impl<W: Write> StripeWriteState<W> {
     /// Create the sink and write the 12-byte preamble (`OCSFSEG1` + `format_version`).
-    fn begin(writer: W, format_version: u32) -> Result<Self> {
+    fn begin(writer: W, format_version: u32, stripe_opts: StripeWriteOptions) -> Result<Self> {
         let mut sink = SegmentWriteSink::new(writer);
         sink.write_bytes(&SEGMENT_MAGIC)?;
         sink.write_bytes(&format_version.to_le_bytes())?;
         Ok(Self {
             sink,
+            stripe_opts,
             sec_id_col: 0,
             sec_typed_cols: 0,
             sec_hunt_fsst: 0,
@@ -2549,6 +2950,7 @@ impl<W: Write> StripeWriteState<W> {
             buffered_stripe_filters_bytes: 0,
             seg_raw_keys: Vec::new(),
             seg_raw_keys_overflowed: false,
+            any_uid_tokens_skipped: false,
         })
     }
 }
@@ -2615,6 +3017,7 @@ fn write_one_stripe<W: Write>(
     let mut sec_hunt_fsst: u64 = 0;
     let mut sec_bulk_text: u64 = 0;
     let mut sec_array_leaves: u64 = 0;
+    let stripe_opts = st.stripe_opts;
     {
         let StripeWriteState {
             sink,
@@ -2626,6 +3029,7 @@ fn write_one_stripe<W: Write>(
             buffered_stripe_filters_bytes,
             seg_raw_keys,
             seg_raw_keys_overflowed,
+            any_uid_tokens_skipped,
             ..
         } = &mut *st;
     let s_rows = slice_refs.len();
@@ -2674,11 +3078,70 @@ fn write_one_stripe<W: Write>(
         max_array_dir_cols(*array_dir_bytes),
     );
 
+    let use_v2710_codecs = stripe_opts.enable_v2710_codecs && !fast_l1;
+
+    // NAN-6530: Capture original `metadata.uid` strings & run the strict depth-1 `clone_fd`
+    // planner BEFORE `compute_and_apply_msg_eq_raw_dedup` and `compute_and_apply_uid_eq_id_elision`
+    // clear matching strings in-place (otherwise `actor.session.uid` / Entra `uniqueTokenIdentifier`
+    // and `SkeletonRefZstd` would observe cleared empty strings on `metadata.uid`!).
+    let orig_metadata_uid: Option<Vec<String>> = if use_v2710_codecs {
+        encoded.scalar_columns.get("metadata.uid").and_then(|c| {
+            if c.json_types.is_none() {
+                if let ColumnValues::String(v) = &c.values {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let mut elision_plans = if use_v2710_codecs {
+        plan_stripe_clone_fd_elisions(&encoded.scalar_columns, bulk_zstd_level)?
+    } else {
+        HashMap::new()
+    };
+
     // 1-bit `msg_eq_raw` dedup (clears `message[i]` where `message[i] == raw_data[i]`).
     let msg_eq_raw_bitmap = compute_and_apply_msg_eq_raw_dedup(&mut encoded.scalar_columns);
 
     // 1-bit `uid_eq_id` elision (clears `metadata.uid[i]` where it matches canonical UUIDv8 `id`!).
-    let uid_eq_id_bitmap = compute_and_apply_uid_eq_id_elision(&mut encoded.scalar_columns);
+    let (uid_eq_id_bitmap, all_uid_eq_id) = match compute_and_apply_uid_eq_id_elision(&mut encoded.scalar_columns) {
+        Some((bm, all)) => (Some(bm), all),
+        None => (None, false),
+    };
+
+    // 1-bit `time_eq_event_time` elision (leaves `_event_time_ms` AND `"time"` values intact for
+    // exact zone-map computation; `encode_i64_col_with_dedup` omits matching rows on the wire!).
+    let time_eq_event_time_bitmap = if stripe_opts.elide_time_eq_event_time {
+        compute_time_eq_event_time_bitmap(&encoded.scalar_columns)
+    } else {
+        None
+    };
+
+    let (skel_cfg, skel_max_input_bytes, skel_max_rows) = if use_v2710_codecs {
+        crate::storage::skeleton_ref::config_for_memory_mib(
+            crate::storage::skeleton_ref::effective_skeleton_ref_mem_mib(),
+            bulk_zstd_level,
+        )
+    } else {
+        (crate::storage::skeleton_ref::SkeletonRefConfig::l2_default(), 0, 0)
+    };
+    let col_ref_lookup = if use_v2710_codecs
+        && (encoded.scalar_columns.contains_key("raw_data")
+            || (encoded.scalar_columns.contains_key("message") && msg_eq_raw_bitmap.is_none()))
+    {
+        Some(StripeColRefLookup::build(
+            &encoded.scalar_columns,
+            orig_metadata_uid.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     let stripe_data_offset = sink.pos();
     sink.begin_stripe();
@@ -2708,16 +3171,160 @@ fn write_one_stripe<W: Write>(
             } else {
                 cfg.zstd_level
             };
-            let (dedup_bm, has_msg_eq_raw, has_uid_eq_id) = if col_path == "message" {
-                (msg_eq_raw_bitmap.as_ref(), msg_eq_raw_bitmap.is_some(), false)
-            } else if col_path == "metadata.uid" {
-                (uid_eq_id_bitmap.as_ref(), false, uid_eq_id_bitmap.is_some())
-            } else {
-                (None, false, false)
-            };
+            let (dedup_bm, has_msg_eq_raw, has_uid_eq_id, has_time_eq_event_time) =
+                if col_path == "message" {
+                    (msg_eq_raw_bitmap.as_ref(), msg_eq_raw_bitmap.is_some(), false, false)
+                } else if col_path == "metadata.uid" {
+                    (uid_eq_id_bitmap.as_ref(), false, uid_eq_id_bitmap.is_some(), false)
+                } else if col_path == "time" {
+                    (
+                        time_eq_event_time_bitmap.as_ref(),
+                        false,
+                        false,
+                        time_eq_event_time_bitmap.is_some(),
+                    )
+                } else {
+                    (None, false, false, false)
+                };
 
-            let (codec, compressed, uncompressed_len) =
-                compress_column_with_mode(col_path, col_data, dedup_bm, col_zstd, fast_l1)?;
+            // P1-A (small `num_mbs <= 1` stripes): if `raw_data` or non-`msg_eq_raw` `message`
+            // exceeds `(skel_max_rows, skel_max_input_bytes)` (e.g. wide rows or a 1 MiB outlier
+            // in a <= 256-row stripe), pack it into contiguous greedy chunks (`gap == 0`) without
+            // ever shrinking stripe `mb_size`!
+            if use_v2710_codecs
+                && col_data.json_types.is_none()
+                && skel_max_input_bytes > 0
+                && skel_max_rows > 0
+                && (col_path == "raw_data" || (col_path == "message" && dedup_bm.is_none()))
+                && !elision_plans.contains_key(col_path)
+            {
+                let greedy_ranges = plan_skeleton_greedy_chunks(
+                    col_data,
+                    s_rows,
+                    skel_max_rows,
+                    skel_max_input_bytes,
+                );
+                if greedy_ranges.len() > 1 {
+                    let col_start = sink.pos();
+                    let mut mchunks = Vec::with_capacity(greedy_ranges.len());
+                    let mut max_uncomp = 0u32;
+                    let mut ref_columns: Vec<String> = Vec::new();
+                    for (r0, r1) in greedy_ranges {
+                        let (c_codec, c_comp, c_uncomp) =
+                            if let Some((v_codec, v_comp, v_uncomp, v_refs)) =
+                                try_encode_v2710_slice(
+                                    col_path,
+                                    col_data,
+                                    r0..r1,
+                                    None,
+                                    col_zstd,
+                                    cfg.zstd_level,
+                                    col_ref_lookup.as_ref(),
+                                    &skel_cfg,
+                                    skel_max_input_bytes,
+                                    skel_max_rows,
+                                )?
+                            {
+                                for r in v_refs {
+                                    if !ref_columns.contains(&r) {
+                                        ref_columns.push(r);
+                                    }
+                                }
+                                (v_codec, v_comp, v_uncomp)
+                            } else {
+                                let sub = col_data.slice(r0..r1);
+                                let (c, raw_body) = encode_column_uncompressed_with_mode(
+                                    col_path, &sub, None, col_zstd, fast_l1,
+                                )?;
+                                let u = ensure_chunk_within_cap("Zone0SkelChunk", raw_body.len())?;
+                                let comp = crate::storage::zstd_pool::compress(&raw_body, col_zstd)?;
+                                (c, comp, u)
+                            };
+                        let off = sink.pos();
+                        let len = c_comp.len() as u32;
+                        let mc_xxh3 = if len > 0 { Some(xxh3_64(&c_comp)) } else { None };
+                        sink.write_bytes(&c_comp)?;
+                        max_uncomp = max_uncomp.max(c_uncomp);
+                        mchunks.push(MiniChunkMeta {
+                            codec: c_codec,
+                            offset: off,
+                            len,
+                            uncompressed_len: c_uncomp,
+                            row_count: (r1 - r0) as u32,
+                            uses_stripe_dict: false,
+                            xxh3_64: mc_xxh3,
+                        });
+                    }
+                    let total_len = (sink.pos() - col_start) as u32;
+                    sec_bulk_text += total_len as u64;
+                    let summary_codec = mchunks
+                        .iter()
+                        .find(|m| m.codec == ColumnCodec::SkeletonRefZstd)
+                        .or_else(|| mchunks.first())
+                        .map(|m| m.codec)
+                        .unwrap_or(ColumnCodec::ZstdStrings);
+                    let zm = compute_column_zone_map_for_path(col_path.as_str(), col_data, false);
+                    col_dirs.insert(
+                        col_path.clone(),
+                        ColumnChunkMeta {
+                            codec: summary_codec,
+                            dtype: col_data.dtype(),
+                            offset: col_start,
+                            len: total_len,
+                            uncompressed_len: max_uncomp,
+                            has_msg_eq_raw: false,
+                            has_uid_eq_id: false,
+                            has_time_eq_event_time: false,
+                            is_polymorphic: false,
+                            mini_chunks: mchunks,
+                            fsst_sym_table: Vec::new(),
+                            col_zstd_dict: Vec::new(),
+                            is_super_chunked: false,
+                            xxh3_64: None,
+                            min_u64: zm.min_u64,
+                            max_u64: zm.max_u64,
+                            small_int_mask: zm.small_int_mask,
+                            null_count: zm.null_count,
+                            ref_columns,
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            let (codec, compressed, uncompressed_len, ref_columns) =
+                if let Some(plan) = elision_plans.remove(col_path) {
+                    (
+                        plan.codec(),
+                        plan.compressed,
+                        plan.uncompressed_len,
+                        vec![plan.ref_col],
+                    )
+                } else if use_v2710_codecs {
+                    if let Some(v2710) = try_encode_v2710_slice(
+                        col_path,
+                        col_data,
+                        0..s_rows,
+                        dedup_bm,
+                        col_zstd,
+                        cfg.zstd_level,
+                        col_ref_lookup.as_ref(),
+                        &skel_cfg,
+                        skel_max_input_bytes,
+                        skel_max_rows,
+                    )? {
+                        v2710
+                    } else {
+                        let (c, b, u) = compress_column_with_mode(
+                            col_path, col_data, dedup_bm, col_zstd, fast_l1,
+                        )?;
+                        (c, b, u, Vec::new())
+                    }
+                } else {
+                    let (c, b, u) =
+                        compress_column_with_mode(col_path, col_data, dedup_bm, col_zstd, fast_l1)?;
+                    (c, b, u, Vec::new())
+                };
             let offset = sink.pos();
             let len = compressed.len() as u32;
             let chunk_xxh3 = Some(xxh3_64(&compressed));
@@ -2733,11 +3340,19 @@ fn write_one_stripe<W: Write>(
                 sec_typed_cols += len as u64;
             }
 
-            let zm = compute_column_zone_map_for_path(
+            let mut zm = compute_column_zone_map_for_path(
                 col_path.as_str(),
                 col_data,
                 codec == ColumnCodec::Ipv4Zstd,
             );
+            if col_path == "metadata.uid"
+                && all_uid_eq_id
+                && has_uid_eq_id
+                && zm.small_int_mask.is_none()
+                && col_data.json_types.is_none()
+            {
+                zm.small_int_mask = Some(ALL_UID_EQ_ID_MARK);
+            }
             col_dirs.insert(
                 col_path.clone(),
                 ColumnChunkMeta {
@@ -2748,6 +3363,7 @@ fn write_one_stripe<W: Write>(
                     uncompressed_len,
                     has_msg_eq_raw,
                     has_uid_eq_id,
+                    has_time_eq_event_time,
                     is_polymorphic: col_data.json_types.is_some(),
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -2758,6 +3374,7 @@ fn write_one_stripe<W: Write>(
                     max_u64: zm.max_u64,
                     small_int_mask: zm.small_int_mask,
                     null_count: zm.null_count,
+                    ref_columns,
                 },
             );
         }
@@ -2781,6 +3398,7 @@ fn write_one_stripe<W: Write>(
                     uncompressed_len,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -2791,6 +3409,7 @@ fn write_one_stripe<W: Write>(
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 });
             }
             let mut leaf_dirs = BTreeMap::new();
@@ -2813,6 +3432,7 @@ fn write_one_stripe<W: Write>(
                         uncompressed_len,
                         has_msg_eq_raw: false,
                         has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
                         is_polymorphic: leaf_col.json_types.is_some(),
                         mini_chunks: Vec::new(),
                         fsst_sym_table: Vec::new(),
@@ -2823,6 +3443,7 @@ fn write_one_stripe<W: Write>(
                         max_u64: None,
                         small_int_mask: None,
                         null_count: None,
+                        ref_columns: Vec::new(),
                     },
                 );
             }
@@ -2867,6 +3488,7 @@ fn write_one_stripe<W: Write>(
                 uncompressed_len: u32,
                 has_msg_eq_raw: bool,
                 has_uid_eq_id: bool,
+                has_time_eq_event_time: bool,
                 is_poly: bool,
             },
             ArrLeaf {
@@ -2889,6 +3511,9 @@ fn write_one_stripe<W: Write>(
         }
 
         let mut zone0_hunt_cols: Vec<String> = Vec::new();
+        let mut zone0_skel_cols: Vec<String> = Vec::new();
+        let mut zone1_pinned_elisions: Vec<(String, ColumnCodec, Vec<u8>, u32, Vec<String>)> =
+            Vec::new();
         let mut zone1_candidates: Vec<Zone1Candidate> = Vec::new();
         let mut zone2_scalars: Vec<String> = Vec::new();
         let mut zone3_scalars: Vec<String> = Vec::new();
@@ -2942,6 +3567,18 @@ fn write_one_stripe<W: Write>(
 
         for (col_path, col_data) in &encoded.scalar_columns {
             all_scalar_cols.insert(col_path.clone());
+            // NAN-6530: Pin stripe-wide `CloneElision` / `FdElision` chunks directly into Zone 1
+            // (tiny 16 B..500 B self-contained payloads; never split into mini-blocks or evicted!).
+            if let Some(plan) = elision_plans.remove(col_path) {
+                zone1_pinned_elisions.push((
+                    col_path.clone(),
+                    plan.codec(),
+                    plan.compressed,
+                    plan.uncompressed_len,
+                    vec![plan.ref_col],
+                ));
+                continue;
+            }
             let is_bulk = col_path == "message"
                 || col_path == "raw_data"
                 || col_path == UNMAPPED_TAIL_COLUMN;
@@ -2995,6 +3632,7 @@ fn write_one_stripe<W: Write>(
                         uncompressed_len,
                         has_msg_eq_raw: false,
                         has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
                         is_poly: col_data.json_types.is_some(),
                     });
                 } else {
@@ -3009,10 +3647,25 @@ fn write_one_stripe<W: Write>(
                 continue;
             }
 
-            // `raw_data` & `unmapped_tail`: adaptive high-entropy check -> Zone 2 vs Zone 3!
-            // In `fast_l1` mode, skip the trial Zstd entropy probe and route directly to Zone 3.
+            // `raw_data` & `unmapped_tail`:
+            // - When `use_v2710_codecs` is active and `SkeletonRefZstd` is enabled for this
+            //   container's RAM tier (`skel_max_input_bytes > 0 && skel_max_rows > 0`), route
+            //   `raw_data` to contiguous Zone-0 greedy chunking (`zone0_skel_cols`, `gap == 0` ->
+            //   1 single Range-GET on full-stripe scan, zero Zone-2 PAX pollution, zero `mb_size`
+            //   shattering, and 1-row isolation for `> skel_max_input_bytes` outliers — `P1-A`!).
+            // - Legacy / `< 512 MiB` / `unmapped_tail` keep exact adaptive Zone-2 vs Zone-3 routing.
             if col_path == "raw_data" || col_path == UNMAPPED_TAIL_COLUMN {
-                if !fast_l1 && probe_bulk_is_high_entropy(col_path, col_data)? {
+                if use_v2710_codecs
+                    && col_path == "raw_data"
+                    && col_data.json_types.is_none()
+                    && skel_max_input_bytes > 0
+                    && skel_max_rows > 0
+                {
+                    zone0_skel_cols.push(col_path.clone());
+                } else if !fast_l1
+                    && !(use_v2710_codecs && col_path == "raw_data")
+                    && probe_bulk_is_high_entropy(col_path, col_data)?
+                {
                     zone2_scalars.push(col_path.clone());
                 } else {
                     zone3_scalars.push(col_path.clone());
@@ -3020,13 +3673,35 @@ fn write_one_stripe<W: Write>(
                 continue;
             }
 
-            let (dedup_bm, has_msg_eq_raw, has_uid_eq_id) = if col_path == "message" {
-                (msg_eq_raw_bitmap.as_ref(), msg_eq_raw_bitmap.is_some(), false)
-            } else if col_path == "metadata.uid" {
-                (uid_eq_id_bitmap.as_ref(), false, uid_eq_id_bitmap.is_some())
-            } else {
-                (None, false, false)
-            };
+            // When `use_v2710_codecs` is active and `message` does NOT have `has_msg_eq_raw`,
+            // route it to contiguous Zone-0 greedy chunking (`zone0_skel_cols`, `P1-A`) so
+            // `SkeletonRefZstd` fires cleanly with `gap == 0` and zero Zone-2 PAX pollution!
+            if use_v2710_codecs
+                && col_path == "message"
+                && msg_eq_raw_bitmap.is_none()
+                && col_data.json_types.is_none()
+                && skel_max_input_bytes > 0
+                && skel_max_rows > 0
+            {
+                zone0_skel_cols.push(col_path.clone());
+                continue;
+            }
+
+            let (dedup_bm, has_msg_eq_raw, has_uid_eq_id, has_time_eq_event_time) =
+                if col_path == "message" {
+                    (msg_eq_raw_bitmap.as_ref(), msg_eq_raw_bitmap.is_some(), false, false)
+                } else if col_path == "metadata.uid" {
+                    (uid_eq_id_bitmap.as_ref(), false, uid_eq_id_bitmap.is_some(), false)
+                } else if col_path == "time" {
+                    (
+                        time_eq_event_time_bitmap.as_ref(),
+                        false,
+                        false,
+                        time_eq_event_time_bitmap.is_some(),
+                    )
+                } else {
+                    (None, false, false, false)
+                };
 
             // Avoid speculative whole-stripe Zstd compression on large string columns in
             // multi-super-block stripes: probe a single mini-block (for huge blobs > 96 B/row) or
@@ -3102,10 +3777,28 @@ fn write_one_stripe<W: Write>(
                 }
             }
 
-            let (codec, compressed, uncompressed_len) =
-                compress_column_with_mode(col_path, col_data, dedup_bm, col_zstd, fast_l1)?;
+            let (codec, compressed, uncompressed_len) = if use_v2710_codecs {
+                if let Some((c, b, u, _)) = try_encode_v2710_slice(
+                    col_path,
+                    col_data,
+                    0..s_rows,
+                    dedup_bm,
+                    col_zstd,
+                    cfg.zstd_level,
+                    None,
+                    &skel_cfg,
+                    skel_max_input_bytes,
+                    skel_max_rows,
+                )? {
+                    (c, b, u)
+                } else {
+                    compress_column_with_mode(col_path, col_data, dedup_bm, col_zstd, fast_l1)?
+                }
+            } else {
+                compress_column_with_mode(col_path, col_data, dedup_bm, col_zstd, fast_l1)?
+            };
             let fits_zone1 = compressed.len() <= ZONE1_SINGLE_COL_MAX
-                || (codec == ColumnCodec::DictZstdStrings
+                || (matches!(codec, ColumnCodec::DictZstdStrings | ColumnCodec::UuidZstd)
                     && compressed.len() <= ZONE1_DICT_COL_MAX);
             if fits_zone1 {
                 zone1_candidates.push(Zone1Candidate::Scalar {
@@ -3115,6 +3808,7 @@ fn write_one_stripe<W: Write>(
                     uncompressed_len,
                     has_msg_eq_raw,
                     has_uid_eq_id,
+                    has_time_eq_event_time,
                     is_poly: col_data.json_types.is_some(),
                 });
             } else if codec == ColumnCodec::HexZstd
@@ -3212,15 +3906,38 @@ fn write_one_stripe<W: Write>(
             }
         }
 
-        // Greedy smallest-first packing into Zone 1 capped at `ZONE1_BUDGET_BYTES` (`20 KiB`)!
+        // Greedy smallest-first packing into Zone 1 capped at `ZONE1_BUDGET_BYTES` (`32 KiB`)!
         zone1_candidates.sort_by_key(|c| c.comp_len());
-        let mut zone1_scalars: Vec<(String, ColumnCodec, Vec<u8>, u32, bool, bool, bool)> =
-            Vec::new();
+        let mut zone1_scalars: Vec<(
+            String,
+            ColumnCodec,
+            Vec<u8>,
+            u32,
+            bool,
+            bool,
+            bool,
+            bool,
+            Vec<String>,
+        )> = Vec::new();
         let mut zone1_arr_leaves: BTreeMap<
             String,
             Vec<(String, ColumnCodec, Vec<u8>, u32, bool)>,
         > = BTreeMap::new();
         let mut zone1_used_bytes = 0usize;
+        for (col_path, codec, compressed, uncompressed_len, ref_cols) in zone1_pinned_elisions {
+            zone1_used_bytes = zone1_used_bytes.saturating_add(compressed.len());
+            zone1_scalars.push((
+                col_path,
+                codec,
+                compressed,
+                uncompressed_len,
+                false,
+                false,
+                false,
+                false,
+                ref_cols,
+            ));
+        }
 
         for cand in zone1_candidates {
             let clen = cand.comp_len();
@@ -3234,6 +3951,7 @@ fn write_one_stripe<W: Write>(
                         uncompressed_len,
                         has_msg_eq_raw,
                         has_uid_eq_id,
+                        has_time_eq_event_time,
                         is_poly,
                     } => zone1_scalars.push((
                         col_path,
@@ -3242,7 +3960,9 @@ fn write_one_stripe<W: Write>(
                         uncompressed_len,
                         has_msg_eq_raw,
                         has_uid_eq_id,
+                        has_time_eq_event_time,
                         is_poly,
+                        Vec::new(),
                     )),
                     Zone1Candidate::ArrLeaf {
                         arr_path,
@@ -3469,6 +4189,7 @@ fn write_one_stripe<W: Write>(
                     uncompressed_len: max_uncomp,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: col_data.json_types.is_some(),
                     mini_chunks: mchunks,
                     fsst_sym_table,
@@ -3479,11 +4200,167 @@ fn write_one_stripe<W: Write>(
                     max_u64: zm.max_u64,
                     small_int_mask: zm.small_int_mask,
                     null_count: zm.null_count,
+                    ref_columns: Vec::new(),
                 },
             );
         }
 
-        // --- WRITE ZONE 1: Compact Stripe Columns (`<= 20 KiB`) + Array Offsets + Compact Leaves ---
+        // --- WRITE ZONE 0b: Contiguous Greedy `SkeletonRefZstd`-Eligible `raw_data` &
+        //     non-`msg_eq_raw` `message` (`P1-A`: `gap == 0` between adjacent chunks -> 1 GET on
+        //     full-stripe scans; independent of stripe `mb_size = 256` / `sb_size = 2,048`!) ---
+        for col_path in &zone0_skel_cols {
+            let col_data = &encoded.scalar_columns[col_path];
+            let col_start = sink.pos();
+            let greedy_ranges = plan_skeleton_greedy_chunks(
+                col_data,
+                s_rows,
+                skel_max_rows,
+                skel_max_input_bytes,
+            );
+            if greedy_ranges.len() <= 1 {
+                let (codec, compressed, uncompressed_len, ref_columns) =
+                    if let Some(v2710) = try_encode_v2710_slice(
+                        col_path,
+                        col_data,
+                        0..s_rows,
+                        None,
+                        bulk_zstd_level,
+                        cfg.zstd_level,
+                        col_ref_lookup.as_ref(),
+                        &skel_cfg,
+                        skel_max_input_bytes,
+                        skel_max_rows,
+                    )? {
+                        v2710
+                    } else {
+                        let (c, b, u) = compress_column_with_mode(
+                            col_path,
+                            col_data,
+                            None,
+                            bulk_zstd_level,
+                            fast_l1,
+                        )?;
+                        (c, b, u, Vec::new())
+                    };
+                let len = compressed.len() as u32;
+                let chunk_xxh3 = if len > 0 { Some(xxh3_64(&compressed)) } else { None };
+                sink.write_bytes(&compressed)?;
+                sec_bulk_text += len as u64;
+                let zm = compute_column_zone_map_for_path(col_path.as_str(), col_data, false);
+                col_dirs.insert(
+                    col_path.clone(),
+                    ColumnChunkMeta {
+                        codec,
+                        dtype: col_data.dtype(),
+                        offset: col_start,
+                        len,
+                        uncompressed_len,
+                        has_msg_eq_raw: false,
+                        has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
+                        is_polymorphic: false,
+                        mini_chunks: Vec::new(),
+                        fsst_sym_table: Vec::new(),
+                        col_zstd_dict: Vec::new(),
+                        is_super_chunked: false,
+                        xxh3_64: chunk_xxh3,
+                        min_u64: zm.min_u64,
+                        max_u64: zm.max_u64,
+                        small_int_mask: zm.small_int_mask,
+                        null_count: zm.null_count,
+                        ref_columns,
+                    },
+                );
+            } else {
+                let mut mchunks = Vec::with_capacity(greedy_ranges.len());
+                let mut max_uncomp = 0u32;
+                let mut ref_columns: Vec<String> = Vec::new();
+                for (r0, r1) in greedy_ranges {
+                    let (c_codec, c_comp, c_uncomp) =
+                        if let Some((v_codec, v_comp, v_uncomp, v_refs)) = try_encode_v2710_slice(
+                            col_path,
+                            col_data,
+                            r0..r1,
+                            None,
+                            bulk_zstd_level,
+                            cfg.zstd_level,
+                            col_ref_lookup.as_ref(),
+                            &skel_cfg,
+                            skel_max_input_bytes,
+                            skel_max_rows,
+                        )? {
+                            for r in v_refs {
+                                if !ref_columns.contains(&r) {
+                                    ref_columns.push(r);
+                                }
+                            }
+                            (v_codec, v_comp, v_uncomp)
+                        } else {
+                            let sub = col_data.slice(r0..r1);
+                            let (c, raw_body) = encode_column_uncompressed_with_mode(
+                                col_path,
+                                &sub,
+                                None,
+                                bulk_zstd_level,
+                                fast_l1,
+                            )?;
+                            let u = ensure_chunk_within_cap("Zone0SkelChunk", raw_body.len())?;
+                            let comp =
+                                crate::storage::zstd_pool::compress(&raw_body, bulk_zstd_level)?;
+                            (c, comp, u)
+                        };
+                    let off = sink.pos();
+                    let len = c_comp.len() as u32;
+                    let mc_xxh3 = if len > 0 { Some(xxh3_64(&c_comp)) } else { None };
+                    sink.write_bytes(&c_comp)?;
+                    max_uncomp = max_uncomp.max(c_uncomp);
+                    mchunks.push(MiniChunkMeta {
+                        codec: c_codec,
+                        offset: off,
+                        len,
+                        uncompressed_len: c_uncomp,
+                        row_count: (r1 - r0) as u32,
+                        uses_stripe_dict: false,
+                        xxh3_64: mc_xxh3,
+                    });
+                }
+                let total_len = (sink.pos() - col_start) as u32;
+                sec_bulk_text += total_len as u64;
+                let summary_codec = mchunks
+                    .iter()
+                    .find(|m| m.codec == ColumnCodec::SkeletonRefZstd)
+                    .or_else(|| mchunks.first())
+                    .map(|m| m.codec)
+                    .unwrap_or(ColumnCodec::ZstdStrings);
+                let zm = compute_column_zone_map_for_path(col_path.as_str(), col_data, false);
+                col_dirs.insert(
+                    col_path.clone(),
+                    ColumnChunkMeta {
+                        codec: summary_codec,
+                        dtype: col_data.dtype(),
+                        offset: col_start,
+                        len: total_len,
+                        uncompressed_len: max_uncomp,
+                        has_msg_eq_raw: false,
+                        has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
+                        is_polymorphic: false,
+                        mini_chunks: mchunks,
+                        fsst_sym_table: Vec::new(),
+                        col_zstd_dict: Vec::new(),
+                        is_super_chunked: false,
+                        xxh3_64: None,
+                        min_u64: zm.min_u64,
+                        max_u64: zm.max_u64,
+                        small_int_mask: zm.small_int_mask,
+                        null_count: zm.null_count,
+                        ref_columns,
+                    },
+                );
+            }
+        }
+
+        // --- WRITE ZONE 1: Compact Stripe Columns (`<= 32 KiB`) + Array Offsets + Compact Leaves ---
         compact_offset = sink.pos();
         for (
             col_path,
@@ -3492,7 +4369,9 @@ fn write_one_stripe<W: Write>(
             uncompressed_len,
             has_msg_eq_raw,
             has_uid_eq_id,
+            has_time_eq_event_time,
             is_poly,
+            ref_columns,
         ) in zone1_scalars
         {
             let col_data = &encoded.scalar_columns[&col_path];
@@ -3508,11 +4387,19 @@ fn write_one_stripe<W: Write>(
             } else {
                 sec_typed_cols += len as u64;
             }
-            let zm = compute_column_zone_map_for_path(
+            let mut zm = compute_column_zone_map_for_path(
                 col_path.as_str(),
                 col_data,
                 codec == ColumnCodec::Ipv4Zstd,
             );
+            if col_path == "metadata.uid"
+                && all_uid_eq_id
+                && has_uid_eq_id
+                && zm.small_int_mask.is_none()
+                && !is_poly
+            {
+                zm.small_int_mask = Some(ALL_UID_EQ_ID_MARK);
+            }
             col_dirs.insert(
                 col_path,
                 ColumnChunkMeta {
@@ -3523,6 +4410,7 @@ fn write_one_stripe<W: Write>(
                     uncompressed_len,
                     has_msg_eq_raw,
                     has_uid_eq_id,
+                    has_time_eq_event_time,
                     is_polymorphic: is_poly,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -3533,6 +4421,7 @@ fn write_one_stripe<W: Write>(
                     max_u64: zm.max_u64,
                     small_int_mask: zm.small_int_mask,
                     null_count: zm.null_count,
+                    ref_columns,
                 },
             );
         }
@@ -3555,6 +4444,7 @@ fn write_one_stripe<W: Write>(
                     uncompressed_len,
                     has_msg_eq_raw: false,
                     has_uid_eq_id: false,
+                    has_time_eq_event_time: false,
                     is_polymorphic: false,
                     mini_chunks: Vec::new(),
                     fsst_sym_table: Vec::new(),
@@ -3565,6 +4455,7 @@ fn write_one_stripe<W: Write>(
                     max_u64: None,
                     small_int_mask: None,
                     null_count: None,
+                    ref_columns: Vec::new(),
                 });
             }
             let mut leaf_dirs = BTreeMap::new();
@@ -3588,6 +4479,7 @@ fn write_one_stripe<W: Write>(
                             uncompressed_len,
                             has_msg_eq_raw: false,
                             has_uid_eq_id: false,
+                            has_time_eq_event_time: false,
                             is_polymorphic: is_poly,
                             mini_chunks: Vec::new(),
                             fsst_sym_table: Vec::new(),
@@ -3598,6 +4490,7 @@ fn write_one_stripe<W: Write>(
                             max_u64: None,
                             small_int_mask: None,
                             null_count: None,
+                            ref_columns: Vec::new(),
                         },
                     );
                 }
@@ -3618,7 +4511,13 @@ fn write_one_stripe<W: Write>(
             .iter()
             .map(|col_path| -> Result<Option<ColumnCodec>> {
                 let col_data = &encoded.scalar_columns[col_path];
-                if col_data.dtype() != ColumnDtype::String || fast_l1 {
+                if col_data.dtype() != ColumnDtype::String
+                    || fast_l1
+                    || (use_v2710_codecs
+                        && col_data.json_types.is_none()
+                        && (col_path == "raw_data"
+                            || (col_path == "message" && msg_eq_raw_bitmap.is_none())))
+                {
                     return Ok(None);
                 }
                 let is_bulk = col_path == "message"
@@ -3632,6 +4531,8 @@ fn write_one_stripe<W: Write>(
                     msg_eq_raw_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                 } else if col_path == "metadata.uid" {
                     uid_eq_id_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
+                } else if col_path == "time" {
+                    time_eq_event_time_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                 } else {
                     None
                 };
@@ -3649,10 +4550,14 @@ fn write_one_stripe<W: Write>(
         let mut z2_scalar_chunks: Vec<Vec<MiniChunkMeta>> = (0..zone2_scalars.len())
             .map(|_| Vec::with_capacity(num_mbs))
             .collect();
+        let mut z2_scalar_ref_cols: Vec<Vec<String>> = (0..zone2_scalars.len())
+            .map(|_| Vec::new())
+            .collect();
         let mut z2_arr_chunks: Vec<Vec<MiniChunkMeta>> = (0..zone2_arr_leaves.len())
             .map(|_| Vec::with_capacity(num_mbs))
             .collect();
-        let need_mb_id_filter = s_stids.len() > 1 && num_mbs > 1;
+        let need_mb_id_filter =
+            num_mbs > 1 && (s_stids.len() > 1 || stripe_opts.cold_domain_sort);
 
         for mb in 0..num_mbs {
             let r0 = mb * mb_size;
@@ -3706,34 +4611,60 @@ fn write_one_stripe<W: Write>(
                 {
                     pre
                 } else {
-                    let sub = col_data.slice(r0..r1);
                     let sub_dedup = if col_path == "message" {
                         msg_eq_raw_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                     } else if col_path == "metadata.uid" {
                         uid_eq_id_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
+                    } else if col_path == "time" {
+                        time_eq_event_time_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                     } else {
                         None
                     };
-                    let (codec, raw_body) = if let Some(pref) = z2_scalar_hints[ci] {
-                        encode_column_uncompressed_with_hint(
+                    if let Some((v_codec, v_comp, v_uncomp, v_refs)) = if use_v2710_codecs {
+                        try_encode_v2710_slice(
                             col_path,
-                            &sub,
+                            col_data,
+                            r0..r1,
                             sub_dedup.as_ref(),
-                            pref,
                             col_zstd,
+                            cfg.zstd_level,
+                            col_ref_lookup.as_ref(),
+                            &skel_cfg,
+                            skel_max_input_bytes,
+                            skel_max_rows,
                         )?
                     } else {
-                        encode_column_uncompressed_with_mode(
-                            col_path,
-                            &sub,
-                            sub_dedup.as_ref(),
-                            col_zstd,
-                            fast_l1,
-                        )?
-                    };
-                    let uncomp = ensure_chunk_within_cap("Zone2ScalarChunk", raw_body.len())?;
-                    let compressed = crate::storage::zstd_pool::compress(&raw_body, col_zstd)?;
-                    (codec, uncomp, compressed)
+                        None
+                    } {
+                        for r in v_refs {
+                            if !z2_scalar_ref_cols[ci].contains(&r) {
+                                z2_scalar_ref_cols[ci].push(r);
+                            }
+                        }
+                        (v_codec, v_uncomp, v_comp)
+                    } else {
+                        let sub = col_data.slice(r0..r1);
+                        let (codec, raw_body) = if let Some(pref) = z2_scalar_hints[ci] {
+                            encode_column_uncompressed_with_hint(
+                                col_path,
+                                &sub,
+                                sub_dedup.as_ref(),
+                                pref,
+                                col_zstd,
+                            )?
+                        } else {
+                            encode_column_uncompressed_with_mode(
+                                col_path,
+                                &sub,
+                                sub_dedup.as_ref(),
+                                col_zstd,
+                                fast_l1,
+                            )?
+                        };
+                        let uncomp = ensure_chunk_within_cap("Zone2ScalarChunk", raw_body.len())?;
+                        let compressed = crate::storage::zstd_pool::compress(&raw_body, col_zstd)?;
+                        (codec, uncomp, compressed)
+                    }
                 };
                 let off = sink.pos();
                 let len = compressed.len() as u32;
@@ -3811,7 +4742,13 @@ fn write_one_stripe<W: Write>(
             .iter()
             .map(|col_path| -> Result<Option<ColumnCodec>> {
                 let col_data = &encoded.scalar_columns[col_path];
-                if col_data.dtype() != ColumnDtype::String || fast_l1 {
+                if col_data.dtype() != ColumnDtype::String
+                    || fast_l1
+                    || (use_v2710_codecs
+                        && col_data.json_types.is_none()
+                        && (col_path == "raw_data"
+                            || (col_path == "message" && msg_eq_raw_bitmap.is_none())))
+                {
                     return Ok(None);
                 }
                 let probe_sb = (0..num_sbs)
@@ -3832,6 +4769,8 @@ fn write_one_stripe<W: Write>(
                     msg_eq_raw_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                 } else if col_path == "metadata.uid" {
                     uid_eq_id_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
+                } else if col_path == "time" {
+                    time_eq_event_time_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                 } else {
                     None
                 };
@@ -3848,6 +4787,9 @@ fn write_one_stripe<W: Write>(
 
         let mut z3_scalar_chunks: Vec<Vec<MiniChunkMeta>> = (0..zone3_scalars.len())
             .map(|_| Vec::with_capacity(num_sbs))
+            .collect();
+        let mut z3_scalar_ref_cols: Vec<Vec<String>> = (0..zone3_scalars.len())
+            .map(|_| Vec::new())
             .collect();
         let mut z3_arr_chunks: Vec<Vec<MiniChunkMeta>> = (0..zone3_arr_leaves.len())
             .map(|_| Vec::with_capacity(num_sbs))
@@ -3875,34 +4817,60 @@ fn write_one_stripe<W: Write>(
                 {
                     pre
                 } else {
-                    let sub = col_data.slice(r0..r1);
                     let sub_dedup = if col_path == "message" {
                         msg_eq_raw_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                     } else if col_path == "metadata.uid" {
                         uid_eq_id_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
+                    } else if col_path == "time" {
+                        time_eq_event_time_bitmap.as_ref().map(|bm| bm.slice(r0..r1))
                     } else {
                         None
                     };
-                    let (codec, raw_body) = if let Some(pref) = z3_scalar_hints[ci] {
-                        encode_column_uncompressed_with_hint(
+                    if let Some((v_codec, v_comp, v_uncomp, v_refs)) = if use_v2710_codecs {
+                        try_encode_v2710_slice(
                             col_path,
-                            &sub,
+                            col_data,
+                            r0..r1,
                             sub_dedup.as_ref(),
-                            pref,
                             col_zstd,
+                            cfg.zstd_level,
+                            col_ref_lookup.as_ref(),
+                            &skel_cfg,
+                            skel_max_input_bytes,
+                            skel_max_rows,
                         )?
                     } else {
-                        encode_column_uncompressed_with_mode(
-                            col_path,
-                            &sub,
-                            sub_dedup.as_ref(),
-                            col_zstd,
-                            fast_l1,
-                        )?
-                    };
-                    let uncomp = ensure_chunk_within_cap("Zone2ScalarChunk", raw_body.len())?;
-                    let compressed = crate::storage::zstd_pool::compress(&raw_body, col_zstd)?;
-                    (codec, uncomp, compressed)
+                        None
+                    } {
+                        for r in v_refs {
+                            if !z3_scalar_ref_cols[ci].contains(&r) {
+                                z3_scalar_ref_cols[ci].push(r);
+                            }
+                        }
+                        (v_codec, v_uncomp, v_comp)
+                    } else {
+                        let sub = col_data.slice(r0..r1);
+                        let (codec, raw_body) = if let Some(pref) = z3_scalar_hints[ci] {
+                            encode_column_uncompressed_with_hint(
+                                col_path,
+                                &sub,
+                                sub_dedup.as_ref(),
+                                pref,
+                                col_zstd,
+                            )?
+                        } else {
+                            encode_column_uncompressed_with_mode(
+                                col_path,
+                                &sub,
+                                sub_dedup.as_ref(),
+                                col_zstd,
+                                fast_l1,
+                            )?
+                        };
+                        let uncomp = ensure_chunk_within_cap("Zone2ScalarChunk", raw_body.len())?;
+                        let compressed = crate::storage::zstd_pool::compress(&raw_body, col_zstd)?;
+                        (codec, uncomp, compressed)
+                    }
                 };
                 let off = sink.pos();
                 let len = compressed.len() as u32;
@@ -3987,28 +4955,42 @@ fn write_one_stripe<W: Write>(
             });
         }
 
-        // Finalize `ColumnChunkMeta` entries for Zone 2 (256-row) & Zone 3 (2,048-row) cols.
-        for (is_super, scalars, chunks_vec) in [
-            (false, zone2_scalars, z2_scalar_chunks),
-            (true, zone3_scalars, z3_scalar_chunks),
+        // Finalize `ColumnChunkMeta` entries for Zone 2 (mini-block) & Zone 3 (super-block) cols.
+        for (is_super, scalars, chunks_vec, refs_vec) in [
+            (false, zone2_scalars, z2_scalar_chunks, z2_scalar_ref_cols),
+            (true, zone3_scalars, z3_scalar_chunks, z3_scalar_ref_cols),
         ] {
-            for (col_path, mchunks) in scalars.into_iter().zip(chunks_vec.into_iter()) {
+            for ((col_path, mchunks), ref_columns) in
+                scalars.into_iter().zip(chunks_vec.into_iter()).zip(refs_vec.into_iter())
+            {
                 let col_data = &encoded.scalar_columns[&col_path];
                 let total_len: u32 = mchunks.iter().map(|m| m.len).sum();
                 let max_uncomp: u32 =
                     mchunks.iter().map(|m| m.uncompressed_len).max().unwrap_or(0);
                 let first_off = mchunks.first().map(|m| m.offset).unwrap_or(0);
                 let first_codec = mchunks
-                    .first()
+                    .iter()
+                    .find(|m| m.codec == ColumnCodec::SkeletonRefZstd)
+                    .or_else(|| mchunks.first())
                     .map(|m| m.codec)
                     .unwrap_or(ColumnCodec::ZstdStrings);
                 let has_msg_eq_raw = col_path == "message" && msg_eq_raw_bitmap.is_some();
                 let has_uid_eq_id = col_path == "metadata.uid" && uid_eq_id_bitmap.is_some();
+                let has_time_eq_event_time =
+                    col_path == "time" && time_eq_event_time_bitmap.is_some();
                 let all_ipv4 = first_codec == ColumnCodec::Ipv4Zstd
                     && mchunks
                         .iter()
                         .all(|m| m.len == 0 || m.codec == ColumnCodec::Ipv4Zstd);
-                let zm = compute_column_zone_map_for_path(col_path.as_str(), col_data, all_ipv4);
+                let mut zm = compute_column_zone_map_for_path(col_path.as_str(), col_data, all_ipv4);
+                if col_path == "metadata.uid"
+                    && all_uid_eq_id
+                    && has_uid_eq_id
+                    && zm.small_int_mask.is_none()
+                    && col_data.json_types.is_none()
+                {
+                    zm.small_int_mask = Some(ALL_UID_EQ_ID_MARK);
+                }
                 col_dirs.insert(
                     col_path,
                     ColumnChunkMeta {
@@ -4019,6 +5001,7 @@ fn write_one_stripe<W: Write>(
                         uncompressed_len: max_uncomp,
                         has_msg_eq_raw,
                         has_uid_eq_id,
+                        has_time_eq_event_time,
                         is_polymorphic: col_data.json_types.is_some(),
                         mini_chunks: mchunks,
                         fsst_sym_table: Vec::new(),
@@ -4029,6 +5012,7 @@ fn write_one_stripe<W: Write>(
                         max_u64: zm.max_u64,
                         small_int_mask: zm.small_int_mask,
                         null_count: zm.null_count,
+                        ref_columns,
                     },
                 );
             }
@@ -4061,6 +5045,7 @@ fn write_one_stripe<W: Write>(
                         uncompressed_len: max_uncomp,
                         has_msg_eq_raw: false,
                         has_uid_eq_id: false,
+                        has_time_eq_event_time: false,
                         is_polymorphic: leaf_col.json_types.is_some(),
                         mini_chunks: mchunks,
                         fsst_sym_table: Vec::new(),
@@ -4071,6 +5056,7 @@ fn write_one_stripe<W: Write>(
                         max_u64: None,
                         small_int_mask: None,
                         null_count: None,
+                        ref_columns: Vec::new(),
                     },
                 );
             }
@@ -4085,12 +5071,18 @@ fn write_one_stripe<W: Write>(
     // Skip returning stripe raw keys once `seg_raw_keys` has already overflowed, and if any stripe
     // raw-token filter overflows to `MatchAll`, propagate overflow to `seg_raw_filter` (0% FN).
     let want_raw_keys = !*seg_raw_keys_overflowed;
-    let (filters, stripe_raw_keys) = StripeFilters::build_from_records_with_caps(
-        slice_refs,
-        MAX_STRIPE_RAW_TOKEN_KEYS,
-        MAX_STRIPE_TRIGRAM_KEYS,
-        want_raw_keys,
-    );
+    let (filters, stripe_raw_keys, stripe_skipped_uid_tokens) =
+        StripeFilters::build_from_records_with_options_tracking(
+            slice_refs,
+            StripeFilterBuildOptions {
+                trigram_index_version: stripe_opts.trigram_index_version,
+                skip_uid_eq_id_tokens: stripe_opts.skip_uid_filter_tokens,
+                max_raw_token_keys: MAX_STRIPE_RAW_TOKEN_KEYS,
+                max_trigram_keys: MAX_STRIPE_TRIGRAM_KEYS,
+            },
+            want_raw_keys,
+        );
+    *any_uid_tokens_skipped |= stripe_skipped_uid_tokens;
     let filter_bytes = filters.to_bytes();
     *buffered_stripe_filters_bytes =
         buffered_stripe_filters_bytes.saturating_add(filter_bytes.len() as u64);
@@ -4177,6 +5169,7 @@ fn finish_segment<W: Write>(
 )> {
     let StripeWriteState {
         mut sink,
+        stripe_opts,
         sec_id_col,
         sec_typed_cols,
         sec_hunt_fsst,
@@ -4190,6 +5183,7 @@ fn finish_segment<W: Write>(
         buffered_stripe_filters_bytes: _,
         mut seg_raw_keys,
         seg_raw_keys_overflowed,
+        any_uid_tokens_skipped,
     } = st;
     let SegmentAccum {
         row_count,
@@ -4247,23 +5241,33 @@ fn finish_segment<W: Write>(
         sink.write_bytes(&f_bytes)?;
         sec_filters += f_bytes.len() as u64;
     }
-    let seg_raw_filter = if seg_raw_keys_overflowed {
-        FuseFilter::MatchAll
-    } else {
-        seg_raw_keys.sort_unstable();
-        seg_raw_keys.dedup();
-        if seg_raw_keys.len() > MAX_SEG_RAW_FILTER_KEYS {
-            FuseFilter::MatchAll
+    let (seg_raw_filter_offset, seg_raw_filter_len, seg_raw_filter_xxh3_64) =
+        if stripes.len() <= 1 {
+            // NAN-6525 P0.2: Single-stripe segments already store `stripes[0].raw_token_filter`
+            // immediately before the footer (covering 100% of rows). Elide the redundant
+            // segment-level `BinaryFuse16` (`offset = 0, len = 0, xxh3 = None`); readers fall
+            // through to `stripes[0].raw_token_filter` piggybacked in the initial tail read.
+            (0u64, 0u32, None)
         } else {
-            FuseFilter::build_16(seg_raw_keys)
-        }
-    };
-    let seg_raw_filter_bytes = seg_raw_filter.to_bytes();
-    let seg_raw_filter_offset = sink.pos();
-    let seg_raw_filter_len = ensure_chunk_within_cap("SegmentRawFilter", seg_raw_filter_bytes.len())?;
-    let seg_raw_filter_xxh3_64 = Some(xxh3_64(&seg_raw_filter_bytes));
-    sink.write_bytes(&seg_raw_filter_bytes)?;
-    sec_filters += seg_raw_filter_bytes.len() as u64;
+            let seg_raw_filter = if seg_raw_keys_overflowed {
+                FuseFilter::MatchAll
+            } else {
+                seg_raw_keys.sort_unstable();
+                seg_raw_keys.dedup();
+                if seg_raw_keys.len() > MAX_SEG_RAW_FILTER_KEYS {
+                    FuseFilter::MatchAll
+                } else {
+                    FuseFilter::build_16(seg_raw_keys)
+                }
+            };
+            let seg_raw_filter_bytes = seg_raw_filter.to_bytes();
+            let offset = sink.pos();
+            let len = ensure_chunk_within_cap("SegmentRawFilter", seg_raw_filter_bytes.len())?;
+            let hash = Some(xxh3_64(&seg_raw_filter_bytes));
+            sink.write_bytes(&seg_raw_filter_bytes)?;
+            sec_filters += seg_raw_filter_bytes.len() as u64;
+            (offset, len, hash)
+        };
 
     // 6. Segment-level `FuseFilter` of `xxh3_64(id)` (0-I/O miss rejection; ZERO `raw_ocsf`!).
     let id_filter_bytes = if need_per_stripe_id_filter {
@@ -4317,6 +5321,20 @@ fn finish_segment<W: Write>(
     let stripe_checksums_xxh3: Vec<u64> =
         stripes.iter().map(|s| s.xxh3_64.unwrap_or(0)).collect();
 
+    let any_v2710_col_feature = stripes.iter().any(|s| {
+        s.columns.values().any(column_uses_v2710_features)
+            || s.arrays.values().any(|a| {
+                a.level_offset_chunks
+                    .iter()
+                    .any(column_uses_v2710_features)
+                    || a.columns.values().any(column_uses_v2710_features)
+            })
+    });
+    // Bump `min_reader_revision` whenever ANY `v2.7.10` codec/elision (`Fixed16DeltaZstd`,
+    // `SkeletonRefZstd`, `UuidZstd`, `CloneElision`, `FdElision`, `has_time_eq_event_time`,
+    // `ref_columns`) OR `uid_eq_id` token skipping was actually emitted: `v2.7.9` readers MUST
+    // fail closed with `NewerFormat` instead of misreading chunks or missing `metadata.uid` hits.
+    let requires_v2710_reader = any_v2710_col_feature || any_uid_tokens_skipped;
     let mut footer = SegmentFooter {
         format_version,
         meta: meta.clone(),
@@ -4335,7 +5353,7 @@ fn finish_segment<W: Write>(
         trigram_index_version: if format_version == SEGMENT_FORMAT_VERSION_V1 {
             0
         } else {
-            TRIGRAM_INDEX_VERSION_V2
+            stripe_opts.trigram_index_version
         },
         stripe_checksums_xxh3,
         parser_revisions,
@@ -4346,8 +5364,20 @@ fn finish_segment<W: Write>(
         },
         min_reader_revision: match format_version {
             SEGMENT_FORMAT_VERSION_V1 => 0,
-            SEGMENT_FORMAT_VERSION_V3 => crate::storage::seg_v3::SEG3_MIN_READER_REVISION,
-            _ => crate::storage::SEGMENT_MIN_READER_REVISION,
+            SEGMENT_FORMAT_VERSION_V3 => {
+                if requires_v2710_reader {
+                    crate::storage::seg_v3::SEG3_MIN_READER_REVISION_TIME_ELISION
+                } else {
+                    crate::storage::seg_v3::SEG3_MIN_READER_REVISION
+                }
+            }
+            _ => {
+                if requires_v2710_reader {
+                    crate::storage::SEGMENT_MIN_READER_REVISION_TIME_ELISION
+                } else {
+                    crate::storage::SEGMENT_MIN_READER_REVISION
+                }
+            }
         },
         footer_xxh3: None,
     };
@@ -5758,9 +6788,13 @@ fn compute_and_apply_msg_eq_raw_dedup(
 
 /// Elide `metadata.uid` strings whenever `metadata.uid[i] == uuid::Uuid::from_bytes(_id[i]).to_string()`,
 /// storing ONLY a 1-bit `uid_eq_id` bitmap (eliminates ~18 B/ev duplicate UUID entropy on real VRL logs!).
+///
+/// Returns `Some((eq_bitmap, all_present_elided))` when at least one row was elided, where
+/// `all_present_elided == true` proves ZERO non-elided vendor `metadata.uid` strings remain in
+/// this stripe (unlocking 0-I/O `id_filter` pruning on `metadata.uid = "<uuid>"`).
 fn compute_and_apply_uid_eq_id_elision(
     scalar_columns: &mut BTreeMap<String, ColumnData>,
-) -> Option<PresenceBitmap> {
+) -> Option<(PresenceBitmap, bool)> {
     let ids = match scalar_columns.get(COL_ID) {
         Some(ColumnData {
             values: ColumnValues::Fixed16(v),
@@ -5774,14 +6808,19 @@ fn compute_and_apply_uid_eq_id_elision(
         _ => return None,
     };
 
-    let len = uid_col.len().min(ids.len());
-    let mut eq_bm = PresenceBitmap::new_all_false(uid_col.len());
+    let uid_len = uid_col.len();
+    let len = uid_len.min(ids.len());
+    let mut eq_bm = PresenceBitmap::new_all_false(uid_len);
     let mut elided = 0usize;
+    let mut non_elided_present = 0usize;
     let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
 
     if let ColumnValues::String(uid_vals) = &mut uid_col.values {
-        for i in 0..len {
-            if uid_col.presence.get(i) && uid_vals[i].len() == uuid::fmt::Hyphenated::LENGTH {
+        for i in 0..uid_len {
+            if !uid_col.presence.get(i) {
+                continue;
+            }
+            if i < len && uid_vals[i].len() == uuid::fmt::Hyphenated::LENGTH {
                 let canon = uuid::Uuid::from_bytes(ids[i])
                     .hyphenated()
                     .encode_lower(&mut buf);
@@ -5789,8 +6828,52 @@ fn compute_and_apply_uid_eq_id_elision(
                     eq_bm.set(i, true);
                     uid_vals[i].clear();
                     elided += 1;
+                    continue;
                 }
             }
+            non_elided_present += 1;
+        }
+    }
+
+    if elided > 0 {
+        Some((eq_bm, non_elided_present == 0))
+    } else {
+        None
+    }
+}
+
+/// Compute a 1-bit `time_eq_event_time` bitmap whenever payload `"time"` (`Int64`, non-polymorphic)
+/// equals `_event_time_ms` (`Int64`, non-polymorphic) so duplicate `"time"` integers are elided on
+/// the wire while `_event_time_ms` remains untouched and `"time"` zone maps stay exact!
+fn compute_time_eq_event_time_bitmap(
+    scalar_columns: &BTreeMap<String, ColumnData>,
+) -> Option<PresenceBitmap> {
+    let (ev_pres, ev_vals) = match scalar_columns.get(COL_EVENT_TIME_MS) {
+        Some(ColumnData {
+            presence,
+            values: ColumnValues::Int64(v),
+            json_types: None,
+        }) => (presence, v),
+        _ => return None,
+    };
+
+    let (t_pres, t_vals) = match scalar_columns.get("time") {
+        Some(ColumnData {
+            presence,
+            values: ColumnValues::Int64(v),
+            json_types: None,
+        }) => (presence, v),
+        _ => return None,
+    };
+
+    let n = t_pres.len.min(t_vals.len());
+    let limit = n.min(ev_pres.len).min(ev_vals.len());
+    let mut eq_bm = PresenceBitmap::new_all_false(n);
+    let mut elided = 0usize;
+    for i in 0..limit {
+        if t_pres.get(i) && ev_pres.get(i) && t_vals[i] == ev_vals[i] {
+            eq_bm.set(i, true);
+            elided += 1;
         }
     }
 
@@ -5799,6 +6882,580 @@ fn compute_and_apply_uid_eq_id_elision(
     } else {
         None
     }
+}
+
+/// Planned intra-stripe `CloneElision` or `FdElision` payload for one elided target column.
+struct StripeElisionPlan {
+    is_fd: bool,
+    ref_col: String,
+    compressed: Vec<u8>,
+    uncompressed_len: u32,
+}
+
+impl StripeElisionPlan {
+    #[inline]
+    fn codec(&self) -> ColumnCodec {
+        if self.is_fd {
+            ColumnCodec::FdElision
+        } else {
+            ColumnCodec::CloneElision
+        }
+    }
+}
+
+#[inline]
+fn is_protected_elision_target(col_name: &str) -> bool {
+    matches!(
+        col_name,
+        COL_ID
+            | COL_EVENT_TIME_MS
+            | COL_SOURCE_TYPE_ID
+            | COL_SOURCE_TYPE
+            | COL_JSON_META
+            | UNMAPPED_TAIL_COLUMN
+            | "raw_data"
+            | "message"
+            | "time"
+            | "metadata.uid"
+    )
+}
+
+#[inline]
+fn is_disallowed_elision_source(col_name: &str) -> bool {
+    matches!(
+        col_name,
+        COL_JSON_META | UNMAPPED_TAIL_COLUMN | "raw_data" | "message" | "time"
+    )
+}
+
+fn estimate_str_col_uncomp_len(col: &ColumnData) -> u32 {
+    if let ColumnValues::String(vals) = &col.values {
+        let n = col.presence.len.min(vals.len());
+        let bytes: usize = (0..n)
+            .filter(|&i| col.presence.get(i))
+            .map(|i| vals[i].len())
+            .sum();
+        bytes
+            .saturating_add(n.saturating_mul(2))
+            .saturating_add(n.div_ceil(8))
+            .saturating_add(16)
+            .min(u32::MAX as usize) as u32
+    } else {
+        0
+    }
+}
+
+fn estimate_i64_col_uncomp_len(col: &ColumnData) -> u32 {
+    let n = col.presence.len;
+    n.saturating_mul(8)
+        .saturating_add(n.div_ceil(8))
+        .saturating_add(16)
+        .min(u32::MAX as usize) as u32
+}
+
+/// Plan intra-stripe `CloneElision` (exact clones + Entra Base64 derived transforms) and
+/// `FdElision` (`OCSF_FD_PAIRS`) enforcing the strict **Depth-1 Planner Invariant**:
+/// a column whose source is itself elided is NEVER elided, and a pinned source is NEVER elided.
+///
+/// MUST run BEFORE `compute_and_apply_msg_eq_raw_dedup` and `compute_and_apply_uid_eq_id_elision`
+/// clear matching strings in-place so `metadata.uid` exposes its true original values!
+fn plan_stripe_clone_fd_elisions(
+    scalar_columns: &BTreeMap<String, ColumnData>,
+    zstd_level: i32,
+) -> Result<HashMap<String, StripeElisionPlan>> {
+    use crate::storage::clone_fd::{
+        encode_fd_column, encode_i64_clone_column, encode_str_clone_column, CloneValueKind,
+        OCSF_CLONE_PAIRS, OCSF_DERIVED_PAIRS, OCSF_FD_PAIRS,
+    };
+
+    let mut plans: HashMap<String, StripeElisionPlan> = HashMap::new();
+    let mut elided_targets: HashSet<&str> = HashSet::new();
+    let mut pinned_sources: HashSet<&str> = HashSet::new();
+
+    // 1. Exact intra-stripe clone pairs (`String` & `Int64`).
+    for spec in OCSF_CLONE_PAIRS {
+        if is_protected_elision_target(spec.target_col)
+            || is_disallowed_elision_source(spec.source_col)
+            || spec.target_col == spec.source_col
+            || elided_targets.contains(spec.target_col)
+            || pinned_sources.contains(spec.target_col)
+            || elided_targets.contains(spec.source_col)
+        {
+            continue;
+        }
+        let (Some(tgt_col), Some(src_col)) = (
+            scalar_columns.get(spec.target_col),
+            scalar_columns.get(spec.source_col),
+        ) else {
+            continue;
+        };
+        if tgt_col.json_types.is_some()
+            || src_col.json_types.is_some()
+            || tgt_col.presence.len != src_col.presence.len
+        {
+            continue;
+        }
+        let n = tgt_col.presence.len;
+        if n == 0 {
+            continue;
+        }
+
+        match (spec.kind, &src_col.values, &tgt_col.values) {
+            (
+                CloneValueKind::String,
+                ColumnValues::String(src_vals),
+                ColumnValues::String(tgt_vals),
+            ) if src_vals.len() == n && tgt_vals.len() == n => {
+                let src_opt: Vec<Option<&str>> = (0..n)
+                    .map(|i| src_col.presence.get(i).then_some(src_vals[i].as_str()))
+                    .collect();
+                let tgt_opt: Vec<Option<&str>> = (0..n)
+                    .map(|i| tgt_col.presence.get(i).then_some(tgt_vals[i].as_str()))
+                    .collect();
+                if let Some(chunk) = encode_str_clone_column(&src_opt, &tgt_opt, zstd_level)? {
+                    let wire = chunk.to_wire_bytes()?;
+                    let _ = ensure_chunk_within_cap("CloneElisionStr", wire.len())?;
+                    elided_targets.insert(spec.target_col);
+                    pinned_sources.insert(spec.source_col);
+                    plans.insert(
+                        spec.target_col.to_string(),
+                        StripeElisionPlan {
+                            is_fd: false,
+                            ref_col: spec.source_col.to_string(),
+                            compressed: wire,
+                            uncompressed_len: estimate_str_col_uncomp_len(tgt_col),
+                        },
+                    );
+                }
+            }
+            (
+                CloneValueKind::Int64,
+                ColumnValues::Int64(src_vals),
+                ColumnValues::Int64(tgt_vals),
+            ) if src_vals.len() == n && tgt_vals.len() == n => {
+                let src_opt: Vec<Option<i64>> = (0..n)
+                    .map(|i| src_col.presence.get(i).then_some(src_vals[i]))
+                    .collect();
+                let tgt_opt: Vec<Option<i64>> = (0..n)
+                    .map(|i| tgt_col.presence.get(i).then_some(tgt_vals[i]))
+                    .collect();
+                if let Some(chunk) = encode_i64_clone_column(&src_opt, &tgt_opt, zstd_level)? {
+                    let wire = chunk.to_wire_bytes()?;
+                    let _ = ensure_chunk_within_cap("CloneElisionI64", wire.len())?;
+                    elided_targets.insert(spec.target_col);
+                    pinned_sources.insert(spec.source_col);
+                    plans.insert(
+                        spec.target_col.to_string(),
+                        StripeElisionPlan {
+                            is_fd: false,
+                            ref_col: spec.source_col.to_string(),
+                            compressed: wire,
+                            uncompressed_len: estimate_i64_col_uncomp_len(tgt_col),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Reversible derived-transform pairs (e.g. Entra `uniqueTokenIdentifier == base64(id)`).
+    //    Ordered with physical `metadata.uid` BEFORE `actor.session.uid` so depth-1 holds cleanly.
+    for &(target_col, source_col) in OCSF_DERIVED_PAIRS {
+        if is_protected_elision_target(target_col)
+            || is_disallowed_elision_source(source_col)
+            || target_col == source_col
+            || elided_targets.contains(target_col)
+            || pinned_sources.contains(target_col)
+            || elided_targets.contains(source_col)
+        {
+            continue;
+        }
+        let (Some(tgt_col), Some(src_col)) = (
+            scalar_columns.get(target_col),
+            scalar_columns.get(source_col),
+        ) else {
+            continue;
+        };
+        if tgt_col.json_types.is_some()
+            || src_col.json_types.is_some()
+            || tgt_col.presence.len != src_col.presence.len
+        {
+            continue;
+        }
+        let n = tgt_col.presence.len;
+        if n == 0 {
+            continue;
+        }
+        if let (ColumnValues::String(src_vals), ColumnValues::String(tgt_vals)) =
+            (&src_col.values, &tgt_col.values)
+        {
+            if src_vals.len() != n || tgt_vals.len() != n {
+                continue;
+            }
+            let src_opt: Vec<Option<&str>> = (0..n)
+                .map(|i| src_col.presence.get(i).then_some(src_vals[i].as_str()))
+                .collect();
+            let tgt_opt: Vec<Option<&str>> = (0..n)
+                .map(|i| tgt_col.presence.get(i).then_some(tgt_vals[i].as_str()))
+                .collect();
+            if let Some(chunk) = encode_str_clone_column(&src_opt, &tgt_opt, zstd_level)? {
+                let wire = chunk.to_wire_bytes()?;
+                let _ = ensure_chunk_within_cap("CloneElisionDerived", wire.len())?;
+                elided_targets.insert(target_col);
+                pinned_sources.insert(source_col);
+                plans.insert(
+                    target_col.to_string(),
+                    StripeElisionPlan {
+                        is_fd: false,
+                        ref_col: source_col.to_string(),
+                        compressed: wire,
+                        uncompressed_len: estimate_str_col_uncomp_len(tgt_col),
+                    },
+                );
+            }
+        }
+    }
+
+    // 3. Functional-dependency lookup-table pairs (`key_col: Int64 -> value_col: String`).
+    for &(key_col_name, val_col_name) in OCSF_FD_PAIRS {
+        if is_protected_elision_target(val_col_name)
+            || is_disallowed_elision_source(key_col_name)
+            || key_col_name == val_col_name
+            || elided_targets.contains(val_col_name)
+            || pinned_sources.contains(val_col_name)
+            || elided_targets.contains(key_col_name)
+        {
+            continue;
+        }
+        let (Some(key_col), Some(val_col)) = (
+            scalar_columns.get(key_col_name),
+            scalar_columns.get(val_col_name),
+        ) else {
+            continue;
+        };
+        if key_col.json_types.is_some()
+            || val_col.json_types.is_some()
+            || key_col.presence.len != val_col.presence.len
+        {
+            continue;
+        }
+        let n = val_col.presence.len;
+        if n == 0 {
+            continue;
+        }
+        if let (ColumnValues::Int64(key_vals), ColumnValues::String(val_strs)) =
+            (&key_col.values, &val_col.values)
+        {
+            if key_vals.len() != n || val_strs.len() != n {
+                continue;
+            }
+            let keys_opt: Vec<Option<i64>> = (0..n)
+                .map(|i| key_col.presence.get(i).then_some(key_vals[i]))
+                .collect();
+            let vals_opt: Vec<Option<&str>> = (0..n)
+                .map(|i| val_col.presence.get(i).then_some(val_strs[i].as_str()))
+                .collect();
+            if let Some(wire) = encode_fd_column(&keys_opt, &vals_opt, zstd_level)? {
+                let _ = ensure_chunk_within_cap("FdElision", wire.len())?;
+                elided_targets.insert(val_col_name);
+                pinned_sources.insert(key_col_name);
+                plans.insert(
+                    val_col_name.to_string(),
+                    StripeElisionPlan {
+                        is_fd: true,
+                        ref_col: key_col_name.to_string(),
+                        compressed: wire,
+                        uncompressed_len: estimate_str_col_uncomp_len(val_col),
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(plans)
+}
+
+/// Zero-copy stripe-level [`crate::storage::skeleton_ref::ColRefLookup`] over eligible
+/// non-polymorphic promoted OCSF `String` columns (capped at `MAX_V3_REF_COLUMNS_PER_COL = 256`
+/// so the union across all super-blocks in a stripe can never exceed footer CF4 caps).
+struct StripeColRefLookup<'a> {
+    columns: Vec<(&'a str, &'a PresenceBitmap, &'a [String])>,
+}
+
+impl<'a> StripeColRefLookup<'a> {
+    fn build(
+        scalar_columns: &'a BTreeMap<String, ColumnData>,
+        orig_metadata_uid: Option<&'a [String]>,
+    ) -> Self {
+        let mut cands: Vec<(&'a str, &'a PresenceBitmap, &'a [String], usize)> = Vec::new();
+        for (path, col) in scalar_columns {
+            if matches!(
+                path.as_str(),
+                "raw_data" | "message" | UNMAPPED_TAIL_COLUMN | COL_JSON_META
+            ) || col.json_types.is_some()
+            {
+                continue;
+            }
+            if let ColumnValues::String(vals) = &col.values {
+                let slice: &'a [String] = if path == "metadata.uid" {
+                    orig_metadata_uid.unwrap_or(vals.as_slice())
+                } else {
+                    vals.as_slice()
+                };
+                let n = col.presence.len.min(slice.len());
+                let total_bytes: usize = (0..n)
+                    .filter(|&i| col.presence.get(i))
+                    .map(|i| slice[i].len())
+                    .sum();
+                if total_bytes > 0 {
+                    cands.push((path.as_str(), &col.presence, slice, total_bytes));
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(b.0)));
+        cands.truncate(crate::storage::seg_v3::MAX_V3_REF_COLUMNS_PER_COL);
+        Self {
+            columns: cands.into_iter().map(|(p, pr, s, _)| (p, pr, s)).collect(),
+        }
+    }
+
+    #[inline]
+    fn slice(&self, row_offset: usize, row_len: usize) -> SliceColRefLookup<'_, 'a> {
+        SliceColRefLookup {
+            parent: self,
+            row_offset,
+            row_len,
+        }
+    }
+}
+
+struct SliceColRefLookup<'b, 'a> {
+    parent: &'b StripeColRefLookup<'a>,
+    row_offset: usize,
+    row_len: usize,
+}
+
+impl crate::storage::skeleton_ref::ColRefLookup for SliceColRefLookup<'_, '_> {
+    #[inline]
+    fn column_count(&self) -> usize {
+        self.parent.columns.len()
+    }
+
+    #[inline]
+    fn column_path(&self, col_idx: usize) -> Option<&str> {
+        self.parent.columns.get(col_idx).map(|(p, _, _)| *p)
+    }
+
+    #[inline]
+    fn get_col_value(&self, col_idx: usize, row_idx: usize) -> Option<&str> {
+        if row_idx >= self.row_len {
+            return None;
+        }
+        let (_, presence, vals) = self.parent.columns.get(col_idx)?;
+        let abs = self.row_offset + row_idx;
+        if abs < presence.len && abs < vals.len() && presence.get(abs) {
+            Some(vals[abs].as_str())
+        } else {
+            None
+        }
+    }
+}
+
+/// Attempt to encode `col_data[row_range]` with a `v2.7.10` P1 codec (`Fixed16DeltaZstd`,
+/// `SkeletonRefZstd`, or `UuidZstd`), returning self-framed compressed bytes ready to write
+/// directly to the segment sink (NO additional outer Zstd pass!).
+///
+/// On `SkeletonRefZstd` `EncodeOutcome::FallbackPlain`, returns the already-compressed plain
+/// `ColumnCodec::ZstdStrings` bytes directly without re-compressing.
+#[allow(clippy::too_many_arguments)]
+/// Partition `0..s_rows` into contiguous greedy chunks for a `v2.7.10` `SkeletonRefZstd`-eligible
+/// string column (`raw_data` or non-`msg_eq_raw` `message`), completely independent of stripe
+/// `mb_size` / `sb_size` (`P1-A` / `P1-B`):
+/// - Packs consecutive rows into the largest contiguous range `[r0..r1)` satisfying
+///   `(r1 - r0) <= skel_max_rows && sum_bytes(r0..r1) <= skel_max_input_bytes`.
+/// - Isolates any single outlier row exceeding `skel_max_input_bytes` as its own 1-row chunk
+///   (encoded as `ZstdStrings`) and immediately resumes greedy `SkeletonRefZstd` packing on the
+///   next row with zero collateral damage to neighbors or `mb_size`.
+/// - Enforces `ranges.len() <= MAX_V3_MINI_CHUNKS_PER_COL` (`4,096`) by coalescing the tail on
+///   adversarial inputs.
+fn plan_skeleton_greedy_chunks(
+    col_data: &ColumnData,
+    s_rows: usize,
+    skel_max_rows: usize,
+    skel_max_input_bytes: usize,
+) -> Vec<(usize, usize)> {
+    if s_rows == 0 {
+        return Vec::new();
+    }
+    let ColumnValues::String(vals) = &col_data.values else {
+        return vec![(0, s_rows)];
+    };
+    if skel_max_rows == 0 || skel_max_input_bytes == 0 || vals.len() < s_rows {
+        return vec![(0, s_rows)];
+    }
+    let max_chunks = crate::storage::seg_v3::MAX_V3_MINI_CHUNKS_PER_COL;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut r0 = 0usize;
+    while r0 < s_rows {
+        if ranges.len() + 1 >= max_chunks {
+            ranges.push((r0, s_rows));
+            break;
+        }
+        let first_bytes = if col_data.presence.get(r0) {
+            vals[r0].len()
+        } else {
+            0
+        };
+        if first_bytes > skel_max_input_bytes {
+            ranges.push((r0, r0 + 1));
+            r0 += 1;
+            continue;
+        }
+        let mut r1 = r0 + 1;
+        let mut bytes = first_bytes;
+        let row_limit = (r0 + skel_max_rows).min(s_rows);
+        while r1 < row_limit {
+            let next_bytes = if col_data.presence.get(r1) {
+                vals[r1].len()
+            } else {
+                0
+            };
+            if bytes.saturating_add(next_bytes) > skel_max_input_bytes {
+                break;
+            }
+            bytes += next_bytes;
+            r1 += 1;
+        }
+        ranges.push((r0, r1));
+        r0 = r1;
+    }
+    ranges
+}
+
+fn try_encode_v2710_slice(
+    col_path: &str,
+    col_data: &ColumnData,
+    row_range: std::ops::Range<usize>,
+    dedup_bm: Option<&PresenceBitmap>,
+    col_zstd: i32,
+    cfg_zstd: i32,
+    col_ref_lookup: Option<&StripeColRefLookup<'_>>,
+    skel_cfg: &crate::storage::skeleton_ref::SkeletonRefConfig,
+    skel_max_input_bytes: usize,
+    skel_max_rows: usize,
+) -> Result<Option<(ColumnCodec, Vec<u8>, u32, Vec<String>)>> {
+    if col_data.json_types.is_some() {
+        return Ok(None);
+    }
+    let r0 = row_range.start;
+    let r1 = row_range.end;
+    let n = r1.saturating_sub(r0);
+    if n == 0 {
+        return Ok(None);
+    }
+
+    // 1. `_id`: `Fixed16DeltaZstd` (`NAN-6527`).
+    if col_path == COL_ID {
+        if let ColumnValues::Fixed16(vals) = &col_data.values {
+            if r1 <= vals.len()
+                && r1 <= col_data.presence.len
+                && (r0..r1).all(|i| col_data.presence.get(i))
+            {
+                let (bytes, _used_delta) =
+                    crate::storage::id_codec::encode_fixed16_ids_adaptive(&vals[r0..r1], cfg_zstd)?;
+                let uncomp = ensure_chunk_within_cap("Fixed16DeltaZstd", n.saturating_mul(16))?;
+                return Ok(Some((ColumnCodec::Fixed16DeltaZstd, bytes, uncomp, Vec::new())));
+            }
+        }
+        return Ok(None);
+    }
+
+    // 2. `raw_data` & non-`msg_eq_raw` `message`: `SkeletonRefZstd` (`NAN-6528`).
+    if (col_path == "raw_data" || col_path == "message") && dedup_bm.is_none() {
+        if let ColumnValues::String(vals) = &col_data.values {
+            if r1 <= vals.len() && r1 <= col_data.presence.len && n <= skel_max_rows {
+                let raw_bytes: usize = (r0..r1)
+                    .filter(|&i| col_data.presence.get(i))
+                    .map(|i| vals[i].len())
+                    .sum();
+                if raw_bytes > 0 && raw_bytes <= skel_max_input_bytes {
+                    let rows: Vec<Option<&str>> = (r0..r1)
+                        .map(|i| col_data.presence.get(i).then_some(vals[i].as_str()))
+                        .collect();
+                    let outcome = match col_ref_lookup {
+                        Some(l) => {
+                            let view = l.slice(r0, n);
+                            crate::storage::skeleton_ref::encode_stripe(&rows, &view, skel_cfg)?
+                        }
+                        None => crate::storage::skeleton_ref::encode_stripe(
+                            &rows,
+                            &crate::storage::skeleton_ref::EmptyColRefLookup,
+                            skel_cfg,
+                        )?,
+                    };
+                    return match outcome {
+                        crate::storage::skeleton_ref::EncodeOutcome::SkeletonRef(enc) => {
+                            let _ = ensure_chunk_within_cap("SkeletonRefZstd", enc.bytes.len())?;
+                            Ok(Some((
+                                ColumnCodec::SkeletonRefZstd,
+                                enc.bytes,
+                                enc.uncompressed_len,
+                                enc.col_ref_table.paths,
+                            )))
+                        }
+                        crate::storage::skeleton_ref::EncodeOutcome::FallbackPlain {
+                            plain_zstd_bytes,
+                            plain_uncompressed_len,
+                            ..
+                        } => Ok(Some((
+                            ColumnCodec::ZstdStrings,
+                            plain_zstd_bytes,
+                            plain_uncompressed_len,
+                            Vec::new(),
+                        ))),
+                    };
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    // 3. UUID-dominated String columns: `UuidZstd` (`NAN-6529`).
+    if dedup_bm.is_none()
+        && col_path != UNMAPPED_TAIL_COLUMN
+        && col_path != COL_JSON_META
+    {
+        if let ColumnValues::String(vals) = &col_data.values {
+            if r1 <= vals.len() && r1 <= col_data.presence.len {
+                let rows: Vec<Option<&str>> = (r0..r1)
+                    .map(|i| col_data.presence.get(i).then_some(vals[i].as_str()))
+                    .collect();
+                if crate::storage::uuid_codec::should_try_uuid_codec(&rows) {
+                    if let Some(uid_bytes) =
+                        crate::storage::uuid_codec::encode_uuid_column(&rows, col_zstd)?
+                    {
+                        let _ = ensure_chunk_within_cap("UuidZstd", uid_bytes.len())?;
+                        let raw_str_bytes: usize =
+                            rows.iter().filter_map(|r| *r).map(str::len).sum();
+                        let uncomp_est = raw_str_bytes
+                            .saturating_add(n.saturating_mul(2))
+                            .saturating_add(n.div_ceil(8))
+                            .saturating_add(16)
+                            .min(u32::MAX as usize) as u32;
+                        return Ok(Some((
+                            ColumnCodec::UuidZstd,
+                            uid_bytes,
+                            uncomp_est,
+                            Vec::new(),
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 fn encode_jsonb_value(val: &Value, str_map: &HashMap<String, u32>, out: &mut Vec<u8>) {
@@ -6017,7 +7674,7 @@ fn compress_column_with_mode(
             compress_column_with_mode(col_path, &materialized, dedup_bm, zstd_level, fast_l1)
         }
         ColumnValues::Int64(vals) => {
-            let raw = encode_i64_col(&col.presence, vals);
+            let raw = encode_i64_col_with_dedup(&col.presence, vals, dedup_bm);
             let (compressed, uncomp) = wrap_and_compress(raw)?;
             Ok((ColumnCodec::ZstdBinary, compressed, uncomp))
         }
@@ -6362,7 +8019,10 @@ fn encode_column_uncompressed_with_mode(
         }
         ColumnValues::Int64(vals) => Ok((
             ColumnCodec::ZstdBinary,
-            wrap_poly_raw(encode_i64_col(&col.presence, vals), col.json_types.as_deref()),
+            wrap_poly_raw(
+                encode_i64_col_with_dedup(&col.presence, vals, dedup_bm),
+                col.json_types.as_deref(),
+            ),
         )),
         ColumnValues::UInt64(vals) => Ok((
             ColumnCodec::ZstdBinary,
@@ -8296,6 +9956,32 @@ fn encode_i64_col(presence: &PresenceBitmap, vals: &[i64]) -> Vec<u8> {
     out
 }
 
+/// Encode an `Int64` column with optional 1-bit `time_eq_event_time` elision (`NAN-6526`):
+/// when `dedup_bm` is `Some`, writes `[presence][dedup_bm][auto_delta_i64(residual_vals)]` storing
+/// ONLY rows where `presence[i] && !dedup_bm[i]` (shrinking 100%-elided 8,192-row `"time"` columns
+/// to 11 uncompressed bytes!). When `dedup_bm` is `None`, emits the exact legacy `encode_i64_col`.
+fn encode_i64_col_with_dedup(
+    presence: &PresenceBitmap,
+    vals: &[i64],
+    dedup_bm: Option<&PresenceBitmap>,
+) -> Vec<u8> {
+    let Some(eq_bm) = dedup_bm else {
+        return encode_i64_col(presence, vals);
+    };
+    let n = presence.len.min(vals.len()).min(eq_bm.len);
+    let mut residual = Vec::new();
+    for (i, &v) in vals.iter().take(n).enumerate() {
+        if presence.get(i) && !eq_bm.get(i) {
+            residual.push(v);
+        }
+    }
+    let mut out = Vec::with_capacity(24 + residual.len() * 4);
+    write_presence(presence, &mut out);
+    write_presence(eq_bm, &mut out);
+    write_auto_delta_i64(&residual, &mut out);
+    out
+}
+
 pub(crate) fn decode_i64_col(raw: &[u8]) -> Result<ColumnData> {
     let mut pos = 0;
     let presence = read_presence(raw, &mut pos)?;
@@ -8305,6 +9991,72 @@ pub(crate) fn decode_i64_col(raw: &[u8]) -> Result<ColumnData> {
         values: ColumnValues::Int64(vals),
         json_types: None,
     })
+}
+
+/// Decode an `Int64` column, handling 1-bit `has_time_eq_event_time` elision when `has_dedup_bm`
+/// is `true`. Strict validation ensures truncated bitmaps, mismatched lengths, dedup bits on
+/// absent rows, truncated residual streams, or trailing bytes fail loudly with `StorageError::Corrupt`.
+pub(crate) fn decode_i64_col_with_dedup(
+    raw: &[u8],
+    has_dedup_bm: bool,
+) -> Result<(ColumnData, Option<PresenceBitmap>)> {
+    if !has_dedup_bm {
+        return Ok((decode_i64_col(raw)?, None));
+    }
+    let mut pos = 0;
+    let presence = read_presence(raw, &mut pos)?;
+    let dedup_bm = read_presence(raw, &mut pos)?;
+    if dedup_bm.len != presence.len {
+        return Err(StorageError::Corrupt {
+            kind: "Int64Dedup",
+            detail: format!(
+                "dedup bitmap len {} does not match presence len {}",
+                dedup_bm.len, presence.len
+            ),
+        });
+    }
+    let n = presence.len;
+    let mut residual_count = 0usize;
+    for i in 0..n {
+        let p = presence.get(i);
+        let d = dedup_bm.get(i);
+        if d && !p {
+            return Err(StorageError::Corrupt {
+                kind: "Int64Dedup",
+                detail: format!("dedup bit set on absent row {i}"),
+            });
+        }
+        if p && !d {
+            residual_count += 1;
+        }
+    }
+    let residual = read_auto_delta_i64(raw, &mut pos, residual_count)?;
+    if pos != raw.len() {
+        return Err(StorageError::Corrupt {
+            kind: "Int64Dedup",
+            detail: format!(
+                "trailing {} bytes after Int64Dedup payload",
+                raw.len() - pos
+            ),
+        });
+    }
+    let mut vals = vec![0i64; n];
+    let mut r_idx = 0usize;
+    for (i, slot) in vals.iter_mut().enumerate() {
+        if presence.get(i) && !dedup_bm.get(i) {
+            *slot = residual[r_idx];
+            r_idx += 1;
+        }
+    }
+    debug_assert_eq!(r_idx, residual.len());
+    Ok((
+        ColumnData {
+            presence,
+            values: ColumnValues::Int64(vals),
+            json_types: None,
+        },
+        Some(dedup_bm),
+    ))
 }
 
 pub(crate) fn write_auto_delta_u64(vals: &[u64], out: &mut Vec<u8>) {
@@ -9739,28 +11491,30 @@ mod tests {
     }
 
     #[test]
-    fn t3_1_writer_config_default_n_minus_1_v2_and_v3_opt_in_and_streaming_parity() {
-        // 1. Default `WriterConfig::default()` MUST emit format_version == 2 (Phase A N-1 safe!).
-        assert_eq!(parse_segment_format_version_env(None), 2);
-        assert_eq!(parse_segment_format_version_env(Some("")), 2);
+    fn t3_1_writer_config_default_v3_and_v2_override_and_streaming_parity() {
+        // 1. Default `WriterConfig::default()` MUST emit format_version == 3 (`SEG3` binary footer,
+        //    `SEG3_MIN_READER_REVISION = 1`), while `NANO_SEG_FORMAT_VERSION=2` overrides back to v2!
+        assert_eq!(parse_segment_format_version_env(None), 3);
+        assert_eq!(parse_segment_format_version_env(Some("")), 3);
         assert_eq!(parse_segment_format_version_env(Some("2")), 2);
         assert_eq!(parse_segment_format_version_env(Some("v2")), 2);
         assert_eq!(parse_segment_format_version_env(Some("V2")), 2);
+        assert_eq!(parse_segment_format_version_env(Some("  2  ")), 2);
         assert_eq!(parse_segment_format_version_env(Some("3")), 3);
         assert_eq!(parse_segment_format_version_env(Some("v3")), 3);
         assert_eq!(parse_segment_format_version_env(Some("V3")), 3);
         assert_eq!(parse_segment_format_version_env(Some("  3  ")), 3);
-        assert_eq!(parse_segment_format_version_env(Some("99")), 2);
-        assert_eq!(parse_segment_format_version_env(Some("bogus")), 2);
+        assert_eq!(parse_segment_format_version_env(Some("99")), 3);
+        assert_eq!(parse_segment_format_version_env(Some("bogus")), 3);
 
         let default_cfg = WriterConfig::default();
         assert_eq!(
             default_cfg.format_version,
-            SEGMENT_FORMAT_VERSION,
-            "default WriterConfig must stay on v2 for N-1 rolling-upgrade safety"
+            SEGMENT_FORMAT_VERSION_V3,
+            "default WriterConfig must emit v3 (SEG3 binary footer)"
         );
-        let v3_cfg = WriterConfig::default().with_format_version(SEGMENT_FORMAT_VERSION_V3);
-        assert_eq!(v3_cfg.format_version, 3);
+        let v2_cfg = WriterConfig::default().with_format_version(SEGMENT_FORMAT_VERSION);
+        assert_eq!(v2_cfg.format_version, 2);
 
         // Build multi-stripe, multi-source test records.
         let base = 1_785_000_000_000i64;
@@ -9768,12 +11522,32 @@ mod tests {
             .map(|i| rc12_stream_rec(i, (i % 2) as u16 + 1, base + (i as i64) * 50))
             .collect();
 
-        // 2. Default writer writes v2 (JSON footer, preamble version == 2).
-        let (v2_bytes, v2_meta) =
+        // 2. Default writer emits v3 (`SEG3` binary footer); explicit `with_format_version(2)` emits v2!
+        let (default_bytes, default_meta) =
             SegmentWriter::write_to_vec(records.clone(), WriterConfig::default()).unwrap();
+        assert_eq!(u32::from_le_bytes(default_bytes[8..12].try_into().unwrap()), 3);
+        let default_tr = &default_bytes[default_bytes.len() - SEGMENT_TRAILER_LEN..];
+        let default_footer_off = u64::from_le_bytes(default_tr[0..8].try_into().unwrap()) as usize;
+        assert_eq!(
+            &default_bytes[default_footer_off..default_footer_off + 4],
+            &crate::storage::seg_v3::SEG3_FOOTER_MAGIC
+        );
+        let default_reader =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(default_bytes))).unwrap();
+        default_reader.verify_checksum().unwrap();
+        assert_eq!(default_reader.footer().format_version, 3);
+        assert_eq!(default_reader.footer().min_reader_revision, 1);
+        assert_eq!(default_meta.row_count, 1_200);
+
+        let (v2_bytes, v2_meta) = SegmentWriter::write_to_vec(
+            records.clone(),
+            WriterConfig::default().with_format_version(SEGMENT_FORMAT_VERSION),
+        )
+        .unwrap();
         assert_eq!(u32::from_le_bytes(v2_bytes[8..12].try_into().unwrap()), 2);
         let v2_reader =
             SegmentReader::open_header(Arc::new(MemoryByteReader::new(v2_bytes))).unwrap();
+        v2_reader.verify_checksum().unwrap();
         assert_eq!(v2_reader.footer().format_version, 2);
         assert_eq!(v2_meta.row_count, 1_200);
 
@@ -11764,5 +13538,616 @@ mod tests {
         // 128 full stripes with 60 array columns of 1 KiB each stay unlimited.
         assert!(max_array_dir_cols(128 * 60 * 1024) > 3_000);
         assert_eq!(json_len(&serde_json::json!({"a": [1, "b"]})), r#"{"a":[1,"b"]}"#.len());
+    }
+
+    /// NAN-6526: N-1 writer guards (`trigram_index_version >= 3` rejected loudly), env parsers
+    /// (`NANO_SPOOL_L2_TRIGRAM_VERSION`, `NANO_SPOOL_SKIP_UID_FILTER_TOKENS`,
+    /// `NANO_SPOOL_LEGACY_V279_WRITER`), and clean round-trip of `trigram_index_version` `0`, `1`,
+    /// and `2` through BOTH v2 JSON and v3 `SEG3` binary footers!
+    #[test]
+    fn nan_6526_trigram_version_roundtrip_v3_guard_and_env_parsers() {
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        // 1. Pure env parsers match rolling-upgrade spec.
+        assert_eq!(parse_l2_trigram_version_env(None, false), TRIGRAM_INDEX_VERSION_V1);
+        assert_eq!(parse_l2_trigram_version_env(Some("1"), false), TRIGRAM_INDEX_VERSION_V1);
+        assert_eq!(parse_l2_trigram_version_env(Some("2"), false), TRIGRAM_INDEX_VERSION_V2);
+        // Invalid or dangerous "3" MUST fall back safely to v1 (NEVER 3!).
+        assert_eq!(parse_l2_trigram_version_env(Some("3"), false), TRIGRAM_INDEX_VERSION_V1);
+        // Legacy v2.7.9 kill-switch forces v2 trigrams and keeps uid_eq_id tokens indexed.
+        assert_eq!(parse_l2_trigram_version_env(Some("1"), true), TRIGRAM_INDEX_VERSION_V2);
+        assert!(parse_skip_uid_filter_tokens_env(None, true, false));
+        assert!(!parse_skip_uid_filter_tokens_env(None, false, false));
+        assert!(!parse_skip_uid_filter_tokens_env(Some("0"), true, false));
+        assert!(parse_skip_uid_filter_tokens_env(Some("1"), false, false));
+        assert!(!parse_skip_uid_filter_tokens_env(Some("1"), true, true));
+
+        let rec = OcsfRecord {
+            id: [7u8; 16],
+            event_time_ms: 1_775_100_000_000,
+            ingest_time_ms: 1_775_100_000_500,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".into(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 1007,
+                "process": { "cmd_line": "powershell.exe -enc AAAA" },
+                "device": { "hostname": "wkstn-01" }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 2. Writer MUST reject `trigram_index_version >= 3` on both v2 and v3 formats (N-1 safety!).
+        for fmt in [SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION_V3] {
+            let bad_cfg = WriterConfig {
+                segment_id: format!("seg-bad-tri-v{fmt}"),
+                tenant_id: "t1".into(),
+                ..Default::default()
+            }
+            .with_format_version(fmt)
+            .with_trigram_index_version(3);
+            let err = SegmentWriter::write_to_vec(vec![rec.clone()], bad_cfg).unwrap_err();
+            assert!(
+                matches!(err, StorageError::Corrupt { kind: "WriterConfig", .. }),
+                "expected Corrupt WriterConfig error for trigram_index_version=3 on v{fmt}, got {err:?}"
+            );
+        }
+
+        // 3. `trigram_index_version` 0, 1, and 2 round-trip cleanly through BOTH v2 and v3 footers.
+        for fmt in [SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION_V3] {
+            for tri_ver in [0u8, TRIGRAM_INDEX_VERSION_V1, TRIGRAM_INDEX_VERSION_V2] {
+                let cfg = WriterConfig {
+                    segment_id: format!("seg-tri{tri_ver}-v{fmt}"),
+                    tenant_id: "t1".into(),
+                    ..Default::default()
+                }
+                .with_format_version(fmt)
+                .with_trigram_index_version(tri_ver);
+                let (bytes, _) = SegmentWriter::write_to_vec(vec![rec.clone()], cfg).unwrap();
+                let reader =
+                    SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap();
+                assert_eq!(
+                    reader.trigram_index_version(),
+                    tri_ver,
+                    "fmt=v{fmt} trigram_index_version={tri_ver} failed to round-trip"
+                );
+            }
+        }
+    }
+
+    /// NAN-6526: `has_time_eq_event_time` duplicate `"time"` column elision (keeping `_event_time_ms`
+    /// intact!), mixed equal/non-equal/absent fallback, `min_reader_revision` gating, AND strict
+    /// fail-loud corrupt/truncated payload validation (zero silent dropped/zeroed rows!).
+    #[test]
+    fn nan_6526_has_time_eq_event_time_elision_revisions_and_corrupt_payloads() {
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        let make_records = |n: usize, mode: &str| -> Vec<OcsfRecord> {
+            (0..n)
+                .map(|i| {
+                    let mut id = [0u8; 16];
+                    id[..8].copy_from_slice(&(1_775_200_000_000u64 + i as u64).to_be_bytes());
+                    id[8..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                    let ev_ms = 1_775_200_000_000i64 + (i as i64) * 1_337;
+                    let uid_str = uuid::Uuid::from_bytes(id).to_string();
+                    let mut payload = json!({
+                        "class_uid": 1007,
+                        "metadata": { "uid": uid_str },
+                        "device": { "hostname": format!("host-{i:04}") },
+                    });
+                    match mode {
+                        "all_equal" => {
+                            payload["time"] = json!(ev_ms);
+                        }
+                        "mixed" => {
+                            if i % 3 == 0 {
+                                payload["time"] = json!(ev_ms);
+                            } else if i % 3 == 1 {
+                                // Distinct payload `"time"` != `_event_time_ms`!
+                                payload["time"] = json!(ev_ms - 60_000 - (i as i64));
+                            }
+                            // i % 3 == 2: `"time"` intentionally absent!
+                        }
+                        "all_different" => {
+                            payload["time"] = json!(ev_ms + 999_999);
+                        }
+                        _ => unreachable!(),
+                    }
+                    OcsfRecord {
+                        id,
+                        event_time_ms: ev_ms,
+                        ingest_time_ms: ev_ms + 500,
+                        class_uid: 1007,
+                        ocsf_version: OcsfVersion::V1_10,
+                        source_type_id: 1,
+                        source_type: "sysmon".into(),
+                        wire_bytes: 160,
+                        payload,
+                        matched_rule_ids: Vec::new(),
+                    }
+                })
+                .collect()
+        };
+
+        // Test BOTH v2 JSON footer and v3 SEG3 binary footer, AND both single-mini-block (64 rows)
+        // and multi-mini-block (600 rows > 256) stripes!
+        for fmt in [SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION_V3] {
+            let expected_elided_min_rev = if fmt == SEGMENT_FORMAT_VERSION_V3 {
+                crate::storage::seg_v3::SEG3_MIN_READER_REVISION_TIME_ELISION
+            } else {
+                crate::storage::SEGMENT_MIN_READER_REVISION_TIME_ELISION
+            };
+
+            for rows_n in [64usize, 600usize] {
+                // (a) All-equal: `"time"` elided, `_event_time_ms` intact, smaller compressed bytes,
+                //     `min_reader_revision` bumped, 100% lossless round-trip across ALL read paths!
+                let recs_eq = make_records(rows_n, "all_equal");
+                let (bytes_elided, _) = SegmentWriter::write_to_vec(
+                    recs_eq.clone(),
+                    WriterConfig {
+                        segment_id: format!("t-eq-elide-{fmt}-{rows_n}"),
+                        tenant_id: "t1".into(),
+                        ..Default::default()
+                    }
+                    .with_format_version(fmt)
+                    .with_elide_time_eq_event_time(true),
+                )
+                .unwrap();
+                let (bytes_unelided, _) = SegmentWriter::write_to_vec(
+                    recs_eq.clone(),
+                    WriterConfig {
+                        segment_id: format!("t-eq-raw-{fmt}-{rows_n}"),
+                        tenant_id: "t1".into(),
+                        ..Default::default()
+                    }
+                    .with_format_version(fmt)
+                    .with_elide_time_eq_event_time(false),
+                )
+                .unwrap();
+
+                let r_elided =
+                    SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes_elided)))
+                        .unwrap();
+                let r_unelided =
+                    SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes_unelided)))
+                        .unwrap();
+
+                assert_eq!(r_elided.footer().min_reader_revision, expected_elided_min_rev);
+                assert_eq!(
+                    r_unelided.footer().min_reader_revision,
+                    1,
+                    "disabling elide_time_eq_event_time must keep min_reader_revision=1 for v2.7.9 compat"
+                );
+                let s_elided = &r_elided.footer().stripes[0];
+                let s_unelided = &r_unelided.footer().stripes[0];
+                assert!(
+                    s_elided.columns.contains_key(COL_EVENT_TIME_MS),
+                    "_event_time_ms MUST NEVER be elided!"
+                );
+                let t_meta_elided = &s_elided.columns["time"];
+                let t_meta_unelided = &s_unelided.columns["time"];
+                assert!(t_meta_elided.has_time_eq_event_time);
+                assert!(!t_meta_unelided.has_time_eq_event_time);
+                // Zone maps on `"time"` MUST stay identical to unelided!
+                assert_eq!(t_meta_elided.min_u64, t_meta_unelided.min_u64);
+                assert_eq!(t_meta_elided.max_u64, t_meta_unelided.max_u64);
+                assert_eq!(t_meta_elided.null_count, t_meta_unelided.null_count);
+                assert!(
+                    t_meta_elided.len < t_meta_unelided.len,
+                    "elided time chunk ({}B) should be smaller than unelided ({}B)",
+                    t_meta_elided.len,
+                    t_meta_unelided.len
+                );
+
+                // Full column read requesting ONLY `"time"` (hidden `_event_time_ms` auto-prefetch!)
+                let col_batch = r_elided.read_stripe_columns(0, &["time"]).unwrap();
+                let time_col = col_batch.column("time").unwrap();
+                for (i, rec) in recs_eq.iter().enumerate() {
+                    assert!(time_col.is_present(i));
+                    assert_eq!(col_batch.get_i64("time", i), Some(rec.event_time_ms));
+                }
+                // Partial row read requesting ONLY `"time"`
+                let sel = [0u32, 17, (rows_n - 1) as u32];
+                let sub_batch = r_elided
+                    .read_stripe_columns_for_rows(0, &["time"], &sel)
+                    .unwrap();
+                for &idx in &sel {
+                    assert_eq!(
+                        sub_batch.get_i64("time", idx as usize),
+                        Some(recs_eq[idx as usize].event_time_ms)
+                    );
+                }
+                // Full `fetch_raw_event_by_id` reconstruction
+                for idx in [0usize, 13, rows_n / 2, rows_n - 1] {
+                    let (_, got_payload) = r_elided
+                        .fetch_raw_event_by_id(&recs_eq[idx].id)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(got_payload, recs_eq[idx].payload);
+                }
+
+                // (b) Mixed equal / non-equal / absent `"time"` rows: exact lossless parity!
+                let recs_mixed = make_records(rows_n, "mixed");
+                let (bytes_mixed, _) = SegmentWriter::write_to_vec(
+                    recs_mixed.clone(),
+                    WriterConfig {
+                        segment_id: format!("t-mix-{fmt}-{rows_n}"),
+                        tenant_id: "t1".into(),
+                        ..Default::default()
+                    }
+                    .with_format_version(fmt)
+                    .with_elide_time_eq_event_time(true),
+                )
+                .unwrap();
+                let r_mixed =
+                    SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes_mixed)))
+                        .unwrap();
+                assert!(r_mixed.footer().stripes[0].columns["time"].has_time_eq_event_time);
+                let batch_mixed = r_mixed
+                    .read_stripe_columns(0, &["time", COL_EVENT_TIME_MS])
+                    .unwrap();
+                for (i, rec) in recs_mixed.iter().enumerate() {
+                    assert_eq!(
+                        batch_mixed.get_i64(COL_EVENT_TIME_MS, i),
+                        Some(rec.event_time_ms)
+                    );
+                    match rec.payload.get("time").and_then(|v| v.as_i64()) {
+                        Some(want_t) => {
+                            assert!(batch_mixed.column("time").unwrap().is_present(i));
+                            assert_eq!(batch_mixed.get_i64("time", i), Some(want_t));
+                        }
+                        None => {
+                            assert!(
+                                !batch_mixed.column("time").unwrap().is_present(i),
+                                "absent time at row {i} must stay absent"
+                            );
+                        }
+                    }
+                }
+                for idx in [0usize, 1, 2, rows_n - 3, rows_n - 2, rows_n - 1] {
+                    let (_, got_payload) = r_mixed
+                        .fetch_raw_event_by_id(&recs_mixed[idx].id)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(got_payload, recs_mixed[idx].payload);
+                }
+
+                // (c) All-different: `has_time_eq_event_time == false`, `min_reader_revision == 1`!
+                let recs_diff = make_records(rows_n, "all_different");
+                let (bytes_diff, _) = SegmentWriter::write_to_vec(
+                    recs_diff.clone(),
+                    WriterConfig {
+                        segment_id: format!("t-diff-{fmt}-{rows_n}"),
+                        tenant_id: "t1".into(),
+                        ..Default::default()
+                    }
+                    .with_format_version(fmt)
+                    .with_elide_time_eq_event_time(true),
+                )
+                .unwrap();
+                let r_diff =
+                    SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes_diff)))
+                        .unwrap();
+                assert!(!r_diff.footer().stripes[0].columns["time"].has_time_eq_event_time);
+                assert_eq!(r_diff.footer().min_reader_revision, 1);
+                let batch_diff = r_diff.read_stripe_columns(0, &["time"]).unwrap();
+                for (i, rec) in recs_diff.iter().enumerate() {
+                    assert_eq!(
+                        batch_diff.get_i64("time", i),
+                        rec.payload["time"].as_i64()
+                    );
+                }
+            }
+        }
+
+        // 2. Unit-level corrupt/truncated `decode_i64_col_with_dedup` tests -> MUST error cleanly!
+        let mut pres = PresenceBitmap::new_all_false(4);
+        pres.set(0, true);
+        pres.set(1, true);
+        pres.set(3, true);
+        let mut dedup = PresenceBitmap::new_all_false(4);
+        dedup.set(0, true);
+        dedup.set(3, true);
+        let vals = vec![100i64, 200, 0, 400];
+        let valid_wire = encode_i64_col_with_dedup(&pres, &vals, Some(&dedup));
+
+        // Sanity round-trip
+        let (dec_col, dec_bm) = decode_i64_col_with_dedup(&valid_wire, true).unwrap();
+        assert_eq!(dec_bm.unwrap().bytes, dedup.bytes);
+        assert_eq!(dec_col.presence.bytes, pres.bytes);
+        if let ColumnValues::Int64(v) = dec_col.values {
+            assert_eq!(v[1], 200);
+        } else {
+            panic!("expected Int64");
+        }
+
+        // Truncated at every prefix length -> MUST return Err(Corrupt)
+        for cut in 0..valid_wire.len() {
+            assert!(
+                matches!(
+                    decode_i64_col_with_dedup(&valid_wire[..cut], true),
+                    Err(StorageError::Corrupt { .. })
+                ),
+                "truncated wire len={cut} must fail cleanly with Corrupt"
+            );
+        }
+        // Trailing garbage byte -> Corrupt
+        let mut with_trailing = valid_wire.clone();
+        with_trailing.push(0xAA);
+        assert!(matches!(
+            decode_i64_col_with_dedup(&with_trailing, true),
+            Err(StorageError::Corrupt { .. })
+        ));
+        // Mismatched dedup bitmap length -> Corrupt
+        let mut bad_len_wire = Vec::new();
+        write_presence(&pres, &mut bad_len_wire);
+        write_presence(&PresenceBitmap::new_all_false(3), &mut bad_len_wire);
+        assert!(matches!(
+            decode_i64_col_with_dedup(&bad_len_wire, true),
+            Err(StorageError::Corrupt { .. })
+        ));
+        // Dedup bit set on an ABSENT row (`!pres[2] && bad_dedup[2]`) -> Corrupt
+        let mut bad_dedup = dedup.clone();
+        bad_dedup.set(2, true);
+        let mut bad_absent_wire = Vec::new();
+        write_presence(&pres, &mut bad_absent_wire);
+        write_presence(&bad_dedup, &mut bad_absent_wire);
+        assert!(matches!(
+            decode_i64_col_with_dedup(&bad_absent_wire, true),
+            Err(StorageError::Corrupt { .. })
+        ));
+
+        // 3. Segment-level corrupt `"time"` / `"metadata.uid"` chunk payloads -> fail cleanly!
+        let recs_corrupt = make_records(32, "all_equal");
+        let (seg_bytes, _) = SegmentWriter::write_to_vec(
+            recs_corrupt.clone(),
+            WriterConfig {
+                segment_id: "t-corrupt-v3".into(),
+                tenant_id: "t1".into(),
+                ..Default::default()
+            }
+            .with_format_version(SEGMENT_FORMAT_VERSION_V3)
+            .with_elide_time_eq_event_time(true),
+        )
+        .unwrap();
+        let reader_ok =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes.clone()))).unwrap();
+        let s0 = &reader_ok.footer().stripes[0];
+        // Corrupt bytes inside the `"time"` chunk (which has `has_time_eq_event_time == true`)
+        let t_chunk = &s0.columns["time"];
+        assert!(t_chunk.has_time_eq_event_time);
+        let mut bad_time_seg = seg_bytes.clone();
+        let t_off = t_chunk.offset as usize;
+        let t_end = t_off + t_chunk.len as usize;
+        for b in &mut bad_time_seg[t_off..t_end] {
+            *b ^= 0xFF;
+        }
+        let r_bad_time =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(bad_time_seg))).unwrap();
+        assert!(
+            matches!(
+                r_bad_time.read_stripe_columns(0, &["time"]),
+                Err(StorageError::Corrupt { .. })
+            ),
+            "corrupted has_time_eq_event_time chunk must return Corrupt error, not drop/zero rows"
+        );
+        assert!(
+            matches!(
+                r_bad_time.fetch_raw_event_by_id(&recs_corrupt[0].id),
+                Err(StorageError::Corrupt { .. })
+            ),
+            "fetch_raw_event_by_id on corrupted has_time_eq_event_time chunk must return Corrupt"
+        );
+
+        // Corrupt bytes inside `"metadata.uid"` chunk (which has `has_uid_eq_id == true`)
+        let u_chunk = &s0.columns["metadata.uid"];
+        assert!(u_chunk.has_uid_eq_id);
+        let mut bad_uid_seg = seg_bytes;
+        let u_off = u_chunk.offset as usize;
+        let u_end = u_off + u_chunk.len as usize;
+        for b in &mut bad_uid_seg[u_off..u_end] {
+            *b ^= 0xFF;
+        }
+        let r_bad_uid =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(bad_uid_seg))).unwrap();
+        assert!(
+            matches!(
+                r_bad_uid.read_stripe_columns(0, &["metadata.uid"]),
+                Err(StorageError::Corrupt { .. })
+            ),
+            "corrupted has_uid_eq_id chunk must return Corrupt error, not drop/empty rows"
+        );
+    }
+
+    /// NAN-6526 Fable P0-1: Skipping `uid_eq_id` tokens from `raw_token_filter` MUST bump
+    /// `min_reader_revision` (`4` on v2 / `2` on v3) EVEN when `any_time_eq_event_time == false`
+    /// (including polymorphic `metadata.uid` stripes where `has_uid_eq_id == false`!), AND
+    /// `SegV3Directory::from_footer` MUST preserve the bumped floor when converting v2 -> v3,
+    /// while `NANO_SPOOL_LEGACY_V279_WRITER=1` settings keep `min_reader_revision == 1`!
+    #[test]
+    fn nan_6526_fable_p0_1_skip_uid_tokens_bumps_min_reader_revision_without_time_elision() {
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+        use crate::storage::seg_v3::{
+            SegV3Directory, SEG3_MIN_READER_REVISION_TIME_ELISION,
+        };
+        use crate::storage::SEGMENT_MIN_READER_REVISION_TIME_ELISION;
+
+        let make_id = |n: u64| -> [u8; 16] {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(1_775_700_000_000u64 + n).to_be_bytes());
+            id[8..].copy_from_slice(&n.to_be_bytes());
+            id
+        };
+
+        // 1. Plain `uid_eq_id` records with NO `"time"` field at all (`any_time_eq_event_time == false`).
+        let no_time_recs: Vec<OcsfRecord> = (1..=8u64)
+            .map(|n| {
+                let id = make_id(n);
+                let uid_str = uuid::Uuid::from_bytes(id).to_string();
+                OcsfRecord {
+                    id,
+                    event_time_ms: 1_775_700_000_000 + (n as i64) * 1000,
+                    ingest_time_ms: 1_775_700_000_500 + (n as i64) * 1000,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "sysmon".into(),
+                    wire_bytes: 128,
+                    payload: json!({
+                        "class_uid": 1007,
+                        "metadata": { "uid": uid_str },
+                        "device": { "hostname": format!("p0-host-{n}") }
+                    }),
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+
+        // 2. Polymorphic `metadata.uid` stripe (row 0 has `metadata.uid == canonical(id)`, row 1
+        //    has numeric `metadata.uid: 42` so `has_uid_eq_id == false`, yet row 0's UUID tokens
+        //    WERE skipped from `raw_token_filter`!).
+        let poly_recs = vec![
+            no_time_recs[0].clone(),
+            OcsfRecord {
+                id: make_id(99),
+                event_time_ms: 1_775_700_099_000,
+                ingest_time_ms: 1_775_700_099_500,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "sysmon".into(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 1007,
+                    "metadata": { "uid": 42 },
+                    "device": { "hostname": "p0-poly-host" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+
+        // 3. Non-equal vendor `metadata.uid` only (0 `uid_eq_id` tokens skipped, no `"time"`).
+        let vendor_only_recs = vec![OcsfRecord {
+            id: make_id(200),
+            event_time_ms: 1_775_700_200_000,
+            ingest_time_ms: 1_775_700_200_500,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "okta".into(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 1007,
+                "metadata": { "uid": "vendor-only-uid-200" },
+                "device": { "hostname": "p0-vendor-host" }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        for fmt in [SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION_V3] {
+            let expected_bumped = if fmt == SEGMENT_FORMAT_VERSION_V3 {
+                SEG3_MIN_READER_REVISION_TIME_ELISION
+            } else {
+                SEGMENT_MIN_READER_REVISION_TIME_ELISION
+            };
+
+            // (a) `skip_uid_filter_tokens = true`, `elide_time_eq_event_time = false` -> bumped!
+            let (b_skip, _) = SegmentWriter::write_to_vec(
+                no_time_recs.clone(),
+                WriterConfig {
+                    segment_id: format!("p0-skip-v{fmt}"),
+                    tenant_id: "t1".into(),
+                    ..Default::default()
+                }
+                .with_format_version(fmt)
+                .with_skip_uid_filter_tokens(true)
+                .with_elide_time_eq_event_time(false),
+            )
+            .unwrap();
+            let r_skip = SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_skip))).unwrap();
+            assert!(!r_skip.footer().stripes[0]
+                .columns
+                .values()
+                .any(|m| m.has_time_eq_event_time));
+            assert_eq!(
+                r_skip.footer().min_reader_revision,
+                expected_bumped,
+                "fmt=v{fmt}: skip_uid_filter_tokens=true without time elision MUST bump min_reader_revision"
+            );
+
+            // Converting v2 footer (`min_reader_revision == 4`, `any_time_eq_event_time == false`)
+            // into v3 `SegV3Directory` MUST preserve `min_reader_revision == 2`!
+            if fmt == SEGMENT_FORMAT_VERSION {
+                let v3_dir = SegV3Directory::from_footer(r_skip.footer()).unwrap();
+                assert_eq!(
+                    v3_dir.min_reader_revision,
+                    SEG3_MIN_READER_REVISION_TIME_ELISION,
+                    "SegV3Directory::from_footer must preserve bumped v2 min_reader_revision"
+                );
+            }
+
+            // (b) Polymorphic `metadata.uid` where `has_uid_eq_id == false` STILL skips row 0's
+            //     UUID token -> MUST bump `min_reader_revision`!
+            let (b_poly, _) = SegmentWriter::write_to_vec(
+                poly_recs.clone(),
+                WriterConfig {
+                    segment_id: format!("p0-poly-v{fmt}"),
+                    tenant_id: "t1".into(),
+                    ..Default::default()
+                }
+                .with_format_version(fmt)
+                .with_skip_uid_filter_tokens(true)
+                .with_elide_time_eq_event_time(false),
+            )
+            .unwrap();
+            let r_poly = SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_poly))).unwrap();
+            assert!(
+                !r_poly.footer().stripes[0].columns["metadata.uid"].has_uid_eq_id,
+                "polymorphic metadata.uid stripe should not set has_uid_eq_id"
+            );
+            assert_eq!(
+                r_poly.footer().min_reader_revision,
+                expected_bumped,
+                "fmt=v{fmt}: polymorphic stripe that skipped a uid_eq_id token MUST still bump min_reader_revision"
+            );
+
+            // (c) `NANO_SPOOL_LEGACY_V279_WRITER=1` profile (`v2` trigrams, `skip_uid=false`,
+            //     `elide_time=false`) keeps `min_reader_revision == 1`!
+            let (b_legacy, _) = SegmentWriter::write_to_vec(
+                no_time_recs.clone(),
+                WriterConfig {
+                    segment_id: format!("p0-legacy-v{fmt}"),
+                    tenant_id: "t1".into(),
+                    ..Default::default()
+                }
+                .with_format_version(fmt)
+                .with_trigram_index_version(TRIGRAM_INDEX_VERSION_V2)
+                .with_skip_uid_filter_tokens(false)
+                .with_elide_time_eq_event_time(false),
+            )
+            .unwrap();
+            let r_legacy =
+                SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_legacy))).unwrap();
+            assert_eq!(r_legacy.footer().min_reader_revision, 1);
+
+            // (d) Vendor-only segment with `skip_uid_filter_tokens = true` skips 0 tokens -> stays `1`!
+            let (b_vendor, _) = SegmentWriter::write_to_vec(
+                vendor_only_recs.clone(),
+                WriterConfig {
+                    segment_id: format!("p0-vendor-v{fmt}"),
+                    tenant_id: "t1".into(),
+                    ..Default::default()
+                }
+                .with_format_version(fmt)
+                .with_skip_uid_filter_tokens(true)
+                .with_elide_time_eq_event_time(false),
+            )
+            .unwrap();
+            let r_vendor =
+                SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_vendor))).unwrap();
+            assert_eq!(r_vendor.footer().min_reader_revision, 1);
+        }
     }
 }

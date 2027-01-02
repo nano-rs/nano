@@ -2203,6 +2203,7 @@ impl HttpNanostoreSink {
                 async_mode: false,
                 priority: None,
                 dataset: None,
+                deep_scan: None,
             };
             let mut day_total = 0i64;
             for attempt in 0..2 {

@@ -133,6 +133,10 @@ pub struct AutoSizedOcsfConfig {
     /// accelerator + `.prev` disk lookup cache, `~88 B/entry` each) plus the `BinaryFuse8` RAM
     /// negative pre-filter, accounted inside [`Self::worst_case_total_budgeted_mib()`] (`NAN-6234`).
     pub prevalence_lookup_cache_max_bytes: usize,
+    /// Worst-case `SkeletonRefZstd` encoder scratch RAM ceiling derived from
+    /// [`crate::storage::skeleton_ref::estimate_worst_case_encoder_scratch_bytes_for_chunk`]
+    /// (`NAN-6528` / `NAN-6530`), accounted inside [`Self::worst_case_total_budgeted_mib()`].
+    pub skeleton_ref_scratch_max_bytes: usize,
     /// Upper per-bucket row ceiling for adaptive live ingest flushing (`65_536` / `131_072` / `262_144`).
     pub ingest_max_adaptive_flush_rows: usize,
     /// Effective upper periodic flush interval ceiling (seconds) for adaptive live ingest flushing:
@@ -226,6 +230,7 @@ impl AutoSizedOcsfConfig {
             self.zstd_pool_max_bytes,
             self.ipinfo_cache_max_bytes,
             self.prevalence_lookup_cache_max_bytes,
+            self.skeleton_ref_scratch_max_bytes,
             sql_parser_budget_bytes(self.profile.memory_mib()),
         );
         self.worst_case_combined_duckdb_and_result_mib()
@@ -389,6 +394,7 @@ fn fixed_subsystem_budget_mib(
     zstd_pool_max_bytes: usize,
     ipinfo_cache_max_bytes: usize,
     prevalence_lookup_cache_max_bytes: usize,
+    skeleton_ref_scratch_max_bytes: usize,
     sql_parser_bytes: usize,
 ) -> u64 {
     (reader_cache_max_bytes as u64)
@@ -404,7 +410,21 @@ fn fixed_subsystem_budget_mib(
         .saturating_add((zstd_pool_max_bytes as u64).div_ceil(MIB))
         .saturating_add((ipinfo_cache_max_bytes as u64).div_ceil(MIB))
         .saturating_add((prevalence_lookup_cache_max_bytes as u64).div_ceil(MIB))
+        .saturating_add((skeleton_ref_scratch_max_bytes as u64).div_ceil(MIB))
         .saturating_add((sql_parser_bytes as u64).div_ceil(MIB))
+}
+
+/// Cgroup-scaled worst-case `SkeletonRefZstd` encoder scratch memory estimate (bytes) derived from
+/// [`crate::storage::skeleton_ref::estimate_worst_case_encoder_scratch_bytes_for_chunk`]
+/// (`NAN-6528` / `NAN-6530`), matching the runtime chunk cap enforced by `writer.rs`.
+pub fn auto_skeleton_ref_scratch_max_bytes(mem_mib: u64) -> usize {
+    let (cfg, max_chunk_bytes, max_rows) =
+        crate::storage::skeleton_ref::config_for_memory_mib(mem_mib, 9);
+    crate::storage::skeleton_ref::estimate_worst_case_encoder_scratch_bytes_for_chunk(
+        max_rows,
+        &cfg,
+        max_chunk_bytes,
+    )
 }
 
 /// DuckDB `memory_limit` (MiB) of the connection that only parses caller SQL
@@ -1313,6 +1333,7 @@ where
         &budget,
         lookup(crate::types::PREVALENCE_LOOKUP_CACHE_MAX_ENTRIES_ENV).as_deref(),
     );
+    let skeleton_ref_scratch_max_bytes = auto_skeleton_ref_scratch_max_bytes(mem_mib);
 
     // Pure auto fixed overhead (used to fit auto DuckDB slot defaults without letting an
     // unrelated explicit cache override collapse auto DuckDB slots to the 16 MiB floor).
@@ -1333,6 +1354,7 @@ where
         zstd_pool_max_bytes,
         ipinfo_cache_max_bytes,
         prevalence_lookup_cache_max_bytes,
+        skeleton_ref_scratch_max_bytes,
         sql_parser_budget_bytes(mem_mib),
     );
     let auto_result_per_slot_mib = (default_result_bytes as u64).div_ceil(MIB);
@@ -1359,6 +1381,7 @@ where
         zstd_pool_max_bytes,
         ipinfo_cache_max_bytes,
         prevalence_lookup_cache_max_bytes,
+        skeleton_ref_scratch_max_bytes,
         slot_parser_bytes,
     );
     // `gear2_max_result_bytes == 0` disables the result cap (unlimited, NOT zero memory);
@@ -1480,6 +1503,7 @@ where
         zstd_pool_max_bytes,
         ipinfo_cache_max_bytes,
         prevalence_lookup_cache_max_bytes,
+        skeleton_ref_scratch_max_bytes,
         ingest_max_adaptive_flush_rows: budget.ingest_max_adaptive_flush_rows(),
         ingest_hot_tail_max_adaptive_flush_secs,
         compactor_max_batch_raw_bytes,
@@ -1792,6 +1816,7 @@ pub fn log_resolved_auto_sizing_once() {
             zstd_pool_max_bytes = cfg.zstd_pool_max_bytes,
             ipinfo_cache_max_bytes = cfg.ipinfo_cache_max_bytes,
             prevalence_lookup_cache_max_bytes = cfg.prevalence_lookup_cache_max_bytes,
+            skeleton_ref_scratch_max_bytes = cfg.skeleton_ref_scratch_max_bytes,
             ingest_max_adaptive_flush_rows = cfg.ingest_max_adaptive_flush_rows,
             ingest_hot_tail_max_adaptive_flush_secs = cfg.ingest_hot_tail_max_adaptive_flush_secs,
             hot_tail_ingest_max_bytes = cfg.hot_tail_ingest_max_bytes,
@@ -1943,7 +1968,8 @@ mod tests {
         assert_eq!(p1.prevalence_lookup_cache_max_bytes, 2 * 2_048 * 88 + 150_000 * 5 / 4);
         assert_eq!(p1.behavior_delta_fold_budget.max_compressed_bytes, 2 * MIB as usize);
         assert_eq!(p1.behavior_delta_fold_budget.max_decoded_bytes, 16 * MIB as usize);
-        assert_eq!(p1.worst_case_total_budgeted_mib(), 729);
+        assert_eq!(p1.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(1_024));
+        assert_eq!(p1.worst_case_total_budgeted_mib(), 732);
 
         // 2 GiB / 2 vCPU (`nano-api`): 1*256 + 1*256 + 1*320 = 832 MiB DuckDB + 96 res + 545 fixed (incl. 8 MiB staged drafts + 38 MiB .bhd fold + 8 MiB shape catalog + 16 MiB zstd pool + 2 MiB ipinfo + 1 MiB prevalence) = 1,473 MiB (71.9% <= 72%)
         let p2 = resolve_auto_sized_config(profile(2, 2), empty);
@@ -1962,7 +1988,8 @@ mod tests {
         assert_eq!(p2.prevalence_lookup_cache_max_bytes, 2 * 4_096 * 88 + 150_000 * 5 / 4);
         assert_eq!(p2.behavior_delta_fold_budget.max_compressed_bytes, 4 * MIB as usize);
         assert_eq!(p2.behavior_delta_fold_budget.max_decoded_bytes, 32 * MIB as usize);
-        assert_eq!(p2.worst_case_total_budgeted_mib(), 1_473);
+        assert_eq!(p2.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(2_048));
+        assert_eq!(p2.worst_case_total_budgeted_mib(), 1_474);
 
         // 4 GiB / 4 vCPU (`nano-jobs`): 1*384 + 1*384 + 1*640 = 1,408 MiB DuckDB + 192 res + 1,045 fixed (incl. 16 MiB staged drafts + 76 MiB .bhd fold + 16 MiB shape catalog + 32 MiB zstd pool + 5 MiB ipinfo + 4 MiB prevalence) = 2,645 MiB (64.6% <= 72%)
         let p4 = resolve_auto_sized_config(profile(4, 4), empty);
@@ -1982,7 +2009,8 @@ mod tests {
         assert_eq!(p4.prevalence_lookup_cache_max_bytes, 2 * 16_384 * 88 + 262_144 * 5 / 4);
         assert_eq!(p4.behavior_delta_fold_budget.max_compressed_bytes, 8 * MIB as usize);
         assert_eq!(p4.behavior_delta_fold_budget.max_decoded_bytes, 64 * MIB as usize);
-        assert_eq!(p4.worst_case_total_budgeted_mib(), 2_645);
+        assert_eq!(p4.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(4_096));
+        assert_eq!(p4.worst_case_total_budgeted_mib(), 2_648);
 
         // 4 GiB container on a 60-vCPU host without CPU limit: RAM caps concurrency & scan/IO threads!
         let p4_60 = resolve_auto_sized_config(profile(4, 60), empty);
@@ -2008,7 +2036,8 @@ mod tests {
         assert_eq!(p8_60.prevalence_lookup_cache_max_bytes, 2 * 65_536 * 88 + 524_288 * 5 / 4);
         assert_eq!(p8_60.behavior_delta_fold_budget.max_compressed_bytes, 16 * MIB as usize);
         assert_eq!(p8_60.behavior_delta_fold_budget.max_decoded_bytes, 128 * MIB as usize);
-        assert_eq!(p8_60.worst_case_total_budgeted_mib(), 4_791);
+        assert_eq!(p8_60.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(8_192));
+        assert_eq!(p8_60.worst_case_total_budgeted_mib(), 4_794);
 
         // 32 GiB / 32 vCPU (`nano-search`): 4*1GB + 4*1GB + 2*2560MB = 13,312 MiB DuckDB + 2,560 res + 7,471 fixed (incl. 128 MiB staged drafts + 592 MiB .bhd fold + 32 MiB shape catalog + 256 MiB zstd pool + 38 MiB ipinfo + 25 MiB prevalence) = 23,343 MiB (71.2% <= 72%)
         let p32 = resolve_auto_sized_config(profile(32, 32), empty);
@@ -2027,7 +2056,8 @@ mod tests {
         assert_eq!(p32.prevalence_lookup_cache_max_bytes, 2 * 131_072 * 88 + 2_097_152 * 5 / 4);
         assert_eq!(p32.behavior_delta_fold_budget.max_compressed_bytes, 64 * MIB as usize);
         assert_eq!(p32.behavior_delta_fold_budget.max_decoded_bytes, 512 * MIB as usize);
-        assert_eq!(p32.worst_case_total_budgeted_mib(), 23_343);
+        assert_eq!(p32.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(32_768));
+        assert_eq!(p32.worst_case_total_budgeted_mib(), 23_375);
 
         // 64 GiB / 60 vCPU: 3*3GB + 3*3GB + 4*2560MB = 28,672 MiB DuckDB + 5,120 res + 10,795 fixed (incl. 128 MiB staged drafts + 592 MiB .bhd fold + 32 MiB shape catalog + 256 MiB zstd pool + 38 MiB ipinfo + 27 MiB prevalence) = 44,587 MiB (68.0% <= 72%)
         let p64 = resolve_auto_sized_config(profile(64, 60), empty);
@@ -2050,7 +2080,8 @@ mod tests {
         assert_eq!(p64.prevalence_lookup_cache_max_bytes, 2 * 131_072 * 88 + 4_194_304 * 5 / 4);
         assert_eq!(p64.behavior_delta_fold_budget.max_compressed_bytes, 64 * MIB as usize);
         assert_eq!(p64.behavior_delta_fold_budget.max_decoded_bytes, 512 * MIB as usize);
-        assert_eq!(p64.worst_case_total_budgeted_mib(), 44_587);
+        assert_eq!(p64.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(65_536));
+        assert_eq!(p64.worst_case_total_budgeted_mib(), 44_636);
 
         // 256 GiB / 64 vCPU bare-metal: 6*8GB + 4*8GB + 8*5184MB = 123,392 MiB DuckDB + 36,864 res + 26,525 fixed (incl. 128 MiB staged drafts + 592 MiB .bhd fold + 32 MiB shape catalog + 256 MiB zstd pool + 38 MiB ipinfo + 28 MiB prevalence) = 186,781 MiB (71.3% <= 72%)
         let p256 = resolve_auto_sized_config(profile(256, 64), empty);
@@ -2073,7 +2104,8 @@ mod tests {
         assert_eq!(p256.prevalence_lookup_cache_max_bytes, 2 * 131_072 * 88 + 5_000_000 * 5 / 4);
         assert_eq!(p256.behavior_delta_fold_budget.max_compressed_bytes, 64 * MIB as usize);
         assert_eq!(p256.behavior_delta_fold_budget.max_decoded_bytes, 512 * MIB as usize);
-        assert_eq!(p256.worst_case_total_budgeted_mib(), 186_781);
+        assert_eq!(p256.skeleton_ref_scratch_max_bytes, auto_skeleton_ref_scratch_max_bytes(262_144));
+        assert_eq!(p256.worst_case_total_budgeted_mib(), 186_830);
         assert_eq!(
             resolve_parquet_export_memory_limit_mib(profile(64, 32), empty),
             4_096
@@ -2495,6 +2527,7 @@ mod tests {
             + (p4.zstd_pool_max_bytes as u64).div_ceil(MIB)
             + (p4.ipinfo_cache_max_bytes as u64).div_ceil(MIB)
             + (p4.prevalence_lookup_cache_max_bytes as u64).div_ceil(MIB)
+            + (p4.skeleton_ref_scratch_max_bytes as u64).div_ceil(MIB)
             + 24;
         assert_eq!(p4.worst_case_total_budgeted_mib(), expected_p4);
     }
@@ -2541,6 +2574,7 @@ mod tests {
                     + (cfg.zstd_pool_max_bytes as u64).div_ceil(MIB)
                     + (cfg.ipinfo_cache_max_bytes as u64).div_ceil(MIB)
                     + (cfg.prevalence_lookup_cache_max_bytes as u64).div_ceil(MIB)
+                    + (cfg.skeleton_ref_scratch_max_bytes as u64).div_ceil(MIB)
                     + sql_parser_budget_bytes(mem_mib) as u64 / MIB;
                 assert_eq!(
                     cfg.worst_case_total_budgeted_mib(),

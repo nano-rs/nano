@@ -2157,6 +2157,7 @@ mod constructors_nano_ocsf_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let response = nanosiem_core::search::ai_command_policy::with_ai_origin(
             None,
@@ -2446,6 +2447,7 @@ mod license_witness_dir_tests {
                     display_type: None,
                     column_order: None,
                     truncated: false,
+                    deep_scan: None,
                 })
             }
         }
@@ -2572,6 +2574,7 @@ mod license_witness_dir_tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // Launch 6 concurrent queries against a cap of 2.

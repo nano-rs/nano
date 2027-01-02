@@ -14,13 +14,52 @@ export const INBOX_LINKS = {
   active: '/inbox?tab=active',
 } as const;
 
+const VALID_LEGACY_TABS = new Set([
+  'active',
+  'mine',
+  'pending',
+  'triage',
+  'closed',
+  'resolved',
+  'all',
+]);
+
 /**
- * Map a legacy `/cases` query string to its inbox tab: `filter=my` → Mine,
- * any `status=` filter → Active, anything else → the inbox default.
+ * Map a legacy `/cases` query string to its inbox path: `filter=my` → Mine,
+ * any `status=` filter → Active, preserving valid `tab=`, non-empty `q=`,
+ * non-default `sort=` (`sla` / `priority`), and `page=` (> 1).
  */
 export function inboxPathForLegacyCases(search: string): string {
   const params = new URLSearchParams(search);
-  if (params.get('filter') === 'my') return INBOX_LINKS.mine;
-  if (params.has('status')) return INBOX_LINKS.active;
-  return '/inbox';
+  const out = new URLSearchParams();
+  if (params.get('filter') === 'my') {
+    out.set('tab', 'mine');
+  } else if (params.has('status')) {
+    out.set('tab', 'active');
+  } else {
+    const rawTab = params.get('tab')?.trim().toLowerCase();
+    if (rawTab && VALID_LEGACY_TABS.has(rawTab)) {
+      out.set('tab', rawTab);
+    }
+  }
+
+  const rawQ = params.get('q');
+  if (rawQ && rawQ.trim().length > 0) {
+    out.set('q', rawQ);
+  }
+
+  const rawSort = params.get('sort')?.trim().toLowerCase();
+  if (rawSort === 'sla') out.set('sort', 'sla');
+  else if (rawSort === 'priority' || rawSort === 'severity') out.set('sort', 'priority');
+
+  const rawPage = params.get('page')?.trim();
+  if (rawPage && /^\d+$/.test(rawPage)) {
+    const parsedPage = Number.parseInt(rawPage, 10);
+    if (Number.isSafeInteger(parsedPage) && parsedPage > 1) {
+      out.set('page', String(parsedPage));
+    }
+  }
+
+  const qs = out.toString();
+  return qs ? `/inbox?${qs}` : '/inbox';
 }

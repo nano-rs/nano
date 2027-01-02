@@ -88,7 +88,7 @@ export function RegionsStrip({
                     ? 'border-[oklch(62%_0.18_28/0.4)] bg-[oklch(62%_0.18_28/0.06)]'
                     : 'border-border bg-foreground/[0.03]'
                 )}
-                title={onPivotRegion ? `Filter by cloud_region=${r.id}` : undefined}
+                title={onPivotRegion ? `Filter events in region ${r.id}` : undefined}
               >
                 <div className="w-6 h-6 rounded-sm bg-background/60 border border-border flex items-center justify-center shrink-0">
                   <Globe

@@ -518,6 +518,7 @@ impl SearchService {
         // the search pod's heap; overflow surfaces as query_too_large.
         let mut service = self.clone().with_execution_limits(limits);
         service.timechart_presentation = true;
+        service.allow_deep_scan = request.deep_scan.unwrap_or(false);
         let mut settings = settings;
         if let Some(ceiling) = service.query_memory_ceiling_bytes {
             settings.max_memory_usage_bytes = settings
@@ -740,6 +741,9 @@ impl SearchService {
                 }
                 request.query = normalized_query;
                 request.time_range = adjusted_time_range;
+                if !self.allow_deep_scan {
+                    request.deep_scan = None;
+                }
                 if let Some(limits) = self.active_execution_limits {
                     let cap = usize::try_from(limits.max_result_rows).unwrap_or(usize::MAX);
                     request.limit = Some(request.limit.map_or(cap, |l| l.min(cap)));
@@ -752,6 +756,11 @@ impl SearchService {
             }
             return result;
         }
+
+        // NAN-6510: deep_scan ONLY activates on durable background search jobs
+        // (`self.allow_deep_scan` is set exclusively in `search_background_attempt`).
+        let deep_scan =
+            super::deep_scan::deep_scan_active(request.deep_scan, self.allow_deep_scan);
 
         // NAN-1799: inject the caller's source-scope exclusion into the query
         // TEXT before anything downstream touches it — the parse below, SQL
@@ -910,7 +919,10 @@ impl SearchService {
         // BEFORE any extraction / limit / count fan-out, or these pages
         // silently scan logs (the count companion is NOT display-type-gated).
         if is_command_page_marker(display_type) {
-            let marker = match get_semantic_terminal_command(&query) {
+            let mut retro_warnings: Option<Vec<QueryWarningOutput>> = None;
+            let mut retro_truncated = false;
+            let mut retro_total: u64 = 1;
+            let mut marker = match get_semantic_terminal_command(&query) {
                 Some(Command::Services) => serde_json::json!({
                     "_display_type": "services",
                 }),
@@ -949,24 +961,66 @@ impl SearchService {
                 _ => serde_json::json!({ "_display_type": "events" }),
             };
 
+            // NAN-6510: on opt-in async deep_scan jobs for `| retro`, compute the full
+            // RetroResponse with lifted ceilings and embed `_retro_response` onto the
+            // marker row so RetroView hydrates seamlessly without re-hitting the capped
+            // interactive `/api/search/retro` route.
+            if deep_scan && display_type == DisplayType::Retro {
+                let axis = marker
+                    .get("_retro_axis")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("indicator")
+                    .to_string();
+                let retro_req = crate::search::RetroRequest {
+                    query: cleaned_query.clone(),
+                    time_range: adjusted_time_range.clone(),
+                    axis,
+                    offset: Some(0),
+                    limit: Some(500),
+                    sort: None,
+                };
+                let retro_resp = self
+                    .build_retro_view_with_caps(retro_req, scope, true)
+                    .await?;
+                retro_warnings = retro_resp.warnings.clone();
+                retro_truncated = retro_resp.partial.unwrap_or(false)
+                    || retro_resp.rows_truncated.unwrap_or(false)
+                    || retro_resp.indicators_truncated.unwrap_or(false)
+                    || crate::search::compute_truncated_from_warnings(retro_warnings.as_deref());
+                retro_total = retro_resp
+                    .indicator
+                    .as_ref()
+                    .map(|i| i.hits)
+                    .or(retro_resp.total_indicators)
+                    .or_else(|| retro_resp.pivot_rows.as_ref().map(|r| r.len() as u64))
+                    .unwrap_or(1)
+                    .max(1);
+                if let Ok(val) = serde_json::to_value(&retro_resp) {
+                    if let Some(obj) = marker.as_object_mut() {
+                        obj.insert("_retro_response".to_string(), val);
+                    }
+                }
+            }
+
             let execution_time_ms = start_time.elapsed().as_millis() as u64;
             if let Some(ref req_id) = request.request_id {
                 self.query_tracker.unregister(req_id);
             }
             return Ok(SearchResponse {
                 results: vec![marker],
-                total_count: 1,
+                total_count: retro_total,
                 execution_time_ms,
                 server_wall_ms: None,
                 queue_wait_ms: None,
                 fields: Vec::new(),
                 generated_sql: None,
                 histogram: None,
-                warnings: None,
+                warnings: retro_warnings,
                 cost_score: None,
                 display_type: Some(display_type),
                 column_order: None,
-                truncated: false,
+                truncated: retro_truncated,
+                deep_scan: deep_scan.then_some(true),
             });
         }
 
@@ -1252,25 +1306,31 @@ impl SearchService {
         // The explain path is untouched (no execution guard there); non-capped queries
         // fall through byte-identically.
         let (time_range, window_clamp_warning) = if is_asset_query {
-            super::window_clamp::clamp_with_warning(
+            let max_h = super::deep_scan::asset_view_max_hours(deep_scan);
+            super::window_clamp::clamp_with_warning_mode(
                 &time_range,
-                chrono::Duration::hours(Self::MAX_ASSET_VIEW_HOURS),
+                chrono::Duration::hours(max_h),
                 "asset",
-                &format!("{}h", Self::MAX_ASSET_VIEW_HOURS),
+                &format!("{}h", max_h),
+                deep_scan,
             )
         } else if is_cloud_query {
-            super::window_clamp::clamp_with_warning(
+            let max_h = super::deep_scan::cloud_view_max_hours(deep_scan);
+            super::window_clamp::clamp_with_warning_mode(
                 &time_range,
-                chrono::Duration::hours(Self::MAX_CLOUD_VIEW_HOURS),
+                chrono::Duration::hours(max_h),
                 "cloud",
-                &format!("{}h", Self::MAX_CLOUD_VIEW_HOURS),
+                &format!("{}h", max_h),
+                deep_scan,
             )
         } else if is_baseline_query {
-            super::window_clamp::clamp_with_warning(
+            let max_d = super::deep_scan::baseline_current_max_days(deep_scan);
+            super::window_clamp::clamp_with_warning_mode(
                 &time_range,
-                chrono::Duration::days(super::baseline::MAX_BASELINE_CURRENT_DAYS),
+                chrono::Duration::days(max_d),
                 "baseline",
-                &format!("{}d", super::baseline::MAX_BASELINE_CURRENT_DAYS),
+                &format!("{}d", max_d),
+                deep_scan,
             )
         } else {
             (time_range, None)
@@ -1314,6 +1374,7 @@ impl SearchService {
                     display_type: Some(display_type),
                     column_order,
                     truncated,
+                    deep_scan: deep_scan.then_some(true),
                 });
             }
         }
@@ -1752,6 +1813,7 @@ impl SearchService {
         // the auto-sort warning has its own code and is emitted separately at
         // the merge point below to keep the labelling honest.
         let mut runtime_warnings: Vec<String> = Vec::new();
+        let mut lateral_truncation_warning: Option<QueryWarningOutput> = None;
 
         // NAN-1581 Phase 6: surface any empty-`ioc in lookup(...)` warnings raised
         // during pre-resolution (a 0-row lookup yields a never-match term).
@@ -1957,6 +2019,37 @@ impl SearchService {
             )
             .await?;
             tracing::debug!("After lateral view building: {} results", results.len());
+
+            // NAN-6510: propagate lateral edge/hop truncation as a structured warning so
+            // the interactive banner (and deep-scan safety ceiling badge) render consistently.
+            if results
+                .first()
+                .and_then(|r| r.get("_lateral_truncated"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let max_events = super::deep_scan::lateral_max_events_per_hop(deep_scan);
+                let max_edges = super::deep_scan::lateral_max_edges(deep_scan);
+                let message = if deep_scan {
+                    format!(
+                        "Lateral movement full scan reached the safety ceiling ({max_events} rows/hop or {max_edges} edges); deeper hops may be incomplete"
+                    )
+                } else {
+                    format!(
+                        "Lateral movement expansion hit interactive scan/edge limits ({max_events} rows/hop or {max_edges} edges); graph may be incomplete"
+                    )
+                };
+                lateral_truncation_warning = Some(QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "LATERAL_SCAN_TRUNCATED".to_string(),
+                    message,
+                    suggestion: Some(
+                        "Narrow the time window, reduce `max_hops`, or restrict `method=`"
+                            .to_string(),
+                    ),
+                    impact: Some("Lateral movement graph was truncated".to_string()),
+                });
+            }
 
             // Apply post-lateral commands (e.g., | where method_detail="rdp" | stats count by dest_host)
             // Preserve the metadata row (first row with _display_type) — only filter edge rows.
@@ -2194,6 +2287,9 @@ impl SearchService {
         if let Some(w) = window_clamp_warning {
             warnings.get_or_insert_with(Vec::new).push(w);
         }
+        if let Some(w) = lateral_truncation_warning {
+            warnings.get_or_insert_with(Vec::new).push(w);
+        }
 
         let execution_time_ms = start_time.elapsed().as_millis() as u64;
 
@@ -2243,6 +2339,7 @@ impl SearchService {
             display_type: Some(display_type),
             column_order,
             truncated,
+            deep_scan: deep_scan.then_some(true),
         })
     }
 }

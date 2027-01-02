@@ -10,9 +10,12 @@ import type {
   CloudOverviewAnomaly,
   CloudOverviewPrincipal,
   CloudOverviewResponse,
+  QueryWarning,
   TimeRange,
 } from '@/lib/api/types';
 import { CachedNotice } from '@/components/search/CachedNotice';
+import { InteractiveViewTruncationBanner } from '@/components/search/InteractiveTruncationBanner';
+import type { DeepScanController } from '@/components/search/deep-scan';
 import { useReportPhase2Status } from '@/components/search/footer-reporter';
 import { useIsLiveRun } from '@/components/search/live-run-context';
 import { CloudOverviewTopStrip } from './CloudOverviewTopStrip';
@@ -23,12 +26,25 @@ import { CrossAccountTimeline } from './CrossAccountTimeline';
 import { AnomalyFeed } from './AnomalyFeed';
 import { ServiceHealth } from './ServiceHealth';
 import { TopChanges } from './TopChanges';
-import { addSearchFilter, nplSearchFieldRef, removeStage, setCloudArgs, unsearchableFieldMessage } from '@/lib/npl-pipeline';
-import { toast } from 'sonner';
-import { nplExactEquals } from '@/lib/npl-quote';
+import {
+  buildCloudAccountClause,
+  buildCloudActorClause,
+  buildCloudAnomalyPivotQuery,
+  buildCloudResourceClause,
+  buildCloudServiceClause,
+  isSyntheticCloudAccount,
+  isSyntheticCloudPrincipal,
+  isSyntheticCloudService,
+  leaveCloudWithClause,
+} from './pivots';
+import { parseCloudQuery, setCloudArgs } from '@/lib/npl-pipeline';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 
 interface CloudOverviewViewProps {
+  /** Optional account scope from the `| cloud account=...` marker row */
+  account?: string | null;
+  /** Optional provider scope from the `| cloud provider=...` marker row */
+  provider?: string | null;
   /** The time window the initial `| cloud` query was evaluated over */
   timeRange?: TimeRange;
   /** The executed query string to echo in the header (e.g. "| cloud") */
@@ -46,29 +62,44 @@ interface CloudOverviewViewProps {
    * picks fall back to `onAddToQuery('user', ...)`.
    */
   onSetQuery?: (query: string) => void;
+  /** Pre-computed overview embedded by an opt-in async deep_scan job (NAN-6510). */
+  initialOverview?: CloudOverviewResponse | null;
+  warnings?: QueryWarning[];
+  deepScan?: DeepScanController;
+  deepScanned?: boolean;
 }
 
 export function CloudOverviewView({
+  account,
+  provider,
   timeRange,
   query,
   fieldsCount,
   onExpandFields,
   onAddToQuery,
   onSetQuery,
+  initialOverview,
+  warnings,
+  deepScan,
+  deepScanned = false,
 }: CloudOverviewViewProps) {
   // Profile-aware pivot columns: OCSF API Activity keeps the caller in
   // actor.user.name, the account in cloud.account.uid, the service in
   // api.service.name and targets in resources.name (NAN-5271).
   const fieldMap = useSchemaFieldMap();
   const actorField = fieldMap.field('srcUser');
+  const parsedQuery = useMemo(() => parseCloudQuery(query), [query]);
+  const activeProvider = provider ?? parsedQuery.provider ?? null;
+  const activeAccount = account ?? parsedQuery.account ?? null;
   const request = useMemo(() => {
     if (!timeRange) return null;
     return {
-      provider: null,
-      account: null,
+      provider: activeProvider,
+      account: activeAccount,
+      query: parsedQuery.baseQuery,
       time_range: timeRange,
     };
-  }, [timeRange]);
+  }, [activeProvider, activeAccount, parsedQuery.baseQuery, timeRange]);
 
   // Primary overview fetch (NAN-1595). Owned locally (rather than via the
   // useCloudOverview hook) so we can capture the server cache status via
@@ -141,13 +172,25 @@ export function CloudOverviewView({
   // "cached" badge); later pivots read cache. No-op outside the search page.
   const liveOnceRef = useRef(useIsLiveRun());
 
-  // Re-run on a fresh (non-refresh) load whenever the request changes.
+  // Re-run on a fresh (non-refresh) load whenever the request changes, or
+  // hydrate directly when an async `deep_scan` job embedded `_cloud_overview` (NAN-6510).
   useEffect(() => {
+    if (initialOverview) {
+      requestAbort.current?.abort();
+      ++reqSeq.current;
+      setOverview(initialOverview);
+      setSections(allSections('ready'));
+      setError(null);
+      setCacheMeta(null);
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     const bypass = liveOnceRef.current;
     liveOnceRef.current = false;
     void fetchOverview(bypass, false);
     return () => { requestAbort.current?.abort(); ++reqSeq.current; };
-  }, [fetchOverview]);
+  }, [fetchOverview, initialOverview]);
 
   const refresh = useCallback(() => {
     void fetchOverview(true);
@@ -162,12 +205,23 @@ export function CloudOverviewView({
     totalCount: sections.identities === 'ready' ? overview?.header.events_total : undefined,
   });
 
-  const handlePickAccount = (account: CloudOverviewAccount) => {
+  const handlePickAccountById = (accountId: string) => {
+    const trimmed = accountId.trim();
+    if (!trimmed) return;
     // Account scope goes through the `| cloud` command's `account=` arg so the
     // resulting overview is scoped server-side (same page, narrower data).
-    const rewritten = setCloudArgs(query, { account: account.id });
+    const rewritten = setCloudArgs(query, { account: trimmed });
     if (rewritten && onSetQuery) onSetQuery(rewritten);
-    else onAddToQuery?.(fieldMap.field('cloudAccountId'), account.id, false);
+    else if (!isSyntheticCloudAccount(trimmed)) {
+      onAddToQuery?.(fieldMap.field('cloudAccountId'), trimmed, false);
+    }
+  };
+  const handlePickAccount = (acct: CloudOverviewAccount) => {
+    handlePickAccountById(acct.id);
+  };
+  const handleClearAccount = () => {
+    const rewritten = setCloudArgs(query, { account: null });
+    if (rewritten && onSetQuery) onSetQuery(rewritten);
   };
   const handlePickPrincipal = (principal: CloudOverviewPrincipal) => {
     // Principal click pivots to the dossier — append `principal="..."` to the
@@ -178,41 +232,58 @@ export function CloudOverviewView({
     else onAddToQuery?.(actorField, principal.id, false);
   };
   const handleOpenAnomaly = (anomaly: CloudOverviewAnomaly) => {
-    if (!anomaly.principal) return;
-    const rewritten = setCloudArgs(query, { principal: anomaly.principal });
-    if (rewritten && onSetQuery) onSetQuery(rewritten);
-    else onAddToQuery?.(actorField, anomaly.principal, false);
+    const nextQuery = buildCloudAnomalyPivotQuery(anomaly, query, fieldMap.isOcsf);
+    if (nextQuery && onSetQuery) {
+      onSetQuery(nextQuery);
+      return;
+    }
+    if (anomaly.principal && !isSyntheticCloudPrincipal(anomaly.principal)) {
+      onAddToQuery?.(actorField, anomaly.principal, false);
+    } else if (anomaly.service && !isSyntheticCloudService(anomaly.service)) {
+      onAddToQuery?.(fieldMap.field('cloudService'), anomaly.service, false);
+    } else if (anomaly.account && !isSyntheticCloudAccount(anomaly.account)) {
+      onAddToQuery?.(fieldMap.field('cloudAccountId'), anomaly.account, false);
+    } else if (anomaly.id) {
+      onAddToQuery?.('id', anomaly.id, false);
+    }
   };
 
-  // Non-principal pivots (service, actor, target) — "leave the cloud view and
-  // explore this dimension broadly". Drop the `| cloud ...` command from the
-  // query and append the filter so the user sees raw events.
-  const handleAddFilterLeavingCloud = (field: string, value: string) => {
-    if (!field || !value || !onSetQuery) {
-      onAddToQuery?.(field, value, false);
+  // Non-principal pivots (service, actor, target, raw account) — "leave the cloud
+  // view and explore this dimension broadly". Drop `| cloud ...` and append the
+  // multi-field OCSF clause so the analyst sees all matching raw events.
+  const handleLeaveCloudWithClause = (
+    clause: string | null,
+    fallbackField: string,
+    fallbackValue: string
+  ) => {
+    if (!clause) return;
+    if (onSetQuery) {
+      onSetQuery(leaveCloudWithClause(query, clause));
       return;
     }
-    const fieldRef = nplSearchFieldRef(field);
-    if (!fieldRef) {
-      toast.warning(unsearchableFieldMessage(field));
-      return;
-    }
-    const filter = nplExactEquals(fieldRef, value);
-    onSetQuery(addSearchFilter(removeStage(query ?? '', 'cloud'), filter));
+    onAddToQuery?.(fallbackField, fallbackValue, false);
   };
 
   const headerQuery = query && query.trim().length > 0 ? query.trim() : '| cloud';
-  const providerLabel = overview?.header.providers[0]?.id ?? 'aws';
+  const providerLabel = activeProvider ?? overview?.header.providers[0]?.id ?? 'all';
   const windowLabel = overview?.header.window_label ?? null;
 
   return (
     <div className="flex flex-col min-h-0 min-w-0 overflow-hidden">
       <CloudOverviewTopStrip
         provider={providerLabel}
-        account={null}
+        account={activeAccount}
+        onClearAccount={activeAccount && onSetQuery ? handleClearAccount : undefined}
         windowLabel={windowLabel}
         fieldsCount={fieldsCount}
         onExpandFields={onExpandFields}
+      />
+
+      <InteractiveViewTruncationBanner
+        view="cloud"
+        warnings={warnings}
+        deepScan={deepScan}
+        deepScanned={deepScanned}
       />
 
       <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden">
@@ -252,7 +323,10 @@ export function CloudOverviewView({
                     />
                   </div>
 
-                  <CrossAccountTimeline timeline={overview.timeline} />
+                  <CrossAccountTimeline
+                    timeline={overview.timeline}
+                    onPickAccount={handlePickAccountById}
+                  />
                 </>
               )}
 
@@ -269,7 +343,13 @@ export function CloudOverviewView({
                 {sections.services === 'ready' ? (
                   <ServiceHealth
                     services={overview.service_health}
-                    onPivotService={(id) => handleAddFilterLeavingCloud(fieldMap.field('cloudService'), id)}
+                    onPivotService={(id) =>
+                      handleLeaveCloudWithClause(
+                        buildCloudServiceClause(id, fieldMap.isOcsf),
+                        fieldMap.field('cloudService'),
+                        id
+                      )
+                    }
                   />
                 ) : (
                   <SectionPending name="Service health" status={sections.services} />
@@ -279,9 +359,27 @@ export function CloudOverviewView({
               {sections.changes === 'ready' && (
                 <TopChanges
                   changes={overview.changes}
-                  onPivotActor={(actor) => handleAddFilterLeavingCloud(actorField, actor)}
-                  onPivotTarget={(target) => handleAddFilterLeavingCloud(fieldMap.isOcsf ? 'resources.name' : 'resource_name', target)}
-                  onPivotAccount={(acct) => handleAddFilterLeavingCloud(fieldMap.field('cloudAccountId'), acct)}
+                  onPivotActor={(actor) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudActorClause(actor, fieldMap.isOcsf),
+                      actorField,
+                      actor
+                    )
+                  }
+                  onPivotTarget={(target) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudResourceClause(target, fieldMap.isOcsf),
+                      fieldMap.isOcsf ? 'resources.name' : 'resource_name',
+                      target
+                    )
+                  }
+                  onPivotAccount={(acct) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudAccountClause(acct, fieldMap.isOcsf),
+                      fieldMap.field('cloudAccountId'),
+                      acct
+                    )
+                  }
                 />
               )}
             </>

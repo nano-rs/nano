@@ -182,6 +182,7 @@ fn search_request(tag: &str) -> SearchRequest {
         async_mode: false,
         priority: None,
         dataset: None,
+        deep_scan: None,
     }
 }
 
@@ -200,6 +201,7 @@ fn search_response(marker: u64) -> SearchResponse {
         display_type: None,
         column_order: None,
         truncated: false,
+        deep_scan: None,
     }
 }
 

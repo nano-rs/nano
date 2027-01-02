@@ -26,7 +26,7 @@ use crate::ingest::{
 use crate::storage::otel_store::{
     normalize_otel_tenant, OtelMetricPoint, OtelSpanRecord, DEFAULT_OTEL_TENANT_ID,
 };
-use crate::types::{mint_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
+use crate::types::{mint_monotonic_uuidv8, DirtyDataPolicy, OcsfRecord, OcsfVersion};
 use axum::http::HeaderMap;
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest,
@@ -39,7 +39,6 @@ use opentelemetry_proto::tonic::trace::v1::span;
 use prost::Message as ProstMessage;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Canonical `source_type` stamped on OTLP log records fed into the OCSF pipeline.
 pub const OTLP_LOGS_SOURCE_TYPE: &str = "otlp_logs";
@@ -67,8 +66,6 @@ pub const MAX_OTLP_RECORDS_PER_REQUEST: usize = 50_000;
 /// Default ceiling on total materialized bytes across all unpacked records in one OTLP POST
 /// (prevents 1 MiB JSON with big `resource.attributes` x 10k child spans -> multi-GiB RAM OOM).
 pub const DEFAULT_MAX_OTLP_MATERIALIZED_BYTES: usize = 32 * 1024 * 1024;
-
-static OTLP_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Wire serialization format negotiated via `Content-Type` on OTLP/HTTP endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -787,8 +784,7 @@ fn build_otlp_log_ocsf_record(
         message = truncate_utf8(&message, policy.max_raw_data_bytes).to_string();
     }
 
-    let seq = OTLP_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let id_bytes = mint_uuidv8(event_time_ms, OTLP_LOGS_OCSF_CLASS_UID, shard_id, seq);
+    let id_bytes = mint_monotonic_uuidv8(event_time_ms, OTLP_LOGS_OCSF_CLASS_UID, shard_id);
     let uid_str = uuid::Uuid::from_bytes(id_bytes).to_string();
 
     let host_name = resource_host

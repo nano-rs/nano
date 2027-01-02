@@ -168,4 +168,10 @@ export class HuntsApi {
   updateSettings(): Promise<never> {
     return ENTERPRISE_ONLY();
   }
+  nrtSettings(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  updateNrtSettings(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
 }

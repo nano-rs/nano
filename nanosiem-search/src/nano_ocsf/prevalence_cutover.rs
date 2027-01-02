@@ -5616,6 +5616,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: Some("logs".into()),
+            deep_scan: None,
         };
 
         let r3 = backend

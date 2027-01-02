@@ -93,7 +93,7 @@ export function ErrorRate({ data, onPivotErrorCode }: ErrorRateProps) {
                     onClick={() => onPivotErrorCode?.(e.code)}
                     disabled={!onPivotErrorCode}
                     className="w-full grid grid-cols-[1fr_auto_auto] items-center gap-2 text-[11.5px] font-mono text-left enabled:hover:bg-foreground/[0.03] rounded-sm px-1 py-0.5 enabled:cursor-pointer"
-                    title={onPivotErrorCode ? `Filter by status=${e.code}` : undefined}
+                    title={onPivotErrorCode ? `Filter events with error ${e.code}` : undefined}
                   >
                     <span className="flex items-center gap-1.5">
                       <span className={cn('w-1.5 h-1.5 rounded-full', tone.dot)} />

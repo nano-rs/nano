@@ -533,6 +533,8 @@ pub const AGENT_DETECTION_STATE_CHANGED: &str = "agent_detection_state_changed";
 pub const AGENT_DETECTIONS_TOGGLED: &str = "agent_detections_toggled";
 /// NAN-5581: the install's agent detection settings changed.
 pub const AGENT_DETECTION_SETTINGS_UPDATED: &str = "agent_detection_settings_updated";
+/// Near-Real-Time (NRT) Entity Fusion & Autonomous Wake settings updated (NAN-6533)
+pub const NRT_FUSION_SETTINGS_UPDATED: &str = "nrt_fusion_settings_updated";
 /// Recon ran: it read the whole estate's telemetry, sent aggregates to a model,
 /// and created draft hunts. Audited even though every draft it writes is inert,
 /// because "who pointed the profiler at production and when" is the question

@@ -3,6 +3,14 @@
 # GitHub Actions doesn't need it since it's always a fresh build
 incremental = false
 
+# The services run on 8 MiB threads (`RUNTIME_THREAD_STACK_SIZE` in
+# nanosiem-query/src/query/complexity.rs), but Rust gives a test thread 2 MiB.
+# Search futures in unoptimized builds outgrew that and aborted nine test
+# binaries, hiding every test after the crash (NAN-6538). Cargo passes this to
+# `cargo test` and `cargo run`. Tests about small stacks set their own size.
+[env]
+RUST_MIN_STACK = "8388608"
+
 [profile.release]
 # Optimize for speed. NAN-2793: this was `opt-level = "z"` (size) from
 # 2026-01-01, and every release binary -- the lake bronze publisher, tail

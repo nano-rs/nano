@@ -2,11 +2,14 @@
 
 import { useMemo } from 'react';
 import { cn } from '@/lib/utils';
+import { Button } from '@/components/ui/button';
 import type { CloudOverviewTimeline } from '@/lib/api/types';
 import { CloudCard, cloudSevTone, computeRulerTickBuckets } from './shared';
 
 interface CrossAccountTimelineProps {
   timeline: CloudOverviewTimeline;
+  /** Click a lane label to scope the cloud overview to that account */
+  onPickAccount?: (accountId: string) => void;
 }
 
 function bucketLabel(bucketIdx: number, totalBuckets: number): string {
@@ -18,7 +21,7 @@ function bucketLabel(bucketIdx: number, totalBuckets: number): string {
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 
-export function CrossAccountTimeline({ timeline }: CrossAccountTimelineProps) {
+export function CrossAccountTimeline({ timeline, onPickAccount }: CrossAccountTimelineProps) {
   const { lanes, buckets, points, markers, label } = timeline;
 
   const byLaneBucket = useMemo(() => {
@@ -73,10 +76,24 @@ export function CrossAccountTimeline({ timeline }: CrossAccountTimelineProps) {
 
           {lanes.map((lane, laneIdx) => (
             <div key={lane.id} className="contents">
-              <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground/80">
-                <span className="w-1 h-3 rounded-sm" style={{ background: lane.accent }} />
-                <span className="truncate">{lane.label}</span>
-              </div>
+              {onPickAccount ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="inline"
+                  onClick={() => onPickAccount(lane.id)}
+                  title={`Scope overview to account ${lane.label}`}
+                  className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground/80 hover:text-primary hover:underline hover:bg-transparent min-w-0 cursor-pointer"
+                >
+                  <span className="w-1 h-3 rounded-sm shrink-0" style={{ background: lane.accent }} />
+                  <span className="truncate">{lane.label}</span>
+                </Button>
+              ) : (
+                <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground/80 min-w-0">
+                  <span className="w-1 h-3 rounded-sm shrink-0" style={{ background: lane.accent }} />
+                  <span className="truncate">{lane.label}</span>
+                </div>
+              )}
               <div className="relative h-7 bg-foreground/[0.03] rounded-sm overflow-hidden">
                 <div
                   className="absolute inset-0 grid"

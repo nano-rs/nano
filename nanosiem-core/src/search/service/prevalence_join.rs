@@ -528,6 +528,7 @@ impl SearchService {
             display_type: Some(display_type),
             column_order,
             truncated,
+            deep_scan: None,
         })
     }
 

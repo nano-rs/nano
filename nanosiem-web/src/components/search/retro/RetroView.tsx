@@ -34,6 +34,7 @@ import { RetroSummary } from './RetroSummary';
 import { RetroCampaign } from './RetroCampaign';
 import { RetroPivot } from './RetroPivot';
 import { RetroTruncationBanner } from './RetroTruncationBanner';
+import { isDeepScanActiveStatus, type DeepScanController } from '../deep-scan';
 import { getRetroCompleteness } from './completeness';
 import { nplExactEquals } from '@/lib/npl-quote';
 import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
@@ -70,6 +71,10 @@ export interface RetroViewProps {
   onSetQueryWithTime?: (query: string, startIso: string, endIso: string) => void;
   /** Add a field=value filter to the running query (drill-down fallback). */
   onAddToQuery?: (field: string, value: string, exclude: boolean) => void;
+  /** Opt-in async full-scan controller for truncation banners (NAN-6510). */
+  deepScan?: DeepScanController;
+  /** True when the active results already came from an async deep_scan job. */
+  deepScanned?: boolean;
 }
 
 
@@ -169,6 +174,8 @@ export function RetroView({
   onSetQuery,
   onSetQueryWithTime,
   onAddToQuery,
+  deepScan,
+  deepScanned = false,
 }: RetroViewProps) {
   const marker = useMemo(() => readRetroMarker(results?.[0]?.fields), [results]);
   const { data, loading, loadingMore, error, hasMore, loadMore, cacheMeta, refresh } = useRetro(query ?? '', timeRange, marker);
@@ -184,13 +191,13 @@ export function RetroView({
   // and best-effort; uses the exact rewritten query the pivot will run so the
   // prefetch cache key matches the live fetch (and warms the backend cache too).
   useEffect(() => {
-    if (!data || loading || !timeRange || completeness.sourceUnavailable) return;
+    if (!data || loading || !timeRange || completeness.sourceUnavailable || data.deep_scan || deepScanned) return;
     for (const ax of ['asset', 'user'] as const) {
       if (submode === 'pivot' && axis === ax) continue; // already showing this axis
       prefetchRetro(rewriteRetroQuery(query, ax, marker.indicator), timeRange, ax);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, loading, query, axis, submode, timeRange?.start, timeRange?.end, completeness.sourceUnavailable]);
+  }, [data, loading, query, axis, submode, timeRange?.start, timeRange?.end, completeness.sourceUnavailable, deepScanned]);
 
   // Summary (one indicator) and Campaign (a list/feed of indicators) are
   // mutually exclusive on the source — you can't toggle a single IOC into a
@@ -316,7 +323,13 @@ export function RetroView({
         onDownload={csv ? () => downloadCsv(csv, csvExportFilename('retro')) : undefined}
       />
 
-      {data && <RetroTruncationBanner data={data} />}
+      {(data || isDeepScanActiveStatus(deepScan?.status) || deepScan?.status === 'failed' || deepScan?.status === 'cancelled') && (
+        <RetroTruncationBanner
+          data={data}
+          deepScan={deepScan}
+          deepScanned={deepScanned || data?.deep_scan === true}
+        />
+      )}
 
       {error && (
         <div className="m-4 rounded-lg border border-[oklch(62%_0.18_28/0.4)] p-4 text-[12px] text-[oklch(72%_0.17_28)]">

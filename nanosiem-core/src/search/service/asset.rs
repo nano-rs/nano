@@ -176,12 +176,7 @@ impl SearchService {
     /// 2. Resolves all related identities using identity_observations table with time bounds
     /// 3. Queries first page of events with facet counts for filtering
     /// 4. Returns results with _display_type, _asset_profile, _asset_events (first page), and _asset_pagination
-    /// Maximum time-range duration for `| asset` queries. Asset view does heavy
-    /// per-event timeline + dossier aggregation + identity resolution, so we
-    /// cap it to keep response times sane. Users hitting this should narrow
-    /// their range or use the broader search/dashboard surfaces.
-    pub(crate) const MAX_ASSET_VIEW_HOURS: i64 = 6;
-
+    ///
     /// NAN-1797/NAN-1799: `| asset` runs FRESH identity-clause queries against
     /// the logs table (and identity_observations) that do NOT inherit the base
     /// query's injected source-scope gate — on the fast path there is no base
@@ -199,14 +194,16 @@ impl SearchService {
     ) -> Result<Vec<serde_json::Value>, SearchError> {
         use serde_json::json;
 
+        let deep_scan = self.allow_deep_scan;
+        let max_hours = super::deep_scan::asset_view_max_hours(deep_scan);
         // Backstop only (NAN-2022): the `/api/search` path clamps the window end-anchored
         // upstream (core_search) before calling this, so a wide range never reaches here in
         // practice. Kept as defense-in-depth for any future direct caller.
-        let max_secs = Self::MAX_ASSET_VIEW_HOURS * 3600;
+        let max_secs = max_hours * 3600;
         if (time_range.end - time_range.start).num_seconds() > max_secs {
             return Err(SearchError::SqlValidationError(format!(
                 "Asset view queries are limited to {}h. Reduce your time range — asset view runs heavy aggregation across the full window and is meant for focused investigation, not bulk scans.",
-                Self::MAX_ASSET_VIEW_HOURS
+                max_hours
             )));
         }
 
@@ -312,7 +309,7 @@ impl SearchService {
             if let Some(ls) = last_seen.as_deref().and_then(parse_asset_timestamp) {
                 if ls < time_range.start || ls > time_range.end {
                     let anchored = TimeRange::new(
-                        ls - chrono::Duration::hours(Self::MAX_ASSET_VIEW_HOURS),
+                        ls - chrono::Duration::hours(max_hours),
                         ls,
                     );
                     tracing::info!(
@@ -391,7 +388,7 @@ impl SearchService {
         let has_more = asset_events.len() < total_count as usize;
 
         // Build the final asset view response with paginated events
-        let asset_view = json!({
+        let mut asset_view = json!({
             "_display_type": "asset",
             "_asset_profile": {
                 "primary_identifier": {
@@ -419,6 +416,29 @@ impl SearchService {
                 "facets": facets
             }
         });
+
+        // NAN-6510: on opt-in async deep_scan jobs, pre-compute and embed the dossier
+        // over the lifted deep-scan window under the view-memory ledger so the UI
+        // hydrates immediately without re-clamping via the interactive dossier route.
+        // Propagate errors rather than silently omitting `_asset_dossier` while
+        // reporting `deep_scan: true, truncated: false`.
+        if deep_scan {
+            let dossier_range = effective_range.as_ref().unwrap_or(time_range);
+            let dossier = crate::search::view_memory::scoped_if_absent(
+                "asset_dossier",
+                self.query_asset_dossier(
+                    &identifier_field,
+                    &identifier_value,
+                    &identities,
+                    dossier_range,
+                    scope,
+                ),
+            )
+            .await?;
+            asset_view["_asset_dossier"] = serde_json::to_value(dossier).map_err(|e| {
+                SearchError::SqlGenError(format!("Failed to serialize deep_scan asset dossier: {e}"))
+            })?;
+        }
 
         tracing::info!(
             "Asset view building completed in {:?}",
@@ -738,6 +758,14 @@ impl SearchService {
     /// scan below is a fresh hand-built query that does not inherit the main
     /// search's injected gate, so the deny-set exclusion is ANDed into each of
     /// them here. An empty deny set emits nothing (byte-identical SQL).
+    /// Clamp an asset-events pagination time range end-anchored to the active
+    /// cap (6h interactive, 72h async deep_scan) so `query_asset_events_paginated`
+    /// stays aligned with `build_asset_view` and `_asset_dossier` (NAN-6510).
+    fn clamp_asset_events_range(&self, time_range: &TimeRange) -> TimeRange {
+        let max_hours = super::deep_scan::asset_view_max_hours(self.allow_deep_scan);
+        super::window_clamp::end_anchored_clamp(time_range, chrono::Duration::hours(max_hours))
+    }
+
     pub async fn query_asset_events_paginated(
         &self,
         identifier_field: &str,
@@ -749,13 +777,7 @@ impl SearchService {
         filters: Option<&AssetEventFilters>,
         scope: &ScopeSet,
     ) -> Result<(Vec<serde_json::Value>, u64, AssetFacets), SearchError> {
-        // NAN-2022: match build_asset_view — clamp an over-wide window end-anchored to
-        // the cap instead of rejecting, so the timeline "load more" stays consistent
-        // with the (already clamped) primary asset view rather than 400-ing on offset 0.
-        let clamped_range = super::window_clamp::end_anchored_clamp(
-            time_range,
-            chrono::Duration::hours(Self::MAX_ASSET_VIEW_HOURS),
-        );
+        let clamped_range = self.clamp_asset_events_range(time_range);
         let time_range = &clamped_range;
 
         let clickhouse = match &self.ch_client {
@@ -2595,6 +2617,7 @@ impl SearchService {
             async_mode: false,
             priority: Some("background".to_string()),
             dataset: None,
+            deep_scan: None,
         };
         let resp = external.execute_search(req, scope).await?;
         let mut buckets: Vec<EntityActivityBucket> = resp
@@ -2696,6 +2719,7 @@ impl SearchService {
                 async_mode: false,
                 priority: Some("background".to_string()),
                 dataset: None,
+                deep_scan: None,
             };
             let res = external.execute_search(req, scope).await;
             outcomes.push((dim_field, col, res));
@@ -4194,6 +4218,7 @@ mod spool_baseline_external_executor_tests {
                 display_type: Some(DisplayType::Events),
                 column_order: None,
                 truncated: false,
+                deep_scan: None,
             })
         }
 
@@ -4365,5 +4390,31 @@ mod spool_baseline_external_executor_tests {
         assert!(!rows.is_empty(), "expected new-to-entity baseline row for cmd.exe");
         assert_eq!(rows[0]["coverage"], json!("sufficient"));
         assert_eq!(rows[0]["value"], json!("cmd.exe"));
+    }
+
+    #[tokio::test]
+    async fn asset_events_pagination_window_respects_deep_scan_flag() {
+        let end = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        let wide_96h = TimeRange {
+            start: end - chrono::Duration::hours(96),
+            end,
+        };
+
+        let interactive = super::sql_only_service_for_tests("ocsf");
+        let clamped_interactive = interactive.clamp_asset_events_range(&wide_96h);
+        assert_eq!(
+            clamped_interactive.end - clamped_interactive.start,
+            chrono::Duration::hours(6),
+            "interactive asset-events pagination must stay clamped to 6h"
+        );
+
+        let mut deep = super::sql_only_service_for_tests("ocsf");
+        deep.allow_deep_scan = true;
+        let clamped_deep = deep.clamp_asset_events_range(&wide_96h);
+        assert_eq!(
+            clamped_deep.end - clamped_deep.start,
+            chrono::Duration::hours(72),
+            "async deep_scan asset-events pagination must honor the 72h deep ceiling"
+        );
     }
 }

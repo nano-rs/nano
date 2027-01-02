@@ -435,7 +435,7 @@ async fn records_without_a_tenant_are_refused_on_every_route() {
         TABLES.iter().flat_map(|table| table.iter()).flat_map(|group| group.entries())
     {
         let belongs = |root: &str| path == root || path.starts_with(&format!("{root}/"));
-        if belongs("/api/hunts")
+        if (belongs("/api/hunts") && path != "/api/hunts/nrt-settings")
             || belongs("/api/artifacts")
             || belongs("/api/compliance/evidence-packs")
             || (belongs("/api/query-library") && method != "GET")

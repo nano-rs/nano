@@ -1145,6 +1145,7 @@ mod tests {
                 display_type: Some(DisplayType::Events),
                 column_order: None,
                 truncated: false,
+                deep_scan: None,
             })
         }
 
@@ -1250,6 +1251,7 @@ mod tests {
                 display_type: None,
                 column_order: None,
                 truncated: false,
+                deep_scan: None,
             })
         }
 
@@ -1279,6 +1281,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         }
     }
 
@@ -1461,6 +1464,7 @@ mod tests {
                 display_type: Some(DisplayType::Events),
                 column_order: None,
                 truncated: false,
+                deep_scan: None,
             })
         }
 

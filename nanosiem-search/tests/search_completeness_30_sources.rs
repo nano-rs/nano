@@ -1272,6 +1272,7 @@ fn make_search_req(
         async_mode: false,
         priority: None,
         dataset: None,
+        deep_scan: None,
     }
 }
 

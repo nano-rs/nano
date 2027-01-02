@@ -879,6 +879,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. Node B (NON-owner!) runs the very first query:

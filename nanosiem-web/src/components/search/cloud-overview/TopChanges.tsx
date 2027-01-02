@@ -2,15 +2,16 @@
 
 import { cn } from '@/lib/utils';
 import type { CloudOverviewChange } from '@/lib/api/types';
+import { isSyntheticCloudAccount } from './pivots';
 import { CloudCard, cloudSevTone, formatCloudTime } from './shared';
 
 interface TopChangesProps {
   changes: CloudOverviewChange[];
-  /** Click the actor cell to pivot into that principal */
+  /** Click the actor cell to filter events for that actor */
   onPivotActor?: (actor: string) => void;
-  /** Click the target cell to scope by resource_name */
+  /** Click the target cell to filter events for that resource */
   onPivotTarget?: (target: string) => void;
-  /** Click the account cell to scope by cloud_account_id */
+  /** Click the account cell to filter events for that account */
   onPivotAccount?: (account: string) => void;
 }
 
@@ -47,26 +48,32 @@ export function TopChanges({ changes, onPivotActor, onPivotTarget, onPivotAccoun
                 {c.kind}
               </span>
               <div className="min-w-0 overflow-hidden flex items-baseline gap-2 flex-wrap">
-                <button
-                  onClick={() => onPivotActor?.(c.actor)}
-                  disabled={!onPivotActor}
-                  className="text-muted-foreground/80 truncate max-w-full enabled:hover:text-primary enabled:hover:underline"
-                  title={onPivotActor ? `Filter by user ${c.actor}` : c.actor}
-                >
-                  {c.actor}
-                </button>
+                {c.actor.trim().length > 0 && (
+                  <button
+                    onClick={() => onPivotActor?.(c.actor)}
+                    disabled={!onPivotActor}
+                    className="text-muted-foreground/80 truncate max-w-full enabled:hover:text-primary enabled:hover:underline"
+                    title={onPivotActor ? `Filter events for ${c.actor}` : c.actor}
+                  >
+                    {c.actor}
+                  </button>
+                )}
                 <span className="text-foreground truncate max-w-full" title={c.action}>
                   {c.action}
                 </span>
-                <span className="text-muted-foreground/70 shrink-0">→</span>
-                <button
-                  onClick={() => onPivotTarget?.(c.target)}
-                  disabled={!onPivotTarget}
-                  className="text-foreground truncate max-w-full enabled:hover:text-primary enabled:hover:underline"
-                  title={onPivotTarget ? `Filter by resource ${c.target}` : c.target}
-                >
-                  {c.target}
-                </button>
+                {c.target.trim().length > 0 && (
+                  <>
+                    <span className="text-muted-foreground/70 shrink-0">→</span>
+                    <button
+                      onClick={() => onPivotTarget?.(c.target)}
+                      disabled={!onPivotTarget}
+                      className="text-foreground truncate max-w-full enabled:hover:text-primary enabled:hover:underline"
+                      title={onPivotTarget ? `Filter events for resource ${c.target}` : c.target}
+                    >
+                      {c.target}
+                    </button>
+                  </>
+                )}
                 {c.detail && (
                   <span
                     className="text-muted-foreground/70 text-[10.5px] truncate max-w-full"
@@ -76,14 +83,22 @@ export function TopChanges({ changes, onPivotActor, onPivotTarget, onPivotAccoun
                   </span>
                 )}
               </div>
-              <button
-                onClick={() => onPivotAccount?.(c.account)}
-                disabled={!onPivotAccount}
-                className="text-muted-foreground/70 text-[10px] shrink-0 whitespace-nowrap max-w-[140px] truncate enabled:hover:text-primary enabled:hover:underline"
-                title={onPivotAccount ? `Filter by account ${c.account}` : c.account}
-              >
-                {c.account}
-              </button>
+              {onPivotAccount && !isSyntheticCloudAccount(c.account) ? (
+                <button
+                  onClick={() => onPivotAccount(c.account)}
+                  className="text-muted-foreground/70 text-[10px] shrink-0 whitespace-nowrap max-w-[140px] truncate hover:text-primary hover:underline"
+                  title={`Filter events for account ${c.account}`}
+                >
+                  {c.account}
+                </button>
+              ) : (
+                <span
+                  className="text-muted-foreground/50 text-[10px] shrink-0 whitespace-nowrap max-w-[140px] truncate"
+                  title={c.account || undefined}
+                >
+                  {c.account || '—'}
+                </span>
+              )}
             </div>
           );
         })}

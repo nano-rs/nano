@@ -1723,6 +1723,7 @@ export function useCloudOverview(request: import('@/lib/api/types').CloudOvervie
     [
       request?.provider ?? null,
       request?.account ?? null,
+      request?.query ?? null,
       request?.time_range?.start,
       request?.time_range?.end,
     ]
@@ -1753,6 +1754,7 @@ export function useCloudDossier(request: import('@/lib/api/types').CloudDossierR
       request?.principal ?? null,
       request?.account ?? null,
       request?.provider ?? null,
+      request?.query ?? null,
       request?.time_range?.start,
       request?.time_range?.end,
       filterKey,

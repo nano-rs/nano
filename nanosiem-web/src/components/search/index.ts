@@ -18,3 +18,15 @@ export { SequenceView } from './SequenceView';
 export { FunnelView } from './FunnelView';
 export { FlowVisualization } from './FlowVisualization';
 export { EventInspectorPanel } from './EventInspectorPanel';
+export {
+  InteractiveViewTruncationBanner,
+  DeepScanActionControl,
+} from './InteractiveTruncationBanner';
+export { useDeepScanJob } from './useDeepScanJob';
+export {
+  ALL_INTERACTIVE_TRUNCATION_WARNING_CODES,
+  INTERACTIVE_DEEP_SCAN_DISPLAY_TYPES,
+  isInteractiveDeepScanDisplayType,
+  type DeepScanController,
+  type DeepScanViewKind,
+} from './deep-scan';

@@ -2054,6 +2054,7 @@ pub(crate) async fn fetch_nanostore_recent_samples_for_keys_bounded(
         async_mode: false,
         priority: None,
         dataset: None,
+        deep_scan: None,
     };
 
     let response = nano

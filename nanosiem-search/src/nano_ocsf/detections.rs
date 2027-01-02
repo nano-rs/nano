@@ -5086,27 +5086,51 @@ fn execute_shared_stripe_scan(
                 Some(rows)
             };
 
+            // Zero-I/O per-stripe `id_filter` pruning for `_id` / pure `uid_eq_id` `metadata.uid`
+            // rules (`NAN-6526`) BEFORE reading `StripeFilters`!
+            let seg_may_spill = seg.may_have_spilled_root_columns();
+            let id_surviving_indices: Vec<usize> = time_overlapping_indices
+                .into_iter()
+                .filter(|&i| {
+                    rules[i]
+                        .compiled
+                        .compiled_filter
+                        .pruning_compiled()
+                        .may_match_stripe_id_filter_zero_io(seg, s_dir, seg_may_spill)
+                })
+                .collect();
+            if id_surviving_indices.is_empty() {
+                continue;
+            }
+
             // Read stripe BinaryFuse8 filter ONCE and prune all non-matching rules in the group!
             // Scan-resistant (`cache_insert = false`) when scanning >256 stripes so wide catch-up
             // sweeps never thrash the global byte-bounded StripeFilters LRU cache.
-            // P1-21: Always use schema-guarded pruning (`may_match_stripe_with_schema`) so nested
-            // JSON object key predicates (e.g. `actor.process.file contains "secretkey"`) never
-            // emit unsafe raw-token/trigram refutations against value-only postings!
+            // P1-21: Always use schema-guarded pruning (`may_match_stripe_with_schema_for_segment`)
+            // + `id_filter` mixed-stripe pruning (`NAN-6526`) so nested JSON object key predicates
+            // and `metadata.uid` lookups maintain 0% FN!
             let trigram_ver = seg.trigram_index_version();
             let candidate_indices: Vec<usize> =
                 match seg.read_stripe_filters_with_policy(s_dir.stripe_idx, cache_insert) {
-                Ok(filters) => time_overlapping_indices
-                    .into_iter()
-                    .filter(|&i| {
-                        rules[i].compiled.compiled_filter.may_match_stripe_with_schema(
-                            s_dir,
-                            &filters,
-                            trigram_ver,
-                        )
-                    })
-                    .collect(),
-                Err(_) => time_overlapping_indices,
-            };
+                    Ok(filters) => id_surviving_indices
+                        .into_iter()
+                        .filter(|&i| {
+                            let cf = &rules[i].compiled.compiled_filter;
+                            cf.may_match_stripe_with_schema_for_segment(
+                                s_dir,
+                                &filters,
+                                trigram_ver,
+                                seg_may_spill,
+                            ) && cf.pruning_compiled().may_match_stripe_id_filter_with_filters(
+                                seg,
+                                s_dir,
+                                &filters,
+                                seg_may_spill,
+                            )
+                        })
+                        .collect(),
+                    Err(_) => id_surviving_indices,
+                };
             if candidate_indices.is_empty() {
                 continue;
             }
@@ -11539,6 +11563,7 @@ mod tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 };
                 let found = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(

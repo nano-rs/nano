@@ -382,7 +382,7 @@ impl DetectionService {
             shadow_investigation: Arc::new(NoopShadowInvestigationHook),
             active_profile: profile,
             rule_breaker: RuleCircuitBreaker::from_env(),
-            case_storm_breaker: CaseStormBreaker::from_env(),
+            case_storm_breaker: CaseStormBreaker::from_env().with_pg_pool(pg_pool.clone()),
             system_health: Some(nanosiem_core::system_health::SystemHealthRepository::new(pg_pool)),
             default_tenant_id: None,
         }

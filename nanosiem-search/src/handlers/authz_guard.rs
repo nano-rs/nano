@@ -543,8 +543,6 @@ const BELOW_THE_FINDINGS_GATE: &[&str] = &[
     "execute_asset_view_search_for_tenant_with_enrichment_access",
     "execute_baseline_view_search",
     "execute_baseline_view_search_for_tenant",
-    "execute_cloud_view_search",
-    "execute_cloud_view_search_for_tenant",
     "execute_lateral_view_search",
     "execute_lateral_view_search_for_tenant",
     "execute_retro_view_search",

@@ -34,6 +34,11 @@ pub mod audit;
 pub mod auth;
 pub mod backup_status;
 pub mod baseline;
+// Enterprise-only: shared auto-grouping key derivation and visibility-scoped
+// reuse policy for Cases + Threat Hunts (NAN-6522). Stripped from the open-core
+// mirror by `tools/sync-to-nano-mirror.sh`.
+#[cfg(feature = "enterprise")]
+pub mod case_grouping;
 pub(crate) mod config_safety;
 pub mod config_secrets;
 pub mod content_bundle;
@@ -53,6 +58,7 @@ pub mod enrichment;
 pub mod entity_extraction;
 pub mod extensions;
 pub mod feeds;
+pub mod fusion;
 pub mod gdpr;
 pub mod git_integration;
 pub mod github_client;

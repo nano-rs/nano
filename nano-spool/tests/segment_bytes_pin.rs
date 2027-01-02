@@ -279,19 +279,20 @@ const PINNED_FILTERS: [(&str, u64); 3] = [
     ("unicode", 0x53079300a8f93557),
     ("overflow", 0x506ce01f931c089d),
 ];
+// Updated for NAN-6525 (single-stripe `seg_raw_filter` elision) + NAN-6526 (`SEGMENT_WRITER_REVISION = 4`, `SEG3_WRITER_REVISION = 2`).
 const PINNED_SEGMENTS: [(&str, u64); 12] = [
-    ("ascii fast_l1 v2", 0xcbea50ea9a38fd2a),
-    ("ascii fast_l1 v3", 0xeb16c4b9af3db1e2),
-    ("ascii full v2", 0x53b2c73eef9d2b6e),
-    ("ascii full v3", 0xd503febf1a32ff47),
-    ("unicode fast_l1 v2", 0xf19680c6579be649),
-    ("unicode fast_l1 v3", 0x7ffea1daa0147c41),
-    ("unicode full v2", 0x8512d1bfdb50e527),
-    ("unicode full v3", 0xd18ec81b34c722df),
-    ("overflow fast_l1 v2", 0x8030545533f9fa53),
-    ("overflow fast_l1 v3", 0xadfb22d96e66f604),
-    ("overflow full v2", 0x38bc0bf89be63cf5),
-    ("overflow full v3", 0x335a6d4e84a3dd62),
+    ("ascii fast_l1 v2", 0xb944266e269037ef),
+    ("ascii fast_l1 v3", 0x0fba596c06bb4a18),
+    ("ascii full v2", 0xedf91f64580fc3cc),
+    ("ascii full v3", 0x9f01fe5d66da8de4),
+    ("unicode fast_l1 v2", 0xe39671f09068e4cb),
+    ("unicode fast_l1 v3", 0xccc9dfd3a2e118ff),
+    ("unicode full v2", 0xf4029bf71010f840),
+    ("unicode full v3", 0x560688a2721f9dbe),
+    ("overflow fast_l1 v2", 0x226fe8dadb1ca5da),
+    ("overflow fast_l1 v3", 0xdb10b4ff0ea8c003),
+    ("overflow full v2", 0x58cbac31b3dc1476),
+    ("overflow full v3", 0x18a1444f6df44724),
 ];
 
 fn seal_config(segment_id: &str, logical_path: &str) -> WriterConfig {

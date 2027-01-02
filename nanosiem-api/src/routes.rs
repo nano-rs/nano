@@ -938,6 +938,11 @@ pub fn create_router(state: AppState) -> Router {
                 "/api/cases/{id}/shadow-gauntlet",
                 get(handlers::cases::get_case_shadow_gauntlet::<AppState>),
             )
+            // NAN-6533: NRT Entity Fusion Chain timeline & AI wake status for Case Wall.
+            .route(
+                "/api/cases/{id}/fusion-timeline",
+                get(handlers::cases::get_case_fusion_timeline::<AppState>),
+            )
             .route(
                 "/api/cases/{id}/ai-actions/{action_id}/approve",
                 post(handlers::cases::approve_case_ai_action::<AppState>),
@@ -3465,6 +3470,11 @@ pub fn create_router(state: AppState) -> Router {
             .route(
                 "/api/hunts/settings",
                 get(handlers::hunts::get_hunt_install_settings).put(handlers::hunts::update_hunt_install_settings),
+            )
+            // NAN-6533 per-tenant NRT Entity Fusion & Autonomous Wake settings.
+            .route(
+                "/api/hunts/nrt-settings",
+                get(handlers::hunts::get_nrt_hunting_settings).put(handlers::hunts::update_nrt_hunting_settings),
             )
             // NAN-5642 the install default charter (static `charter` beside `{id}`).
             .route("/api/hunts/charter", get(handlers::hunts::get_default_charter).put(handlers::hunts::put_default_charter))

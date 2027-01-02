@@ -355,7 +355,7 @@ impl MultiVmConfig {
     }
 
     /// Canonical credential-free URI base matching the configured object store (e.g.
-    /// `rustfs://bucket/prefix`, `s3://bucket`, `r2://bucket`, `file:///path`).
+    /// `rustfs://bucket/prefix`, `s3://bucket`, `r2://bucket`, `oci://bucket`, `file:///path`).
     pub fn canonical_uri_base(&self) -> String {
         let probe = self.object_store.object_uri("__placeholder__");
         probe
@@ -10595,12 +10595,18 @@ impl MultiVmIngestFlusher {
                             let st_ids: Vec<u16> = gw.source_type_ids.iter().copied().collect();
                             let st_names = gw.source_type_names.clone();
                             let st_counts = gw.source_type_counts.clone();
+                            let is_l2_or_cold = seg.tier == CatalogTier::Cold
+                                || seg.object_key.contains("/compacted/")
+                                || seg.object_key.contains("/l2/")
+                                || object_key.contains("/compacted/")
+                                || object_key.contains("/l2/");
                             let out_file = match gw.finish_to_file(
                                 &new_seg_id,
                                 seg_tenant,
                                 &object_key,
                                 &shredded_unmapped,
                                 &scratch_dir,
+                                is_l2_or_cold,
                             ) {
                                 Ok(p) => p,
                                 Err(e) => {
@@ -12277,6 +12283,8 @@ impl StatelessSearchNode {
                                 ColdTierProvider::RustFs
                             } else if seg.object_uri.starts_with("r2://") {
                                 ColdTierProvider::R2
+                            } else if seg.object_uri.starts_with("oci://") {
+                                ColdTierProvider::Oci
                             } else if seg.object_uri.starts_with("gs://")
                                 || seg.object_uri.contains("storage.googleapis.com")
                             {
@@ -15143,6 +15151,7 @@ impl StreamingReparseGroupWriter {
         object_key: &str,
         shredded_unmapped: &HashSet<String>,
         scratch_dir: &Path,
+        is_l2_or_cold: bool,
     ) -> Result<PathBuf> {
         if let Some(w) = self.active.take() {
             let _ = w.finish()?;
@@ -15159,14 +15168,19 @@ impl StreamingReparseGroupWriter {
             std::process::id(),
             generate_ulid(now_unix_ms())
         ));
-        let cfg = WriterConfig {
+        let mut cfg = WriterConfig {
             segment_id: segment_id.to_string(),
             tenant_id: tenant.to_string(),
             logical_path: Some(object_key.to_string()),
             ..WriterConfig::default()
         };
+        if is_l2_or_cold {
+            cfg = cfg.with_l2_cold_filter_diet();
+        }
+        let verify_lossless = cfg.enable_v2710_codecs;
         let mut out_writer =
-            StreamingSegmentWriter::create(&final_path, cfg, shredded_unmapped.clone(), false)?;
+            StreamingSegmentWriter::create(&final_path, cfg, shredded_unmapped.clone(), false)?
+                .with_lossless_digest(verify_lossless);
 
         if runs.len() == 1 {
             let reader = SegmentReader::open_local(&runs[0])?;
@@ -15233,7 +15247,7 @@ impl StreamingReparseGroupWriter {
             }
         }
 
-        let _ = out_writer.finish()?;
+        let _ = out_writer.finish_and_verify_lossless()?;
         Ok(final_path)
     }
 }
@@ -15367,18 +15381,32 @@ async fn gdpr_process_one_catalog_segment(
                 seg_redacted += r;
 
                 if seg_dropped + seg_redacted > 0 && writer_opt.is_none() {
-                    let cfg = WriterConfig {
+                    let mut cfg = WriterConfig {
                         segment_id: new_seg_id.clone(),
                         tenant_id: tenant.to_string(),
                         logical_path: Some(new_object_key.clone()),
                         ..WriterConfig::default()
                     };
+                    if seg.tier == CatalogTier::Cold
+                        || seg.object_key.contains("/compacted/")
+                        || seg.object_key.contains("/l2/")
+                    {
+                        cfg = cfg.with_l2_cold_filter_diet();
+                    }
+                    if seg.tier == CatalogTier::Cold {
+                        // P2 cold `.seg` archives are domain-sorted (contiguous `source_type_id`,
+                        // non-monotonic `event_time_ms` across domain groups); preserve domain-sort
+                        // streaming compatibility during GDPR rewrite!
+                        cfg = cfg.with_cold_domain_sort(true);
+                    }
+                    let verify_lossless = cfg.enable_v2710_codecs;
                     let mut w = StreamingSegmentWriter::create(
                         &out_tmp,
                         cfg,
                         shredded_unmapped.clone(),
                         false,
-                    )?;
+                    )?
+                    .with_lossless_digest(verify_lossless);
                     // Replay unchanged preceding stripes one stripe at a time into the writer.
                     for prev_idx in 0..s_idx {
                         let prev_recs = read_stripe_records(&reader, prev_idx)?;
@@ -15445,7 +15473,7 @@ async fn gdpr_process_one_catalog_segment(
                     .map(|_| None)
             } else {
                 let w = writer_opt.expect("writer initialized on match");
-                let _ = w.finish()?;
+                let _ = w.finish_and_verify_lossless()?;
                 let bytes = fs::read(&out_tmp)?;
                 let obligation_catalog = GdprSwapObligationCatalog {
                     inner: catalog,
@@ -16429,14 +16457,55 @@ async fn rewrite_catalog_segment(
         }
         *st_counts.entry(r.source_type_id).or_insert(0u64) += 1;
     }
-    let bytes = serialize_segment_payload(
-        recs,
-        &segment_id,
-        tenant,
-        &object_key,
-        old.format,
-        target.scratch_dir,
-    )?;
+    let is_l2_or_cold_seg = old.format == SegmentFormat::Seg
+        && (old.tier == CatalogTier::Cold
+            || old.object_key.contains("/compacted/")
+            || old.object_key.contains("/l2/"));
+    let bytes = if is_l2_or_cold_seg {
+        let mut recs = recs;
+        let wcfg = WriterConfig {
+            segment_id: segment_id.clone(),
+            tenant_id: tenant.to_string(),
+            logical_path: Some(object_key.clone()),
+            ..WriterConfig::default()
+        }
+        .with_l2_cold_filter_diet();
+        for rec in &mut recs {
+            crate::storage::writer::sanitize_record_for_config(rec, &wcfg);
+        }
+        let expected_digest = if wcfg.enable_v2710_codecs {
+            Some(crate::storage::cold_pack::compute_records_multiset_digest(
+                &recs,
+            ))
+        } else {
+            None
+        };
+        let (seg_bytes, _meta) = SegmentWriter::write_to_vec(recs, wcfg)?;
+        if let Some(ref expected) = expected_digest {
+            let seg_arc = Arc::new(seg_bytes);
+            crate::storage::cold_pack::verify_segment_arc_lossless_against_expected(
+                Arc::clone(&seg_arc),
+                expected,
+            )
+            .with_context(|| {
+                format!(
+                    "mandatory GDPR read-back verification failed for rewritten segment {segment_id}"
+                )
+            })?;
+            Arc::try_unwrap(seg_arc).unwrap_or_else(|a| (*a).clone())
+        } else {
+            seg_bytes
+        }
+    } else {
+        serialize_segment_payload(
+            recs,
+            &segment_id,
+            tenant,
+            &object_key,
+            old.format,
+            target.scratch_dir,
+        )?
+    };
     upload_and_swap_gdpr_segment(
         store,
         catalog,

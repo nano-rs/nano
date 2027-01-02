@@ -35,6 +35,9 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import type { SemanticField } from '@/lib/schema-fields';
+import type { QueryWarning } from '@/lib/api/types';
+import { InteractiveViewTruncationBanner } from '../InteractiveTruncationBanner';
+import type { DeepScanController } from '../deep-scan';
 
 interface SearchResult {
   id: string;
@@ -50,6 +53,9 @@ interface BaselineViewProps {
   fieldsCollapsed?: boolean;
   fieldsCount?: number;
   onExpandFields?: () => void;
+  warnings?: QueryWarning[];
+  deepScan?: DeepScanController;
+  deepScanned?: boolean;
 }
 
 // ─────────────────────────── helpers ───────────────────────────
@@ -242,6 +248,9 @@ export function BaselineView({
   fieldsCollapsed,
   fieldsCount,
   onExpandFields,
+  warnings,
+  deepScan,
+  deepScanned = false,
 }: BaselineViewProps) {
   const fieldMap = useSchemaFieldMap();
   const { entity, entityType, coverage, note, groups, anyUnknown, total } = useMemo(() => {
@@ -335,6 +344,22 @@ export function BaselineView({
           {isEmpty ? 'new to this entity' : 'search window vs recent history'}
         </span>
       </div>
+
+      <InteractiveViewTruncationBanner
+        view="baseline"
+        warnings={warnings}
+        truncatedFallback={
+          anyUnknown
+            ? {
+                headline: 'Baseline comparison truncated at interactive cap',
+                detail:
+                  'The comparison cap filled with new values; some entries may not be true first sightings.',
+              }
+            : null
+        }
+        deepScan={deepScan}
+        deepScanned={deepScanned}
+      />
 
       {/* Body */}
       {isEmpty ? (

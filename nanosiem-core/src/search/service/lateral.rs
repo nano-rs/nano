@@ -9,9 +9,6 @@ use crate::auth::ScopeSet;
 use crate::query::{LateralMethod, LateralSeedType};
 use crate::search::query_processing::LateralCommandInfo;
 
-/// Maximum events to fetch per hop query to prevent runaway queries
-const MAX_EVENTS_PER_HOP: usize = 10_000;
-
 /// Canonical (UDM-semantic) field names selected for lateral-movement events,
 /// in projection order. The physical SELECT projection is built per the active
 /// schema profile by [`SearchService::lateral_columns`], which resolves each
@@ -177,7 +174,12 @@ impl SearchService {
             }
         }
 
+        let deep_scan = self.allow_deep_scan;
+        let max_events_per_hop = super::deep_scan::lateral_max_events_per_hop(deep_scan);
+        let max_lateral_edges = super::deep_scan::lateral_max_edges(deep_scan);
+
         let mut edges_truncated = false;
+        let mut hop_events_truncated = false;
         for hop in 0..lateral_info.max_hops {
             if edges_truncated {
                 break;
@@ -206,17 +208,21 @@ impl SearchService {
             // Query each method type
             if lateral_info.methods.contains(&LateralMethod::Auth) {
                 let auth_where = cols.auth_where();
-                let auth_sql = build_hop_sql(
+                let auth_sql = build_hop_sql_with_limit(
                     &lateral_columns,
                     &logs_table,
                     &entity_clause,
                     &auth_where,
                     scope_predicate.as_deref(),
+                    max_events_per_hop,
                 );
 
                 let events = self
                     .execute_lateral_query(clickhouse, &auth_sql, &base_binds, scope.deny_set())
                     .await?;
+                if events.len() >= max_events_per_hop {
+                    hop_events_truncated = true;
+                }
                 for event in events {
                     if let Some(edge) = extract_edge(&event, hop, "auth") {
                         hop_edges.push(edge);
@@ -259,17 +265,21 @@ impl SearchService {
 
                 // Focus on lateral movement ports: RDP (3389), SSH (22), SMB (445), WinRM (5985/5986)
                 let network_where = cols.network_where();
-                let network_sql = build_hop_sql(
+                let network_sql = build_hop_sql_with_limit(
                     &lateral_columns,
                     &logs_table,
                     &network_clause,
                     &network_where,
                     scope_predicate.as_deref(),
+                    max_events_per_hop,
                 );
 
                 let events = self
                     .execute_lateral_query(clickhouse, &network_sql, &network_binds, scope.deny_set())
                     .await?;
+                if events.len() >= max_events_per_hop {
+                    hop_events_truncated = true;
+                }
                 for event in events {
                     if let Some(edge) = extract_edge(&event, hop, "network") {
                         hop_edges.push(edge);
@@ -285,17 +295,21 @@ impl SearchService {
                     // Look for remote execution tools — require a destination to filter
                     // out local process executions (svchost, wermgr, etc.) that aren't
                     // lateral movement.
-                    let process_sql = build_hop_sql(
+                    let process_sql = build_hop_sql_with_limit(
                         &lateral_columns,
                         &logs_table,
                         &entity_clause,
                         &process_where,
                         scope_predicate.as_deref(),
+                        max_events_per_hop,
                     );
 
                     let events = self
                         .execute_lateral_query(clickhouse, &process_sql, &base_binds, scope.deny_set())
                         .await?;
+                    if events.len() >= max_events_per_hop {
+                        hop_events_truncated = true;
+                    }
                     for event in events {
                         if let Some(edge) = extract_edge(&event, hop, "process") {
                             hop_edges.push(edge);
@@ -339,8 +353,8 @@ impl SearchService {
             all_edges.extend(hop_edges);
             // NAN-4928 review P1: a cumulative edge cap across hops, so a
             // maximal trace cannot grow without bound; the graph says so.
-            if all_edges.len() >= MAX_LATERAL_EDGES {
-                all_edges.truncate(MAX_LATERAL_EDGES);
+            if all_edges.len() >= max_lateral_edges {
+                all_edges.truncate(max_lateral_edges);
                 edges_truncated = true;
             }
 
@@ -393,14 +407,30 @@ impl SearchService {
                 start_time,
             )
             .await;
-        if edges_truncated {
-            if let Some(config) = output
-                .first_mut()
-                .and_then(|row| row.get_mut("_lateral_config"))
-                .and_then(|config| config.as_object_mut())
-            {
-                config.insert("edges_truncated".into(), json!(true));
-                config.insert("max_edges".into(), json!(MAX_LATERAL_EDGES));
+        if edges_truncated || hop_events_truncated {
+            if let Some(row) = output.first_mut().and_then(|r| r.as_object_mut()) {
+                row.insert("_lateral_truncated".into(), json!(true));
+                if let Some(config) = row
+                    .get_mut("_lateral_config")
+                    .and_then(|config| config.as_object_mut())
+                {
+                    if edges_truncated {
+                        config.insert("edges_truncated".into(), json!(true));
+                    }
+                    if hop_events_truncated {
+                        config.insert("hop_events_truncated".into(), json!(true));
+                    }
+                    config.insert("max_edges".into(), json!(max_lateral_edges));
+                    config.insert("max_events_per_hop".into(), json!(max_events_per_hop));
+                }
+                if let Some(summary) = row
+                    .get_mut("_lateral_graph")
+                    .and_then(|g| g.as_object_mut())
+                    .and_then(|g| g.get_mut("summary"))
+                    .and_then(|s| s.as_object_mut())
+                {
+                    summary.insert("truncated".into(), json!(true));
+                }
             }
         }
         if let Some(sink) = &view_sink {
@@ -714,11 +744,6 @@ impl SearchService {
         }
     }
 }
-
-/// NAN-4928 review P1: the most edges one `| lateral` trace keeps across all
-/// hops. Hops stop once it is reached and `_lateral_config.edges_truncated`
-/// says so; view memory bounds the bytes read on the way.
-const MAX_LATERAL_EDGES: usize = 30_000;
 
 /// A single lateral movement edge (connection from one host to another)
 #[derive(Debug, Clone)]
@@ -1137,12 +1162,32 @@ fn build_lateral_columns(profile: &dyn crate::schema::SchemaProfile) -> String {
 /// The method WHERE is always parenthesized (it is an OR-chain for UDM auth)
 /// and, when present, the scope predicate is ANDed in, so a scoped caller's
 /// hop expansion can never read a denied source_type.
+#[allow(dead_code)]
+#[cfg(test)]
 fn build_hop_sql(
     lateral_columns: &str,
     logs_table: &str,
     entity_clause: &str,
     method_where: &str,
     scope_predicate: Option<&str>,
+) -> String {
+    build_hop_sql_with_limit(
+        lateral_columns,
+        logs_table,
+        entity_clause,
+        method_where,
+        scope_predicate,
+        super::deep_scan::INTERACTIVE_LATERAL_EVENTS_PER_HOP,
+    )
+}
+
+fn build_hop_sql_with_limit(
+    lateral_columns: &str,
+    logs_table: &str,
+    entity_clause: &str,
+    method_where: &str,
+    scope_predicate: Option<&str>,
+    max_events_per_hop: usize,
 ) -> String {
     // NAN-1412: one WHERE (time bounds + entity + method), no explicit
     // PREWHERE — an explicit PREWHERE disables ClickHouse's auto
@@ -1157,7 +1202,7 @@ fn build_hop_sql(
                         AND ({entity_clause})
                         AND ({method_where}){scope_and}
                     ORDER BY timestamp ASC
-                    LIMIT {MAX_EVENTS_PER_HOP}"#
+                    LIMIT {max_events_per_hop}"#
     )
 }
 

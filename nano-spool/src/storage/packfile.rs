@@ -180,24 +180,16 @@ impl PackfileBuilder {
     /// building/reading its segment-level **`BinaryFuse16` (`<0.0015%` FP)** summary into
     /// separated `OCSFPK02` regions (keeping `.ocsf` cold segments free of duplicate `BinaryFuse16` bloat!).
     pub fn add_segment_reader(&mut self, seg_reader: &SegmentReader) -> Result<&mut Self> {
-        let seg_summary_bytes =
-            if let Some(embedded) = seg_reader.read_segment_raw_token_filter_raw()? {
-                embedded
-            } else {
-                build_segment_raw_token_fuse16_from_reader(seg_reader)?.to_bytes()
-            };
-        let (summary_off, summary_len) = if !seg_summary_bytes.is_empty() {
-            let off = self.seg_summary_blob.len() as u64;
-            self.seg_summary_blob.extend_from_slice(&seg_summary_bytes);
-            (off, seg_summary_bytes.len() as u32)
-        } else {
-            (0u64, 0u32)
-        };
-
         let mut stripe_entries = Vec::with_capacity(seg_reader.stripe_count() as usize);
+        let is_single_stripe = seg_reader.footer().stripes.len() == 1;
+        let mut single_stripe_raw_filter: Option<Vec<u8>> = None;
         for s_dir in &seg_reader.footer().stripes {
             let raw_buf = seg_reader.read_stripe_filters_raw(s_dir.stripe_idx)?;
             let (raw_slice, tri_slice) = split_serialized_stripe_filters(&raw_buf)?;
+
+            if is_single_stripe {
+                single_stripe_raw_filter = Some(raw_slice.to_vec());
+            }
 
             let raw_off = self.raw_token_blob.len() as u64;
             self.raw_token_blob.extend_from_slice(raw_slice);
@@ -218,6 +210,32 @@ impl PackfileBuilder {
                 trigram_filter_len: tri_slice.len() as u32,
             });
         }
+
+        // Reuse the embedded segment-level `BinaryFuse16` summary on multi-stripe segments.
+        // For single-stripe segments whose duplicate `seg_raw_filter` was elided
+        // (`seg_raw_filter_len == 0`, NAN-6525 P0.2), reuse `stripes[0].raw_token_filter`
+        // directly (decoded transparently by `FuseFilter::from_bytes` for both `BinaryFuse8` and
+        // `BinaryFuse16`) without reading or reconstructing a single row from disk! Only fall back
+        // to full-row `build_segment_raw_token_fuse16_from_reader` for legacy multi-stripe
+        // segments that pre-date `seg_raw_filter`.
+        let seg_summary_bytes =
+            if let Some(embedded) = seg_reader.read_segment_raw_token_filter_raw()? {
+                embedded
+            } else if let Some(single_raw) = single_stripe_raw_filter {
+                single_raw
+            } else if seg_reader.footer().stripes.is_empty() {
+                Vec::new()
+            } else {
+                build_segment_raw_token_fuse16_from_reader(seg_reader)?.to_bytes()
+            };
+        let (summary_off, summary_len) = if !seg_summary_bytes.is_empty() {
+            let off = self.seg_summary_blob.len() as u64;
+            self.seg_summary_blob.extend_from_slice(&seg_summary_bytes);
+            (off, seg_summary_bytes.len() as u32)
+        } else {
+            (0u64, 0u32)
+        };
+
         self.segments.push(PackSegmentEntry {
             meta: seg_reader.meta().clone(),
             raw_token_summary_offset: summary_off,
@@ -1297,5 +1315,107 @@ mod r3_versioning_tests {
             "{err}"
         );
         assert!(err.to_string().contains("Upgrade this binary"), "{err}");
+    }
+
+    #[test]
+    fn nan6525_p02_packfile_single_stripe_reuses_stripe0_filter_with_zero_row_reads() {
+        use crate::storage::IoTelemetry;
+
+        let recs: Vec<OcsfRecord> = (0..64u64)
+            .map(|i| OcsfRecord {
+                id: mint_uuidv8(1_791_000_000_000 + i as i64 * 1_000, 1007, 1, i + 1),
+                event_time_ms: 1_791_000_000_000 + i as i64 * 1_000,
+                ingest_time_ms: 1_791_000_000_000 + i as i64 * 1_000,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "sysmon".into(),
+                payload: serde_json::json!({
+                    "class_uid": 1007,
+                    "src_endpoint": { "ip": if i == 17 { "45.155.205.233" } else { "10.0.0.1" } },
+                    "process": { "cmd_line": format!("single_stripe_tok_{i:04} user_{i}") }
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            })
+            .collect();
+        let (seg_bytes, meta) = SegmentWriter::write_to_vec(
+            recs,
+            WriterConfig {
+                segment_id: "pf-single-stripe".into(),
+                stripe_rows: 8_192,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(meta.stripe_count, 1);
+
+        let tel = IoTelemetry::new();
+        let seg_reader = SegmentReader::open_header(Arc::new(MemoryByteReader::with_telemetry(
+            seg_bytes.clone(),
+            Arc::clone(&tel),
+        )))
+        .unwrap();
+        assert_eq!(seg_reader.footer().seg_raw_filter_len, 0);
+        let expected_filter_len = seg_reader.footer().stripes[0].filter_len as u64;
+        assert!(expected_filter_len > 0);
+
+        // Reset telemetry before `add_segment_reader`: MUST read ONLY `stripes[0]`'s filter blob
+        // (ZERO column/row reads — never falling back to `build_segment_raw_token_fuse16_from_reader`!).
+        tel.reset();
+        let mut pb = PackfileBuilder::new("2026-11", "default");
+        pb.add_segment_reader(&seg_reader).unwrap();
+        assert_eq!(
+            tel.get_count(),
+            1,
+            "add_segment_reader on single-stripe segment must do exactly 1 filter read (0 column reads)"
+        );
+        assert_eq!(
+            tel.bytes_read(),
+            expected_filter_len,
+            "add_segment_reader must read ONLY stripes[0].filter_len bytes"
+        );
+
+        let pf_bytes = pb.build_bytes().unwrap();
+        let pf_tel = IoTelemetry::new();
+        let pf = PackfileReader::open(Arc::new(MemoryByteReader::with_telemetry(
+            pf_bytes,
+            Arc::clone(&pf_tel),
+        )))
+        .unwrap();
+        pf.verify_checksum().unwrap();
+        assert!(pf.header().seg_summary_blob_len > 0);
+        assert!(pf.segments()[0].raw_token_summary_len > 0);
+
+        // Token hunt hits Stage 3A summary cleanly (present matches, absent prunes, 0 Stage 3B GETs).
+        pf_tel.reset();
+        let hit_q = PackfilePruneQuery {
+            required_tokens: vec!["single".into(), "0017".into()],
+            required_values: vec!["45.155.205.233".into()],
+            ..Default::default()
+        };
+        let hits = pf.prune_stripes(&hit_q).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(pf_tel.get_count(), 1, "1-stripe packfile hit must read ONLY Stage 3A summary");
+
+        pf_tel.reset();
+        let miss_q = PackfilePruneQuery {
+            required_values: vec!["198.51.100.254".into()],
+            ..Default::default()
+        };
+        assert!(pf.prune_stripes(&miss_q).unwrap().is_empty());
+        assert_eq!(pf_tel.get_count(), 1, "1-stripe packfile miss must prune in 1 Stage 3A GET");
+
+        // Corrupt stripe 0 filter propagates StorageError::Corrupt during `add_segment_reader`.
+        let mut bad_seg = seg_bytes;
+        let off = seg_reader.footer().stripes[0].filter_offset as usize;
+        bad_seg[off + 1] ^= 0xFF;
+        let bad_rd =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(bad_seg))).unwrap();
+        let mut bad_pb = PackfileBuilder::new("2026-11", "default");
+        assert!(matches!(
+            bad_pb.add_segment_reader(&bad_rd),
+            Err(StorageError::Corrupt { .. })
+        ));
     }
 }

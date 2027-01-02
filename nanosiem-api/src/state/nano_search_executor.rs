@@ -141,13 +141,14 @@ impl NanoOcsfCoreSearchExecutor {
                 if self.allow_priority0 {
                     return (QueryLane::Background, SearchLane::HeavyLongHaul);
                 }
-                // Fable R2 P2-18: explicit `"background"` demotion (used by detection
-                // trips and background asset refreshes on `user_search_service`) enters
-                // the lower-priority `QueryLane::Background` admission lane while
-                // keeping `SearchLane::Interactive` (never elevated to `HeavyLongHaul`).
-                // Untrusted `"analytics"` remains clamped to `Interactive`.
+                // Fable R2 P2-18 + NAN-6531: explicit `"background"` demotion (used by
+                // detection trips, correlator, and background asset refreshes on
+                // `user_search_service`) enters `QueryLane::Background` AND
+                // `SearchLane::Background` (bounded RAM, isolated background DuckDB gate —
+                // never elevated to `HeavyLongHaul` AND never stealing `Interactive`
+                // DuckDB permits). Untrusted `"analytics"` remains clamped to `Interactive`.
                 if raw.trim().eq_ignore_ascii_case("background") {
-                    return (QueryLane::Background, SearchLane::Interactive);
+                    return (QueryLane::Background, SearchLane::Background);
                 }
                 return (QueryLane::Interactive, SearchLane::Interactive);
             }
@@ -516,6 +517,7 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
                 Some(sql_resp.columns)
             },
             truncated,
+            deep_scan: None,
         })
     }
 
@@ -1202,6 +1204,7 @@ mod tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 },
                 &scope,
             )
@@ -1433,6 +1436,7 @@ mod tests {
                         async_mode: false,
                         priority: None,
                         dataset: None,
+                        deep_scan: None,
                     },
                     &scope,
                 )
@@ -1597,6 +1601,7 @@ mod tests {
             async_mode: false,
             priority: priority.map(str::to_string),
             dataset: None,
+            deep_scan: None,
         };
 
         // 1. User-traffic executor MUST clamp untrusted Priority 0 requests ("0", "priority0",
@@ -1718,6 +1723,7 @@ mod tests {
             async_mode: false,
             priority: Some("analytics".to_string()),
             dataset: None,
+            deep_scan: None,
         };
         assert_eq!(
             internal_exec.resolve_lanes(&mut req),
@@ -1777,14 +1783,16 @@ mod tests {
             async_mode: false,
             priority: priority.map(str::to_string),
             dataset: None,
+            deep_scan: None,
         };
 
         // `allow_priority0 == false` MUST honor `priority: "background"` demotion to
-        // `QueryLane::Background` (never elevated to `SearchLane::HeavyLongHaul`).
+        // `(QueryLane::Background, SearchLane::Background)` (never elevated to
+        // `SearchLane::HeavyLongHaul`, and never falling back onto `SearchLane::Interactive`).
         let mut bg_req = make_req(Some("background"));
         assert_eq!(
             user_exec.resolve_lanes(&mut bg_req),
-            (QueryLane::Background, SearchLane::Interactive)
+            (QueryLane::Background, SearchLane::Background)
         );
         assert_eq!(bg_req.priority.as_deref(), Some("background"));
 
@@ -1862,6 +1870,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let exec_for_task = Arc::new(NanoOcsfCoreSearchExecutor::for_user_traffic(Arc::clone(
             &backend,
@@ -1982,6 +1991,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
 
         let id_default_str = uuid::Uuid::from_bytes(id_default).to_string();

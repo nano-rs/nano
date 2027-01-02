@@ -2,11 +2,12 @@
 
 import { cn } from '@/lib/utils';
 import type { CloudOverviewServiceHealth } from '@/lib/api/types';
+import { isSyntheticCloudService } from './pivots';
 import { CloudCard, fmtCount } from './shared';
 
 interface ServiceHealthProps {
   services: CloudOverviewServiceHealth[];
-  /** Click a service row to scope the base search by api.service.name= */
+  /** Click a service row to filter raw events for that service */
   onPivotService?: (id: string) => void;
 }
 
@@ -50,13 +51,14 @@ export function ServiceHealth({ services, onPivotService }: ServiceHealthProps) 
                   .map((v, i) => `${(i / (s.trend.length - 1)) * 100},${18 - (v / max) * 16}`)
                   .join(' ')
               : '';
+          const clickable = !!onPivotService && !isSyntheticCloudService(s.id);
           return (
             <button
               key={s.id}
-              onClick={() => onPivotService?.(s.id)}
-              disabled={!onPivotService}
-              className="w-full grid grid-cols-[120px_80px_80px_1fr_120px] gap-3 px-3 py-2 items-center hover:bg-foreground/[0.03] text-left enabled:cursor-pointer enabled:hover:text-primary"
-              title={onPivotService ? `Filter by api.service.name=${s.id}` : undefined}
+              onClick={() => clickable && onPivotService?.(s.id)}
+              disabled={!clickable}
+              className="w-full grid grid-cols-[120px_80px_80px_1fr_120px] gap-3 px-3 py-2 items-center hover:bg-foreground/[0.03] text-left enabled:cursor-pointer enabled:hover:text-primary disabled:cursor-default"
+              title={clickable ? `Filter events for ${s.label}` : undefined}
             >
               <div className="flex items-center gap-1.5 min-w-0">
                 <span

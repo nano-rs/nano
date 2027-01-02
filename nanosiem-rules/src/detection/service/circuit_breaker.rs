@@ -49,6 +49,13 @@ use uuid::Uuid;
 
 // The roll-up store contract lives with the case hook (NAN-6145): the enterprise
 // store implements it without depending on the detection engine.
+pub use nanosiem_core::detection::circuit_breaker::{
+    classify_alert_storm_lane, durable_storm_episode_id, is_fusion_alert,
+    FleetSensorStormDetector, FleetStormConfig, FleetStormVerdict, PgStormBreakerStore,
+    PgStormBucketState, RollingBucketSummary, StormLane, DEFAULT_FLEET_STORM_TENANT_THRESHOLD,
+    DEFAULT_FLEET_STORM_WINDOW_SECS, DEFAULT_HIGH_DIVERSITY_RESERVE_PER_15M,
+    ENV_HIGH_DIVERSITY_RESERVE_15M, FUSION_CHAIN_STORM_RULE_ID, HIGH_DIVERSITY_MIN_FAMILIES,
+};
 pub use nanosiem_core::extensions::case_storm::{
     collect_alert_source_types, evaluate_storm_rollup_visibility, storm_rollup_case_description,
     storm_rollup_case_title, StormRollupContext, StormRollupPrincipalPolicy, StormRollupStore,
@@ -917,40 +924,67 @@ pub struct CaseStormBreakerConfig {
     /// `window_secs` before overflow alerts route into a single roll-up case.
     /// `0` disables case storm throttling. Default: `20`.
     pub max_new_cases_per_window: usize,
+    /// Dedicated brand-new case reserve within `window_secs` for high-diversity
+    /// (`>= 3`-family) entity fusion chains and approved critical tripwires,
+    /// isolated from noisy single-rule buckets. Default: `10`.
+    #[serde(default = "default_high_diversity_reserve")]
+    pub high_diversity_reserve_per_window: usize,
     /// Rolling window duration in seconds. Default: `900` (15 minutes).
     pub window_secs: u64,
+}
+
+fn default_high_diversity_reserve() -> usize {
+    DEFAULT_HIGH_DIVERSITY_RESERVE_PER_15M
 }
 
 impl Default for CaseStormBreakerConfig {
     fn default() -> Self {
         Self {
             max_new_cases_per_window: DEFAULT_CASE_STORM_MAX_PER_RULE_15M,
+            high_diversity_reserve_per_window: DEFAULT_HIGH_DIVERSITY_RESERVE_PER_15M,
             window_secs: DEFAULT_CASE_STORM_WINDOW_SECS,
         }
     }
 }
 
 impl CaseStormBreakerConfig {
-    /// Load case storm settings from env vars (`NANO_CASE_STORM_MAX_PER_RULE_15M`, default `20`).
+    /// Load case storm settings from env vars (`NANO_CASE_STORM_MAX_PER_RULE_15M`,
+    /// `NANO_CASE_STORM_HIGH_DIVERSITY_RESERVE_15M`, `NANO_CASE_STORM_WINDOW_SECS`).
     pub fn from_env() -> Self {
-        Self::parse_env(
+        Self::parse_env_full(
             std::env::var(ENV_CASE_STORM_MAX_PER_RULE_15M)
+                .ok()
+                .as_deref(),
+            std::env::var(ENV_HIGH_DIVERSITY_RESERVE_15M)
                 .ok()
                 .as_deref(),
             std::env::var(ENV_CASE_STORM_WINDOW_SECS).ok().as_deref(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_env(max_per_15m: Option<&str>, window_secs: Option<&str>) -> Self {
+        Self::parse_env_full(max_per_15m, None, window_secs)
+    }
+
+    pub(crate) fn parse_env_full(
+        max_per_15m: Option<&str>,
+        high_diversity_per_15m: Option<&str>,
+        window_secs: Option<&str>,
+    ) -> Self {
         let max_new_cases_per_window = max_per_15m
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_CASE_STORM_MAX_PER_RULE_15M);
+        let high_diversity_reserve_per_window = high_diversity_per_15m
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_HIGH_DIVERSITY_RESERVE_PER_15M);
         let window_secs = window_secs
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_CASE_STORM_WINDOW_SECS);
         Self {
             max_new_cases_per_window,
+            high_diversity_reserve_per_window,
             window_secs,
         }
     }
@@ -960,9 +994,21 @@ impl CaseStormBreakerConfig {
         self
     }
 
+    pub fn with_high_diversity_reserve_per_window(mut self, max: usize) -> Self {
+        self.high_diversity_reserve_per_window = max;
+        self
+    }
+
     pub fn with_window_secs(mut self, secs: u64) -> Self {
         self.window_secs = secs.max(1);
         self
+    }
+
+    pub fn limit_for_lane(self, lane: StormLane) -> usize {
+        match lane {
+            StormLane::Standard => self.max_new_cases_per_window,
+            StormLane::HighDiversityChain => self.high_diversity_reserve_per_window,
+        }
     }
 
     fn window_duration(self) -> Duration {
@@ -1071,13 +1117,23 @@ struct CaseStormEntry {
 }
 
 /// Thread-safe, `Clone`-shared rolling-window case storm roll-up breaker.
+///
+/// Supports:
+/// - In-memory fast path for tests & local fallback
+/// - Durable PostgreSQL bucket persistence (`case_storm_breaker_buckets`) when
+///   configured via [`Self::with_pg_pool`] so restarts & multi-replica
+///   `nanosiem-jobs` share accurate breaker counts
+/// - Isolated [`StormLane::HighDiversityChain`] reserve (`10 cases / 15m`) so a
+///   noisy single-rule EDR storm can never bury a quiet `>= 3`-family victim
 #[derive(Debug, Clone)]
 pub struct CaseStormBreaker {
     config: CaseStormBreakerConfig,
-    entries: Arc<Mutex<HashMap<CaseStormKey, CaseStormEntry>>>,
+    entries: Arc<Mutex<HashMap<(CaseStormKey, StormLane), CaseStormEntry>>>,
     /// Monotonic episode counter shared across all clones and surviving entry
     /// removal on storm recovery so two episodes can never share an ID.
     next_episode_id: Arc<AtomicU64>,
+    /// Optional durable Postgres bucket store (`case_storm_breaker_buckets`).
+    pg_store: Option<PgStormBreakerStore>,
 }
 
 impl Default for CaseStormBreaker {
@@ -1091,10 +1147,12 @@ impl CaseStormBreaker {
         Self {
             config: CaseStormBreakerConfig {
                 max_new_cases_per_window: config.max_new_cases_per_window,
+                high_diversity_reserve_per_window: config.high_diversity_reserve_per_window,
                 window_secs: config.window_secs.max(1),
             },
             entries: Arc::new(Mutex::new(HashMap::new())),
             next_episode_id: Arc::new(AtomicU64::new(1)),
+            pg_store: None,
         }
     }
 
@@ -1102,24 +1160,47 @@ impl CaseStormBreaker {
         Self::new(CaseStormBreakerConfig::from_env())
     }
 
+    /// Attach a PostgreSQL pool so breaker bucket counts survive restarts and
+    /// converge across multiple `nanosiem-jobs` replicas.
+    pub fn with_pg_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.pg_store = Some(PgStormBreakerStore::new(pool));
+        self
+    }
+
+    pub fn has_pg_persistence(&self) -> bool {
+        self.pg_store.is_some()
+    }
+
     pub fn config(&self) -> CaseStormBreakerConfig {
         self.config
     }
 
     /// Evaluate whether an alert for `(tenant_id, rule_id)` may create/group normally
-    /// or must roll up into the storm case at `Utc::now()`.
+    /// or must roll up into the storm case at `Utc::now()` (standard lane).
     pub fn check(&self, tenant_id: Option<&str>, rule_id: Uuid) -> CaseStormDecision {
-        self.check_at(tenant_id, rule_id, Utc::now())
+        self.check_for_lane_at(tenant_id, StormLane::Standard, rule_id, Utc::now())
     }
 
-    /// Deterministic timestamp variant of [`Self::check`].
+    /// Deterministic timestamp variant of [`Self::check`] (standard lane).
     pub fn check_at(
         &self,
         tenant_id: Option<&str>,
         rule_id: Uuid,
         now: DateTime<Utc>,
     ) -> CaseStormDecision {
-        if self.config.max_new_cases_per_window == 0 {
+        self.check_for_lane_at(tenant_id, StormLane::Standard, rule_id, now)
+    }
+
+    /// Lane-aware in-memory storm evaluation (`Standard` vs `HighDiversityChain`).
+    pub fn check_for_lane_at(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> CaseStormDecision {
+        let cap = self.config.limit_for_lane(lane);
+        if cap == 0 {
             return CaseStormDecision::AllowNormal {
                 recovered_from_storm: false,
                 previous_rolled_up_count: 0,
@@ -1127,7 +1208,7 @@ impl CaseStormBreaker {
             };
         }
 
-        let key = CaseStormKey::new(tenant_id, rule_id);
+        let key = (CaseStormKey::new(tenant_id, rule_id), lane);
         let cutoff = now - self.config.window_duration();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1148,15 +1229,16 @@ impl CaseStormBreaker {
         }
         entry.last_activity_at = now;
 
-        if entry.new_case_timestamps.len() >= self.config.max_new_cases_per_window {
+        if entry.new_case_timestamps.len() >= cap {
             let newly_activated = entry.active_rollup.is_none();
             if newly_activated {
                 let window_bucket = now
                     .timestamp()
                     .div_euclid(i64::try_from(self.config.window_secs.max(1)).unwrap_or(900));
-                let grouping_key = storm_rollup_grouping_key(
-                    key.tenant_id.as_deref(),
-                    key.rule_id,
+                let grouping_key = storm_rollup_grouping_key_for_lane(
+                    key.0.tenant_id.as_deref(),
+                    lane,
+                    key.0.rule_id,
                     window_bucket,
                 );
                 let episode_id = self.next_episode_id.fetch_add(1, Ordering::Relaxed);
@@ -1207,23 +1289,222 @@ impl CaseStormBreaker {
         }
     }
 
+    /// Durable PostgreSQL-backed storm evaluation (falls back transparently to
+    /// the in-memory fast path when no pool is attached or on transient DB error).
+    pub async fn check_for_lane_durable_at(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> CaseStormDecision {
+        let cap = self.config.limit_for_lane(lane);
+        if cap == 0 {
+            return CaseStormDecision::AllowNormal {
+                recovered_from_storm: false,
+                previous_rolled_up_count: 0,
+                previous_overflow_attempts: 0,
+            };
+        }
+        let Some(ref store) = self.pg_store else {
+            return self.check_for_lane_at(tenant_id, lane, rule_id, now);
+        };
+
+        match store
+            .read_rolling_window_state(tenant_id, lane, rule_id, self.config.window_secs, now)
+            .await
+        {
+            Ok(summary) if summary.rolling_new_cases >= cap => {
+                // Hydrate/align local cache and record overflow atomically in Postgres.
+                let window_bucket = now
+                    .timestamp()
+                    .div_euclid(i64::try_from(self.config.window_secs.max(1)).unwrap_or(900));
+                let grouping_key = summary.grouping_key.unwrap_or_else(|| {
+                    storm_rollup_grouping_key_for_lane(tenant_id, lane, rule_id, window_bucket)
+                });
+                let pg_row = store
+                    .record_overflow_attempt(
+                        tenant_id,
+                        lane,
+                        rule_id,
+                        self.config.window_secs,
+                        &grouping_key,
+                        now,
+                    )
+                    .await;
+                let (
+                    overflow_attempts,
+                    rolled_up_count,
+                    rollup_case_id,
+                    rollup_case_number,
+                    window_started_at,
+                ) = match pg_row {
+                    Ok(row) => (
+                        row.overflow_attempts.max(1) as u64,
+                        row.rolled_up_count.max(0) as u64,
+                        row.rollup_case_id.or(summary.rollup_case_id),
+                        row.rollup_case_number.or(summary.rollup_case_number),
+                        row.window_started_at,
+                    ),
+                    Err(err) => {
+                        warn!(
+                            rule_id = %rule_id,
+                            lane = lane.as_str(),
+                            error = %format!("{err:#}"),
+                            "Failed recording durable storm overflow; continuing with bucket snapshot"
+                        );
+                        (
+                            summary.current_overflow_attempts.saturating_add(1),
+                            summary.current_rolled_up_count,
+                            summary.rollup_case_id,
+                            summary.rollup_case_number,
+                            summary.window_started_at.unwrap_or(now),
+                        )
+                    }
+                };
+                // P1-4: Sync the durable PG RollUp episode back into `self.entries`
+                // using a deterministic per-bucket `episode_id` so `record_rollup_stored_durable`,
+                // `recovered_from_storm`, and one-shot `AUDIT_CASE_STORM_TRIPPED` behave
+                // accurately across restarts & replicas!
+                self.sync_durable_rollup_into_local(
+                    tenant_id,
+                    lane,
+                    rule_id,
+                    window_bucket,
+                    grouping_key,
+                    rollup_case_id,
+                    rollup_case_number,
+                    overflow_attempts,
+                    rolled_up_count,
+                    window_started_at,
+                    now,
+                )
+            }
+            Ok(_) => {
+                // Durable PG count dropped below cap: clear any local PG-synced
+                // active_rollup and emit `recovered_from_storm` cleanly!
+                self.check_for_lane_at(tenant_id, lane, rule_id, now)
+            }
+            Err(err) => {
+                warn!(
+                    rule_id = %rule_id,
+                    lane = lane.as_str(),
+                    error = %format!("{err:#}"),
+                    "Failed reading durable case_storm_breaker_buckets; falling back to in-memory fast path"
+                );
+                self.check_for_lane_at(tenant_id, lane, rule_id, now)
+            }
+        }
+    }
+
+    /// Synchronize a durable Postgres `RollUp` snapshot into `self.entries` using
+    /// a deterministic per-bucket `episode_id` (P1-4).
+    ///
+    /// Guarantees:
+    /// - `record_rollup_stored_durable` matches `entry.active_rollup.episode_id`!
+    /// - `newly_activated` fires ONCE when entering the storm episode (or when PG
+    ///   reports `overflow_attempts == 1` on a fresh restart)!
+    /// - Subsequent `check_for_lane_at` after the window clears emits
+    ///   `AllowNormal { recovered_from_storm: true, .. }`!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_durable_rollup_into_local(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        window_bucket: i64,
+        grouping_key: String,
+        rollup_case_id: Option<Uuid>,
+        rollup_case_number: Option<i64>,
+        overflow_attempts: u64,
+        rolled_up_count: u64,
+        window_started_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> CaseStormDecision {
+        let key = (CaseStormKey::new(tenant_id, rule_id), lane);
+        let episode_id = durable_storm_episode_id(window_bucket);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_insert_with(|| CaseStormEntry {
+            new_case_timestamps: VecDeque::new(),
+            active_rollup: None,
+            total_overflow_attempts: 0,
+            total_rolled_up_alerts: 0,
+            total_storms_triggered: 0,
+            last_activity_at: now,
+        });
+        entry.last_activity_at = now;
+
+        let was_same_episode = entry
+            .active_rollup
+            .as_ref()
+            .is_some_and(|r| r.episode_id == episode_id);
+        let newly_activated = overflow_attempts == 1 && !was_same_episode;
+        if !was_same_episode {
+            entry.total_storms_triggered = entry.total_storms_triggered.saturating_add(1);
+        }
+        let merged_case_id = rollup_case_id
+            .or_else(|| entry.active_rollup.as_ref().and_then(|r| r.rollup_case_id));
+        let merged_case_num = rollup_case_number
+            .or_else(|| entry.active_rollup.as_ref().and_then(|r| r.rollup_case_number));
+        let merged_rolled_up = rolled_up_count.max(
+            entry
+                .active_rollup
+                .as_ref()
+                .filter(|r| r.episode_id == episode_id)
+                .map_or(0, |r| r.rolled_up_count),
+        );
+        entry.total_overflow_attempts = entry.total_overflow_attempts.max(overflow_attempts);
+        entry.total_rolled_up_alerts = entry.total_rolled_up_alerts.max(merged_rolled_up);
+        entry.active_rollup = Some(ActiveStormRollup {
+            episode_id,
+            grouping_key: grouping_key.clone(),
+            window_started_at,
+            rollup_case_id: merged_case_id,
+            rollup_case_number: merged_case_num,
+            overflow_attempts,
+            rolled_up_count: merged_rolled_up,
+        });
+
+        CaseStormDecision::RollUp {
+            episode_id,
+            grouping_key,
+            rollup_case_id: merged_case_id,
+            rollup_case_number: merged_case_num,
+            overflow_attempts,
+            rolled_up_count: merged_rolled_up,
+            window_started_at,
+            newly_activated,
+        }
+    }
+
     /// Record that normal grouping created a brand-new case for `(tenant_id, rule_id)`.
     /// Call ONLY when `is_new_case == true` (attaching to an existing case does not consume budget).
     pub fn record_new_case(&self, tenant_id: Option<&str>, rule_id: Uuid) -> usize {
-        self.record_new_case_at(tenant_id, rule_id, Utc::now())
+        self.record_new_case_for_lane_at(tenant_id, StormLane::Standard, rule_id, Utc::now())
     }
 
-    /// Deterministic timestamp variant of [`Self::record_new_case`].
+    /// Deterministic timestamp variant of [`Self::record_new_case`] (standard lane).
     pub fn record_new_case_at(
         &self,
         tenant_id: Option<&str>,
         rule_id: Uuid,
         now: DateTime<Utc>,
     ) -> usize {
-        if self.config.max_new_cases_per_window == 0 {
+        self.record_new_case_for_lane_at(tenant_id, StormLane::Standard, rule_id, now)
+    }
+
+    /// Lane-aware in-memory recording of a brand-new case.
+    pub fn record_new_case_for_lane_at(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> usize {
+        if self.config.limit_for_lane(lane) == 0 {
             return 0;
         }
-        let key = CaseStormKey::new(tenant_id, rule_id);
+        let key = (CaseStormKey::new(tenant_id, rule_id), lane);
         let cutoff = now - self.config.window_duration();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         prune_case_storm_entries_if_oversized(&mut map, cutoff);
@@ -1248,6 +1529,31 @@ impl CaseStormBreaker {
         entry.new_case_timestamps.len()
     }
 
+    /// Durable PostgreSQL + in-memory recording of a brand-new case.
+    pub async fn record_new_case_for_lane_durable_at(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> usize {
+        let local_count = self.record_new_case_for_lane_at(tenant_id, lane, rule_id, now);
+        if let Some(ref store) = self.pg_store {
+            if let Err(err) = store
+                .record_new_case(tenant_id, lane, rule_id, self.config.window_secs, now)
+                .await
+            {
+                warn!(
+                    rule_id = %rule_id,
+                    lane = lane.as_str(),
+                    error = %format!("{err:#}"),
+                    "Failed persisting case storm new-case count to Postgres"
+                );
+            }
+        }
+        local_count
+    }
+
     /// Cache the persisted PostgreSQL roll-up case `(id, case_number)` on the active episode.
     pub fn set_rollup_case(
         &self,
@@ -1256,7 +1562,24 @@ impl CaseStormBreaker {
         case_id: Uuid,
         case_number: i64,
     ) {
-        let key = CaseStormKey::new(tenant_id, rule_id);
+        self.set_rollup_case_for_lane(
+            tenant_id,
+            StormLane::Standard,
+            rule_id,
+            case_id,
+            case_number,
+        );
+    }
+
+    pub fn set_rollup_case_for_lane(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        case_id: Uuid,
+        case_number: i64,
+    ) {
+        let key = (CaseStormKey::new(tenant_id, rule_id), lane);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&key) {
             if let Some(rollup) = entry.active_rollup.as_mut() {
@@ -1282,7 +1605,29 @@ impl CaseStormBreaker {
         case_number: i64,
         newly_attached: bool,
     ) -> bool {
-        let key = CaseStormKey::new(tenant_id, rule_id);
+        self.record_rollup_stored_for_lane(
+            tenant_id,
+            StormLane::Standard,
+            rule_id,
+            episode_id,
+            case_id,
+            case_number,
+            newly_attached,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_rollup_stored_for_lane(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        episode_id: u64,
+        case_id: Uuid,
+        case_number: i64,
+        newly_attached: bool,
+    ) -> bool {
+        let key = (CaseStormKey::new(tenant_id, rule_id), lane);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = map.get_mut(&key) else {
             return false;
@@ -1302,6 +1647,53 @@ impl CaseStormBreaker {
         true
     }
 
+    /// Durable PostgreSQL + in-memory recording of a stored storm roll-up alert.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_rollup_stored_durable(
+        &self,
+        tenant_id: Option<&str>,
+        lane: StormLane,
+        rule_id: Uuid,
+        episode_id: u64,
+        case_id: Uuid,
+        case_number: i64,
+        newly_attached: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let applied = self.record_rollup_stored_for_lane(
+            tenant_id,
+            lane,
+            rule_id,
+            episode_id,
+            case_id,
+            case_number,
+            newly_attached,
+        );
+        if let Some(ref store) = self.pg_store {
+            if let Err(err) = store
+                .record_rollup_stored(
+                    tenant_id,
+                    lane,
+                    rule_id,
+                    self.config.window_secs,
+                    case_id,
+                    case_number,
+                    newly_attached,
+                    now,
+                )
+                .await
+            {
+                warn!(
+                    rule_id = %rule_id,
+                    lane = lane.as_str(),
+                    error = %format!("{err:#}"),
+                    "Failed persisting durable storm roll-up metadata to Postgres"
+                );
+            }
+        }
+        applied
+    }
+
     /// Snapshot active/tracked case storm state at `Utc::now()`.
     pub fn snapshot(&self) -> Vec<CaseStormSnapshotEntry> {
         self.snapshot_at(Utc::now())
@@ -1313,14 +1705,14 @@ impl CaseStormBreaker {
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows: Vec<CaseStormSnapshotEntry> = map
             .iter()
-            .filter_map(|(key, entry)| {
+            .filter_map(|((key, lane), entry)| {
+                let cap = self.config.limit_for_lane(*lane);
                 let recent_new_cases = entry
                     .new_case_timestamps
                     .iter()
                     .filter(|&&ts| ts > cutoff)
                     .count();
-                let in_storm = self.config.max_new_cases_per_window > 0
-                    && recent_new_cases >= self.config.max_new_cases_per_window;
+                let in_storm = cap > 0 && recent_new_cases >= cap;
                 if recent_new_cases == 0 && entry.active_rollup.is_none() {
                     return None;
                 }
@@ -1346,7 +1738,7 @@ impl CaseStormBreaker {
 }
 
 fn prune_case_storm_entries_if_oversized(
-    map: &mut HashMap<CaseStormKey, CaseStormEntry>,
+    map: &mut HashMap<(CaseStormKey, StormLane), CaseStormEntry>,
     cutoff: DateTime<Utc>,
 ) {
     if map.len() < MAX_TRACKED_BREAKER_ENTRIES {
@@ -1356,7 +1748,7 @@ fn prune_case_storm_entries_if_oversized(
     if map.len() < MAX_TRACKED_BREAKER_ENTRIES {
         return;
     }
-    let mut keys_by_age: Vec<(DateTime<Utc>, CaseStormKey)> = map
+    let mut keys_by_age: Vec<(DateTime<Utc>, (CaseStormKey, StormLane))> = map
         .iter()
         .map(|(k, v)| (v.last_activity_at, k.clone()))
         .collect();
@@ -1374,11 +1766,25 @@ pub fn storm_rollup_grouping_key(
     rule_id: Uuid,
     window_bucket: i64,
 ) -> String {
+    storm_rollup_grouping_key_for_lane(tenant_id, StormLane::Standard, rule_id, window_bucket)
+}
+
+/// Lane-aware deterministic `cases.grouping_key` keeping standard single-rule
+/// storm roll-ups strictly isolated from high-diversity chain reserve roll-ups.
+pub fn storm_rollup_grouping_key_for_lane(
+    tenant_id: Option<&str>,
+    lane: StormLane,
+    rule_id: Uuid,
+    window_bucket: i64,
+) -> String {
     let tenant = tenant_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("global");
-    format!("storm_rollup:{tenant}:{rule_id}:{window_bucket}")
+    format!(
+        "{}:{tenant}:{rule_id}:{window_bucket}",
+        lane.grouping_key_prefix()
+    )
 }
 
 fn extract_event_tenant_id(event: &serde_json::Value) -> Option<&str> {
@@ -1563,8 +1969,18 @@ impl StormBreakerCaseGroupingHook {
         explicit_tenant_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Option<AlertGrouped>, ExtensionError> {
-        let Some(rule_id) = alert.rule_id else {
-            return self.inner.group_alert(alert, rule_name, permissions).await;
+        let lane = classify_alert_storm_lane(alert);
+        let rule_id = match alert.rule_id {
+            Some(rid) => rid,
+            // P1-4: Govern ALL fusion alerts under `FUSION_CHAIN_STORM_RULE_ID`
+            // (2-family Rule B in Standard lane, >=3-family/tripwire in HighDiversityChain
+            // reserve) so Rule B never bypasses `CaseStormBreaker`!
+            None if lane == StormLane::HighDiversityChain || is_fusion_alert(alert) => {
+                FUSION_CHAIN_STORM_RULE_ID
+            }
+            None => {
+                return self.inner.group_alert(alert, rule_name, permissions).await;
+            }
         };
 
         let effective_rule_name = rule_name
@@ -1575,7 +1991,11 @@ impl StormBreakerCaseGroupingHook {
             &alert.matched_events,
         );
 
-        match self.breaker.check_at(tenant_id.as_deref(), rule_id, now) {
+        match self
+            .breaker
+            .check_for_lane_durable_at(tenant_id.as_deref(), lane, rule_id, now)
+            .await
+        {
             CaseStormDecision::AllowNormal {
                 recovered_from_storm,
                 previous_rolled_up_count,
@@ -1589,6 +2009,7 @@ impl StormBreakerCaseGroupingHook {
                         automatic = true,
                         rule_id = %rule_id,
                         rule_name = %effective_rule_name,
+                        lane = lane.as_str(),
                         tenant_id = ?tenant_id,
                         previous_rolled_up_count,
                         previous_overflow_attempts,
@@ -1602,7 +2023,7 @@ impl StormBreakerCaseGroupingHook {
                             warn!(
                                 rule_id = %rule_id,
                                 dedup_key = %dedup_key,
-                                error = %err,
+                                error = %format!("{err:#}"),
                                 "Failed to resolve SystemHealth event on case storm recovery"
                             );
                         }
@@ -1613,7 +2034,13 @@ impl StormBreakerCaseGroupingHook {
                 if let Some(ref g) = grouped {
                     if g.is_new_case {
                         self.breaker
-                            .record_new_case_at(tenant_id.as_deref(), rule_id, now);
+                            .record_new_case_for_lane_durable_at(
+                                tenant_id.as_deref(),
+                                lane,
+                                rule_id,
+                                now,
+                            )
+                            .await;
                     }
                 }
                 Ok(grouped)
@@ -1627,6 +2054,7 @@ impl StormBreakerCaseGroupingHook {
                 ..
             } => {
                 let cfg = self.breaker.config();
+                let lane_cap = cfg.limit_for_lane(lane);
                 if newly_activated {
                     metrics::counter!("nanosiem_case_storm_breaker_trips_total").increment(1);
                     warn!(
@@ -1635,9 +2063,10 @@ impl StormBreakerCaseGroupingHook {
                         automatic = true,
                         rule_id = %rule_id,
                         rule_name = %effective_rule_name,
+                        lane = lane.as_str(),
                         tenant_id = ?tenant_id,
                         grouping_key = %grouping_key,
-                        max_new_cases_15m = cfg.max_new_cases_per_window,
+                        max_new_cases_15m = lane_cap,
                         window_secs = cfg.window_secs,
                         source = self.source,
                         "Case storm roll-up breaker activated; routing overflow alerts into single roll-up case"
@@ -1648,13 +2077,13 @@ impl StormBreakerCaseGroupingHook {
                             rule_id,
                             effective_rule_name,
                             &grouping_key,
-                            cfg.max_new_cases_per_window,
+                            lane_cap,
                             cfg.window_secs,
                         );
                         if let Err(err) = health_repo.publish(&event).await {
                             warn!(
                                 rule_id = %rule_id,
-                                error = %err,
+                                error = %format!("{err:#}"),
                                 "Failed to publish SystemHealth event for case storm breaker"
                             );
                         }
@@ -1666,6 +2095,7 @@ impl StormBreakerCaseGroupingHook {
                     debug!(
                         alert_id = %alert.id,
                         rule_id = %rule_id,
+                        lane = lane.as_str(),
                         grouping_key = %grouping_key,
                         overflow_attempts,
                         "Case storm roll-up skipped (no storm roll-up store configured)"
@@ -1683,7 +2113,7 @@ impl StormBreakerCaseGroupingHook {
                         grouping_key: &grouping_key,
                         overflow_attempts,
                         window_started_at,
-                        max_new_cases_per_window: cfg.max_new_cases_per_window,
+                        max_new_cases_per_window: lane_cap,
                         window_secs: cfg.window_secs,
                     })
                     .await
@@ -1699,18 +2129,24 @@ impl StormBreakerCaseGroupingHook {
                     }
                     // Enforce invariant: storm roll-ups NEVER trigger shadow investigation cascades.
                     stored.grouped.is_new_case = false;
-                    let applied = self.breaker.record_rollup_stored(
-                        tenant_id.as_deref(),
-                        rule_id,
-                        episode_id,
-                        stored.grouped.case_id,
-                        stored.grouped.case_number,
-                        stored.newly_attached,
-                    );
+                    let applied = self
+                        .breaker
+                        .record_rollup_stored_durable(
+                            tenant_id.as_deref(),
+                            lane,
+                            rule_id,
+                            episode_id,
+                            stored.grouped.case_id,
+                            stored.grouped.case_number,
+                            stored.newly_attached,
+                            now,
+                        )
+                        .await;
                     if !applied {
                         debug!(
                             alert_id = %alert.id,
                             rule_id = %rule_id,
+                            lane = lane.as_str(),
                             episode_id,
                             case_id = %stored.grouped.case_id,
                             "Ignored late storm roll-up completion for superseded episode"
@@ -1722,6 +2158,7 @@ impl StormBreakerCaseGroupingHook {
                     debug!(
                         alert_id = %alert.id,
                         rule_id = %rule_id,
+                        lane = lane.as_str(),
                         grouping_key = %grouping_key,
                         overflow_attempts,
                         "Case storm roll-up skipped (cases are unavailable)"
@@ -3268,5 +3705,275 @@ mod tests {
         assert_eq!(active_b.rollup_case_id, Some(case_b));
         assert_eq!(active_b.rollup_case_number, Some(2002));
         assert_eq!(active_b.rolled_up_count, 1);
+    }
+
+    /// NAN-6532: A saturated noisy EDR single-rule storm (20/20 standard bucket)
+    /// MUST NEVER bury a quiet `>= 3`-family fusion victim into a roll-up; the
+    /// victim uses the isolated `StormLane::HighDiversityChain` (10/15m) reserve.
+    #[tokio::test]
+    async fn high_diversity_chain_reserve_survives_saturated_single_rule_storm() {
+        let cfg = CaseStormBreakerConfig::default()
+            .with_max_new_cases_per_window(2)
+            .with_high_diversity_reserve_per_window(10)
+            .with_window_secs(900);
+        let breaker = CaseStormBreaker::new(cfg);
+        let inner = Arc::new(RecordingCaseGroupingHook::new(true));
+        let rollup_store = Arc::new(InMemoryStormRollupStore::with_restricted(&[]));
+        let hook = StormBreakerCaseGroupingHook::new(inner.clone(), breaker.clone())
+            .with_rollup_store(rollup_store.clone())
+            .with_tenant_id("acme");
+
+        let noisy_rule = Uuid::new_v4();
+        let t0 = DateTime::<Utc>::from_timestamp(1_760_400_000, 0).unwrap();
+
+        // Saturate the standard single-rule bucket (2/2 + overflow #3 rolls up).
+        for i in 0..3 {
+            let alert = make_test_alert(
+                noisy_rule,
+                serde_json::json!([{"device": {"hostname": format!("noisy-{i}")}}]),
+                vec!["windows_sysmon"],
+            );
+            let res = hook
+                .group_alert_at(&alert, Some("Noisy EDR Rule"), None, Some("acme"), t0 + Duration::seconds(i))
+                .await
+                .unwrap()
+                .unwrap();
+            if i < 2 {
+                assert!(res.is_new_case);
+            } else {
+                assert!(!res.is_new_case, "3rd standard alert must roll up");
+            }
+        }
+        assert_eq!(inner.call_count(), 2);
+
+        // Now deliver 10 quiet 3-family fusion chains for the SAME tenant (even if tagged
+        // with the same rule_id OR rule_id=None!): ALL 10 MUST bypass the standard storm
+        // via the dedicated 10/15m HighDiversityChain reserve!
+        for k in 0..10 {
+            let mut fusion_alert = make_test_alert(
+                noisy_rule,
+                serde_json::json!([{
+                    "device": {"hostname": format!("victim-{k}")},
+                    "_nano_producer_lineage": "fusion",
+                    "_nano_fusion_family_count": 3,
+                    "_nano_fusion_families": ["execution", "identity_session", "credential_abuse"]
+                }]),
+                vec!["windows_sysmon", "entra_id"],
+            );
+            if k % 2 == 0 {
+                fusion_alert.rule_id = None;
+                fusion_alert.kind = "risk_notable".to_string();
+            }
+            let res = hook
+                .group_alert_at(
+                    &fusion_alert,
+                    Some("Entity Fusion (3 families)"),
+                    None,
+                    Some("acme"),
+                    t0 + Duration::seconds(10 + k),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                res.is_new_case,
+                "high-diversity chain #{k} must open a real case inside the 10/15m reserve"
+            );
+        }
+        assert_eq!(inner.call_count(), 12);
+
+        // 11th high-diversity fusion chain on the SAME rule bucket rolls up cleanly into its own `storm_rollup:hd:` key!
+        for k in 0..5 {
+            let mut extra = make_test_alert(
+                noisy_rule,
+                serde_json::json!([{
+                    "device": {"hostname": format!("victim-extra-{k}")},
+                    "_nano_fusion_family_count": 3
+                }]),
+                vec!["windows_sysmon"],
+            );
+            extra.rule_id = None;
+            let _ = hook
+                .group_alert_at(&extra, Some("Fusion"), None, Some("acme"), t0 + Duration::seconds(30 + k))
+                .await
+                .unwrap();
+        }
+        let overflow = {
+            let mut a = make_test_alert(
+                noisy_rule,
+                serde_json::json!([{
+                    "device": {"hostname": "victim-overflow"},
+                    "_nano_fusion_family_count": 3
+                }]),
+                vec!["windows_sysmon"],
+            );
+            a.rule_id = None;
+            a
+        };
+        let overflow_res = hook
+            .group_alert_at(&overflow, Some("Fusion"), None, Some("acme"), t0 + Duration::seconds(40))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !overflow_res.is_new_case,
+            "exceeding the dedicated 10/15m high-diversity reserve rolls up safely"
+        );
+    }
+
+    /// Fable Round 1 P1-4 regression:
+    /// 1. Rule B 2-family fusion alerts (`rule_id = None`, `_nano_producer_lineage = "fusion"`)
+    ///    MUST be governed under `FUSION_CHAIN_STORM_RULE_ID` (`StormLane::Standard`) and NEVER
+    ///    bypass `CaseStormBreaker`.
+    /// 2. Durable PG `RollUp` sync (`sync_durable_rollup_into_local`) populates `self.entries`
+    ///    with a deterministic per-bucket `episode_id` so `record_rollup_stored_for_lane` succeeds,
+    ///    `newly_activated` is one-shot, and `recovered_from_storm` fires when the window clears!
+    #[tokio::test]
+    async fn fable_p1_4_rule_b_fusion_governed_and_durable_episode_sync_recovers() {
+        let cfg = CaseStormBreakerConfig::default()
+            .with_max_new_cases_per_window(2)
+            .with_high_diversity_reserve_per_window(10)
+            .with_window_secs(900);
+        let breaker = CaseStormBreaker::new(cfg);
+        let inner = Arc::new(RecordingCaseGroupingHook::new(true));
+        let rollup_store = Arc::new(InMemoryStormRollupStore::with_restricted(&[]));
+        let hook = StormBreakerCaseGroupingHook::new(inner.clone(), breaker.clone())
+            .with_rollup_store(rollup_store);
+
+        let t0 = DateTime::<Utc>::from_timestamp(1_760_400_000, 0).unwrap();
+
+        // Emit 3 Rule B (2-family) fusion alerts with `rule_id = None`.
+        // First 2 open cases in Standard lane under `FUSION_CHAIN_STORM_RULE_ID`; 3rd MUST roll up!
+        for i in 0..3 {
+            let mut a = make_test_alert(
+                Uuid::new_v4(),
+                serde_json::json!([{
+                    "user": {"name": format!("rule-b-user-{i}")},
+                    "_nano_producer_lineage": "fusion",
+                    "_nano_fusion_trigger": "two_ordered_high_risk_30m",
+                    "_nano_fusion_family_count": 2,
+                    "_nano_fusion_families": ["execution", "credential_abuse"]
+                }]),
+                vec!["windows_event"],
+            );
+            a.rule_id = None;
+            a.kind = "risk_notable".to_string();
+            assert!(is_fusion_alert(&a));
+            assert_eq!(classify_alert_storm_lane(&a), StormLane::Standard);
+
+            let res = hook
+                .group_alert_at(
+                    &a,
+                    Some("Entity Fusion (2 families)"),
+                    None,
+                    Some("acme"),
+                    t0 + Duration::seconds(i),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            if i < 2 {
+                assert!(res.is_new_case, "Rule B alert #{i} under cap opens normally");
+            } else {
+                assert!(
+                    !res.is_new_case,
+                    "Rule B alert #{i} exceeding Standard cap MUST roll up instead of bypassing breaker!"
+                );
+            }
+        }
+        assert_eq!(inner.call_count(), 2);
+
+        // Durable PG RollUp sync test: verify deterministic episode_id, one-shot `newly_activated`,
+        // `record_rollup_stored_for_lane` returning true, and `recovered_from_storm` on expiry!
+        let sync_breaker = CaseStormBreaker::new(cfg);
+        let rule_id = Uuid::new_v4();
+        let bucket = t0.timestamp().div_euclid(900);
+        let gkey = storm_rollup_grouping_key_for_lane(
+            Some("acme"),
+            StormLane::Standard,
+            rule_id,
+            bucket,
+        );
+
+        let d1 = sync_breaker.sync_durable_rollup_into_local(
+            Some("acme"),
+            StormLane::Standard,
+            rule_id,
+            bucket,
+            gkey.clone(),
+            None,
+            None,
+            1,
+            0,
+            t0,
+            t0,
+        );
+        let CaseStormDecision::RollUp {
+            episode_id: ep1,
+            newly_activated: act1,
+            ..
+        } = d1
+        else {
+            panic!("expected RollUp");
+        };
+        assert!(act1, "first durable overflow must fire newly_activated=true");
+
+        let rollup_case_id = Uuid::new_v4();
+        assert!(
+            sync_breaker.record_rollup_stored_for_lane(
+                Some("acme"),
+                StormLane::Standard,
+                rule_id,
+                ep1,
+                rollup_case_id,
+                4201,
+                true,
+            ),
+            "record_rollup_stored_for_lane MUST match synced durable episode_id"
+        );
+
+        // Second overflow in same bucket keeps SAME episode_id & newly_activated=false!
+        let d2 = sync_breaker.sync_durable_rollup_into_local(
+            Some("acme"),
+            StormLane::Standard,
+            rule_id,
+            bucket,
+            gkey,
+            Some(rollup_case_id),
+            Some(4201),
+            2,
+            1,
+            t0,
+            t0 + Duration::seconds(5),
+        );
+        match d2 {
+            CaseStormDecision::RollUp {
+                episode_id: ep2,
+                newly_activated: act2,
+                rollup_case_id: cid,
+                ..
+            } => {
+                assert_eq!(ep2, ep1);
+                assert!(!act2);
+                assert_eq!(cid, Some(rollup_case_id));
+            }
+            other => panic!("expected RollUp, got {other:?}"),
+        }
+
+        // Once the PG rolling window drops below cap, local check clears and emits recovered_from_storm!
+        let rec = sync_breaker.check_for_lane_at(
+            Some("acme"),
+            StormLane::Standard,
+            rule_id,
+            t0 + Duration::seconds(901),
+        );
+        assert_eq!(
+            rec,
+            CaseStormDecision::AllowNormal {
+                recovered_from_storm: true,
+                previous_rolled_up_count: 1,
+                previous_overflow_attempts: 2,
+            }
+        );
     }
 }

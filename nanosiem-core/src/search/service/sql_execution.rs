@@ -138,6 +138,7 @@ impl SearchService {
             display_type: None, // Raw SQL - let frontend determine
             column_order: None, // Raw SQL - no parsed column order
             truncated,
+            deep_scan: None,
         })
     }
 

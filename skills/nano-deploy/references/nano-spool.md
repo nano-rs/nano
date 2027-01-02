@@ -100,10 +100,11 @@ Key single-node `nano/spool` notes:
 ## Multi-node Kubernetes (Helm `nanostore.topology: multivm`)
 
 For `> 100 GB/day` or HA Kubernetes installs on any cloud or on-prem object
-store (AWS S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage, RustFS,
-MinIO), layer the chart's bundled `nano/spool` preset
+store (AWS S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage, Oracle
+Cloud Object Storage, RustFS), layer the chart's bundled `nano/spool` preset
 (`values-nanostore.yaml` plus `values-nanostore-aws.yaml`,
-`values-nanostore-gke.yaml`, or `values-nanostore-azure.yaml`) with your site
+`values-nanostore-gke.yaml`, `values-nanostore-azure.yaml`, or
+`values-nanostore-oci.yaml`; Oracle Cloud: [cloud-oci.md](cloud-oci.md)) with your site
 overrides:
 
 1. Disable ClickHouse and configure `nano/spool` in your site values (example
@@ -120,7 +121,7 @@ overrides:
        create: true
        annotations: {} # IRSA / GKE Workload Identity / Azure Workload Identity annotation
      objectStore:
-       provider: s3 # or gcs | r2 | azure | rustfs
+       provider: s3 # or gcs | r2 | azure | rustfs | oci
        endpoint: "" # leave empty for native AWS S3; set endpoint URL for GCS/R2/RustFS
        region: us-east-1
        pathStyle: false # false for native AWS S3; true for RustFS/MinIO/custom endpoints

@@ -187,7 +187,8 @@ export function getEnclaveBasePath(pathnameOverride?: string): string {
   return slug ? `/t/${slug}` : '';
 }
 
-function decodePercentIteratively(raw: string, rounds = 2): string {
+/** Decode percent-encoding up to `rounds` iterations (tolerating malformed `%`). */
+export function decodePercentIteratively(raw: string, rounds = 2): string {
   let current = raw;
   for (let i = 0; i < rounds; i += 1) {
     let next = current;
@@ -210,7 +211,8 @@ function decodePercentIteratively(raw: string, rounds = 2): string {
   return current;
 }
 
-function hasControlChar(s: string): boolean {
+/** Returns true if `s` contains any ASCII control character (`0x00`–`0x1f`, `0x7f`). */
+export function hasControlChar(s: string): boolean {
   for (let i = 0; i < s.length; i += 1) {
     const code = s.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) return true;

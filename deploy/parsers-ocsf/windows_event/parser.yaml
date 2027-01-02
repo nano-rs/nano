@@ -428,6 +428,84 @@ parser_vrl: |
           ocsf.privileges = privileges
           ocsf.device = device
           ocsf.session = { "uid": string(ed.SubjectLogonId) ?? string(p.SubjectLogonId) ?? "" }
+      } else if eid == 4886 || eid == 4887 {
+          # Windows AD CS Certificate Services (4886 Request Received, 4887 Certificate Issued)
+          # -> Entity Management 3004 (IAM) so ESC1/ESC6 certificate requests & issuances
+          # carry structured OCSF principal + certificate template + SAN attributes.
+          req_id = to_string(ed.RequestId) ?? ""
+          if req_id == "" { req_id = to_string(p.RequestId) ?? "" }
+          requester = string(ed.Requester) ?? string(p.Requester) ?? ""
+          req_domain = ""
+          req_user = downcase(requester)
+          if contains(req_user, "\\") {
+              parts = split(req_user, "\\", limit: 2)
+              req_domain = string(parts[0]) ?? ""
+              req_user = string(parts[1]) ?? req_user
+          }
+          if req_user == "" { req_user = subj_user; req_domain = subj_domain }
+          attrs = string(ed.Attributes) ?? string(p.Attributes) ?? ""
+          subject_name = string(ed.SubjectName) ?? string(p.SubjectName) ?? ""
+          disposition = to_string(ed.Disposition) ?? ""
+          if disposition == "" { disposition = to_string(p.Disposition) ?? "" }
+          disposition_msg = string(ed.DispositionMessage) ?? string(p.DispositionMessage) ?? ""
+
+          cert_template = ""
+          tm, tmerr = parse_regex(attrs, r'(?i)CertificateTemplate:(?P<t>[^\r\n]+)')
+          if tmerr == null { cert_template = strip_whitespace(string(tm.t) ?? "") }
+          cert_san = ""
+          sm, smerr = parse_regex(attrs, r'(?i)SAN:(?P<s>[^\r\n]+)')
+          if smerr == null { cert_san = strip_whitespace(string(sm.s) ?? "") }
+
+          ent_name = cert_template
+          if ent_name == "" { ent_name = subject_name }
+          if ent_name == "" { ent_name = "adcs_certificate_request" }
+
+          status_id = 1
+          status_str = "Success"
+          disp_l = strip_whitespace(downcase(disposition))
+          disp_msg_l = strip_whitespace(downcase(disposition_msg))
+          if disp_l == "30" || disp_l == "31" || contains(disp_l, "denied") || contains(disp_l, "fail") || contains(disp_l, "error") || contains(disp_l, "revok") || contains(disp_msg_l, "denied") || contains(disp_msg_l, "fail") || contains(disp_msg_l, "error") || contains(disp_msg_l, "revok") {
+              status_id = 2
+              status_str = "Failure"
+          }
+
+          ocsf.class_uid = 3004
+          ocsf.class_name = "Entity Management"
+          ocsf.category_uid = 3
+          ocsf.category_name = "Identity & Access Management"
+          ocsf.activity_id = 1
+          ocsf.activity_name = "Create"
+          ocsf.status_id = status_id
+          ocsf.status = status_str
+          ocsf.severity_id = 2
+          ocsf.severity = "Low"
+          if cert_san != "" { ocsf.severity_id = 4; ocsf.severity = "High" }
+          req_actor = { "name": req_user, "domain": req_domain, "uid": subj_sid }
+          ocsf.actor = { "user": req_actor }
+          ocsf.entity = {
+              "type": "Certificate",
+              "name": ent_name,
+              "uid": req_id,
+              "user": req_actor,
+              "data": {
+                  "request_id": req_id,
+                  "requester": requester,
+                  "certificate_template": cert_template,
+                  "san": cert_san,
+                  "subject_name": subject_name,
+                  "disposition": disposition,
+                  "disposition_message": disposition_msg,
+                  "attributes": attrs
+              }
+          }
+          ocsf.device = device
+          if req_id != "" { um = set!(um, ["adcs_request_id"], req_id) }
+          if requester != "" { um = set!(um, ["adcs_requester"], downcase(requester)) }
+          if cert_template != "" { um = set!(um, ["adcs_template"], cert_template) }
+          if cert_san != "" { um = set!(um, ["adcs_san"], cert_san) }
+          if subject_name != "" { um = set!(um, ["adcs_subject_name"], subject_name) }
+          if disposition != "" { um = set!(um, ["adcs_disposition"], disposition) }
+          if disposition_msg != "" { um = set!(um, ["adcs_disposition_message"], disposition_msg) }
       } else if eid == 4624 || eid == 4625 || eid == 4634 || eid == 4647 || eid == 4648 || eid == 4768 || eid == 4769 || eid == 4771 || eid == 4776 {
           # Authentication family -> 3002
           ocsf.class_uid = 3002
@@ -634,5 +712,15 @@ samples:
   - raw: "{\"event_id\":4776,\"record_id\":5006,\"computer\":\"DC-01\",\"timestamp\":\"2026-08-18T11:05:00Z\",\"event_data\":{\"TargetUserName\":\"bob\"}}"
     expect:
       "class_uid": 3002
+      "activity_id": 1
+      "metadata.version": "1.10.0"
+  - raw: "{\"event_id\":4886,\"record_id\":5007,\"channel\":\"Security\",\"provider_name\":\"Microsoft-Windows-CertificationAuthority\",\"computer\":\"CA-01.corp.local\",\"timestamp\":\"2026-08-18T11:06:00Z\",\"message\":\"Certificate Services received a certificate request.\",\"event_data\":{\"RequestId\":\"42\",\"Requester\":\"CORP\\\\alice\",\"Attributes\":\"CertificateTemplate:ESC1-User\\nSAN:upn=administrator@corp.local\\nccm:WKS-09.corp.local\"}}"
+    expect:
+      "class_uid": 3004
+      "activity_id": 1
+      "metadata.version": "1.10.0"
+  - raw: "{\"event_id\":4887,\"record_id\":5008,\"channel\":\"Security\",\"provider_name\":\"Microsoft-Windows-CertificationAuthority\",\"computer\":\"CA-01.corp.local\",\"timestamp\":\"2026-08-18T11:06:05Z\",\"message\":\"Certificate Services approved a certificate request and issued a certificate.\",\"event_data\":{\"RequestId\":\"42\",\"Requester\":\"CORP\\\\alice\",\"SubjectName\":\"CN=administrator, CN=Users, DC=corp, DC=local\",\"Disposition\":\"Issued\",\"Attributes\":\"CertificateTemplate:ESC1-User\\nSAN:upn=administrator@corp.local\"}}"
+    expect:
+      "class_uid": 3004
       "activity_id": 1
       "metadata.version": "1.10.0"

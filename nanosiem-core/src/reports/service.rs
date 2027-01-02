@@ -1257,6 +1257,7 @@ impl ReportService {
                 async_mode: false,
                 priority: priority.clone(),
                 dataset: None,
+                deep_scan: None,
             };
             match self.search_service.search(req, scope).await {
                 Ok(resp) => {
@@ -1355,6 +1356,7 @@ impl ReportService {
             // interactive cap) and keeps ClickHouse interactive traffic isolated.
             priority: Some(search_priority.to_string()),
             dataset: None,
+            deep_scan: None,
         };
 
         let resp = self
@@ -1678,6 +1680,7 @@ impl ReportService {
                             async_mode: false,
                             priority,
                             dataset: None,
+                            deep_scan: None,
                         },
                         // OWNER-SCOPED (NAN-1809): the report owner's per-source
                         // deny set, resolved fail-closed in run_and_record.
@@ -5505,6 +5508,7 @@ mod memory_scaling_tests {
                     display_type: None,
                     column_order: Some(vec!["host".to_string(), "count".to_string()]),
                     truncated: false,
+                    deep_scan: None,
                 })
             }
 
@@ -5927,6 +5931,7 @@ mod memory_scaling_tests {
                     display_type: None,
                     column_order: Some(vec!["count".to_string()]),
                     truncated: false,
+                    deep_scan: None,
                 })
             }
 
@@ -6005,6 +6010,7 @@ mod memory_scaling_tests {
                     display_type: None,
                     column_order: Some(vec!["count".to_string()]),
                     truncated: false,
+                    deep_scan: None,
                 })
             }
 

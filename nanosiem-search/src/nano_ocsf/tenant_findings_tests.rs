@@ -498,3 +498,66 @@ async fn the_field_list_without_a_query_leaves_findings_out() {
     assert!(own.iter().any(|name| name == "device.hostname"), "{own:?}");
     assert!(own.iter().all(|name| !name.starts_with("finding_info")), "{own:?}");
 }
+
+/// NAN-6524 (P0-1) + NAN-6308: a tenant-limited caller passing `class_uid=2004`,
+/// finding-field predicates, or `dataset=signals` inside a cloud overview / dossier
+/// base query must NEVER leak hidden rule secrets or create a yes/no existence oracle.
+#[tokio::test]
+async fn cloud_overview_and_dossier_do_not_expose_hidden_findings_via_base_query() {
+    let store = store(&["acme"]);
+    let acme = caller(Some("acme"));
+    let tr = window();
+    let facets = nanosiem_core::search::CloudDossierFacetFilters::default();
+
+    let hit_queries = [
+        r#"class_uid=2004 finding_info.title="Shared DCSync""#,
+        r#"finding_info.title="Shared DCSync""#,
+        r#"dataset=signals finding_info.title="Shared DCSync""#,
+    ];
+    let miss_queries = [
+        r#"class_uid=2004 finding_info.title="NoSuchRule""#,
+        r#"finding_info.title="NoSuchRule""#,
+        r#"dataset=signals finding_info.title="NoSuchRule""#,
+    ];
+
+    fn render<T: serde::Serialize>(res: Result<T, SearchError>) -> String {
+        match res {
+            Ok(v) => serde_json::to_string(&v).unwrap(),
+            Err(e) => format!("err:{e}"),
+        }
+    }
+
+    for (hit, miss) in hit_queries.into_iter().zip(miss_queries) {
+        let ov_hit = render(
+            store
+                .backend
+                .cloud_overview_section_for_tenant(None, None, None, Some(hit), &tr, &acme, Some("acme"))
+                .await,
+        );
+        let ov_miss = render(
+            store
+                .backend
+                .cloud_overview_section_for_tenant(None, None, None, Some(miss), &tr, &acme, Some("acme"))
+                .await,
+        );
+        assert_no_secret("cloud_overview hit", &ov_hit);
+        assert!(!ov_hit.contains(RARE_DOMAIN), "cloud_overview leaked rare domain: {ov_hit}");
+        assert_eq!(ov_hit, ov_miss, "cloud_overview oracle for {hit}");
+
+        let dos_hit = render(
+            store
+                .backend
+                .cloud_dossier_for_tenant("h1", None, None, Some(hit), &facets, &tr, &acme, Some("acme"))
+                .await,
+        );
+        let dos_miss = render(
+            store
+                .backend
+                .cloud_dossier_for_tenant("h1", None, None, Some(miss), &facets, &tr, &acme, Some("acme"))
+                .await,
+        );
+        assert_no_secret("cloud_dossier hit", &dos_hit);
+        assert!(!dos_hit.contains(RARE_DOMAIN), "cloud_dossier leaked rare domain: {dos_hit}");
+        assert_eq!(dos_hit, dos_miss, "cloud_dossier oracle for {hit}");
+    }
+}

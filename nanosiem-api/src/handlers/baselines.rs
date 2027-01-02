@@ -2423,6 +2423,7 @@ async fn hydrate_exemplars_under_scope(
         async_mode: false,
         priority: Some("interactive".to_string()),
         dataset: Some("logs".to_string()),
+        deep_scan: None,
     };
 
     let mut by_uid: std::collections::HashMap<String, BaselineHydratedExemplar> =

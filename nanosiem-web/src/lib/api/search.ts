@@ -546,8 +546,8 @@ export class SearchApi {
    * Get the status of an async search job.
    * Returns progress while running, results when completed.
    */
-  async getSearchJob(jobId: string): Promise<SearchJobStatus> {
-    return this.request(`/api/search/jobs/${pathSegment(jobId)}`);
+  async getSearchJob(jobId: string, signal?: AbortSignal): Promise<SearchJobStatus> {
+    return this.request(`/api/search/jobs/${pathSegment(jobId)}`, signal ? { signal } : undefined);
   }
 
   /**

@@ -1382,6 +1382,11 @@
         "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle"
       ]
     },
+    "action:cases.fusion-chain-strip": {
+      "edition": "enterprise",
+      "skip": "NAN-6533: Entity Fusion Chain Case Wall strip (GET /api/cases/{id}/fusion-timeline) is covered by CaseFusionChainStrip.test.tsx and Rust fusion_timeline/RBAC tests; dedicated Playwright scenario tracked for v2.7.10-rc.3",
+      "note": "NAN-6533: Chronological evidence families, domain spread, deterministic vs Decision Gate delivery badge, and Tier-2 Entity-Scoped Wake status on the Case Wall."
+    },
     "action:cases.handoff-api": {
       "tests": [
         "tests/enterprise/ui/test_deep_cases_team.py::test_deep_case_team_lifecycle"
@@ -1625,6 +1630,11 @@
       "tests": [
         "tests/enterprise/ui/test_deep_hunts.py::test_deep_hunt_mark_wrong_opens_preset_to_wrong"
       ]
+    },
+    "action:hunts.nrt-settings": {
+      "edition": "enterprise",
+      "skip": "NAN-6533: Near-Real-Time Threat Hunting settings panel (Active/Shadow/Off fusion mode, $20/day NRT AI spend cap, and Today's Activity strip on /settings/hunts/charter) is covered by NrtHuntingSettingsPanel.test.tsx and Rust nrt_settings tests; dedicated Playwright scenario tracked for v2.7.10-rc.3",
+      "note": "NAN-6533: Per-tenant NRT Entity Fusion mode, Autonomous Micro-Investigations toggle & daily USD cap, and live Today's Activity telemetry."
     },
     "action:hunts.profile-run-recon": {
       "tests": [
@@ -2628,6 +2638,12 @@
         "tests/enterprise/ui/test_v276_pivt_question_card.py::test_v276_pivt_question_card"
       ],
       "note": "NAN-6270: pivt asks a question with choices; pick or type an answer, reload, and an answer never approves a case change."
+    },
+    "action:search.deep-scan-banner": {
+      "tests": [
+        "tests/ui/test_v279_search_deep_scan.py::test_v279_interactive_view_deep_scan_banner_flow"
+      ],
+      "note": "NAN-6510: Opt-in 'Run full scan (async)' button inside interactive view truncation banners (| asset, | baseline, | lateral, | retro, | cloud) with in-place async hydration and non-looping safety-ceiling state."
     }
   }
 }

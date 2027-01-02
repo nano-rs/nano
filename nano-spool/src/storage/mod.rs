@@ -16,12 +16,18 @@ pub mod behavior_sequence_signals;
 pub mod behavior_temporal;
 pub mod buffer_budget;
 pub mod catalog;
+#[forbid(unsafe_code)]
+pub mod clone_fd;
 pub(crate) mod clp_read;
+#[forbid(unsafe_code)]
+pub mod cold_pack;
 pub mod dremel;
 pub mod entity_directory;
 pub mod filter;
 pub(crate) mod gdpr_fit;
 pub mod hot_tail;
+#[forbid(unsafe_code)]
+pub mod id_codec;
 pub(crate) mod json_depth;
 pub mod live_store;
 pub mod multivm;
@@ -35,6 +41,10 @@ pub mod prevalence_disk;
 pub mod reader;
 #[forbid(unsafe_code)]
 pub mod seg_v3;
+#[forbid(unsafe_code)]
+pub mod skeleton_ref;
+#[forbid(unsafe_code)]
+pub mod uuid_codec;
 pub mod writer;
 pub(crate) mod zstd_pool;
 
@@ -44,24 +54,29 @@ use thiserror::Error;
 pub const SEGMENT_MAGIC: [u8; 8] = *b"OCSFSEG1";
 /// Legacy binary format version for `OCSF-Seg v1` (positional `bincode` footer; supported on read).
 pub const SEGMENT_FORMAT_VERSION_V1: u32 = 1;
-/// Default binary format version for `OCSF-Seg v2` (self-describing Zstd-compressed JSON footer,
-/// N-1 rolling-upgrade safe with `#[serde(default)]` and unknown future fields ignored cleanly).
+/// Binary format version for `OCSF-Seg v2` (self-describing Zstd-compressed JSON footer,
+/// selectable via `NANO_SEG_FORMAT_VERSION=2` or `WriterConfig::with_format_version(2)`).
 pub const SEGMENT_FORMAT_VERSION: u32 = 2;
-/// Next-gen zero-`unsafe` compact binary footer + out-of-line binary blob arena (`OCSF-Seg v3`,
-/// Phase A opt-in via `NANO_SEG_FORMAT_VERSION=3` or `WriterConfig::with_format_version(3)`).
+/// Default zero-`unsafe` compact binary footer + out-of-line binary blob arena (`OCSF-Seg v3`,
+/// `SEG3_MIN_READER_REVISION = 1`, readable by `v2.7.9+`).
 pub const SEGMENT_FORMAT_VERSION_V3: u32 = 3;
 /// Highest `.seg` format version this build's `SegmentReader` supports.
 pub const SEGMENT_MAX_SUPPORTED_FORMAT_VERSION: u32 = SEGMENT_FORMAT_VERSION_V3;
 
-/// Segment v2 footer revision (round 3 #11, R2 E3-2), recorded in `SegmentFooter.writer_revision`:
+/// Segment v2 footer revision (round 3 #11, R2 E3-2, NAN-6526), recorded in
+/// `SegmentFooter.writer_revision`:
 /// 1 = first JSON footer; 2 = Wave 2 footer / stripe checksums and `parser_revisions`;
-/// 3 = explicit `writer_revision` / `min_reader_revision`. All are optional additions an older
-/// v2 reader skips safely, so the minimum reader revision stays 1.
-pub const SEGMENT_WRITER_REVISION: u32 = 3;
+/// 3 = explicit `writer_revision` / `min_reader_revision`;
+/// 4 = optional 1-bit `has_time_eq_event_time` `"time"` column elision (`min_reader_revision`
+/// stays `1` when no column enables `has_time_eq_event_time`, and bumps to `4` only when a
+/// segment actually writes `has_time_eq_event_time = true`).
+pub const SEGMENT_WRITER_REVISION: u32 = 4;
 /// Newest footer revision this build understands.
-pub const SEGMENT_READER_REVISION: u32 = 3;
-/// Oldest reader revision that reads segments this build writes correctly.
+pub const SEGMENT_READER_REVISION: u32 = 4;
+/// Oldest reader revision that reads segments without `has_time_eq_event_time` correctly.
 pub const SEGMENT_MIN_READER_REVISION: u32 = 1;
+/// Oldest v2 reader revision that understands `has_time_eq_event_time` elided `"time"` chunks.
+pub const SEGMENT_MIN_READER_REVISION_TIME_ELISION: u32 = 4;
 
 /// Magic header/trailer bytes for Scale-Ready Metadata & Filter Packfiles (`OCSFPK02`).
 pub const PACKFILE_MAGIC: [u8; 8] = *b"OCSFPK02";
@@ -288,13 +303,17 @@ pub use dremel::{
 };
 pub use filter::{
     extract_raw_tokens, extract_trigrams, hash_token, hash_trigram, hash_value,
-    is_trigram_indexed_path, FuseFilter, FuseFilterRef, StripeFilters,
+    is_legacy_trigram_indexed_path, is_trigram_indexed_path, is_v1_trigram_indexed_path,
+    FuseFilter, FuseFilterRef, StripeFilterBuildOptions, StripeFilters, TRIGRAM_INDEX_VERSION_V1,
+    TRIGRAM_INDEX_VERSION_V2,
 };
+pub use id_codec::{decode_fixed16_ids, encode_fixed16_ids, encode_fixed16_ids_adaptive};
 pub use object_store::{
-    hmac_sha256, normalize_etag, parse_azure_uri, parse_gcs_uri, validate_object_key, AzureAuth,
-    AzureBlobConfig,
+    hmac_sha256, normalize_etag, oci_s3_compat_endpoint, parse_azure_uri, parse_gcs_uri,
+    validate_object_key, verify_conditional_writes, AzureAuth, AzureBlobConfig,
     AzureBlobObjectStore, CachedObjectSource, ColdTierConfig, ColdTierFormat, ColdTierProbeResult,
-    ColdTierProvider, GcsAuth, GcsConfig, GcsObjectStore, InMemoryObjectStore, LocalFileSource,
+    ColdTierProvider, ConditionalWriteSupport, GcsAuth, GcsConfig, GcsObjectStore,
+    InMemoryObjectStore, LocalFileSource,
     LocalFsObjectStore, MemorySource, NvmeCacheConfig, NvmeCacheMetrics, NvmeRangeCache,
     ObjectMeta, ObjectStore, ObjectStoreTelemetry, ObjectStoreTelemetrySnapshot, ParsedAzureUri,
     ParsedGcsUri, S3CompatObjectStore, S3Config, S3SseAlgorithm, SegmentByteSource,
@@ -324,14 +343,17 @@ pub use reader::{
 };
 pub use seg_v3::{
     BlobRef, Seg3Header, SegV3Directory, SEG3_FOOTER_MAGIC, SEG3_MIN_READER_REVISION,
-    SEG3_READER_REVISION, SEG3_WRITER_REVISION,
+    SEG3_MIN_READER_REVISION_TIME_ELISION, SEG3_READER_REVISION, SEG3_WRITER_REVISION,
 };
 pub use writer::{
-    configured_segment_format_version, decode_prevalence_sidecar_zstd,
-    encode_prevalence_sidecar_zstd, segment_record_order, union_shredded_unmapped_paths,
-    ArrayDirectory, ColumnChunkMeta, ColumnCodec, MiniBlockDir, MiniChunkMeta, RawOcsfChunkMeta,
-    SegmentWriter, SourceTypeRange, StreamingSegmentWriter, StripeDirectory, SuperBlockDir,
-    WriterConfig, NANO_SEG_FORMAT_VERSION_ENV,
+    configured_l2_trigram_version, configured_segment_format_version,
+    configured_skip_uid_filter_tokens, decode_prevalence_sidecar_zstd,
+    encode_prevalence_sidecar_zstd, legacy_v279_writer_enabled, segment_record_order,
+    union_shredded_unmapped_paths, ArrayDirectory, ColumnChunkMeta, ColumnCodec, MiniBlockDir,
+    MiniChunkMeta, RawOcsfChunkMeta, SegmentWriter, SourceTypeRange, StreamingSegmentWriter,
+    StripeDirectory, StripeWriteOptions, SuperBlockDir, WriterConfig, NANO_SEG_FORMAT_VERSION_ENV,
+    NANO_SPOOL_L2_TRIGRAM_VERSION_ENV, NANO_SPOOL_LEGACY_V279_WRITER_ENV,
+    NANO_SPOOL_SKIP_UID_FILTER_TOKENS_ENV,
 };
 pub use catalog::{
     build_object_uri, configured_catalog_max_connections, format_utc_date, generate_ulid,
@@ -3176,13 +3198,14 @@ mod tests {
             recs[7].payload
         );
 
-        // 2. New v2 segment writes self-describing JSON+Zstd footer with format_version == 2!
+        // 2. Explicit v2 segment writes self-describing JSON+Zstd footer with format_version == 2!
         let (v2_bytes, v2_meta) = SegmentWriter::write_to_vec(
             recs.clone(),
             WriterConfig {
                 segment_id: "seg-compat-v2".into(),
                 ..Default::default()
-            },
+            }
+            .with_format_version(SEGMENT_FORMAT_VERSION),
         )
         .unwrap();
         let v2_reader =
@@ -3193,6 +3216,25 @@ mod tests {
         assert_eq!(v2_reader.meta().row_count, v2_meta.row_count);
         assert_eq!(
             v2_reader.fetch_raw_event_by_id(&recs[7].id).unwrap().unwrap().1,
+            recs[7].payload
+        );
+
+        // 2b. Default writer writes SEG3 binary footer with format_version == 3!
+        let (v3_bytes, v3_meta) = SegmentWriter::write_to_vec(
+            recs.clone(),
+            WriterConfig {
+                segment_id: "seg-compat-v3".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v3_reader =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(v3_bytes))).unwrap();
+        v3_reader.verify_checksum().unwrap();
+        assert_eq!(v3_reader.footer().format_version, SEGMENT_FORMAT_VERSION_V3);
+        assert_eq!(v3_reader.meta().row_count, v3_meta.row_count);
+        assert_eq!(
+            v3_reader.fetch_raw_event_by_id(&recs[7].id).unwrap().unwrap().1,
             recs[7].payload
         );
 
@@ -3304,13 +3346,14 @@ mod tests {
             small_recs[5].payload
         );
 
-        // (b) Newly written v2 segment carries valid xxh3_64 checksums on footer, stripes, chunks, & filters!
+        // (b) Explicit v2 segment carries valid xxh3_64 checksums on footer, stripes, chunks, & filters!
         let (v2_small_bytes, _) = SegmentWriter::write_to_vec(
             small_recs.clone(),
             WriterConfig {
                 segment_id: "seg-a15-v2-small".into(),
                 ..Default::default()
-            },
+            }
+            .with_format_version(SEGMENT_FORMAT_VERSION),
         )
         .unwrap();
         let v2_small_reader =

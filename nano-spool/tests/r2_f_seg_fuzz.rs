@@ -18,7 +18,7 @@ use nano_spool::storage::live_store::{
 };
 use nano_spool::storage::packfile::{PackfileBuilder, PackfilePruneQuery, PackfileReader};
 use nano_spool::storage::reader::MemoryByteReader;
-use nano_spool::storage::{SegmentReader, WriterConfig};
+use nano_spool::storage::{SegmentReader, WriterConfig, SEGMENT_FORMAT_VERSION};
 use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion, RbacScope};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -104,7 +104,15 @@ fn build_seg() -> (Seg, nano_spool::types::SegmentPrevalenceSidecar) {
     let mut regions = vec![
         (0, 12, "preamble".to_string()),
         (12, footer_offset, "data-unmapped".to_string()),
-        (footer_offset, footer_offset + footer_len, "footer(zstd json)".to_string()),
+        (
+            footer_offset,
+            footer_offset + footer_len,
+            if rd.footer().format_version == SEGMENT_FORMAT_VERSION {
+                "footer(zstd json)".to_string()
+            } else {
+                "footer(seg3)".to_string()
+            },
+        ),
         (n - 52, n - 44, "trailer.footer_offset".to_string()),
         (n - 44, n - 40, "trailer.footer_len".to_string()),
         (n - 40, n - 8, "trailer.sha256".to_string()),
@@ -472,10 +480,19 @@ fn mutate_json(r: &mut Rng, v: &mut Value, depth: usize) -> bool {
     }
 }
 
-/// Rebuild a segment with a mutated (but well-formed zstd JSON) footer and a consistent trailer.
+/// Rebuild a segment with a mutated (but well-formed v2 zstd JSON) footer and a consistent trailer.
 /// The sha256 in the trailer is left stale: open never checks it.
+///
+/// Since `build_seg()` writes the default `SEG3` binary footer (`format_version == 3`), any caller
+/// repacking a mutated JSON copy as v2 zstd JSON must stamp `format_version = 2` unless the caller
+/// intentionally mutated `format_version` away from the baseline value; otherwise `open_header`
+/// rejects the v2 JSON wrapper with `UnsupportedVersion(3)` before reaching footer validation.
 fn with_footer(seg: &Seg, footer: &Value) -> Vec<u8> {
-    let comp = zstd::bulk::compress(&serde_json::to_vec(footer).unwrap(), 3).unwrap();
+    let mut patched = footer.clone();
+    if patched.get("format_version") == seg.footer_json.get("format_version") {
+        patched["format_version"] = json!(SEGMENT_FORMAT_VERSION);
+    }
+    let comp = zstd::bulk::compress(&serde_json::to_vec(&patched).unwrap(), 3).unwrap();
     let n = seg.bytes.len();
     let mut b = seg.bytes[..seg.footer_offset].to_vec();
     b.extend_from_slice(&comp);
@@ -852,6 +869,16 @@ fn r2_bug_segment_footer_numeric_field_panics_or_silently_changes_results() {
     let (seg, _) = build_seg();
     let seg = Arc::new(seg);
     let mut runner = Runner::new(seg_target(Arc::clone(&seg)), Duration::from_secs(20), 4 * 1024 * 1024);
+    // Anti-vacuity guard: repacking the unmutated baseline footer via `with_footer` MUST open
+    // cleanly and match pristine on every read op (op 0 is whole-file sha256, intentionally stale).
+    let baseline_repacked = with_footer(&seg, &seg.footer_json);
+    match runner.run(&baseline_repacked) {
+        Outcome::Ok(ref s)
+            if s != "OPEN_ERR" && s.len() > 1 && s[1..].bytes().all(|b| b == b'S') => {}
+        other => panic!(
+            "baseline with_footer(&seg, &seg.footer_json) must open cleanly and match pristine on every read op, got {other:?}"
+        ),
+    }
     let mut paths = Vec::new();
     numeric_paths(&seg.footer_json, &mut Vec::new(), &mut paths);
     println!("footer numeric leaf paths swept: {}", paths.len());

@@ -669,6 +669,8 @@ pub struct CloudCommandInfo {
     pub group_by: crate::query::CloudGroupBy,
     /// Whether to include MFA usage analysis panel
     pub show_mfa: bool,
+    /// Optional provider scope ("aws", "gcp", "azure", etc.)
+    pub provider: Option<String>,
     /// Principal scope — when Some, the frontend renders the dossier view (NAN-395)
     pub principal: Option<String>,
     /// Optional account scope (AWS account id / GCP project id)
@@ -686,6 +688,7 @@ pub fn extract_cloud_command(query: &Query) -> Option<CloudCommandInfo> {
             if let Command::Cloud {
                 group_by,
                 show_mfa,
+                provider,
                 principal,
                 account,
             } = command
@@ -693,6 +696,7 @@ pub fn extract_cloud_command(query: &Query) -> Option<CloudCommandInfo> {
                 return Some(CloudCommandInfo {
                     group_by: *group_by,
                     show_mfa: *show_mfa,
+                    provider: provider.clone(),
                     principal: principal.clone(),
                     account: account.clone(),
                 });

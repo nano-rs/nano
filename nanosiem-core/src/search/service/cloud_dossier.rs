@@ -529,6 +529,7 @@ impl SearchService {
         principal: &str,
         account_filter: Option<&str>,
         provider_filter: Option<&str>,
+        query_filter: Option<&str>,
         facet_filters: &CloudDossierFacetFilters,
         time_range: &TimeRange,
         scope: &ScopeSet,
@@ -645,6 +646,30 @@ impl SearchService {
         // the `user` UDM column, which all cloud parsers populate with the
         // IAM user or role session id. Some sources also set src_user; fall
         // back via an OR for robustness.
+        let normalized_base_query =
+            super::cloud_overview::normalize_cloud_base_query(query_filter);
+        let base_query_pred =
+            self.compile_cloud_base_query_sql(normalized_base_query.as_deref(), scope)?;
+        let base_query_and = base_query_pred
+            .as_deref()
+            .map(|pred| format!("\n              AND ({pred})"))
+            .unwrap_or_default();
+        let base_query_and = base_query_and.as_str();
+        let include_internal_audit = super::cloud_overview::query_explicitly_targets_audit(
+            normalized_base_query.as_deref(),
+            provider_filter,
+        );
+        let audit_exclude_and = if include_internal_audit {
+            String::new()
+        } else {
+            let mut terms = vec!["lower(source_type) != 'audit'".to_string()];
+            if let Some(ref col) = cloud_provider_opt {
+                terms.push(format!("lower({col}) != 'nano'"));
+            }
+            format!("\n              AND {}", terms.join(" AND "))
+        };
+        let audit_exclude_and = audit_exclude_and.as_str();
+
         let principal_bind = principal.to_string();
         // Provider predicate only when both a filter is supplied AND the schema
         // maps cloud_provider; otherwise the chip can't narrow and we skip it.
@@ -656,10 +681,14 @@ impl SearchService {
             _ => String::new(),
         };
         let provider_clause = provider_clause.as_str();
+        let account_is_default = account_filter
+            .map(str::trim)
+            .is_some_and(|a| a.eq_ignore_ascii_case("default"));
         let account_clause = match (
             account_filter.filter(|a| !a.is_empty()),
             cloud_account_id_opt.as_deref(),
         ) {
+            (Some(_), Some(col)) if account_is_default => format!(" AND ({col} = ? OR {col} = '')"),
             (Some(_), Some(col)) => format!(" AND {col} = ?"),
             _ => String::new(),
         };
@@ -768,10 +797,10 @@ impl SearchService {
                 {id_mfa_off},
                 {id_console}
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}"#,
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}"#,
         );
 
         // --- 2. User-agent breakdown ---------------------------------------
@@ -789,10 +818,10 @@ impl SearchService {
         let ua_sql = format!(
             r#"SELECT {ua_select}, count() AS cnt
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {ua_present_clause}{provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY ua
             ORDER BY cnt DESC
             LIMIT 8"#,
@@ -840,10 +869,10 @@ impl SearchService {
                 {ip_country},
                 {ip_asn}
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {ip_present_clause}{provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY ip
             ORDER BY cnt DESC
             LIMIT 8"#,
@@ -899,8 +928,8 @@ impl SearchService {
                             r#"(
                 SELECT '{dim}' AS dim, __rt AS value, count() AS cnt FROM {logs_table} ARRAY JOIN {raw} AS __rt
                 PREWHERE timestamp BETWEEN ? AND ? AND {identity_match}
-                  {provider_clause}{facet_clause} {account_clause}{scope_and}
-                WHERE __rt != ''
+                  {provider_clause}{facet_clause} {account_clause}{audit_exclude_and}{scope_and}
+                WHERE __rt != ''{base_query_and}
                 GROUP BY value ORDER BY cnt DESC LIMIT {limit}
             )"#
                         ));
@@ -909,8 +938,8 @@ impl SearchService {
                 Some(format!(
                     r#"(
                 SELECT '{dim}' AS dim, {value_expr} AS value, count() AS cnt FROM {logs_table}
-                PREWHERE timestamp BETWEEN ? AND ? AND {identity_match} AND {col} != ''
-                  {provider_clause}{facet_clause} {account_clause}{scope_and}
+                WHERE timestamp BETWEEN ? AND ? AND {identity_match} AND {col} != ''
+                  {provider_clause}{facet_clause} {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
                 GROUP BY value ORDER BY cnt DESC LIMIT {limit}
             )"#
                 ))
@@ -960,10 +989,10 @@ impl SearchService {
                 count() AS calls,
                 {chain_ip}
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               {chain_service_clause}{chain_action_clause}AND {identity_match}
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY to_label, to_account
             HAVING to_label != ''
             ORDER BY first_at ASC
@@ -1024,13 +1053,13 @@ impl SearchService {
                 {change_type_select},
                 count() AS cnt
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               AND (
                 {ka_action_pred}
               )
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY role, action, service, change_type
             ORDER BY at DESC
             LIMIT 12"#,
@@ -1051,10 +1080,10 @@ impl SearchService {
                 toUInt32(intDiv(toUnixTimestamp(timestamp) - {timeline_unix_start}, {timeline_bucket_secs})) AS bucket,
                 count() AS events
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {tl_service_clause}{provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY service, bucket
             HAVING bucket < {TIMELINE_BUCKETS}"#,
         );
@@ -1089,10 +1118,10 @@ impl SearchService {
                 count() AS cnt,
                 countIf({status_cmp} = 'failure' OR {status_cmp} = 'error'{act_http_err}) AS errs
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {act_present_clause}{provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY name, service, principal_role
             ORDER BY cnt DESC
             LIMIT {TOP_ACTIONS_LIMIT}"#,
@@ -1141,12 +1170,19 @@ impl SearchService {
         // ARRAY JOIN columns cannot be read in PREWHERE: the joined form
         // filters in WHERE, the scalar form keeps its PREWHERE term.
         let (res_exists_clause, res_where, res_join) = if res_joined {
-            (String::new(), format!("\n            WHERE {res_exists}"), resource_tuple.array_join.clone())
+            let w = if let Some(ref pred) = base_query_pred {
+                format!("\n            WHERE ({res_exists}) AND ({pred})")
+            } else {
+                format!("\n            WHERE {res_exists}")
+            };
+            (String::new(), w, resource_tuple.array_join.clone())
         } else if res_exists.is_empty() {
             (String::new(), String::new(), String::new())
         } else {
             (format!("AND {res_exists}\n              "), String::new(), String::new())
         };
+        let res_non_joined_base = if res_joined { "" } else { base_query_and };
+        let res_filter_kw = if res_joined { "PREWHERE" } else { "WHERE" };
         // `touched` collects distinct action names (→ `activity` on OCSF);
         // project an empty array when the schema lacks an action column.
         let res_touched = match &action_opt {
@@ -1162,10 +1198,10 @@ impl SearchService {
                 toString(max(timestamp)) AS last_at,
                 {res_touched}
             FROM {logs_table}{res_join}
-            PREWHERE timestamp BETWEEN ? AND ?
+            {res_filter_kw} timestamp BETWEEN ? AND ?
               AND {identity_match}
               {res_exists_clause}{provider_clause}{facet_clause}
-              {account_clause}{scope_and}{res_where}
+              {account_clause}{res_non_joined_base}{audit_exclude_and}{scope_and}{res_where}
             GROUP BY arn
             ORDER BY changes DESC
             LIMIT {TOP_RESOURCES_LIMIT}"#,
@@ -1187,20 +1223,20 @@ impl SearchService {
                 countIf({status_cmp} = 'failure' OR {status_cmp} = 'error') AS failed,
                 countIf({status_cmp} = 'denied'{er_http_denied}) AS denied
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}"#,
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}"#,
         );
 
         let error_codes_sql = format!(
             r#"SELECT status AS code, count() AS cnt
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               AND {status_cmp} != '' AND {status_cmp} != 'success'
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY code
             ORDER BY cnt DESC
             LIMIT {ERROR_CODES_LIMIT}"#,
@@ -1247,10 +1283,10 @@ impl SearchService {
                 toString(max(timestamp)) AS last_call,
                 startsWith({user_col}, 'arn:aws:sts::') OR positionCaseInsensitive({user_col}, 'Role') > 0 AS is_role
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {user_col} != ''
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             GROUP BY name
             ORDER BY calls DESC
             LIMIT {POSTURE_PRINCIPALS_LIMIT}"#,
@@ -1299,10 +1335,10 @@ impl SearchService {
                 {change_type_select},
                 message AS message
             FROM {logs_table}
-            PREWHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ?
               AND {identity_match}
               {provider_clause}{facet_clause}
-              {account_clause}{scope_and}
+              {account_clause}{base_query_and}{audit_exclude_and}{scope_and}
             ORDER BY timestamp DESC
             LIMIT {STREAM_LIMIT}"#,
         );

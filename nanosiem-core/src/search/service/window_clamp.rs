@@ -38,26 +38,49 @@ pub(crate) fn end_anchored_clamp(range: &TimeRange, cap: Duration) -> TimeRange 
 /// `label` is the command name shown to the analyst (e.g. `"asset"`);
 /// `cap_human` is the human cap string (e.g. `"6h"`, `"7d"`). Returns `None`
 /// for the warning when the range was already within the cap.
+#[cfg(test)]
 pub(crate) fn clamp_with_warning(
     range: &TimeRange,
     cap: Duration,
     label: &str,
     cap_human: &str,
 ) -> (TimeRange, Option<QueryWarningOutput>) {
+    clamp_with_warning_mode(range, cap, label, cap_human, false)
+}
+
+/// Like [`clamp_with_warning`], distinguishing interactive caps from deep-scan
+/// safety ceilings (NAN-6510).
+pub(crate) fn clamp_with_warning_mode(
+    range: &TimeRange,
+    cap: Duration,
+    label: &str,
+    cap_human: &str,
+    deep_scan: bool,
+) -> (TimeRange, Option<QueryWarningOutput>) {
     let clamped = end_anchored_clamp(range, cap);
     // Byte-identical range => nothing was clamped, so emit no warning.
     if clamped.start == range.start && clamped.end == range.end {
         return (clamped, None);
     }
-    let warning = QueryWarningOutput {
-        severity: "warning".to_string(),
-        code: format!("{}_WINDOW_CLAMPED", label.to_ascii_uppercase()),
-        message: format!(
+    let message = if deep_scan {
+        format!(
+            "{label} full scan reached the {cap_human} safety ceiling; analyzing the most recent \
+             {cap_human} ({} to {} UTC) instead of the full range you requested.",
+            clamped.start.format("%Y-%m-%d %H:%M"),
+            clamped.end.format("%Y-%m-%d %H:%M"),
+        )
+    } else {
+        format!(
             "{label} view is capped at {cap_human}; analyzing the most recent {cap_human} \
              ({} to {} UTC) instead of the full range you requested.",
             clamped.start.format("%Y-%m-%d %H:%M"),
             clamped.end.format("%Y-%m-%d %H:%M"),
-        ),
+        )
+    };
+    let warning = QueryWarningOutput {
+        severity: "warning".to_string(),
+        code: format!("{}_WINDOW_CLAMPED", label.to_ascii_uppercase()),
+        message,
         suggestion: Some(format!(
             "Narrow your search time range to {cap_human} or less to control exactly which \
              window {label} analyzes."

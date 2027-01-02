@@ -699,11 +699,16 @@ impl BackgroundSearchJobs {
 
         let mut request = job.request.clone();
         request.request_id = Some(query_id.clone());
-        let mut scope = job.scope();
-        // NAN-5612: the stamped scope carries no detections-dataset grant;
-        // re-prove the owner's detections:view now, so revoking it after
-        // submission stops a dataset=signals job (fail closed on error).
-        if crate::search::touches_signals_dataset(request.dataset.as_deref(), &request.query) {
+        // NAN-5612 + NAN-6510: the stamped scope carries no detections-dataset grant;
+        // default fail-closed to `signals_denied = true` and only lift it after
+        // re-proving the owner's `detections:view` permission now (for `dataset=signals`,
+        // `| risk`, or `| cloud` deep scans that embed ClickHouse signal anomalies).
+        let mut scope = job.scope().with_signals_denied(true);
+        let may_read_signals =
+            crate::search::touches_signals_dataset(request.dataset.as_deref(), &request.query)
+                || (request.deep_scan == Some(true)
+                    && crate::search::service::deep_scan::query_has_cloud_command(&request.query));
+        if may_read_signals {
             let allowed = inner
                 .repo
                 .user_holds_permission(job.owner_user_id, crate::auth::permissions::DETECTIONS_VIEW)
@@ -755,7 +760,7 @@ impl BackgroundSearchJobs {
             Ok(mut response) => {
                 let rows = std::mem::take(&mut response.results);
                 let row_count = rows.len();
-                let truncated = row_count >= inner.config.result_cap;
+                let truncated = row_count >= inner.config.result_cap || response.truncated;
                 // The heartbeat keeps the lease alive across the insert.
                 let stored = inner
                     .results

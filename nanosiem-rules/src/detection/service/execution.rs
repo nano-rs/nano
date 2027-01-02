@@ -1701,6 +1701,7 @@ pub(crate) fn window_search_request(
         // NAN-5612: always explicit, so a leading `dataset=<name>` token in a
         // rule body is a field filter, never a dataset switch.
         dataset: Some(dataset.unwrap_or_else(|| "logs".to_string())),
+        deep_scan: None,
     })
 }
 

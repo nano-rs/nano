@@ -743,6 +743,7 @@ mod tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 };
                 backend.execute_search(&req, &scope).await.unwrap()
             }
@@ -1144,6 +1145,7 @@ mod tests {
             async_mode: false,
             dataset: ds.map(str::to_string),
             priority: None,
+            deep_scan: None,
         };
         let assert_no_unmapped_deviation_keys = |label: &str, rows: &[Value], cols: &[String]| {
             assert!(
@@ -1489,6 +1491,7 @@ mod tests {
                     async_mode: false,
                     priority: None,
                     dataset: None,
+                    deep_scan: None,
                 };
                 backend.execute_search(&req, &scope).await.unwrap()
             }
@@ -1957,6 +1960,7 @@ mod tests {
                             async_mode: false,
                             priority: None,
                             dataset: None,
+                            deep_scan: None,
                         },
                         &scope,
                     )

@@ -746,7 +746,12 @@ impl FindingLogger {
             matched_events.len(),
             realtime
         );
-        self.log_finding(&finding).await
+        let res = self.log_finding(&finding).await;
+        if !realtime {
+            self.fanout_scheduled_finding_to_fusion_inbox(rule, &finding, matched_events)
+                .await;
+        }
+        res
     }
 
     /// Log an alert (alerting mode)
@@ -786,7 +791,115 @@ impl FindingLogger {
             "Logging alert finding: rule='{}', alert_id={}, realtime={}",
             rule.name, alert.id, realtime
         );
-        self.log_finding(&finding).await
+        let res = self.log_finding(&finding).await;
+        if !realtime {
+            let alert_events = alert
+                .matched_events
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            self.fanout_scheduled_finding_to_fusion_inbox(rule, &finding, alert_events)
+                .await;
+        }
+        res
+    }
+
+    /// NAN-6532 (P0-1 + P0-4): Best-effort append-only fan-out for scheduled
+    /// ClickHouse findings into `entity_fusion_inbox`, preserving resolved rule
+    /// `case_visibility`, `detection_rule_case_groups`, and real F-34 origin sources.
+    async fn fanout_scheduled_finding_to_fusion_inbox(
+        &self,
+        rule: &DetectionRule,
+        finding: &FindingEvent,
+        matched_events: &[serde_json::Value],
+    ) {
+        let pool = self.dual_pool.postgres().clone();
+        let group_ids = if rule.case_visibility.eq_ignore_ascii_case("group") {
+            nanosiem_core::db::repository::DetectionRuleRepository::new(pool.clone())
+                .get_case_groups(rule.id)
+                .await
+                .map(|gs| gs.into_iter().map(|g| g.id).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let first_event = matched_events.first().cloned().unwrap_or_else(|| {
+            serde_json::json!({
+                "risk_entity": finding.risk_entity,
+                "unmapped": {
+                    "rule_id": rule.id.to_string(),
+                    "rule_name": rule.name,
+                    "risk_entity": finding.risk_entity,
+                    "origin_source_types": finding.origin_source_types,
+                }
+            })
+        });
+        let class_uid = first_event.get("class_uid").and_then(|v| v.as_i64());
+        let event_code = first_event
+            .pointer("/metadata/event_code")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let sensor_id = nanosiem_core::fusion::evaluate_curated_stateless_event(&first_event)
+            .map(|s| s.id.to_string());
+        let origin_id = first_event
+            .get("id")
+            .or_else(|| first_event.get("_id"))
+            .or_else(|| first_event.pointer("/metadata/uid"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                finding
+                    .alert_id
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| format!("sched:{}:{}:{}", rule.id, finding.risk_entity, finding.detected_at.timestamp_millis()))
+            });
+        let evidence_id = finding
+            .alert_id
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| origin_id.clone());
+        // NAN-6312 (R3 P1-1): ClickHouse is single-tenant — NEVER trust spoofable
+        // payload `metadata.tenant_uid` (e.g. Entra Azure AD GUIDs); always use the
+        // authoritative deployment tenant ID!
+        let tenant_id = nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
+        let sev_i16 = match finding.severity {
+            Severity::Critical => 5,
+            Severity::High => 4,
+            Severity::Medium => 3,
+            Severity::Low => 2,
+            Severity::Informational => 1,
+        };
+        let entry = nanosiem_core::fusion::FusionInboxInsert {
+            tenant_id,
+            rule_id: Some(rule.id),
+            rule_name: rule.name.clone(),
+            sensor_id,
+            producer_lineage: "ch_scheduled_finding".to_string(),
+            event_time: finding.detected_at,
+            arrival_time: Utc::now(),
+            origin_id,
+            evidence_id,
+            class_uid,
+            event_code,
+            severity: sev_i16,
+            entity_type: None,
+            entity_key: (!finding.risk_entity.trim().is_empty())
+                .then(|| finding.risk_entity.clone()),
+            case_visibility: rule.case_visibility.clone(),
+            case_group_ids: group_ids,
+            origin_source_types: finding.origin_source_types.clone(),
+            payload_json: first_event,
+        };
+        if let Err(err) = nanosiem_core::fusion::EntityFusionRepository::new(pool)
+            .enqueue_inbox_entry(&entry)
+            .await
+        {
+            debug!(
+                rule_id = %rule.id,
+                error = %format!("{err:#}"),
+                "Best-effort scheduled finding fan-out to entity_fusion_inbox failed"
+            );
+        }
     }
 
     /// Log to ClickHouse

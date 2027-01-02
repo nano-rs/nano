@@ -10968,6 +10968,57 @@ pub fn compaction_active_mem_permits(effective_workers: usize) -> usize {
         .min(effective_workers.max(1))
 }
 
+/// Resolve bounded concurrency and MiB working-set semaphore limits for Multi-VM cold-tier
+/// `.seg` archive packing (`NAN-6530` `P1-1`):
+/// - Pods with `< 16 GiB` cgroup memory are capped to `1` concurrent cold-pack task so a single
+///   cold archive repack (decoded ASTs + domain-sorted vector + Zstd scratch) cannot overlap and
+///   trigger an OOMKill.
+/// - Pods with `>= 16 GiB` scale concurrency with [`compaction_active_mem_permits`] while capping
+///   aggregate estimated working set to `min(35% of pod RAM, per_worker_decoded_wire * max_conc)`
+///   clamped to `[64 MiB, 16,384 MiB]`.
+pub(crate) fn cold_pack_semaphore_limits(
+    mem_mib: u64,
+    workers: usize,
+    per_worker_decoded_wire_bytes: u64,
+) -> (usize, u32) {
+    let max_concurrent = if mem_mib < 16_384 {
+        1
+    } else {
+        compaction_active_mem_permits(workers).max(1)
+    };
+    let pod_share_mib = mem_mib.saturating_mul(35) / 100;
+    let worker_cap_mib = per_worker_decoded_wire_bytes
+        .saturating_div(1024 * 1024)
+        .saturating_mul(max_concurrent as u64);
+    let budget_mib = pod_share_mib
+        .min(worker_cap_mib.max(64))
+        .clamp(64, 16_384);
+    (max_concurrent, budget_mib as u32)
+}
+
+/// Estimate MiB permits required to cold-pack one segment (`~3× raw_wire_bytes` working set for
+/// decoded ASTs + sorted output + Zstd encoder scratch; falls back to `8× compressed_bytes` when
+/// `raw_wire_bytes == 0`), clamped to `1..=total_budget_mib` so a single giant segment drains
+/// sibling tasks instead of deadlocking (`NAN-6530` `P1-1`).
+pub(crate) fn cold_pack_permits_for_segment(
+    raw_wire_bytes: u64,
+    compressed_bytes: u64,
+    total_budget_mib: u32,
+) -> u32 {
+    let effective_raw = if raw_wire_bytes > 0 {
+        raw_wire_bytes
+    } else {
+        compressed_bytes.saturating_mul(8)
+    };
+    let est_mib = effective_raw
+        .saturating_mul(3)
+        .div_ceil(1024 * 1024)
+        .max(1);
+    u32::try_from(est_mib)
+        .unwrap_or(u32::MAX)
+        .clamp(1, total_budget_mib.max(1))
+}
+
 /// Resolve the hard per-worker decoded `OcsfRecord` AST heap ceiling inside
 /// [`DistributedCompactorGc`] (`NAN-6247` / `NAN-6266`):
 /// - `SegmentFormat::Parquet`: `<= 25%` of `effective_memory_bytes / active_mem_workers` across
@@ -11349,14 +11400,14 @@ pub struct CompactorCycleReport {
 
 /// Streaming accumulator for building a [`SegmentPrevalenceSidecar`] stripe-by-stripe or
 /// row-by-row without materializing an entire segment's `Vec<OcsfRecord>` in memory.
-struct PrevalenceSidecarAccumulator {
+pub(crate) struct PrevalenceSidecarAccumulator {
     min_ts: i64,
     max_ts: i64,
     agg: HashMap<(crate::types::PrevalenceEntityKind, String, u64), (i64, u32)>,
 }
 
 impl PrevalenceSidecarAccumulator {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             min_ts: i64::MAX,
             max_ts: i64::MIN,
@@ -11365,7 +11416,7 @@ impl PrevalenceSidecarAccumulator {
     }
 
     #[inline]
-    fn observe(&mut self, rec: &OcsfRecord) {
+    pub(crate) fn observe(&mut self, rec: &OcsfRecord) {
         self.min_ts = self.min_ts.min(rec.event_time_ms);
         self.max_ts = self.max_ts.max(rec.event_time_ms);
         // Same extraction (and Detection Finding `class_uid = 2004` exclusion) as the single-VM
@@ -11373,7 +11424,7 @@ impl PrevalenceSidecarAccumulator {
         crate::storage::writer::collect_record_prevalence_observations(rec, &mut self.agg);
     }
 
-    fn finish(self, segment_id: &str, tenant_id: &str) -> SegmentPrevalenceSidecar {
+    pub(crate) fn finish(self, segment_id: &str, tenant_id: &str) -> SegmentPrevalenceSidecar {
         let mut observations: Vec<crate::types::PrevalenceObservation> = self
             .agg
             .into_iter()
@@ -11786,6 +11837,20 @@ fn verify_uploaded_seg_blob(
         bail!(
             "read-back .seg magic verification failed for {object_key} (head={magic_head:?})"
         );
+    }
+    if expected_len >= SEGMENT_TRAILER_LEN as u64 + 12 {
+        let magic_tail = store
+            .get_range(
+                object_key,
+                expected_len - SEGMENT_MAGIC.len() as u64,
+                SEGMENT_MAGIC.len(),
+            )
+            .map_err(|e| anyhow!("read-back .seg trailer magic failed for {object_key}: {e}"))?;
+        if magic_tail.as_slice() != SEGMENT_MAGIC.as_slice() {
+            bail!(
+                "read-back .seg trailer magic verification failed for {object_key} (tail={magic_tail:?})"
+            );
+        }
     }
     Ok(())
 }
@@ -17678,20 +17743,50 @@ impl DistributedCompactorGc {
                                                 std::process::id()
                                             ),
                                         ));
+                                        let l2_cfg = WriterConfig {
+                                            segment_id: seg_id_cl.clone(),
+                                            tenant_id: tenant_cl.clone(),
+                                            logical_path: Some(obj_key_cl.clone()),
+                                            ..Default::default()
+                                        }
+                                        .with_l2_cold_filter_diet();
+                                        let mut merged_records = merged_records;
+                                        let expected_digest = if l2_cfg.enable_v2710_codecs {
+                                            // P2-1: Sanitize oversized records BEFORE computing the
+                                            // multiset digest so truncation matches SegmentWriter 100%.
+                                            for rec in &mut merged_records {
+                                                crate::storage::writer::sanitize_record_for_config(
+                                                    rec, &l2_cfg,
+                                                );
+                                            }
+                                            Some(
+                                                crate::storage::cold_pack::compute_records_multiset_digest(
+                                                    &merged_records,
+                                                ),
+                                            )
+                                        } else {
+                                            None
+                                        };
                                         let (meta, sidecar, full_sha) =
                                             SegmentWriter::write_to_file_with_prevalence_and_sha256(
                                                 tmp_guard.path(),
                                                 merged_records,
-                                                WriterConfig {
-                                                    segment_id: seg_id_cl.clone(),
-                                                    tenant_id: tenant_cl.clone(),
-                                                    logical_path: Some(obj_key_cl.clone()),
-                                                    ..Default::default()
-                                                },
+                                                l2_cfg,
                                             )?;
                                         // All `merged_records` ASTs and stripe encoder buffers are now freed:
-                                        // release the chunk memory permit BEFORE the GCS/S3 upload!
+                                        // release the chunk memory permit BEFORE read-back verify & GCS/S3 upload!
                                         drop(chunk_mem_permit);
+                                        if let Some(ref expected) = expected_digest {
+                                            crate::storage::cold_pack::verify_segment_file_lossless_against_expected(
+                                                tmp_guard.path(),
+                                                expected,
+                                            )
+                                            .with_context(|| {
+                                                format!(
+                                                    "mandatory L2 read-back verification failed for compacted segment {seg_id_cl}"
+                                                )
+                                            })?;
+                                        }
                                         let l2_bytes =
                                             fs::read(tmp_guard.path()).with_context(|| {
                                                 format!(
@@ -18502,6 +18597,16 @@ impl DistributedCompactorGc {
             .unwrap_or_else(|| Arc::clone(&self.store));
         let prefix = self.cfg.object_prefix.trim_matches('/').to_string();
         let workers = self.compaction_workers();
+        // P1-1: Bound simultaneous in-memory cold-pack decode + sort + Zstd encode working sets
+        // (1 concurrent task on < 16 GiB pods, byte-scaled MiB permits clamped to semaphore capacity
+        // so giant segments never deadlock, released BEFORE network upload).
+        let (cold_pack_max_conc, cold_pack_budget_mib) = cold_pack_semaphore_limits(
+            crate::sizing::effective_container_memory_mib(),
+            workers,
+            self.effective_max_decoded_wire_bytes(),
+        );
+        let cold_pack_conc_sem = Arc::new(tokio::sync::Semaphore::new(cold_pack_max_conc));
+        let cold_pack_mem_sem = Arc::new(tokio::sync::Semaphore::new(cold_pack_budget_mib as usize));
         let cancel_batch = Arc::new(AtomicBool::new(false));
         let mut join_set: tokio::task::JoinSet<ColdTierOutcome> = tokio::task::JoinSet::new();
         let mut fatal_err: Option<anyhow::Error> = None;
@@ -18631,6 +18736,8 @@ impl DistributedCompactorGc {
             let uri_base = self.cfg.uri_base.clone();
             let scratch_cl = self.cfg.scratch_dir.clone();
             let cold_cfg_cl = cold_cfg.clone();
+            let cold_conc_sem_cl = Arc::clone(&cold_pack_conc_sem);
+            let cold_mem_sem_cl = Arc::clone(&cold_pack_mem_sem);
             // D30-3 + NAN-6220: NEVER re-fold already-compacted Hot L2 segments or synthetic
             // finding/deviation classes (`2004`, `2099`) into `PrevalenceBuilder` or
             // `EntityDirectoryBuilder` (eliminating double-counting, feedback loops, and wasted
@@ -18695,8 +18802,40 @@ impl DistributedCompactorGc {
                 };
 
                 let seg_cl = seg.clone();
+                let cold_seg_id_cl = cold_seg_id.clone();
                 let cold_key_cl = cold_object_key.clone();
                 let dst_upload = Arc::clone(&dst_store);
+
+                // P1-1: Acquire bounded cold-pack concurrency + MiB working-set permits BEFORE
+                // downloading hot bytes / decoding ASTs / running Zstd cold packing, and release
+                // BOTH permits inside `spawn_blocking` BEFORE network upload!
+                let cold_permits_needed = cold_pack_permits_for_segment(
+                    seg_cl.raw_wire_bytes,
+                    seg_cl.bytes,
+                    cold_pack_budget_mib,
+                );
+                let cold_conc_permit = match cold_conc_sem_cl.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return ColdTierOutcome::Cancelled,
+                };
+                let cold_mem_permit =
+                    match cold_mem_sem_cl.acquire_many_owned(cold_permits_needed).await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            drop(cold_conc_permit);
+                            return ColdTierOutcome::Cancelled;
+                        }
+                    };
+                if shutdown_cl.load(Ordering::Acquire) {
+                    drop(cold_mem_permit);
+                    drop(cold_conc_permit);
+                    return ColdTierOutcome::AbortedForShutdown;
+                }
+                if cancel_cl.load(Ordering::Acquire) {
+                    drop(cold_mem_permit);
+                    drop(cold_conc_permit);
+                    return ColdTierOutcome::Cancelled;
+                }
 
                 let export_res = match tokio::task::spawn_blocking(
                     move || -> Result<(u64, String, Option<SegmentPrevalenceSidecar>, Vec<SegmentIdentitySidecar>)> {
@@ -18724,79 +18863,58 @@ impl DistributedCompactorGc {
 
                         match target_format {
                             SegmentFormat::Seg => {
-                                // Native `.seg` cold tier (default): ZERO DuckDB decode/re-encode!
-                                // Verify magic + SHA-256, extract prevalence/identity (when needed) BEFORE
-                                // uploading so corrupt footers never touch remote storage, then
-                                // upload directly to cold key and verify remote length/SHA/ETag.
-                                if raw_bytes.len() < SEGMENT_MAGIC.len()
-                                    || &raw_bytes[..SEGMENT_MAGIC.len()] != SEGMENT_MAGIC.as_slice()
-                                {
-                                    bail!(
-                                        "hot .seg segment {} failed OCSFSEG1 magic check",
-                                        seg_cl.segment_id
+                                // Native `.seg` cold tier (default): P2 cold archive packing
+                                // (65,536-row stripes, Zstd-19 on >= 8 GiB, cold-only domain sort,
+                                // compact cold IOC index, all `v2.7.10` codecs) with MANDATORY
+                                // read-back zero-data-loss verification BEFORE upload!
+                                let tenant = seg_cl
+                                    .tenant_ids
+                                    .first()
+                                    .map(String::as_str)
+                                    .unwrap_or("default");
+                                let pack_opts =
+                                    crate::storage::cold_pack::ColdPackOptions::for_segment(
+                                        &cold_seg_id_cl,
+                                        tenant,
+                                        Some(cold_key_cl.clone()),
                                     );
-                                }
-                                let shared_bytes = Arc::new(raw_bytes);
-                                let mut id_sidecars: Vec<SegmentIdentitySidecar> = Vec::new();
-                                let sidecar_opt = if capture_prev || capture_entity_dir {
-                                    let reader = SegmentReader::open_source(Arc::new(
-                                        MemorySource::from_arc(Arc::clone(&shared_bytes)),
-                                    ))?;
-                                    let tenant = seg_cl
-                                        .tenant_ids
-                                        .first()
-                                        .map(String::as_str)
-                                        .unwrap_or("default");
-                                    let mut acc = PrevalenceSidecarAccumulator::new();
-                                    let mut ok = true;
-                                    for s_idx in 0..reader.stripe_count() {
-                                        match read_stripe_records(&reader, s_idx) {
-                                            Ok(stripe_recs) => {
-                                                if capture_prev {
-                                                    for rec in &stripe_recs {
-                                                        acc.observe(rec);
-                                                    }
-                                                }
-                                                if capture_entity_dir {
-                                                    let id_sc = build_identity_sidecar_for_records(
-                                                        &seg_cl.segment_id,
-                                                        tenant,
-                                                        &stripe_recs,
-                                                    );
-                                                    if !id_sc.is_empty() {
-                                                        id_sidecars.push(id_sc);
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if !ok {
-                                        id_sidecars.clear();
-                                    }
-                                    (capture_prev && ok)
-                                        .then(|| acc.finish(&seg_cl.segment_id, tenant))
-                                } else {
-                                    None
-                                };
-                                let seg_len = shared_bytes.len() as u64;
+                                let packed =
+                                    crate::storage::cold_pack::pack_segment_for_cold_with_sidecars_arc(
+                                        Arc::new(raw_bytes),
+                                        pack_opts,
+                                        capture_prev,
+                                        capture_entity_dir,
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "pack & verify cold native .seg for hot segment {}",
+                                            seg_cl.segment_id
+                                        )
+                                    })?;
+                                // ASTs + hot bytes + read-back reader are all freed: release memory
+                                // & cold-pack concurrency permits BEFORE network upload (`P1-1`)!
+                                drop(cold_mem_permit);
+                                drop(cold_conc_permit);
+                                let seg_len = packed.bytes.len() as u64;
                                 let put_meta = dst_upload
-                                    .put(&cold_key_cl, shared_bytes.as_slice())
+                                    .put(&cold_key_cl, &packed.bytes)
                                     .map_err(|e| anyhow!("upload cold .seg {cold_key_cl}: {e}"))?;
                                 if let Err(err) = verify_uploaded_seg_blob(
                                     dst_upload.as_ref(),
                                     &cold_key_cl,
                                     seg_len,
-                                    &actual_sha,
+                                    &packed.sha256_hex,
                                     &put_meta.etag,
                                 ) {
                                     let _ = dst_upload.delete(&cold_key_cl);
                                     return Err(err);
                                 }
-                                Ok((seg_len, actual_sha, sidecar_opt, id_sidecars))
+                                Ok((
+                                    seg_len,
+                                    packed.sha256_hex,
+                                    packed.prevalence_sidecar,
+                                    packed.identity_sidecars,
+                                ))
                             }
                             SegmentFormat::Parquet => {
                                 let (parquet_bytes, sidecar_opt, id_sidecars) = match seg_cl.format {
@@ -18932,6 +19050,9 @@ impl DistributedCompactorGc {
                                     }
                                 };
 
+                                // Release cold-pack memory permits BEFORE network upload (`P1-1`).
+                                drop(cold_mem_permit);
+                                drop(cold_conc_permit);
                                 let pq_len = parquet_bytes.len() as u64;
                                 let pq_sha = hex_encode(&sha256(&parquet_bytes));
                                 let put_meta = dst_upload
@@ -41980,5 +42101,151 @@ mod tests {
             .release_compaction_segments(&holder_c, &[s3.segment_id.clone()])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn nan6525_p03_default_seg3_readability_corrupt_classification_and_rebuild_catalog() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::seg_v3::SEG3_FOOTER_MAGIC;
+        use crate::storage::writer::{SegmentWriter, WriterConfig, SEGMENT_TRAILER_LEN};
+        use crate::storage::{SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION_V3};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let base_ts: i64 = 1_793_000_000_000;
+        let make_recs = |count: u64, id_base: u64| -> Vec<OcsfRecord> {
+            (0..count)
+                .map(|i| {
+                    let ts = base_ts + (i as i64) * 1_000;
+                    let payload = serde_json::json!({
+                        "class_uid": 1007,
+                        "category_uid": 1,
+                        "activity_id": 1,
+                        "process": { "name": "cmd.exe", "cmd_line": format!("cmd /c echo {i}") },
+                        "src_endpoint": { "ip": format!("10.0.{}.{}", i / 256, i % 256) },
+                    });
+                    let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+                    OcsfRecord {
+                        id: mint_uuidv8(ts, 1007, 1, id_base + i),
+                        event_time_ms: ts,
+                        ingest_time_ms: ts,
+                        class_uid: 1007,
+                        ocsf_version: OcsfVersion::V1_10,
+                        source_type_id: 1,
+                        source_type: "sysmon".into(),
+                        payload,
+                        wire_bytes,
+                        matched_rule_ids: Vec::new(),
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Default `WriterConfig::default()` emits SEG3 (`format_version == 3`, `min_reader_revision == 1`)
+        //    on BOTH single-stripe and multi-stripe segments!
+        let (single_v3, _) = SegmentWriter::write_to_vec(
+            make_recs(32, 1),
+            WriterConfig {
+                segment_id: "seg-p03-single".into(),
+                tenant_id: "tenant-p03".into(),
+                stripe_rows: 8_192,
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        let (multi_v3, _) = SegmentWriter::write_to_vec(
+            make_recs(64, 1_000),
+            WriterConfig {
+                segment_id: "seg-p03-multi".into(),
+                tenant_id: "tenant-p03".into(),
+                stripe_rows: 32,
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        let (explicit_v2, _) = SegmentWriter::write_to_vec(
+            make_recs(16, 2_000),
+            WriterConfig {
+                segment_id: "seg-p03-v2".into(),
+                tenant_id: "tenant-p03".into(),
+                stripe_rows: 8_192,
+                ..WriterConfig::default()
+            }
+            .with_format_version(SEGMENT_FORMAT_VERSION),
+        )
+        .unwrap();
+
+        for seg in [&single_v3, &multi_v3] {
+            assert_eq!(u32::from_le_bytes(seg[8..12].try_into().unwrap()), SEGMENT_FORMAT_VERSION_V3);
+            let tr = &seg[seg.len() - SEGMENT_TRAILER_LEN..];
+            let foff = u64::from_le_bytes(tr[0..8].try_into().unwrap()) as usize;
+            assert_eq!(&seg[foff..foff + 4], &SEG3_FOOTER_MAGIC);
+        }
+        assert_eq!(u32::from_le_bytes(explicit_v2[8..12].try_into().unwrap()), SEGMENT_FORMAT_VERSION);
+
+        // Build corrupt SEG3 (flipped byte inside SEG3 footer payload) + truncated SEG3.
+        let mut corrupt_v3 = single_v3.clone();
+        let tr = &corrupt_v3[corrupt_v3.len() - SEGMENT_TRAILER_LEN..];
+        let foff = u64::from_le_bytes(tr[0..8].try_into().unwrap()) as usize;
+        corrupt_v3[foff + 8] ^= 0xFF;
+        let truncated_v3 = single_v3[..single_v3.len() - 16].to_vec();
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let k_s3 = "segments/tenant=tenant-p03/day=2026-10-25/class=1007/seg_01J0000000000000000006525A.seg";
+        let k_m3 = "segments/tenant=tenant-p03/day=2026-10-25/class=1007/seg_01J0000000000000000006525B.seg";
+        let k_v2 = "segments/tenant=tenant-p03/day=2026-10-25/class=1007/seg_01J0000000000000000006525C.seg";
+
+        let m_s3 = store.put(k_s3, &single_v3).unwrap();
+        let m_m3 = store.put(k_m3, &multi_v3).unwrap();
+        let m_v2 = store.put(k_v2, &explicit_v2).unwrap();
+
+        // 2. `classify_segment_readability` classifies healthy SEG3 & v2 as `Readable`!
+        assert_eq!(classify_segment_readability(store.as_ref(), &m_s3), SegmentReadability::Readable);
+        assert_eq!(classify_segment_readability(store.as_ref(), &m_m3), SegmentReadability::Readable);
+        assert_eq!(classify_segment_readability(store.as_ref(), &m_v2), SegmentReadability::Readable);
+
+        // 3. `rebuild_catalog_from_object_store` recovers all 3 healthy segments (single-stripe
+        //    default SEG3, multi-stripe default SEG3, and explicit v2) with 0 errors!
+        let catalog = InMemorySegmentCatalog::new();
+        let report = rebuild_catalog_from_object_store(&catalog, store.as_ref(), "", false)
+            .await
+            .unwrap();
+        assert_eq!(report.seg_rebuilt, 3, "report={report:?}");
+        assert!(report.errors.is_empty(), "report={report:?}");
+        assert!(!report.rebuild_incomplete, "report={report:?}");
+        let active = catalog.list_active_segments(&CatalogFilter::default()).await.unwrap();
+        assert_eq!(active.len(), 3);
+        let total_rows: u64 = active.iter().map(|s| s.row_count).sum();
+        assert_eq!(total_rows, 32 + 64 + 16);
+
+        // 4. Corrupt & truncated SEG3 segments are classified `DefinitelyCorrupt` and refused
+        //    fail-closed by `rebuild_catalog_from_object_store` (never registered!).
+        let bad_store = Arc::new(InMemoryObjectStore::new());
+        let k_bad = "segments/tenant=tenant-p03/day=2026-10-26/class=1007/seg_01J0000000000000000006525D.seg";
+        let k_trunc = "segments/tenant=tenant-p03/day=2026-10-26/class=1007/seg_01J0000000000000000006525E.seg";
+        let m_bad = bad_store.put(k_bad, &corrupt_v3).unwrap();
+        let m_trunc = bad_store.put(k_trunc, &truncated_v3).unwrap();
+        assert_eq!(
+            classify_segment_readability(bad_store.as_ref(), &m_bad),
+            SegmentReadability::DefinitelyCorrupt
+        );
+        assert_eq!(
+            classify_segment_readability(bad_store.as_ref(), &m_trunc),
+            SegmentReadability::DefinitelyCorrupt
+        );
+        let bad_catalog = InMemorySegmentCatalog::new();
+        let bad_report =
+            rebuild_catalog_from_object_store(&bad_catalog, bad_store.as_ref(), "", false)
+                .await
+                .unwrap();
+        assert_eq!(bad_report.seg_rebuilt, 0, "bad_report={bad_report:?}");
+        assert_eq!(bad_report.errors.len(), 2, "bad_report={bad_report:?}");
+        assert!(bad_report.rebuild_incomplete, "bad_report={bad_report:?}");
+        assert!(
+            bad_catalog
+                .list_active_segments(&CatalogFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -317,9 +317,19 @@ pub const PREVALENCE_SNAPSHOT_ALT_FILE_NAME: &str = "prevalence.bin";
 pub const DEFAULT_COMPACT_THRESHOLD: usize = 8;
 /// Default L1→L2 compaction trigger threshold per `(tenant_id, class_uid, ocsf_version)` group.
 pub const DEFAULT_L2_COMPACT_THRESHOLD: usize = 4;
-/// Default minimum number of small L2 segments (`row_count < target_rows / 4`) in the same
-/// `(tenant_id, class_uid, ocsf_version, utc_day)` bucket before size-tiered L2→L2 merge runs.
-pub const DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS: usize = 4;
+/// Default minimum number of aged small L2 segments (`row_count < small_l2_row_ceiling`,
+/// `< 65_536` rows at GA defaults and below `l2_max_bytes / 4`) in the same
+/// `(tenant_id, class_uid, ocsf_version, utc_day)` bucket before size-tiered L2→L2 merge runs
+/// (NAN-6525 P0.1: lowered from `4` to `2` so 2–3 tiny aged L2s never strand forever).
+pub const DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS: usize = 2;
+/// Minimum number of fresh (unaged) small L2 segments in the same bucket before immediate
+/// size-tiered L2→L2 merge runs (preserves 4-way fan-in on active streams to avoid O(N²) write
+/// amplification while aged small L2s consolidate at `>= DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS`).
+pub const DEFAULT_L2_FRESH_SMALL_MERGE_MIN_SEGMENTS: usize = 4;
+/// Maximum combined row count across sub-threshold L0 segments in one
+/// `(tenant_id, class_uid, ocsf_version, utc_day)` bucket eligible for pre-sparse-promote
+/// coalescing into a single L1 segment (`65_536` rows).
+pub const DEFAULT_L0_COALESCE_MAX_ROWS: u64 = 65_536;
 /// Environment variable overriding the L2 compaction target row count (`NANO_OCSF_L2_TARGET_ROWS`).
 pub const L2_TARGET_ROWS_ENV: &str = "NANO_OCSF_L2_TARGET_ROWS";
 /// Environment variable overriding the L2 compaction maximum output byte budget (`NANO_OCSF_L2_MAX_BYTES`).
@@ -13086,7 +13096,7 @@ fn purge_gdpr_hot_pass(
                 let uniq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let tmp_path =
                     dir.join(format!(".{file_name}.tmp.{}.{uniq}", std::process::id()));
-                let cfg = WriterConfig {
+                let mut cfg = WriterConfig {
                     segment_id: seg_id.clone(),
                     tenant_id: entry.tenant_id.clone(),
                     logical_path: Some(final_path.to_string_lossy().into_owned()),
@@ -13094,12 +13104,18 @@ fn purge_gdpr_hot_pass(
                     parser_revisions: orig_parser_revisions.clone(),
                     ..WriterConfig::default()
                 };
+                if entry.tier == TIER_L2 {
+                    cfg = cfg.with_l2_cold_filter_diet();
+                }
+                let verify_lossless = cfg.enable_v2710_codecs;
                 match StreamingSegmentWriter::create(
                     &tmp_path,
                     cfg,
                     shredded_unmapped.clone(),
                     true,
-                ) {
+                )
+                .map(|w| w.with_lossless_digest(verify_lossless))
+                {
                     Ok(mut writer) => {
                         for prev_idx in 0..s_idx {
                             match read_stripe_records(&reader, prev_idx) {
@@ -13186,7 +13202,7 @@ fn purge_gdpr_hot_pass(
 
         if let Some(out) = stream_out {
             if out.writer.rows() > 0 {
-                match out.writer.finish() {
+                match out.writer.finish_and_verify_lossless() {
                     Ok((meta, _sidecar, _sha)) => {
                         if let Err(err) = fs::rename(&out.tmp_path, &out.final_path) {
                             let _ = fs::remove_file(&out.tmp_path);
@@ -13879,11 +13895,57 @@ fn purge_gdpr_one_cold_seg_segment(
             None => format!("{}_gdpr{now_ms_val}_{nonce:06}.seg", cref.object_key),
         };
         let out_path = scratch.join(format!("gdpr_out_{now_ms_val}_{nonce:06}.seg"));
-        let cfg = WriterConfig {
-            segment_id: cref.segment_id.clone(),
-            tenant_id: seg_tenant.clone(),
-            logical_path: Some(new_key.clone()),
-            ..WriterConfig::default()
+        let mut records = records;
+        let use_cold_pack = crate::storage::cold_pack::cold_pack_enabled();
+        let cfg = if use_cold_pack {
+            let cold_zstd_level = crate::storage::cold_pack::configured_cold_zstd_level();
+            let stripe_rows = crate::storage::cold_pack::COLD_ARCHIVE_STRIPE_ROWS;
+            let (_, skel_max_input_bytes, skel_max_rows) =
+                crate::storage::skeleton_ref::config_for_memory_mib(
+                    crate::storage::skeleton_ref::effective_skeleton_ref_mem_mib(),
+                    cold_zstd_level,
+                );
+            let cold_mini_block_rows = crate::storage::cold_pack::compute_cold_mini_block_rows(
+                &records,
+                stripe_rows,
+                skel_max_rows,
+                skel_max_input_bytes,
+            );
+            records.sort_unstable_by(crate::storage::cold_pack::cold_archive_record_order);
+            WriterConfig {
+                segment_id: cref.segment_id.clone(),
+                tenant_id: seg_tenant.clone(),
+                stripe_rows,
+                mini_block_rows: cold_mini_block_rows,
+                max_stripe_uncompressed_bytes:
+                    crate::storage::cold_pack::COLD_ARCHIVE_MAX_STRIPE_UNCOMPRESSED_BYTES,
+                zstd_level: cold_zstd_level,
+                logical_path: Some(new_key.clone()),
+                ..WriterConfig::default()
+            }
+            .with_l2_cold_filter_diet()
+            .with_cold_domain_sort(true)
+        } else {
+            // Re-establish canonical `(source_type_id, event_time_ms, id)` order in case the
+            // input cold segment was previously domain-sorted while `cold_pack` was enabled.
+            records.sort_unstable_by_key(|r| (r.source_type_id, r.event_time_ms, r.id));
+            WriterConfig {
+                segment_id: cref.segment_id.clone(),
+                tenant_id: seg_tenant.clone(),
+                logical_path: Some(new_key.clone()),
+                ..WriterConfig::default()
+            }
+            .with_l2_cold_filter_diet()
+        };
+        let expected_digest = if cfg.enable_v2710_codecs {
+            for rec in &mut records {
+                crate::storage::writer::sanitize_record_for_config(rec, &cfg);
+            }
+            Some(crate::storage::cold_pack::compute_records_multiset_digest(
+                &records,
+            ))
+        } else {
+            None
         };
         let write_res = SegmentWriter::write_to_file_with_prevalence_and_sha256(
             &out_path,
@@ -13897,9 +13959,34 @@ fn purge_gdpr_one_cold_seg_segment(
                 return Err(err.into());
             }
         };
-        let rewritten_trailer_sha = SegmentReader::open_local(&out_path)
-            .ok()
-            .map(|r| hex_encode(&r.expected_sha256()));
+        // P2-1: Mandatory read-back verification + fail-closed trailer SHA read BEFORE upload!
+        if let Some(ref expected) = expected_digest {
+            if let Err(err) =
+                crate::storage::cold_pack::verify_segment_file_lossless_against_expected(
+                    &out_path, expected,
+                )
+            {
+                let _ = fs::remove_file(&out_path);
+                return Err(anyhow::Error::from(err)).with_context(|| {
+                    format!(
+                        "mandatory cold GDPR read-back verification failed for {}",
+                        cref.segment_id
+                    )
+                });
+            }
+        }
+        let rewritten_trailer_sha = match SegmentReader::open_local(&out_path) {
+            Ok(r) => Some(hex_encode(&r.expected_sha256())),
+            Err(err) => {
+                let _ = fs::remove_file(&out_path);
+                return Err(anyhow::Error::from(err)).with_context(|| {
+                    format!(
+                        "open GDPR-rewritten cold segment {} for trailer verification",
+                        cref.segment_id
+                    )
+                });
+            }
+        };
         let seg_bytes = fs::read(&out_path);
         let _ = fs::remove_file(&out_path);
         let seg_bytes = seg_bytes?;
@@ -15860,7 +15947,7 @@ impl StreamingAtomicSegment {
         let final_path = dir.join(&file_name);
         let uniq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(".{file_name}.tmp.{}.{uniq}", std::process::id()));
-        let cfg = WriterConfig {
+        let mut cfg = WriterConfig {
             segment_id: seg_id,
             tenant_id: spec.tenant_id.to_string(),
             logical_path: Some(final_path.to_string_lossy().into_owned()),
@@ -15868,9 +15955,14 @@ impl StreamingAtomicSegment {
             parser_revisions: parser_revisions.clone(),
             ..WriterConfig::default()
         };
+        if spec.out_tier == TIER_L2 {
+            cfg = cfg.with_l2_cold_filter_diet();
+        }
+        let verify_lossless = cfg.enable_v2710_codecs;
         let writer = StreamingSegmentWriter::create(&tmp_path, cfg, shredded.clone(), true)
             .with_context(|| format!("create streaming segment {}", tmp_path.display()))?
-            .with_promoted_non_unmapped(promoted.cloned());
+            .with_promoted_non_unmapped(promoted.cloned())
+            .with_lossless_digest(verify_lossless);
         Ok(Self {
             writer,
             final_path,
@@ -15878,12 +15970,21 @@ impl StreamingAtomicSegment {
         })
     }
 
+    fn push(&mut self, rec: OcsfRecord) -> crate::storage::Result<()> {
+        self.writer.push(rec)
+    }
+
     fn finish(self) -> Result<(SegmentMeta, SegmentPrevalenceSidecar, PathBuf, String)> {
         let tmp_path = self.writer.path().to_path_buf();
         let (meta, sidecar, _sha) = self
             .writer
-            .finish()
-            .with_context(|| format!("finish streaming segment {}", tmp_path.display()))?;
+            .finish_and_verify_lossless()
+            .with_context(|| {
+                format!(
+                    "finish & verify streaming segment {}",
+                    tmp_path.display()
+                )
+            })?;
         if let Err(err) = fs::rename(&tmp_path, &self.final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err).with_context(|| {
@@ -16129,7 +16230,7 @@ impl<'a> DayRollingOutputs<'a> {
         let tick = self.tick;
         let (w, used) = self.open.get_mut(&day).expect("day writer present");
         *used = tick;
-        w.writer.push(rec).map_err(anyhow::Error::from)?;
+        w.push(rec).map_err(anyhow::Error::from)?;
         self.enforce_aggregate_pending_cap(0)?;
         self.enforce_deferred_filter_budget()?;
         Ok(())
@@ -16735,6 +16836,21 @@ fn quarantine_compaction_input(
     report.quarantined_segment_ids.push(entry.segment_id.clone());
 }
 
+/// Return the on-disk age in milliseconds of `entry` relative to `now_ms_val`, or `None` if
+/// metadata / mtime cannot be read.
+fn segment_file_age_ms(
+    dir: &Path,
+    entry: &ManifestSegmentEntry,
+    now_ms_val: i64,
+) -> Option<i64> {
+    let path = dir.join(&entry.file_name);
+    let meta = fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    let mtime_ms = i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX);
+    Some(now_ms_val.saturating_sub(mtime_ms))
+}
+
 /// Return `true` iff every segment file in `entries` has on-disk age `>= sparse_age_secs`
 /// relative to `now_ms_val`, enabling sparse `< threshold` classes and historical backfills to
 /// promote L0->L1->L2 instead of stranding permanently.
@@ -16748,20 +16864,30 @@ fn segment_group_eligible_for_sparse_promote(
         return false;
     }
     let min_age_ms = secs_to_ms_saturated(sparse_age_secs);
-    entries.iter().all(|entry| {
-        let path = dir.join(&entry.file_name);
-        let Ok(meta) = fs::metadata(&path) else {
-            return false;
-        };
-        let Ok(modified) = meta.modified() else {
-            return false;
-        };
-        let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
-            return false;
-        };
-        let mtime_ms = i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX);
-        now_ms_val.saturating_sub(mtime_ms) >= min_age_ms
-    })
+    entries
+        .iter()
+        .all(|entry| segment_file_age_ms(dir, entry, now_ms_val).is_some_and(|age| age >= min_age_ms))
+}
+
+/// Return `true` iff at least one segment file in `entries` (equivalently the oldest segment in
+/// the bucket) has on-disk age `>= min_age_secs` relative to `now_ms_val`.
+///
+/// Used so a newly arrived sibling in the same `(tenant_id, class_uid, ocsf_version, utc_day)`
+/// bucket coalesces WITH an aged sibling instead of blocking sparse promotion or leaving 2–3 tiny
+/// L2 segments stranded forever (NAN-6525 P0.1).
+fn segment_group_has_aged_for_sparse_promote(
+    dir: &Path,
+    entries: &[ManifestSegmentEntry],
+    min_age_secs: u64,
+    now_ms_val: i64,
+) -> bool {
+    if min_age_secs == 0 || entries.is_empty() {
+        return false;
+    }
+    let min_age_ms = secs_to_ms_saturated(min_age_secs);
+    entries
+        .iter()
+        .any(|entry| segment_file_age_ms(dir, entry, now_ms_val).is_some_and(|age| age >= min_age_ms))
 }
 
 /// Compact eligible L0 segment groups (`>= compact_threshold` L0 segments sharing
@@ -17019,13 +17145,33 @@ pub fn compact_l0_segments_with_options(
     for (pkey, by_ver) in partitions {
         for (_ocsf_ver, mut l0_entries) in by_ver {
             let sparse_eligible = l0_entries.len() < compact_threshold
-                && segment_group_eligible_for_sparse_promote(
+                && segment_group_has_aged_for_sparse_promote(
                     dir,
                     &l0_entries,
                     sparse_age_secs,
                     now_ms_val,
                 );
-            if l0_entries.len() < compact_threshold && !sparse_eligible {
+            // NAN-6525 P0.1: Coalesce sub-threshold tiny L0 flushes (`2..compact_threshold`) in
+            // the same `(tenant_id, class_uid, ocsf_version, utc_day)` bucket at half of
+            // `sparse_age_secs` BEFORE hourly sparse promotion so hourly sparse promote does not
+            // churn 1-row L2s when multiple tiny L0s exist in the same bucket.
+            let l0_coalesce_age_secs = (sparse_age_secs / 2).max(1);
+            let total_l0_rows = l0_entries
+                .iter()
+                .map(|e| e.row_count)
+                .fold(0u64, u64::saturating_add);
+            let coalesce_eligible = !sparse_eligible
+                && l0_entries.len() >= 2
+                && l0_entries.len() < compact_threshold
+                && sparse_age_secs > 0
+                && total_l0_rows < DEFAULT_L0_COALESCE_MAX_ROWS
+                && segment_group_has_aged_for_sparse_promote(
+                    dir,
+                    &l0_entries,
+                    l0_coalesce_age_secs,
+                    now_ms_val,
+                );
+            if l0_entries.len() < compact_threshold && !sparse_eligible && !coalesce_eligible {
                 continue;
             }
             // Compact time-adjacent L0 segments in deterministic order so L1 time windows stay tight.
@@ -17040,6 +17186,7 @@ pub fn compact_l0_segments_with_options(
             let mut remaining = l0_entries;
             let mut planned_any_in_group = false;
             while (sparse_eligible && !remaining.is_empty())
+                || (coalesce_eligible && remaining.len() >= 2)
                 || remaining.len() >= compact_threshold
                 || (planned_any_in_group
                     && remaining.len() >= 2
@@ -17053,7 +17200,7 @@ pub fn compact_l0_segments_with_options(
                     max_batch_wire,
                     configured_streaming_compaction_resident_wire_bytes(),
                 );
-                if take == 0 {
+                if take == 0 || (coalesce_eligible && !sparse_eligible && take < 2) {
                     break;
                 }
                 let run: Vec<ManifestSegmentEntry> = remaining.drain(..take).collect();
@@ -17369,7 +17516,7 @@ pub fn compact_l1_segments_with_options(
     for (pkey, by_ver) in partitions {
         for (_ocsf_ver, mut l1_entries) in by_ver {
             let sparse_eligible = l1_entries.len() < l2_compact_threshold
-                && segment_group_eligible_for_sparse_promote(
+                && segment_group_has_aged_for_sparse_promote(
                     dir,
                     &l1_entries,
                     sparse_age_secs,
@@ -17658,7 +17805,8 @@ pub fn compact_l1_segments_with_options(
     // Phase 2: Size-Tiered L2→L2 Compaction — merge accumulated small L2 segments
     // (`row_count < small_l2_row_ceiling`, `segment_file_bytes < small_l2_byte_ceiling`,
     // AND `raw_wire_bytes < small_l2_wire_ceiling` within the same
-    // `(tenant_id, class_uid, ocsf_version, utc_day)` bucket once `>= 4` accumulate) into
+    // `(tenant_id, class_uid, ocsf_version, utc_day)` bucket once `>= 4` fresh or `>= 2` aged
+    // accumulate) into
     // bounded L2 segments without ever solo-rewriting wide/high-compression L2 segments or
     // launching giant 64-segment / 500k-row single batches that starve L0/L1 compaction!
     let l2_batch_file_cap: u64 = if max_batch_file > 0 {
@@ -17717,9 +17865,19 @@ pub fn compact_l1_segments_with_options(
 
         let mut l2_work_items: Vec<(CompactionPartitionKey, Vec<ManifestSegmentEntry>, u64)> =
             Vec::new();
+        let small_l2_slice_eligible = |slice: &[ManifestSegmentEntry]| -> bool {
+            slice.len() >= DEFAULT_L2_FRESH_SMALL_MERGE_MIN_SEGMENTS
+                || (slice.len() >= DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS
+                    && segment_group_has_aged_for_sparse_promote(
+                        dir,
+                        slice,
+                        sparse_age_secs,
+                        now_ms_val,
+                    ))
+        };
         for (pkey, by_ver) in small_l2_partitions {
             for mut small_l2s in by_ver.into_values() {
-                if small_l2s.len() < DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS {
+                if !small_l2_slice_eligible(&small_l2s) {
                     continue;
                 }
                 small_l2s.sort_by(|a, b| {
@@ -17729,7 +17887,7 @@ pub fn compact_l1_segments_with_options(
                         .then_with(|| a.segment_id.cmp(&b.segment_id))
                 });
                 let mut remaining = small_l2s;
-                while remaining.len() >= DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS {
+                while small_l2_slice_eligible(&remaining) {
                     let (take, batch_rows) = take_streaming_compaction_run_with_fan_in(
                         &remaining,
                         l2_merge_batch_rows,
@@ -18913,6 +19071,20 @@ fn verify_uploaded_seg_object(
             "read-back .seg magic verification failed for {object_key} (head={magic_head:?})"
         );
     }
+    if expected_len >= crate::storage::writer::SEGMENT_TRAILER_LEN as u64 + 12 {
+        let magic_tail = store
+            .get_range(
+                object_key,
+                expected_len - SEGMENT_MAGIC.len() as u64,
+                SEGMENT_MAGIC.len(),
+            )
+            .map_err(|e| anyhow!("read-back .seg trailer magic failed for {object_key}: {e}"))?;
+        if magic_tail.as_slice() != SEGMENT_MAGIC.as_slice() {
+            bail!(
+                "read-back .seg trailer magic verification failed for {object_key} (tail={magic_tail:?})"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -19025,40 +19197,82 @@ fn run_cold_tier_cycle_with_live_retention(
             }
         };
 
+        let safe_tenant = sanitize_object_key_segment(&entry.tenant_id);
+        let safe_seg = sanitize_object_key_segment(&entry.segment_id);
+        let utc_day = event_utc_day_bucket(entry.max_event_time_ms);
+        let object_key = format!(
+            "cold/tenant={safe_tenant}/class={}/day={utc_day}/{safe_seg}.{}",
+            entry.class_uid,
+            effective_format.extension()
+        );
+        let object_uri = cold_cfg.object_uri(&object_key);
+
         // 1. Prepare cold payload according to `effective_format`:
-        //    - `ColdTierFormat::Seg` (default on fresh stores): upload the verified native `.seg`
-        //      bytes directly with ZERO DuckDB decode/re-encode overhead!
+        //    - `ColdTierFormat::Seg` (default on fresh stores): P2 cold archive packing
+        //      (65,536-row stripes, Zstd-19, cold-only domain sort, compact cold IOC index,
+        //      all `v2.7.10` codecs) with MANDATORY read-back zero-data-loss verification!
+        //      Falls back to verified direct copy under `NANO_SPOOL_LEGACY_V279_WRITER=1` or
+        //      `NANO_SPOOL_COLD_PACK_ENABLED=false`.
         //    - `ColdTierFormat::Parquet` (opt-in or preserved on upgraded cold-Parquet stores):
         //      export real Zstd Apache Parquet via DuckDB.
-        let payload_bytes = match effective_format {
-            ColdTierFormat::Seg => match fs::read(&seg_path) {
-                Ok(b) if b.len() as u64 == reader.file_len() => b,
-                Ok(b) => {
-                    report.segments_failed += 1;
-                    tracing::error!(
-                        segment_id = %entry.segment_id,
-                        expected_bytes = reader.file_len(),
-                        actual_bytes = b.len(),
-                        "cold-tier native .seg read size mismatch; hot segment preserved"
-                    );
-                    continue;
+        let (payload_bytes, sha256_hex, trailer_sha256) = match effective_format {
+            ColdTierFormat::Seg => {
+                let raw_hot_bytes = match fs::read(&seg_path) {
+                    Ok(b) if b.len() as u64 == reader.file_len() => b,
+                    Ok(b) => {
+                        report.segments_failed += 1;
+                        tracing::error!(
+                            segment_id = %entry.segment_id,
+                            expected_bytes = reader.file_len(),
+                            actual_bytes = b.len(),
+                            "cold-tier native .seg read size mismatch; hot segment preserved"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        report.segments_failed += 1;
+                        tracing::error!(
+                            segment_id = %entry.segment_id,
+                            error = %err,
+                            "cold-tier native .seg read failed; hot segment preserved"
+                        );
+                        continue;
+                    }
+                };
+                let pack_opts = crate::storage::cold_pack::ColdPackOptions::for_segment(
+                    &entry.segment_id,
+                    &entry.tenant_id,
+                    Some(object_key.clone()),
+                );
+                match crate::storage::cold_pack::pack_segment_for_cold_arc(
+                    Arc::new(raw_hot_bytes),
+                    pack_opts,
+                ) {
+                    Ok(packed) => (
+                        packed.bytes,
+                        packed.sha256_hex,
+                        Some(packed.trailer_sha256_hex),
+                    ),
+                    Err(err) => {
+                        report.segments_failed += 1;
+                        tracing::error!(
+                            segment_id = %entry.segment_id,
+                            error = format!("{err:#}"),
+                            "cold-tier native .seg packing/verification failed; hot segment preserved"
+                        );
+                        continue;
+                    }
                 }
-                Err(err) => {
-                    report.segments_failed += 1;
-                    tracing::error!(
-                        segment_id = %entry.segment_id,
-                        error = %err,
-                        "cold-tier native .seg read failed; hot segment preserved"
-                    );
-                    continue;
-                }
-            },
+            }
             ColdTierFormat::Parquet => {
                 match crate::query::gear2_duckdb::export_segment_to_parquet_bytes(
                     &reader,
                     &scratch_dir,
                 ) {
-                    Ok(b) => b,
+                    Ok(b) => {
+                        let sha = hex_encode(&sha256(&b));
+                        (b, sha, None)
+                    }
                     Err(err) => {
                         report.segments_failed += 1;
                         tracing::error!(
@@ -19073,16 +19287,6 @@ fn run_cold_tier_cycle_with_live_retention(
         };
 
         let payload_len = payload_bytes.len() as u64;
-        let sha256_hex = hex_encode(&sha256(&payload_bytes));
-        let safe_tenant = sanitize_object_key_segment(&entry.tenant_id);
-        let safe_seg = sanitize_object_key_segment(&entry.segment_id);
-        let utc_day = event_utc_day_bucket(entry.max_event_time_ms);
-        let object_key = format!(
-            "cold/tenant={safe_tenant}/class={}/day={utc_day}/{safe_seg}.{}",
-            entry.class_uid,
-            effective_format.extension()
-        );
-        let object_uri = cold_cfg.object_uri(&object_key);
 
         // 2. Upload object to configured backend (local dir / RustFS / R2 / S3 / GCS / Azure).
         let put_meta = match store.put(&object_key, &payload_bytes) {
@@ -19149,11 +19353,7 @@ fn run_cold_tier_cycle_with_live_retention(
             source_type_counts: meta.source_type_counts.clone(),
             tenant_ids: vec![entry.tenant_id.clone()],
             sha256: sha256_hex,
-            trailer_sha256: if effective_format == ColdTierFormat::Seg {
-                Some(hex_encode(&reader.expected_sha256()))
-            } else {
-                None
-            },
+            trailer_sha256,
             tiered_at_ms: now_ms_val,
         };
 
@@ -19171,9 +19371,19 @@ fn run_cold_tier_cycle_with_live_retention(
                 report.segments_failed += 1;
                 tracing::error!(
                     segment_id = %entry.segment_id,
-                    error = %err,
+                    object_key = %object_key,
+                    error = format!("{err:#}"),
                     "cold-tier manifest commit failed; hot segment preserved"
                 );
+                // Clean up remote object ONLY if it is definitely not referenced in the manifest.
+                let referenced = coordinator
+                    .snapshot()
+                    .cold_segments
+                    .iter()
+                    .any(|c| c.object_key == object_key);
+                if !referenced {
+                    let _ = store.delete(&object_key);
+                }
                 continue;
             }
         };
@@ -19693,9 +19903,13 @@ pub fn reparse_segments_coordinated(
                 return Ok(());
             }
             let revs = out.writer.parser_revisions().clone();
-            let (meta, _sidecar, _sha) = out.writer.finish().with_context(|| {
-                format!("finish reparsed streaming segment {}", out.tmp_path.display())
-            })?;
+            let (meta, _sidecar, _sha) =
+                out.writer.finish_and_verify_lossless().with_context(|| {
+                    format!(
+                        "finish & verify reparsed streaming segment {}",
+                        out.tmp_path.display()
+                    )
+                })?;
             if let Err(err) = fs::rename(&out.tmp_path, &out.final_path) {
                 let _ = fs::remove_file(&out.tmp_path);
                 return Err(err).with_context(|| {
@@ -19827,7 +20041,7 @@ pub fn reparse_segments_coordinated(
                     } else {
                         crate::storage::dremel::compute_shredded_unmapped_paths(&batch.iter().collect::<Vec<_>>())
                     };
-                    let cfg = WriterConfig {
+                    let mut cfg = WriterConfig {
                         segment_id: seg_id.clone(),
                         tenant_id: entry.tenant_id.clone(),
                         logical_path: Some(final_path.to_string_lossy().into_owned()),
@@ -19835,11 +20049,16 @@ pub fn reparse_segments_coordinated(
                         parser_revisions: orig_parser_revisions.clone(),
                         ..WriterConfig::default()
                     };
+                    if entry.tier == TIER_L2 {
+                        cfg = cfg.with_l2_cold_filter_diet();
+                    }
+                    let verify_lossless = cfg.enable_v2710_codecs;
                     let writer =
                         StreamingSegmentWriter::create(&tmp_path, cfg, shredded, true)
                             .with_context(|| {
                                 format!("create reparsed streaming segment {}", tmp_path.display())
-                            })?;
+                            })?
+                            .with_lossless_digest(verify_lossless);
                     // Carbon §3 #4: Historical segment reparse ALWAYS builds behavior deltas with
                     // `learn_only = true` so re-parsing old logs warms baselines safely without
                     // EVER emitting duplicate live deviations!
@@ -37342,9 +37561,29 @@ mod rc17_ws1_compaction_tests {
         );
         let uploaded_bytes = cold_store.get_all(&cref.object_key).unwrap();
         assert_eq!(&uploaded_bytes[..8], SEGMENT_MAGIC.as_slice());
+        // NAN-6530: P2 native cold `.seg` packing repacks & domain-sorts with Zstd-19 + v2.7.10
+        // codecs and mandatory read-back zero-data-loss verification (still 100% native `.seg`,
+        // zero DuckDB export!).
+        let orig_reader = SegmentReader::open_source(Arc::new(crate::storage::MemorySource::new(
+            original_seg_bytes,
+        )))
+        .unwrap();
+        let mut expected_digest = crate::storage::cold_pack::MultisetRecordDigest::new();
+        for s_idx in 0..orig_reader.stripe_count() {
+            for rec in read_stripe_records(&orig_reader, s_idx).unwrap() {
+                expected_digest.observe(&rec);
+            }
+        }
+        let (_, cold_trailer_sha) =
+            crate::storage::cold_pack::verify_segment_lossless_against_expected(
+                &uploaded_bytes,
+                &expected_digest,
+            )
+            .expect("P2 cold-packed native .seg must preserve 100% exact records losslessly");
+        assert_eq!(cref.sha256, hex_encode(&sha256(&uploaded_bytes)));
         assert_eq!(
-            uploaded_bytes, original_seg_bytes,
-            "native .seg cold tier must upload exact .seg bytes without DuckDB re-encode"
+            cref.trailer_sha256.as_deref(),
+            Some(hex_encode(&cold_trailer_sha).as_str())
         );
 
         // 3. Open LiveOcsfStore -> cold `.seg` mounts lazily in `snap.segments` (`is_cold() == true`),
@@ -37735,10 +37974,6 @@ mod rc17_ws1_compaction_tests {
             },
         )
         .unwrap();
-        let expected_trailer_sha = SegmentReader::open_local(&seg_path)
-            .unwrap()
-            .expected_sha256();
-        let expected_trailer_hex = hex_encode(&expected_trailer_sha);
         coord
             .commit_segment(
                 ManifestSegmentEntry::from_meta(&meta, "r2_zero_io_cold.seg".into(), TIER_L2),
@@ -37758,13 +37993,21 @@ mod rc17_ws1_compaction_tests {
         .unwrap();
         assert_eq!(rep.segments_tiered, 1);
 
-        // 1. Verify `trailer_sha256` persisted in manifest.json (distinct from whole-blob `sha256`).
+        // 1. Verify `trailer_sha256` persisted in manifest.json matches the uploaded P2 cold `.seg`
+        //    (distinct from whole-blob `sha256`) and preserves all records losslessly.
         coord.checkpoint().unwrap();
         let manifest_cref = coord.snapshot().cold_segments[0].clone();
+        let uploaded_cold_bytes = mem_store.get_all(&manifest_cref.object_key).unwrap();
+        let expected_trailer_sha = SegmentReader::open_source(Arc::new(
+            crate::storage::MemorySource::new(uploaded_cold_bytes),
+        ))
+        .unwrap()
+        .expected_sha256();
+        let expected_trailer_hex = hex_encode(&expected_trailer_sha);
         assert_eq!(
             manifest_cref.trailer_sha256.as_deref(),
             Some(expected_trailer_hex.as_str()),
-            "ColdSegmentRef must persist exact .seg trailer_sha256"
+            "ColdSegmentRef must persist exact uploaded cold .seg trailer_sha256"
         );
         assert_ne!(
             manifest_cref.sha256, expected_trailer_hex,
@@ -41710,5 +41953,282 @@ mod rc17_ws1_compaction_tests {
                 .revision(),
             "ed-v3-ok"
         );
+    }
+
+    #[test]
+    fn nan6525_p01_aged_small_l2_merge_min_2_and_l0_coalescing_zero_data_loss() {
+        use crate::storage::live_store::tests::make_record;
+        assert_eq!(DEFAULT_L2_SMALL_MERGE_MIN_SEGMENTS, 2);
+        assert_eq!(DEFAULT_L2_FRESH_SMALL_MERGE_MIN_SEGMENTS, 4);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let coord = ManifestCoordinator::open(dir).unwrap();
+        let current_now = now_ms();
+        let day0_ts = 22_000 * MS_PER_DAY + 10_000;
+        let day1_ts = 22_001 * MS_PER_DAY + 10_000;
+        let day2_ts = 22_002 * MS_PER_DAY + 10_000;
+
+        let write_tiny_seg = |sid: &str, tier: &str, class_uid: u32, base_ts: i64, rows: usize, id_base: u64| -> u64 {
+            let recs: Vec<OcsfRecord> = (0..rows)
+                .map(|j| {
+                    // Alternate source_type_ids to prove strict `(source_type_id, event_time_ms, id)` sort order!
+                    let stid = if j % 2 == 0 { 11u16 } else { 22u16 };
+                    let src = if stid == 11 { "windows_sysmon_ocsf" } else { "okta_audit" };
+                    make_record(
+                        base_ts + (j as i64) * 500,
+                        class_uid,
+                        stid,
+                        src,
+                        id_base + j as u64,
+                        &format!("host-{sid}"),
+                        "198.51.100.25",
+                        &format!("payload-{sid}-row-{j}-shared-prefix-content-for-compaction"),
+                    )
+                })
+                .collect();
+            let fname = format!("{sid}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                dir.join(&fname),
+                recs,
+                WriterConfig {
+                    segment_id: sid.to_string(),
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            let bytes = meta.segment_file_bytes;
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, tier), None)
+                .unwrap();
+            bytes
+        };
+
+        // 1. Seed 2 tiny L2s on day0, 3 tiny L2s on day1, and 1 solo tiny L2 on day2.
+        let mut day0_before_bytes = 0u64;
+        for s in 0..2usize {
+            day0_before_bytes += write_tiny_seg(
+                &format!("l2_d0_s{s}"),
+                TIER_L2,
+                1007,
+                day0_ts + (s as i64) * 10_000,
+                5,
+                100 + (s as u64) * 10,
+            );
+        }
+        let mut day1_before_bytes = 0u64;
+        for s in 0..3usize {
+            day1_before_bytes += write_tiny_seg(
+                &format!("l2_d1_s{s}"),
+                TIER_L2,
+                1007,
+                day1_ts + (s as i64) * 10_000,
+                5,
+                200 + (s as u64) * 10,
+            );
+        }
+        let day2_solo_bytes = write_tiny_seg("l2_d2_solo", TIER_L2, 1007, day2_ts, 5, 300);
+        let _ = day2_solo_bytes;
+
+        // Fresh (age = 0s): 2–3 fresh small L2s do NOT thrash before aging!
+        let fresh_opts = CompactionOptions {
+            gc_grace_secs: 60,
+            now_ms_override: Some(current_now),
+            sparse_promote_age_secs: Some(3_600),
+            ..CompactionOptions::default()
+        };
+        let rep_fresh =
+            compact_l1_segments_with_options(&coord, 4, DEFAULT_L2_TARGET_ROWS, &fresh_opts)
+                .unwrap();
+        assert_eq!(rep_fresh.groups_compacted, 0, "fresh 2-3 small L2s must not thrash");
+
+        // Aged (age >= 3600s): BOTH 2-seg (day0) and 3-seg (day1) buckets merge into 1 compacted L2
+        // each, while solo day2 stays untouched!
+        let aged_now = current_now + 3_700_000;
+        let aged_opts = CompactionOptions {
+            gc_grace_secs: 60,
+            now_ms_override: Some(aged_now),
+            sparse_promote_age_secs: Some(3_600),
+            ..CompactionOptions::default()
+        };
+        let rep_aged =
+            compact_l1_segments_with_options(&coord, 4, DEFAULT_L2_TARGET_ROWS, &aged_opts)
+                .unwrap();
+        assert_eq!(rep_aged.groups_compacted, 2, "{rep_aged:?}");
+        assert_eq!(rep_aged.l2_segments_removed, 5, "{rep_aged:?}");
+        assert_eq!(rep_aged.l2_segments_written, 2, "{rep_aged:?}");
+        assert_eq!(rep_aged.output_rows, 25, "{rep_aged:?}");
+
+        let snap = coord.snapshot();
+        assert_eq!(snap.segments.len(), 3, "day0(1) + day1(1) + day2_solo(1) = 3");
+        assert_eq!(snap.pending_delete.len(), 5, "all 5 superseded L2s tombstoned for grace GC");
+
+        let day0_after = snap
+            .segments
+            .iter()
+            .find(|s| event_utc_day_bucket(s.max_event_time_ms) == 22_000)
+            .expect("merged day0 L2");
+        let day1_after = snap
+            .segments
+            .iter()
+            .find(|s| event_utc_day_bucket(s.max_event_time_ms) == 22_001)
+            .expect("merged day1 L2");
+        let day2_after = snap
+            .segments
+            .iter()
+            .find(|s| event_utc_day_bucket(s.max_event_time_ms) == 22_002)
+            .expect("solo day2 L2");
+        assert_eq!(day0_after.row_count, 10);
+        assert_eq!(day1_after.row_count, 15);
+        assert_eq!(day2_after.segment_id, "l2_d2_solo");
+        assert!(
+            day0_after.segment_file_bytes < day0_before_bytes,
+            "merged 2->1 L2 ({} B) must shrink vs 2 separate tiny L2s ({} B)",
+            day0_after.segment_file_bytes,
+            day0_before_bytes
+        );
+        assert!(
+            day1_after.segment_file_bytes < day1_before_bytes,
+            "merged 3->1 L2 ({} B) must shrink vs 3 separate tiny L2s ({} B)",
+            day1_after.segment_file_bytes,
+            day1_before_bytes
+        );
+        eprintln!(
+            "[NAN-6525 P0.1] 2->1 L2 bytes: {} -> {} ({:.1}% saved); 3->1 L2 bytes: {} -> {} ({:.1}% saved)",
+            day0_before_bytes,
+            day0_after.segment_file_bytes,
+            100.0 * (1.0 - day0_after.segment_file_bytes as f64 / day0_before_bytes as f64),
+            day1_before_bytes,
+            day1_after.segment_file_bytes,
+            100.0 * (1.0 - day1_after.segment_file_bytes as f64 / day1_before_bytes as f64),
+        );
+
+        // Verify strict `(source_type_id, event_time_ms, id)` sort order + checksums + 0 lost rows!
+        let mut seen_ids = HashSet::new();
+        for seg in &snap.segments {
+            let rdr = SegmentReader::open_local(dir.join(&seg.file_name)).unwrap();
+            rdr.verify_checksum().unwrap();
+            let recs = read_all_records_from_segment(&rdr).unwrap();
+            for w in recs.windows(2) {
+                assert!(
+                    segment_record_order(&w[0], &w[1]) != std::cmp::Ordering::Greater,
+                    "merged L2 {} violated canonical sort order",
+                    seg.segment_id
+                );
+            }
+            for r in recs {
+                assert!(seen_ids.insert(r.id), "duplicate row ID after L2 merge");
+            }
+        }
+        assert_eq!(seen_ids.len(), 30, "all 30 rows across day0/day1/day2 preserved");
+
+        // Verify tombstone sweep cleans all 5 superseded files and leaves zero `.tmp` leftovers!
+        let sweep_rep =
+            sweep_pending_deletes_coordinated(&coord, aged_now + 120_000).unwrap();
+        assert_eq!(sweep_rep.files_deleted, 5);
+        assert_eq!(coord.snapshot().pending_delete.len(), 0);
+        let disk_files: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".seg") || n.contains(".tmp"))
+            .collect();
+        assert_eq!(disk_files.len(), 3, "no stale .seg or .tmp files left: {disk_files:?}");
+
+        // 2. L0 sub-threshold coalescing BEFORE sparse age promotion (`age = 1900s < 3600s`):
+        //    3 tiny L0s on class 6001 coalesce into 1 L1 early, while a solo tiny L0 on class 6002
+        //    waits for full `sparse_promote_age_secs`!
+        let l0_day = 22_005 * MS_PER_DAY + 10_000;
+        for s in 0..3usize {
+            write_tiny_seg(
+                &format!("l0_coalesce_s{s}"),
+                TIER_L0,
+                6001,
+                l0_day + (s as i64) * 5_000,
+                2,
+                500 + (s as u64) * 10,
+            );
+        }
+        write_tiny_seg("l0_solo_wait", TIER_L0, 6002, l0_day, 1, 600);
+
+        let mid_opts = CompactionOptions {
+            gc_grace_secs: 0,
+            now_ms_override: Some(current_now + 1_900_000), // 1900s >= 1800s (half), < 3600s!
+            sparse_promote_age_secs: Some(3_600),
+            ..CompactionOptions::default()
+        };
+        let rep_l0_mid = compact_l0_segments_with_options(&coord, 8, &mid_opts).unwrap();
+        assert_eq!(rep_l0_mid.groups_compacted, 1, "{rep_l0_mid:?}");
+        assert_eq!(rep_l0_mid.l0_segments_removed, 3, "{rep_l0_mid:?}");
+        assert_eq!(rep_l0_mid.l1_segments_written, 1, "{rep_l0_mid:?}");
+        let snap_mid = coord.snapshot();
+        assert!(
+            snap_mid
+                .segments
+                .iter()
+                .any(|s| s.class_uid == 6001 && s.tier == TIER_L1 && s.row_count == 6),
+            "3 tiny L0s must coalesce into 1 6-row L1 before sparse promote age"
+        );
+        assert!(
+            snap_mid
+                .segments
+                .iter()
+                .any(|s| s.segment_id == "l0_solo_wait" && s.tier == TIER_L0),
+            "solo tiny L0 must wait for full sparse_promote_age_secs"
+        );
+
+        // 3. Failed/corrupt merge safety (zero data loss + RAII `.tmp` cleanup):
+        //    Seed 3 aged tiny L2s on day 22_010 where middle segment is corrupted on disk, plus
+        //    2 healthy aged tiny L2s on day 22_011. Corrupt input is quarantined; healthy siblings
+        //    preserve 100% of rows and merge cleanly on the very next pass!
+        let bad_day = 22_010 * MS_PER_DAY + 10_000;
+        let ok_day = 22_011 * MS_PER_DAY + 10_000;
+        write_tiny_seg("l2_corrupt_ok0", TIER_L2, 3002, bad_day, 3, 700);
+        write_tiny_seg("l2_corrupt_bad", TIER_L2, 3002, bad_day + 5_000, 3, 710);
+        write_tiny_seg("l2_corrupt_ok1", TIER_L2, 3002, bad_day + 10_000, 3, 720);
+        // Truncate the middle segment so opening/decoding fails cleanly.
+        fs::write(dir.join("l2_corrupt_bad.seg"), b"CORRUPT_TRUNCATED").unwrap();
+        write_tiny_seg("l2_sibling_ok0", TIER_L2, 3002, ok_day, 4, 800);
+        write_tiny_seg("l2_sibling_ok1", TIER_L2, 3002, ok_day + 5_000, 4, 810);
+
+        let err_opts = CompactionOptions {
+            gc_grace_secs: 0,
+            now_ms_override: Some(current_now + 4_000_000),
+            sparse_promote_age_secs: Some(3_600),
+            ..CompactionOptions::default()
+        };
+        let rep_corrupt =
+            compact_l1_segments_with_options(&coord, 4, DEFAULT_L2_TARGET_ROWS, &err_opts)
+                .unwrap();
+        assert_eq!(rep_corrupt.corrupt_segments_quarantined, 1, "{rep_corrupt:?}");
+        assert_eq!(rep_corrupt.quarantined_segment_ids, vec!["l2_corrupt_bad"]);
+        // Sibling healthy bucket merged cleanly despite the corrupt bucket!
+        assert!(
+            coord.snapshot().segments.iter().any(|s| {
+                s.class_uid == 3002
+                    && event_utc_day_bucket(s.max_event_time_ms) == 22_011
+                    && s.row_count == 8
+            }),
+            "healthy sibling bucket must still merge cleanly"
+        );
+        // Both healthy inputs from the aborted corrupt run remain untouched (zero dropped rows).
+        assert!(coord.snapshot().segments.iter().any(|s| s.segment_id == "l2_corrupt_ok0"));
+        assert!(coord.snapshot().segments.iter().any(|s| s.segment_id == "l2_corrupt_ok1"));
+        // Zero leftover `.tmp` files after aborted run!
+        let leftover_tmps: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "RAII cleanup must remove all .tmp files: {leftover_tmps:?}");
+
+        // Next pass excludes the quarantined segment and merges the 2 healthy siblings (3 + 3 = 6 rows)!
+        let rep_recover =
+            compact_l1_segments_with_options(&coord, 4, DEFAULT_L2_TARGET_ROWS, &err_opts)
+                .unwrap();
+        assert_eq!(rep_recover.l2_segments_removed, 2, "{rep_recover:?}");
+        assert_eq!(rep_recover.l2_segments_written, 1, "{rep_recover:?}");
+        assert_eq!(rep_recover.output_rows, 6, "{rep_recover:?}");
     }
 }

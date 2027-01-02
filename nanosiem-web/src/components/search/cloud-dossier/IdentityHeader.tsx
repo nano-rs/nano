@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { RiskSheetLauncher } from '@/enterprise/components/risk/RiskSheetLauncher';
 import type { CloudDossierIdentity, CloudDossierRisk } from '@/lib/api/types';
+import { isSyntheticCloudAccount } from '../cloud-overview/pivots';
 import {
   CloudFact,
   CloudRiskGauge,
@@ -82,7 +83,7 @@ export function IdentityHeader({
               <CloudFact
                 k="Account"
                 v={
-                  identity.account && onPivotAccount ? (
+                  identity.account && !isSyntheticCloudAccount(identity.account) && onPivotAccount ? (
                     <button
                       onClick={() => onPivotAccount(identity.account!)}
                       className="font-mono hover:text-primary hover:underline text-left truncate"
@@ -91,7 +92,9 @@ export function IdentityHeader({
                       {identity.account}
                     </button>
                   ) : (
-                    <span className="font-mono">{identity.account ?? '—'}</span>
+                    <span className="font-mono text-muted-foreground/80">
+                      {identity.account ?? '—'}
+                    </span>
                   )
                 }
                 sub={identity.account_name ?? undefined}

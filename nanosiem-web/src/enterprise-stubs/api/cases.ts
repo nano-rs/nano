@@ -49,6 +49,7 @@ import type {
   ShadowCalibrationReport,
   RecordShadowAiRulingRequest,
   RecordShadowAiRulingResponse,
+  CaseFusionTimelineResponse,
 } from '@/lib/api/types';
 
 const ENTERPRISE_ONLY = (): Promise<never> =>
@@ -250,6 +251,10 @@ export class CasesApi {
   ): Promise<RecordShadowAiRulingResponse> {
     void _caseId;
     void _request;
+    return ENTERPRISE_ONLY();
+  }
+  getCaseFusionTimeline(_caseId: string): Promise<CaseFusionTimelineResponse> {
+    void _caseId;
     return ENTERPRISE_ONLY();
   }
 }

@@ -11,10 +11,46 @@
 import { AlertTriangle } from 'lucide-react';
 import type { RetroResponse } from '@/lib/api/types';
 import { getRetroCompleteness } from './completeness';
+import { DeepScanActionControl } from '../InteractiveTruncationBanner';
+import { isDeepScanActiveStatus, type DeepScanController } from '../deep-scan';
 
-export function RetroTruncationBanner({ data }: { data: RetroResponse | null | undefined }) {
+export interface RetroTruncationBannerProps {
+  data: RetroResponse | null | undefined;
+  deepScan?: DeepScanController;
+  deepScanned?: boolean;
+}
+
+export function RetroTruncationBanner({
+  data,
+  deepScan,
+  deepScanned = false,
+}: RetroTruncationBannerProps) {
   const c = getRetroCompleteness(data);
-  if (!c.showBanner) return null;
+  const jobStatus = deepScan?.status ?? 'idle';
+  const showForJobState =
+    isDeepScanActiveStatus(jobStatus) || jobStatus === 'failed' || jobStatus === 'cancelled';
+
+  if (!c.showBanner && !showForJobState) return null;
+
+  // Only scan-cap / indicator-cap truncation can be improved by a deep_scan job.
+  // Feed/lookup source outages (`sourceUnavailable` / `sourceEmpty`) should not
+  // offer a misleading "Run full scan" button unless scan caps also triggered.
+  const canDeepScanFix = Boolean(
+    c.rowsTruncated ||
+      c.indicatorsTruncated ||
+      c.warnings.some(
+        (w) => w.code === 'RETRO_SCAN_TRUNCATED' || w.code === 'RETRO_INDICATORS_TRUNCATED',
+      ),
+  );
+  const alreadyDeepScanned = Boolean(
+    deepScanned || data?.deep_scan === true || deepScan?.completedForCurrentScope,
+  );
+  const headline =
+    c.showBanner
+      ? alreadyDeepScanned && canDeepScanFix
+        ? 'Retro full scan reached safety ceiling'
+        : c.headline
+      : 'Retro hunt full scan';
 
   return (
     <div
@@ -27,7 +63,7 @@ export function RetroTruncationBanner({ data }: { data: RetroResponse | null | u
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-[11px] font-semibold text-foreground">
-              {c.headline}
+              {headline}
             </span>
             {c.isPartial && (
               <span className="inline-flex items-center rounded-[3px] border border-warning/40 bg-warning/15 px-1.5 py-[1px] font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-warn">
@@ -63,6 +99,12 @@ export function RetroTruncationBanner({ data }: { data: RetroResponse | null | u
               ))}
             </ul>
           )}
+          <DeepScanActionControl
+            deepScan={deepScan}
+            deepScanned={alreadyDeepScanned}
+            stillTruncated={canDeepScanFix}
+            allowRun={canDeepScanFix}
+          />
         </div>
       </div>
     </div>

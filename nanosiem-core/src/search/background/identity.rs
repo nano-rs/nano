@@ -64,6 +64,7 @@ pub fn normalize_job_request(request: &SearchRequest, result_cap: usize) -> Sear
     normalized.async_mode = false;
     normalized.priority = None;
     normalized.use_cache = false;
+    normalized.deep_scan = request.deep_scan.filter(|&v| v);
     normalized
 }
 
@@ -103,6 +104,12 @@ pub fn identity_hash(normalized: &SearchRequest, owner: Uuid, scope: &ScopeSet) 
     );
     field("deny", &join_sorted(scope.deny_set()));
     field("artifact_deny", &join_sorted(scope.artifact_deny_set()));
+    if scope.signals_denied() {
+        field("signals_denied", "1");
+    }
+    if normalized.deep_scan.unwrap_or(false) {
+        field("deep_scan", "1");
+    }
     hex::encode(hasher.finalize())
 }
 

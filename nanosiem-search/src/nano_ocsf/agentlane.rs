@@ -34,9 +34,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use nano_spool::arrow::datatypes::{DataType, Field, Schema};
 use nano_spool::query::gear2_duckdb::{
-    ensure_cold_parquet_cached_pinned_gated, global_duckdb_concurrency_gate, prune_cold_segments,
-    shared_cold_lru_cache, stream_cold_parquet_records, trim_duckdb_allocator,
-    DuckDbExecutionPermit,
+    ensure_cold_parquet_cached_pinned_gated, prune_cold_segments, shared_cold_lru_cache,
+    stream_cold_parquet_records, trim_duckdb_allocator, DuckDbExecutionPermit,
 };
 use nano_spool::query::{
     build_arrow_batch, record_batches_to_rows_limited, ColumnBuffer, DuckDbConfig, DuckDbExecutor,
@@ -3345,6 +3344,7 @@ impl AgentLaneExecutor {
             async_mode: false,
             priority: None,
             dataset: req.dataset.clone(),
+            deep_scan: None,
         };
 
         // NEW-P1-8 + P2-07: Wire AgentLaneCancelToken + DuckDB InterruptHandle and move BOTH
@@ -3738,7 +3738,7 @@ impl AgentLaneExecutor {
         let lane_permit = match backend
             .lane_controller()
             .acquire_with_timeout(
-                super::lanes::QueryLane::Interactive,
+                super::lanes::QueryLane::from_search_lane(backend.default_search_lane()),
                 Some(remaining_for_lane),
                 Some(cancel.as_ref()),
             )
@@ -3765,7 +3765,11 @@ impl AgentLaneExecutor {
             self.timed_out.fetch_add(1, Ordering::Relaxed);
             return Err(AgentLaneError::QueryTimeout { timeout_secs });
         }
-        let duck_permit = match global_duckdb_concurrency_gate()
+        // NAN-6531: Acquire the DuckDB gate matching the actually admitted query lane
+        // (`heavy_duckdb_concurrency_gate()` when clamped to `QueryLane::Background` under
+        // `QueryClass::Agent`, `global_duckdb_concurrency_gate()` for Interactive dashboards).
+        let duck_gate = lane_permit.lane().default_search_lane().duckdb_gate();
+        let duck_permit = match duck_gate
             .acquire_timeout_for_async(
                 tenant_for_gate.as_deref(),
                 remaining_for_gate,
@@ -4131,8 +4135,19 @@ fn execute_sandboxed_duckdb_sql_sync_with_erasures(
     }
     let timeout_secs = quota.timeout_secs.max(1);
     let quota = quota.clone().clamped_to_container_sizing();
-    // Acquire the DuckDB gate BEFORE Phase-1 record materialization (Carbon #480 #1).
-    let duck_permit = global_duckdb_concurrency_gate()
+    // Acquire the lane-scoped DuckDB gate BEFORE Phase-1 record materialization
+    // (Carbon #480 #1, NAN-6531: Background / QueryClass::Agent SQL never steals Interactive permits).
+    let active_lane = super::lanes::current_active_search_lane().unwrap_or_else(|| {
+        if nanosiem_core::search::admission::current_query_class()
+            == nanosiem_core::search::admission::QueryClass::Agent
+        {
+            super::duckdb_pushdown::SearchLane::Background
+        } else {
+            backend.default_search_lane()
+        }
+    });
+    let duck_permit = active_lane
+        .duckdb_gate()
         .acquire_timeout_for(
             backend.tenant_filter(),
             Duration::from_secs(timeout_secs),
@@ -7757,6 +7772,7 @@ mod tests {
             async_mode: false,
             priority: None,
             dataset: None,
+            deep_scan: None,
         };
         let human_resp = backend
             .execute_search(&normal_req, &ScopeSet::unrestricted())

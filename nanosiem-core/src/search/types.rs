@@ -757,6 +757,13 @@ pub struct SearchRequest {
     /// to the prior generator, so existing clients are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset: Option<String>,
+    /// Opt-in deep scan mode for interactive investigation views (`| asset`,
+    /// `| baseline`, `| lateral`, `| retro`, `| cloud`) when executed as an
+    /// async background search job (`async_mode: true` or `POST /api/search/jobs`).
+    /// Lifts interactive sub-second scan/window caps to generous, explicitly
+    /// bounded deep-scan ceilings. Rejected on synchronous HTTP/SSE searches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_scan: Option<bool>,
 }
 
 /// Internal hard limits for unattended query execution.
@@ -900,10 +907,15 @@ pub struct SearchResponse {
     /// by a partial backend failure (`*_TRUNCATED` or `PARTIAL_RESULTS_DEGRADED`).
     #[serde(default)]
     pub truncated: bool,
+    /// `true` when this response was produced by an async background search job
+    /// running with lifted `deep_scan` interactive-view ceilings (NAN-6510).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_scan: Option<bool>,
 }
 
-/// Returns `true` when any query warning indicates truncation (`*_TRUNCATED`)
-/// or partial/degraded results (`PARTIAL_RESULTS_DEGRADED`).
+/// Returns `true` when any query warning indicates truncation (`*_TRUNCATED`),
+/// time-window clamping (`WINDOW_CLAMPED` / `*_WINDOW_CLAMPED`), or
+/// partial/degraded results (`PARTIAL_RESULTS_DEGRADED`).
 pub fn compute_truncated_from_warnings(warnings: Option<&[QueryWarningOutput]>) -> bool {
     let Some(warnings) = warnings else {
         return false;
@@ -911,6 +923,8 @@ pub fn compute_truncated_from_warnings(warnings: Option<&[QueryWarningOutput]>) 
     warnings.iter().any(|w| {
         let code = w.code.trim().to_ascii_uppercase();
         code.ends_with("_TRUNCATED")
+            || code == "WINDOW_CLAMPED"
+            || code.ends_with("_WINDOW_CLAMPED")
             || code == "PARTIAL_RESULTS_DEGRADED"
             || code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"
     })
@@ -950,6 +964,7 @@ impl SearchResponse {
             display_type: None,
             column_order: None,
             truncated: false,
+            deep_scan: None,
         }
     }
 }
@@ -1604,6 +1619,9 @@ pub struct RetroResponse {
     /// `RETRO_INDICATOR_SOURCE_EMPTY`, `RETRO_INDICATORS_TRUNCATED`, `RETRO_SCAN_TRUNCATED`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<QueryWarningOutput>>,
+    /// `true` when produced by an async background job with lifted `deep_scan` ceilings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_scan: Option<bool>,
 }
 
 /// Request for querying by UDM field
@@ -1875,5 +1893,100 @@ mod asset_pagination_tests {
         assert!(filters.event_kinds.is_none());
         assert!(filters.users.is_none());
         assert!(filters.search_text.is_none());
+    }
+}
+
+#[cfg(test)]
+mod deep_scan_serde_tests {
+    use super::*;
+
+    #[test]
+    fn search_request_defaults_deep_scan_to_none_when_omitted() {
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "device.hostname=\"web-01\" | asset",
+            "time_range": {
+                "start": "2026-12-01T00:00:00Z",
+                "end": "2026-12-02T00:00:00Z"
+            }
+        }))
+        .expect("SearchRequest deserializes without deep_scan");
+        assert_eq!(req.deep_scan, None);
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert!(
+            serialized.get("deep_scan").is_none(),
+            "None deep_scan must be omitted for wire compatibility"
+        );
+
+        let deep_req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "device.hostname=\"web-01\" | asset",
+            "time_range": {
+                "start": "2026-12-01T00:00:00Z",
+                "end": "2026-12-02T00:00:00Z"
+            },
+            "async_mode": true,
+            "deep_scan": true
+        }))
+        .expect("SearchRequest deserializes with deep_scan=true");
+        assert_eq!(deep_req.deep_scan, Some(true));
+        let deep_json = serde_json::to_value(&deep_req).unwrap();
+        assert_eq!(deep_json["deep_scan"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn search_response_and_retro_response_backward_compatible_without_deep_scan() {
+        let resp: SearchResponse = serde_json::from_value(serde_json::json!({
+            "results": [],
+            "total_count": 0,
+            "execution_time_ms": 12,
+            "fields": []
+        }))
+        .expect("SearchResponse deserializes without deep_scan");
+        assert_eq!(resp.deep_scan, None);
+        let resp_json = serde_json::to_value(&resp).unwrap();
+        assert!(resp_json.get("deep_scan").is_none());
+
+        let retro: RetroResponse = serde_json::from_value(serde_json::json!({
+            "submode": "summary",
+            "axis": "indicator",
+            "total_hosts": 10
+        }))
+        .expect("RetroResponse deserializes without deep_scan");
+        assert_eq!(retro.deep_scan, None);
+        let retro_json = serde_json::to_value(&retro).unwrap();
+        assert!(retro_json.get("deep_scan").is_none());
+
+        let mut deep_retro = retro;
+        deep_retro.deep_scan = Some(true);
+        let deep_retro_json = serde_json::to_value(&deep_retro).unwrap();
+        assert_eq!(deep_retro_json["deep_scan"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn compute_truncated_from_warnings_includes_window_clamped() {
+        let mk = |code: &str| QueryWarningOutput {
+            severity: "warning".to_string(),
+            code: code.to_string(),
+            message: "msg".to_string(),
+            suggestion: None,
+            impact: None,
+        };
+        assert!(!compute_truncated_from_warnings(None));
+        assert!(!compute_truncated_from_warnings(Some(&[mk("INFO_ONLY")])));
+        assert!(compute_truncated_from_warnings(Some(&[mk("WINDOW_CLAMPED")])));
+        assert!(compute_truncated_from_warnings(Some(&[mk(
+            "ASSET_WINDOW_CLAMPED"
+        )])));
+        assert!(compute_truncated_from_warnings(Some(&[mk(
+            "CLOUD_WINDOW_CLAMPED"
+        )])));
+        assert!(compute_truncated_from_warnings(Some(&[mk(
+            "BASELINE_WINDOW_CLAMPED"
+        )])));
+        assert!(compute_truncated_from_warnings(Some(&[mk(
+            "ASSET_VIEW_SCAN_TRUNCATED"
+        )])));
+        assert!(compute_truncated_from_warnings(Some(&[mk(
+            "PARTIAL_RESULTS_DEGRADED"
+        )])));
     }
 }

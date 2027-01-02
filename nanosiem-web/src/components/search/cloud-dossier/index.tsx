@@ -4,8 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from '@/lib/api';
 import type { CacheMeta } from '@/lib/api';
-import type { CloudDossierResponse, TimeRange } from '@/lib/api/types';
+import type { CloudDossierResponse, QueryWarning, TimeRange } from '@/lib/api/types';
 import { CachedNotice } from '@/components/search/CachedNotice';
+import { InteractiveViewTruncationBanner } from '@/components/search/InteractiveTruncationBanner';
+import type { DeepScanController } from '@/components/search/deep-scan';
 import { useReportPhase2Status } from '@/components/search/footer-reporter';
 import { useIsLiveRun } from '@/components/search/live-run-context';
 import { CloudDossierTopStrip } from './CloudDossierTopStrip';
@@ -19,7 +21,23 @@ import { TopActions } from './TopActions';
 import { TopResources } from './TopResources';
 import { ErrorRate } from './ErrorRate';
 import { Stream } from './Stream';
-import { addSearchFilter, nplSearchFieldRef, removeStage, setCloudArgs, unsearchableFieldMessage } from '@/lib/npl-pipeline';
+import {
+  addSearchFilter,
+  nplSearchFieldRef,
+  parseCloudQuery,
+  removeStage,
+  setCloudArgs,
+  unsearchableFieldMessage,
+} from '@/lib/npl-pipeline';
+import {
+  buildCloudAccountClause,
+  buildCloudActionClause,
+  buildCloudActorClause,
+  buildCloudErrorCodeClause,
+  buildCloudResourceClause,
+  buildCloudServiceClause,
+  leaveCloudWithClause,
+} from '../cloud-overview/pivots';
 import { toast } from 'sonner';
 import { nplExactEquals } from '@/lib/npl-quote';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
@@ -36,6 +54,11 @@ interface CloudPrincipalDossierProps {
   onAddToQuery?: (field: string, value: string, exclude: boolean) => void;
   /** Replace the full query and re-run (for command-level pivots) */
   onSetQuery?: (query: string) => void;
+  /** Pre-computed dossier embedded by an opt-in async deep_scan job (NAN-6510). */
+  initialDossier?: CloudDossierResponse | null;
+  warnings?: QueryWarning[];
+  deepScan?: DeepScanController;
+  deepScanned?: boolean;
 }
 
 export function CloudPrincipalDossier({
@@ -48,6 +71,10 @@ export function CloudPrincipalDossier({
   onExpandFields,
   onAddToQuery,
   onSetQuery,
+  initialDossier,
+  warnings,
+  deepScan,
+  deepScanned = false,
 }: CloudPrincipalDossierProps) {
   // NAN-4903: pivot columns come from the profile-aware field map.
   const fieldMap = useSchemaFieldMap();
@@ -57,10 +84,13 @@ export function CloudPrincipalDossier({
   // Intentionally NOT wired to `onAddToQuery` — the outer query stays at
   // `| cloud principal=X`, while these filters scope the dossier view only.
   type FacetKey = 'services' | 'regions' | 'accounts' | 'resource_types' | 'change_types';
-  const [selectedProvider, setSelectedProvider] = useState<string | null>(provider ?? null);
+  const parsedQuery = useMemo(() => parseCloudQuery(query), [query]);
+  const effectiveAccount = account ?? parsedQuery.account ?? null;
+  const initialProvider = provider ?? parsedQuery.provider ?? null;
+  const [selectedProvider, setSelectedProvider] = useState<string | null>(initialProvider);
   useEffect(() => {
-    setSelectedProvider(provider ?? null);
-  }, [provider]);
+    setSelectedProvider(initialProvider);
+  }, [initialProvider]);
   const [filters, setFilters] = useState<Record<FacetKey, string[]>>({
     services: [],
     regions: [],
@@ -73,8 +103,9 @@ export function CloudPrincipalDossier({
     if (!timeRange || !principal) return null;
     return {
       principal,
-      account: account ?? null,
+      account: effectiveAccount,
       provider: selectedProvider ?? null,
+      query: parsedQuery.baseQuery,
       services: filters.services,
       regions: filters.regions,
       accounts: filters.accounts,
@@ -82,7 +113,7 @@ export function CloudPrincipalDossier({
       change_types: filters.change_types,
       time_range: timeRange,
     };
-  }, [principal, account, selectedProvider, timeRange, filters]);
+  }, [principal, effectiveAccount, selectedProvider, parsedQuery.baseQuery, timeRange, filters]);
 
   // Primary dossier fetch (NAN-1595). Owned locally (rather than via the
   // useCloudDossier hook) so we can capture the server cache status via
@@ -144,22 +175,41 @@ export function CloudPrincipalDossier({
   // badge); later facet/scope changes read cache. No-op outside the search page.
   const liveOnceRef = useRef(useIsLiveRun());
 
+  const hasLocalFacetFilters =
+    (selectedProvider ?? null) !== (initialProvider ?? null) ||
+    filters.services.length > 0 ||
+    filters.regions.length > 0 ||
+    filters.accounts.length > 0 ||
+    filters.resource_types.length > 0 ||
+    filters.change_types.length > 0;
+
   // Re-run on a fresh (non-refresh) load whenever the request changes
-  // (principal / account / provider / window / facet filters).
+  // (principal / account / provider / window / facet filters), or hydrate
+  // directly from an async `deep_scan` embedded dossier when unfiltered (NAN-6510).
   useEffect(() => {
+    if (initialDossier && !hasLocalFacetFilters) {
+      requestAbort.current?.abort();
+      ++reqSeq.current;
+      setDossier(initialDossier);
+      setError(null);
+      setCacheMeta(null);
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     const bypass = liveOnceRef.current;
     liveOnceRef.current = false;
     void fetchDossier(bypass, false);
     return () => { requestAbort.current?.abort(); ++reqSeq.current; };
-  }, [fetchDossier]);
+  }, [fetchDossier, initialDossier, hasLocalFacetFilters]);
 
   const refresh = useCallback(() => {
     void fetchDossier(true);
   }, [fetchDossier]);
 
-  const providerLabel = selectedProvider ?? dossier?.facets.provider[0]?.name ?? provider ?? 'aws';
+  const providerLabel = selectedProvider ?? dossier?.facets.provider[0]?.name ?? initialProvider ?? 'all';
   const eventsTotal = dossier?.error_rate.events_total ?? 0;
-  const accountId = dossier?.identity.account ?? account ?? null;
+  const accountId = dossier?.identity.account ?? effectiveAccount ?? null;
 
   // NAN-1600: report the real dossier fetch to the search footer (spinner →
   // events_total hits · query time), replacing the marker query's "0ms".
@@ -199,9 +249,24 @@ export function CloudPrincipalDossier({
     }
   };
 
+  const handleLeaveCloudWithClause = (
+    clause: string | null,
+    fallbackField: string,
+    fallbackValue: string
+  ) => {
+    if (!clause) return;
+    // NAN-4903: pivot columns come from the profile; none until it is known.
+    if (!fieldMap.ready) return fieldMap.guard(() => {})();
+    if (onSetQuery) {
+      onSetQuery(leaveCloudWithClause(query, clause));
+    } else {
+      onAddToQuery?.(fallbackField, fallbackValue, false);
+    }
+  };
+
   // Generic filter pivot — used by non-facet sections (regions, IPs, actions,
-  // resources, error codes, top-changes targets). These are "leave the dossier
-  // and explore this dimension broadly" clicks, so we DROP the `| cloud ...`
+  // resources, error codes, stream fields). These are "leave the dossier and
+  // explore this dimension broadly" clicks, so we DROP the `| cloud ...`
   // command from the query and append the new filter to the base search.
   // Facet chips stay in the dossier (they're dossier-local filters);
   // principal pivots use `handlePivotPrincipal` instead to stay in dossier
@@ -210,14 +275,50 @@ export function CloudPrincipalDossier({
     if (!field || !value) return;
     // NAN-4903: pivot columns come from the profile; none until it is known.
     if (!fieldMap.ready) return fieldMap.guard(() => {})();
-    if (query && onSetQuery) {
+
+    // Upgrade multi-field OCSF cloud concepts (service, action, resource,
+    // account, actor, error/status) so Stream & detail clicks match both 6003 and 3002 rows.
+    // Once a semantic field is matched, always return (even if its builder returns null for
+    // synthetic placeholders like `"default"` / `"unknown"`) so we never fall through to emit
+    // a broken raw filter like `cloud.account.uid="default"`.
+    if (fieldMap.isOcsf && onSetQuery) {
+      let matchedSemantic = false;
+      let semanticClause: string | null = null;
+      if (field === 'api.service.name') {
+        matchedSemantic = true;
+        semanticClause = buildCloudServiceClause(value, true);
+      } else if (field === 'api.operation') {
+        matchedSemantic = true;
+        semanticClause = buildCloudActionClause(value, true);
+      } else if (field === 'resources.name' || field === 'resources.uid') {
+        matchedSemantic = true;
+        semanticClause = buildCloudResourceClause(value, true);
+      } else if (field === 'cloud.account.uid' || field === 'cloud.account.name') {
+        matchedSemantic = true;
+        semanticClause = buildCloudAccountClause(value, true);
+      } else if (field === 'user.name' || field === 'actor.user.name') {
+        matchedSemantic = true;
+        semanticClause = buildCloudActorClause(value, true);
+      } else if (field === 'status') {
+        matchedSemantic = true;
+        semanticClause = buildCloudErrorCodeClause(value, true);
+      }
+      if (matchedSemantic) {
+        if (semanticClause) {
+          onSetQuery(leaveCloudWithClause(query, semanticClause));
+        }
+        return;
+      }
+    }
+
+    if (onSetQuery) {
       const fieldRef = nplSearchFieldRef(field);
       if (!fieldRef) {
         toast.warning(unsearchableFieldMessage(field));
         return;
       }
       const filter = nplExactEquals(fieldRef, value);
-      onSetQuery(addSearchFilter(removeStage(query, 'cloud'), filter));
+      onSetQuery(addSearchFilter(removeStage(query ?? '', 'cloud'), filter));
     } else {
       onAddToQuery?.(field, value, false);
     }
@@ -264,6 +365,13 @@ export function CloudPrincipalDossier({
         lastEventLabel={dossier?.identity.last_seen?.slice(11, 19) ?? null}
       />
 
+      <InteractiveViewTruncationBanner
+        view="cloud"
+        warnings={warnings}
+        deepScan={deepScan}
+        deepScanned={deepScanned}
+      />
+
       <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden">
         <div className="px-4 py-4 space-y-3 min-w-0">
           {error && (
@@ -286,7 +394,13 @@ export function CloudPrincipalDossier({
                     identity={dossier.identity}
                     risk={dossier.risk}
                     eventsTotal={eventsTotal}
-                    onPivotAccount={(id) => handleAddFilter(fieldMap.field('cloudAccountId'), id)}
+                    onPivotAccount={(id) =>
+                      handleLeaveCloudWithClause(
+                        buildCloudAccountClause(id, fieldMap.isOcsf),
+                        fieldMap.field('cloudAccountId'),
+                        id
+                      )
+                    }
                     onPivotIp={(ip) => handleAddFilter(fieldMap.field('srcIp'), ip)}
                     onPivotAssumedRole={handlePivotPrincipal}
                   />
@@ -331,8 +445,20 @@ export function CloudPrincipalDossier({
                 <AssumeRoleChain
                   chain={dossier.assume_chain}
                   onPivotPrincipal={handlePivotPrincipal}
-                  onPivotAction={(action) => handleAddFilter(fieldMap.isOcsf ? 'api.operation' : 'event_type', action)}
-                  onPivotTarget={(target) => handleAddFilter(fieldMap.isOcsf ? 'resources.name' : 'resource_name', target)}
+                  onPivotAction={(action) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudActionClause(action, fieldMap.isOcsf),
+                      fieldMap.isOcsf ? 'api.operation' : 'event_type',
+                      action
+                    )
+                  }
+                  onPivotTarget={(target) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudResourceClause(target, fieldMap.isOcsf),
+                      fieldMap.isOcsf ? 'resources.name' : 'resource_name',
+                      target
+                    )
+                  }
                 />
               </div>
 
@@ -345,7 +471,13 @@ export function CloudPrincipalDossier({
                 />
                 <ErrorRate
                   data={dossier.error_rate}
-                  onPivotErrorCode={(code) => handleAddFilter(fieldMap.field('status'), code)}
+                  onPivotErrorCode={(code) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudErrorCodeClause(code, fieldMap.isOcsf),
+                      fieldMap.field('status'),
+                      code
+                    )
+                  }
                 />
               </div>
 
@@ -356,18 +488,25 @@ export function CloudPrincipalDossier({
                 />
                 <TopActions
                   actions={dossier.top_actions}
-                  onPivotAction={(name) => handleAddFilter(fieldMap.isOcsf ? 'api.operation' : 'event_type', name)}
+                  onPivotAction={(name) =>
+                    handleLeaveCloudWithClause(
+                      buildCloudActionClause(name, fieldMap.isOcsf),
+                      fieldMap.isOcsf ? 'api.operation' : 'event_type',
+                      name
+                    )
+                  }
                 />
               </div>
 
               <TopResources
                 resources={dossier.top_resources}
                 onPivotResource={(arn) =>
-                  handleAddFilter(
+                  handleLeaveCloudWithClause(
+                    buildCloudResourceClause(arn, fieldMap.isOcsf),
                     arn.startsWith('arn:')
                       ? fieldMap.isOcsf ? 'resources.uid' : 'resource_id'
                       : fieldMap.isOcsf ? 'resources.name' : 'resource_name',
-                    arn,
+                    arn
                   )
                 }
               />

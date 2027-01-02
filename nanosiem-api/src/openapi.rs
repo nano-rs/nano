@@ -1099,8 +1099,11 @@ mod tests {
         // GET /api/tuning/exceptions, POST /api/tuning/exceptions/{id}/renew,
         // POST /api/tuning/exceptions/{id}/keep-permanent, POST /api/tuning/exceptions/{id}/remove
         // -> enterprise 921 / open 511.
+        // v2.7.10 NAN-6533 Near-Real-Time Entity Fusion Settings & Case Wall Timeline (+2 enterprise paths):
+        // GET/PUT /api/hunts/nrt-settings, GET /api/cases/{id}/fusion-timeline
+        // -> enterprise 923 / open 511.
         #[cfg(feature = "enterprise")]
-        let min_paths = 921;
+        let min_paths = 923;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -2145,6 +2148,32 @@ mod tests {
         assert!(
             !user_props.contains("password_hash") && !uwg_props.contains("password_hash"),
             "password_hash must NEVER appear in OpenAPI User/UserWithGroups schemas"
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn verify_nrt_hunting_settings_and_case_fusion_timeline_paths_are_documented() {
+        let spec = serde_json::to_value(build_openapi()).expect("serialize generated spec");
+        assert!(
+            spec["paths"]["/api/hunts/nrt-settings"]["get"].is_object(),
+            "GET /api/hunts/nrt-settings must be documented"
+        );
+        assert!(
+            spec["paths"]["/api/hunts/nrt-settings"]["put"].is_object(),
+            "PUT /api/hunts/nrt-settings must be documented"
+        );
+        assert!(
+            spec["paths"]["/api/cases/{id}/fusion-timeline"]["get"].is_object(),
+            "GET /api/cases/{{id}}/fusion-timeline must be documented"
+        );
+        assert!(
+            spec["components"]["schemas"]["NrtHuntingSettingsResponse"].is_object(),
+            "NrtHuntingSettingsResponse schema must be registered"
+        );
+        assert!(
+            spec["components"]["schemas"]["CaseFusionTimelineResponse"].is_object(),
+            "CaseFusionTimelineResponse schema must be registered"
         );
     }
 }
